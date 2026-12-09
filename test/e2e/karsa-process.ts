@@ -1,0 +1,145 @@
+// The ONE way end-to-end tests start `karsa`. Every run is a real subprocess (`bun src/cli/main.ts`).
+//
+// SAFETY, checked by `assertSafeSpawn` before anything is spawned:
+//  - KARSA_HOME is a temp folder (never the real ~/.karsa).
+//  - memory "none": the command can only be a run/chat/doctor/setup, and the config (or `--memory none`
+//    for setup) must say provider "none", so no ingatan process can start.
+//  - memory "ingatan" (the real provider): INGATAN_HOME is a temp folder inside the ingatan sandbox
+//    (test/memory/sandbox.ts), the cwd is inside that same sandbox, and INGATAN_BUSINESS is not set.
+//  - INGATAN_BUSINESS is stripped from the inherited environment in every case.
+
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { parse } from "smol-toml";
+import { assertSandboxEnv, type Sandbox } from "../memory/sandbox";
+
+export const REPO_ROOT = resolve(import.meta.dir, "..", "..");
+export const MAIN = join(REPO_ROOT, "src", "cli", "main.ts");
+
+export interface KarsaRun {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+export interface KarsaRunOptions {
+  /** Temp KARSA_HOME. Required. */
+  karsaHome: string;
+  /** Working directory of the process: a temp project folder. Required. */
+  cwd: string;
+  /** What the run is allowed to reach. */
+  memory: "none" | { sandbox: Sandbox };
+  /** Extra environment (for example the API key variable). Must not contain KARSA_HOME or INGATAN_*. */
+  env?: Record<string, string>;
+  timeoutMs?: number;
+}
+
+function inside(parent: string, child: string): boolean {
+  const rel = relative(resolve(parent), resolve(child));
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function realOrSelf(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function isTempDir(p: string): boolean {
+  return inside(realOrSelf(tmpdir()), realOrSelf(p));
+}
+
+function removeNames(env: Record<string, string>, names: string[]): void {
+  const lower = new Set(names.map((n) => n.toLowerCase()));
+  for (const k of Object.keys(env)) if (lower.has(k.toLowerCase())) delete env[k];
+}
+
+/** Throws unless this spawn can only touch temp folders. `env` is the FINAL environment of the child. */
+export function assertSafeSpawn(args: string[], env: Record<string, string>, opts: KarsaRunOptions): void {
+  const home = env.KARSA_HOME;
+  if (!home) throw new Error("SAFETY: KARSA_HOME is not set for the karsa subprocess");
+  if (!isTempDir(home)) throw new Error(`SAFETY: KARSA_HOME ${home} is not inside the system temp folder`);
+  if (inside(join(homedir(), ".karsa"), home)) throw new Error("SAFETY: KARSA_HOME points at the real ~/.karsa");
+  if (!isTempDir(opts.cwd)) throw new Error(`SAFETY: cwd ${opts.cwd} is not inside the system temp folder`);
+  if (Object.keys(env).some((k) => k.toLowerCase() === "ingatan_business")) {
+    throw new Error("SAFETY: INGATAN_BUSINESS must never be set");
+  }
+
+  if (opts.memory === "none") {
+    const command = args[0];
+    if (command !== "run" && command !== "chat" && command !== "doctor" && command !== "setup") {
+      throw new Error(`SAFETY: the e2e helper only runs run, chat, doctor or setup (got "${command}")`);
+    }
+    // Even when memory is off, never leave the real ingatan home reachable.
+    const ih = env.INGATAN_HOME;
+    if (!ih || !isTempDir(ih)) throw new Error("SAFETY: INGATAN_HOME must be a temp folder even when memory is none");
+    if (command === "setup") {
+      const i = args.indexOf("--memory");
+      if (i < 0 || args[i + 1] !== "none") throw new Error('SAFETY: with memory "none", setup must be run with --memory none');
+    } else {
+      const configFile = join(home, "config.toml");
+      if (!existsSync(configFile)) throw new Error(`SAFETY: no config at ${configFile}; cannot prove the memory provider is none`);
+      const cfg = parse(readFileSync(configFile, "utf8")) as { memory?: { provider?: unknown } };
+      if (cfg.memory?.provider !== "none") throw new Error('SAFETY: the config does not say [memory] provider = "none"');
+    }
+    return;
+  }
+
+  // The real memory provider: only inside the ingatan sandbox.
+  assertSandboxEnv({ INGATAN_HOME: env.INGATAN_HOME ?? "", ...(env.INGATAN_BUSINESS ? { INGATAN_BUSINESS: env.INGATAN_BUSINESS } : {}) }, opts.cwd, opts.memory.sandbox.root);
+  if (env.INGATAN_HOME !== opts.memory.sandbox.env.INGATAN_HOME) {
+    throw new Error("SAFETY: INGATAN_HOME is not the sandbox's own home");
+  }
+  if (!inside(opts.memory.sandbox.root, home) && !isTempDir(home)) throw new Error("SAFETY: KARSA_HOME is not a temp folder");
+}
+
+/** Builds the child's environment: the inherited one, cleaned, plus the temp homes. */
+export function buildEnv(opts: KarsaRunOptions): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+  removeNames(env, ["INGATAN_BUSINESS", "INGATAN_AGENT", "INGATAN_HOME", "KARSA_HOME", "NO_COLOR"]);
+  for (const k of Object.keys(opts.env ?? {})) {
+    if (/^(KARSA_HOME|INGATAN_)/i.test(k)) throw new Error(`SAFETY: pass ${k} through the dedicated options, not env`);
+  }
+  Object.assign(env, opts.env ?? {});
+  env.KARSA_HOME = opts.karsaHome;
+  env.NO_COLOR = "1";
+  env.INGATAN_HOME = opts.memory === "none" ? join(opts.karsaHome, "unused-ingatan-home") : opts.memory.sandbox.env.INGATAN_HOME!;
+  return env;
+}
+
+/** Runs `bun src/cli/main.ts <args>` in `opts.cwd` and collects exit code, stdout and stderr. */
+export async function runKarsa(args: string[], opts: KarsaRunOptions): Promise<KarsaRun> {
+  if (!opts.karsaHome) throw new Error("SAFETY: karsaHome is required");
+  const env = buildEnv(opts);
+  assertSafeSpawn(args, env, opts);
+
+  const timeoutMs = opts.timeoutMs ?? (opts.memory === "none" ? 60_000 : 240_000);
+  const proc = Bun.spawn([process.execPath, MAIN, ...args], {
+    cwd: opts.cwd,
+    env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill();
+  }, timeoutMs);
+  try {
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { code: timedOut ? null : code, stdout, stderr, timedOut };
+  } finally {
+    clearTimeout(timer);
+    if (proc.exitCode === null) proc.kill(); // never leave a process behind, even when the caller throws
+  }
+}

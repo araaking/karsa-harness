@@ -1,0 +1,10 @@
+: Hand-written from the OpenAI Chat Completions streaming documentation. NOT recorded from a live API.
+: The model produced truncated (invalid) JSON for the tool arguments.
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_bad1","type":"function","function":{"name":"read","arguments":"{\"path\": \"a.t"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}
+
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}
+
+data: [DONE]
+

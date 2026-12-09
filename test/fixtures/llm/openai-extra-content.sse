@@ -1,0 +1,12 @@
+: Hand-written. Chat Completions chunk format; the extra_content field on a tool-call object is a
+: provider extension (some OpenAI-compatible providers need it echoed back). NOT recorded.
+data: {"id":"chatcmpl-9","object":"chat.completion.chunk","created":1,"model":"some-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_x1","type":"function","extra_content":{"google":{"thought_signature":"SIG123"}},"function":{"name":"read","arguments":""}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-9","object":"chat.completion.chunk","created":1,"model":"some-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.txt\"}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-9","object":"chat.completion.chunk","created":1,"model":"some-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}
+
+data: {"id":"chatcmpl-9","object":"chat.completion.chunk","created":1,"model":"some-model","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}
+
+data: [DONE]
+

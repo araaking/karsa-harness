@@ -1,0 +1,60 @@
+// Builds the real LLM adapter from the config.
+
+import type { LlmConfig } from "../config";
+import {
+  createAnthropicClient,
+  createOpenAiCompatClient,
+  type AnthropicOptions,
+  type FetchFn,
+  type LlmClient,
+  type OpenAiCompatOptions,
+  type PriceOverrides,
+} from "../llm";
+import type { Config } from "../config";
+
+/** Config seconds as the adapters' millisecond options; unset keeps the adapter default. */
+function timeouts(llm: LlmConfig): { connectTimeoutMs?: number; idleTimeoutMs?: number } {
+  return {
+    ...(llm.connectTimeoutS !== undefined ? { connectTimeoutMs: Math.round(llm.connectTimeoutS * 1000) } : {}),
+    ...(llm.idleTimeoutS !== undefined ? { idleTimeoutMs: Math.round(llm.idleTimeoutS * 1000) } : {}),
+  };
+}
+
+/** `fetch` is a test seam. */
+export function buildLlmClient(llm: LlmConfig, apiKey: string, fetch?: FetchFn): LlmClient {
+  if (llm.provider === "anthropic") {
+    const options: AnthropicOptions = {
+      apiKey,
+      ...(llm.baseUrl !== undefined ? { baseUrl: llm.baseUrl } : {}),
+      ...(llm.anthropicVersion !== undefined ? { version: llm.anthropicVersion } : {}),
+      ...(llm.autoCache !== undefined ? { autoCache: llm.autoCache } : {}),
+      ...(llm.eagerInputStreaming !== undefined ? { eagerInputStreaming: llm.eagerInputStreaming } : {}),
+      ...(llm.effort !== undefined ? { effort: llm.effort } : {}),
+      ...timeouts(llm),
+      ...(fetch ? { fetch } : {}),
+    };
+    return createAnthropicClient(options);
+  }
+  const options: OpenAiCompatOptions = {
+    baseUrl: llm.baseUrl ?? "",
+    apiKey,
+    ...(llm.maxTokensParam !== undefined ? { maxTokensParam: llm.maxTokensParam } : {}),
+    ...timeouts(llm),
+    ...(fetch ? { fetch } : {}),
+  };
+  return createOpenAiCompatClient(options);
+}
+
+/** `[pricing."<model>"]` tables as the overrides the pricing functions take. */
+export function priceOverrides(pricing: Config["pricing"]): PriceOverrides {
+  const out: Record<string, { input: number; output: number; cacheRead?: number; cacheWrite?: number }> = {};
+  for (const [model, p] of Object.entries(pricing)) {
+    out[model] = {
+      input: p.input,
+      output: p.output,
+      ...(p.cacheRead !== undefined ? { cacheRead: p.cacheRead } : {}),
+      ...(p.cacheWrite !== undefined ? { cacheWrite: p.cacheWrite } : {}),
+    };
+  }
+  return out;
+}

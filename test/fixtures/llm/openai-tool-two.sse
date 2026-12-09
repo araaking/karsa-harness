@@ -1,0 +1,22 @@
+: Hand-written from the OpenAI Chat Completions streaming documentation. NOT recorded from a live API.
+: Two tool calls in one response (index 0 and index 1), no text part.
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_read1","type":"function","function":{"name":"read","arguments":""}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.txt\"}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_grep2","type":"function","function":{"name":"grep","arguments":""}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"pattern\":"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"foo\"}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[],"usage":{"prompt_tokens":60,"completion_tokens":30,"total_tokens":90}}
+
+data: [DONE]
+

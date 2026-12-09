@@ -1,0 +1,350 @@
+/**
+ * Static analysis of bash command strings. This is a convenience guard, not a sandbox: it reads the
+ * command text the way a careful human would, and when in doubt it answers "ask".
+ */
+
+/** Commands whose first TWO words identify what is being run (`git status`, `npm test`). */
+export const TWO_WORD_COMMANDS: ReadonlySet<string> = new Set([
+  "git", "npm", "bun", "pnpm", "yarn", "npx", "bunx", "docker", "cargo", "go", "pip", "uv", "gh",
+  "kubectl", "dotnet", "python", "node",
+]);
+
+/** Commands that run arbitrary other commands; never offered as a saved prefix. */
+const BLANKET_COMMANDS: ReadonlySet<string> = new Set([
+  "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "cmd", "powershell", "pwsh", "sudo", "doas",
+  "su", "env", "eval", "exec", "xargs", "nohup", "time", "command", "builtin", "nice", "stdbuf", "timeout",
+  "watch", "source", ".",
+]);
+
+const READ_ONLY_SINGLE: ReadonlySet<string> = new Set(["ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg", "which"]);
+const READ_ONLY_GIT: ReadonlySet<string> = new Set(["status", "diff", "log", "show"]);
+/** Flags that make otherwise read-only commands run programs or write files. */
+const DANGEROUS_FLAGS = ["--pre", "--output", "--ext-diff", "--textconv", "--hostname-bin"];
+
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/** True when the command contains a shell operator: `;` `|` `&` `>` `<` `$(` backtick or a newline. */
+export function isCompound(command: string): boolean {
+  return /[;|&><`\n\r]|\$\(/.test(command);
+}
+
+/**
+ * Is the backslash at `i` (inside double quotes) an escape? `\"` right before the end of the string or
+ * whitespace is read as a Windows path ending in a backslash (`"C:\"`), closing the quote.
+ */
+function dqEscape(s: string, i: number): boolean {
+  const next = s[i + 1] ?? "";
+  if (next === '"') {
+    const after = s[i + 2];
+    return after !== undefined && !/\s/.test(after);
+  }
+  return /[\\$`]/.test(next);
+}
+
+/** Splits into words, honouring simple quotes. Returns null when a quote is left open. */
+export function tokenize(command: string): string[] | null {
+  const words: string[] = [];
+  let cur = "";
+  let inWord = false;
+  let q: "" | "'" | '"' = "";
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i] as string;
+    if (q === "'") {
+      if (c === "'") q = "";
+      else cur += c;
+      continue;
+    }
+    if (q === '"') {
+      if (c === '"') q = "";
+      else if (c === "\\" && dqEscape(command, i)) cur += command[++i];
+      else cur += c;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      q = c;
+      inWord = true;
+    } else if (/\s/.test(c)) {
+      if (inWord) words.push(cur);
+      cur = "";
+      inWord = false;
+    } else if (c === "\\" && /[\s"'\\;&|<>$`]/.test(command[i + 1] ?? "")) {
+      cur += command[++i];
+      inWord = true;
+    } else {
+      cur += c;
+      inWord = true;
+    }
+  }
+  if (q) return null;
+  if (inWord) words.push(cur);
+  return words;
+}
+
+/** The prefix words a saved/explicit prefix rule would hold for this command, or null if none is safe to derive. */
+export function extractPrefix(command: string): string[] | null {
+  const words = tokenize(command);
+  if (!words || words.length === 0) return null;
+  const first = words[0] as string;
+  if (ENV_ASSIGNMENT.test(first)) return null;
+  if (BLANKET_COMMANDS.has(first)) return null;
+  if (TWO_WORD_COMMANDS.has(first)) {
+    const second = words[1];
+    if (second === undefined || second.startsWith("-")) return null;
+    return [first, second];
+  }
+  return [first];
+}
+
+/** Whole-word prefix match: `git status` matches `git status -s`, not `git statusx`. */
+export function prefixMatches(words: readonly string[], prefix: readonly string[]): boolean {
+  if (prefix.length === 0 || words.length < prefix.length) return false;
+  return prefix.every((p, i) => words[i] === p);
+}
+
+/** Does this (non-compound) command start with the prefix string? */
+export function commandHasPrefix(command: string, prefix: string): boolean {
+  if (isCompound(command)) return false;
+  const words = tokenize(command);
+  const p = tokenize(prefix);
+  if (!words || !p) return false;
+  return prefixMatches(words, p);
+}
+
+function looksAbsolute(arg: string): boolean {
+  // Any `<letter>:` start counts, including drive-relative `C:secret.txt`.
+  return /^[\\/]/.test(arg) || /^[A-Za-z]:/.test(arg) || arg.startsWith("~");
+}
+
+function argIsRisky(arg: string): boolean {
+  if (DANGEROUS_FLAGS.some((f) => arg.startsWith(f))) return true;
+  // Compare the arg, its backslash-free form (`\.\./x` is `../x` to a shell) and the value after `=`.
+  const forms = new Set<string>([arg, arg.replace(/\\/g, "")]);
+  const eq = arg.indexOf("=");
+  if (eq >= 0) {
+    forms.add(arg.slice(eq + 1));
+    forms.add(arg.slice(eq + 1).replace(/\\/g, ""));
+  }
+  for (const f of forms) {
+    if (looksAbsolute(f) || f.includes("..") || isSecretPath(f)) return true;
+  }
+  // Expansions could produce paths we cannot see.
+  if (/[$%[{]/.test(arg)) return true;
+  // A glob segment that starts with a dot can expand to `..`.
+  if (/[*?]/.test(arg) && arg.split(/[\\/]/).some((seg) => seg.startsWith(".") && /[*?]/.test(seg))) return true;
+  return false;
+}
+
+/** Built-in read-only allow list. Never true for compound commands or risky arguments. */
+export function isReadOnlyCommand(command: string): boolean {
+  if (isCompound(command)) return false;
+  const words = tokenize(command);
+  if (!words || words.length === 0) return false;
+  const first = words[0] as string;
+  let args: string[];
+  if (first === "git") {
+    if (!READ_ONLY_GIT.has(words[1] ?? "")) return false;
+    args = words.slice(2);
+  } else if (READ_ONLY_SINGLE.has(first)) {
+    args = words.slice(1);
+  } else {
+    return false;
+  }
+  return !args.some(argIsRisky);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Segments and hard deny
+// ---------------------------------------------------------------------------------------------
+
+/** Quote-aware split at command separators. `uncertain` means a quote or substitution confused the scan. */
+function splitSegmentsScan(command: string): { segments: string[]; uncertain: boolean } {
+  const out: string[] = [];
+  let cur = "";
+  let q: "" | "'" | '"' = "";
+  let uncertain = false;
+  const flush = (): void => {
+    if (cur.trim()) out.push(cur.trim());
+    cur = "";
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i] as string;
+    if (q === "'") {
+      cur += c;
+      if (c === "'") q = "";
+      continue;
+    }
+    if (q === '"') {
+      if (c === "\\" && dqEscape(command, i)) {
+        cur += c + command[++i];
+      } else if (c === '"') {
+        cur += c;
+        q = "";
+      } else if (c === "`" || (c === "$" && command[i + 1] === "(")) {
+        uncertain = true;
+        flush();
+        q = "";
+        if (c === "$") i++;
+      } else {
+        cur += c;
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      q = c;
+      cur += c;
+    } else if (c === "\\" && /[;&|<>"'\\`$()]/.test(command[i + 1] ?? "")) {
+      cur += c + command[++i];
+    } else if (c === "$" && command[i + 1] === "(") {
+      flush();
+      i++;
+    } else if (/[;&|\n\r`()]/.test(c)) {
+      flush();
+    } else {
+      cur += c;
+    }
+  }
+  if (q) uncertain = true;
+  flush();
+  return { segments: out, uncertain };
+}
+
+/** Command segments (text between separators). Falls back to a quote-blind split when the scan is unsure. */
+export function splitSegments(command: string): string[] {
+  const { segments, uncertain } = splitSegmentsScan(command);
+  if (!uncertain) return segments;
+  const naive = command
+    .split(/[;&|\n\r`()]|\$\(/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return [...new Set([...segments, ...naive])];
+}
+
+const WRAPPERS: ReadonlySet<string> = new Set(["sudo", "doas", "env", "command", "nohup", "time", "exec", "nice", "builtin"]);
+const KEYWORDS: ReadonlySet<string> = new Set(["{", "}", "!", "then", "do", "else", "elif", "if", "while", "until"]);
+const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "powershell", "pwsh"]);
+
+function baseName(word: string): string {
+  const name = word.replace(/\\/g, "/").split("/").pop() ?? word;
+  return name.replace(/\.(exe|com|bat|cmd)$/, "");
+}
+
+/** The words of a segment with leading keywords, env assignments and wrappers (`sudo`, `env`) removed. */
+function commandWords(segment: string): string[] {
+  const words = tokenize(segment) ?? segment.split(/\s+/).filter(Boolean);
+  let i = 0;
+  for (;;) {
+    const w = words[i];
+    if (w === undefined) break;
+    const lw = w.toLowerCase();
+    if (KEYWORDS.has(lw) || ENV_ASSIGNMENT.test(w)) {
+      i++;
+    } else if (WRAPPERS.has(baseName(lw))) {
+      i++;
+      while (words[i]?.startsWith("-")) i++;
+    } else {
+      break;
+    }
+  }
+  return words.slice(i);
+}
+
+/** Each segment of a command, plus the same segment without leading wrappers; used to match deny rules. */
+export function commandVariants(command: string): string[] {
+  const out = new Set<string>([command.trim()]);
+  for (const seg of splitSegments(command)) {
+    out.add(seg);
+    const rest = commandWords(seg).join(" ");
+    if (rest) out.add(rest);
+  }
+  return [...out];
+}
+
+/**
+ * Secret-looking files, by base name (case-insensitive). They never ride on the built-in allows.
+ * Convenience guard only: recursive or glob reads (`grep -r x .`, `cat *`) can still reach them.
+ */
+export function isSecretPath(p: string): boolean {
+  const base = (p.split(/[\\/]/).pop() ?? "").toLowerCase();
+  if (base === "") return false;
+  if (base === ".env") return true;
+  if (base.startsWith(".env.")) return !/^\.env\.(example|sample|template|dist)$/.test(base);
+  if (/\.(pem|key|p12|pfx|jks|keystore|secret)$/.test(base)) return true;
+  if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(base)) return true;
+  if ([".npmrc", ".netrc", ".pypirc", ".git-credentials", "credentials"].includes(base)) return true;
+  return base.startsWith("credentials.") || base.startsWith("secrets.");
+}
+
+const HOME_VAR = String.raw`(?:~|\$home|\$\{home\}|\$env:userprofile|\$userprofile|\$\{userprofile\}|%userprofile%)`;
+const DRIVE_ROOT_RE = /^(?:[a-z]:[\\/]*\*?|\\+\*?)$/i;
+const HOME_RE = new RegExp(String.raw`^${HOME_VAR}(?:[\\/]+\*?)?$`, "i");
+/** Roots a recursive forced `rm` must never wipe: /, ~, $HOME, $USERPROFILE, MSYS (/c) and Windows (C:\) drive roots. */
+const ROOT_RE = /^(?:\/+\*?|\/[a-z]\/*\*?)$/i;
+function isRootTarget(t: string): boolean {
+  return ROOT_RE.test(t) || DRIVE_ROOT_RE.test(t) || HOME_RE.test(t);
+}
+
+function hardDenyWords(words: string[]): string | null {
+  if (words.length === 0) return null;
+  const cmd = baseName((words[0] as string).toLowerCase());
+  const args = words.slice(1).map((a) => a.toLowerCase());
+  if (cmd === "rm") {
+    const flags = args.filter((a) => a.startsWith("-") && a !== "--");
+    const recursive = flags.some((a) => a === "--recursive" || /^-[a-z]*r[a-z]*$/.test(a));
+    const force = flags.some((a) => a === "--force" || /^-[a-z]*f[a-z]*$/.test(a));
+    const targets = args.filter((a) => !a.startsWith("-"));
+    if (recursive && force && targets.some(isRootTarget)) return "recursive forced rm of a drive root, /, ~ or the home directory";
+    return null;
+  }
+  if (cmd === "rd" || cmd === "rmdir" || cmd === "del" || cmd === "erase") {
+    const flagLike = (a: string): boolean => /^\/[a-z]$/.test(a);
+    if (args.includes("/s") && args.some((a) => !flagLike(a) && DRIVE_ROOT_RE.test(a))) return `${cmd} /s on a drive root`;
+    return null;
+  }
+  if (cmd === "remove-item" || cmd === "ri") {
+    const recurse = args.some((a) => /^-r(e(c(u(r(s(e)?)?)?)?)?)?$/.test(a));
+    if (recurse && args.filter((a) => !a.startsWith("-")).some((t) => DRIVE_ROOT_RE.test(t) || HOME_RE.test(t))) {
+      return "Remove-Item -Recurse on a drive root or the home directory";
+    }
+    return null;
+  }
+  if (/^mkfs(\..*)?$/.test(cmd)) return "mkfs (formats a disk)";
+  if (cmd === "dd") {
+    if (args.some((a) => a.startsWith("if="))) return "dd if= (raw disk copy)";
+    if (args.some((a) => /^of=\/dev\/(sd|nvme)/.test(a))) return "dd writing to a disk device";
+    return null;
+  }
+  if (cmd === "format" && args.some((a) => /^[a-z]:[\\/]?$/.test(a))) return "format <drive>:";
+  if (cmd === "diskpart") return "diskpart";
+  if (cmd === "shutdown" || cmd === "reboot" || cmd === "poweroff" || cmd === "halt") return `${cmd} (stops the machine)`;
+  if (SHELLS.has(cmd)) {
+    const i = args.findIndex((a) => /^(-[a-z]*c|\/c|\/k|-command)$/.test(a));
+    if (i >= 0) {
+      // Keep the original case of the inner command text; hardDenyReason lowercases where needed.
+      const rest = words.slice(2 + i);
+      for (const inner of [rest.join(" "), ...rest]) {
+        const hit = hardDenyReason(inner, 1);
+        if (hit) return hit;
+      }
+    }
+  }
+  return null;
+}
+
+function hardDenyReason(command: string, depth: number): string | null {
+  if (depth > 3) return null;
+  if (command.replace(/\s+/g, "").includes(":(){:|:&};:")) return "fork bomb";
+  if (/>\s*\/dev\/(sd|nvme)/i.test(command)) return "redirection to a disk device";
+  for (const seg of splitSegments(command)) {
+    const hit = hardDenyWords(commandWords(seg));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Catastrophic patterns, matched at command position (start, or right after `;` `&` `|` and friends),
+ * case-insensitively. Returns a short description of what matched, or null.
+ */
+export function hardDeny(command: string): string | null {
+  return hardDenyReason(command, 0);
+}

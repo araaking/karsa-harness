@@ -1,0 +1,93 @@
+import { randomUUID } from "node:crypto";
+import type { AskPermission, GateDecision, Hooks, PermissionRequest, ToolCallInfo } from "../core/hooks";
+import { actionAndResource, evaluate, savedRuleFor, type PolicyContext } from "./policy";
+import type { Rule } from "./rules";
+import type { RuleStore, SavedRule } from "./store";
+
+export interface GateOptions {
+  cwd: string;
+  mode: "interactive" | "unattended";
+  ask?: AskPermission;
+  /** Explicit config rules, in config order. */
+  rules: Rule[];
+  /** Values of repeated `--allow` flags: a known tool name, or else a bash command prefix. */
+  allow: string[];
+  allowAll: boolean;
+  store: RuleStore;
+  irreversibleTools: ReadonlySet<string>;
+  /** Tools allowed out of the box (still never if irreversible). */
+  defaultAllowTools: ReadonlySet<string>;
+  knownTools: ReadonlySet<string>;
+  platform?: NodeJS.Platform;
+}
+
+function alwaysName(rule: SavedRule): string {
+  switch (rule.kind) {
+    case "bash_prefix":
+      return `Always allow \`${rule.prefix}\` commands in this project`;
+    case "tool_in_cwd":
+      return `Always allow ${rule.tool} inside this project`;
+    case "tool":
+      return `Always allow the tool \`${rule.tool}\` in this project`;
+  }
+}
+
+const UNATTENDED_REASON = "needs approval, and nobody is present to give it";
+
+export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
+  const platform = options.platform ?? process.platform;
+
+  const context = (): PolicyContext => ({
+    cwd: options.cwd,
+    platform,
+    rules: options.rules,
+    allow: options.allow,
+    allowAll: options.allowAll,
+    saved: options.store.list(),
+    irreversibleTools: options.irreversibleTools,
+    defaultAllowTools: options.defaultAllowTools,
+    knownTools: options.knownTools,
+  });
+
+  return async (call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision> => {
+    const ctx = context();
+    const verdict = evaluate(call, ctx);
+    if (verdict.kind === "deny") return { decision: "deny", source: "rule", reason: verdict.reason };
+    if (verdict.kind === "allow") return { decision: "allow", source: "rule" };
+
+    if (options.mode !== "interactive" || !options.ask) {
+      return { decision: "deny", source: "unattended", reason: UNATTENDED_REASON };
+    }
+
+    const toSave = savedRuleFor(call, ctx);
+    const { action, resource } = actionAndResource(call);
+    const request: PermissionRequest = {
+      id: randomUUID(),
+      toolCallId: call.id,
+      tool: call.name,
+      summary: call.describe?.summary ?? (resource ? `${action}: ${resource}` : call.name),
+      options: [
+        { id: "allow_once", name: "Allow once", kind: "allow_once" },
+        ...(toSave ? [{ id: "allow_always", name: alwaysName(toSave), kind: "allow_always" as const }] : []),
+        { id: "reject_once", name: "Reject", kind: "reject_once" },
+      ],
+    };
+
+    const outcome = await options.ask(request, signal);
+    const chosen = outcome.outcome === "selected" ? request.options.find((o) => o.id === outcome.optionId) : undefined;
+    if (!chosen || signal.aborted) {
+      return { decision: "deny", source: "user", reason: "the request was cancelled" };
+    }
+    if (chosen.kind === "reject_once") {
+      return { decision: "deny", source: "user", reason: "the user rejected this call" };
+    }
+    if (chosen.kind === "allow_always" && toSave) {
+      try {
+        options.store.add(toSave);
+      } catch {
+        // Could not persist; the user's answer still applies to this call.
+      }
+    }
+    return { decision: "allow", source: "user" };
+  };
+}

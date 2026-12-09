@@ -1,0 +1,237 @@
+import type { AssistantMessage, LlmClient, Message, Usage } from "../llm/types";
+import type { AgentEvent, AgentListener } from "./events";
+import type { ContextProvider, Hooks } from "./hooks";
+import { createAbortedPromise, runLoop, type LoopEnv, type LoopOutcome } from "./loop";
+import { SessionLog, type EntryDataMap, type EntryType, type SessionSink } from "./session-log";
+import type { AgentLimits, PromptResult, Tool } from "./types";
+import { UsageTracker } from "./usage";
+
+export const DEFAULT_MAX_TURNS = 50;
+
+export interface AgentOptions {
+  llm: LlmClient;
+  model: string;
+  system: string;
+  tools: Tool[];
+  sessionId: string;
+  /** Plain data; only written to the log header. */
+  cwd: string;
+  maxTokens?: number;
+  limits?: AgentLimits;
+  hooks?: Partial<Hooks>;
+  contextProviders?: ContextProvider[];
+  sink?: SessionSink;
+  /** Pricing is injected. `undefined` means the cost is unknown. */
+  costOf?: (model: string, usage: Usage) => number | undefined;
+  /** Clock in ms; defaults to `Date.now`. */
+  now?: () => number;
+  onInternalError?: (err: unknown) => void;
+}
+
+function textOf(message: Message | undefined): string {
+  if (!message) return "";
+  return message.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+}
+
+export class Agent {
+  private readonly opts: AgentOptions;
+  private readonly history: Message[] = [];
+  private readonly tracker = new UsageTracker();
+  private readonly listeners = new Set<AgentListener>();
+  private readonly log: SessionLog;
+  private readonly now: () => number;
+  private controller: AbortController | undefined;
+  private started = false;
+
+  constructor(options: AgentOptions) {
+    this.opts = options;
+    this.now = options.now ?? Date.now;
+    this.log = new SessionLog({
+      ...(options.sink ? { sink: options.sink } : {}),
+      header: { id: options.sessionId, cwd: options.cwd, model: options.model },
+      now: this.now,
+      onError: (err) => this.internalError(err),
+    });
+  }
+
+  get sessionId(): string {
+    return this.opts.sessionId;
+  }
+
+  /** Copy of the message history. */
+  get messages(): readonly Message[] {
+    return this.history.slice();
+  }
+
+  /** Cumulative token usage over all model calls. */
+  get usage(): Usage {
+    return this.tracker.usage;
+  }
+
+  /** Cumulative cost in USD, or `undefined` when any call's cost is unknown. */
+  get cost(): number | undefined {
+    return this.tracker.cost;
+  }
+
+  /** Usage of the most recent model call (what the context window is currently holding). */
+  get lastCallUsage(): Usage | undefined {
+    return this.tracker.lastCall;
+  }
+
+  get running(): boolean {
+    return this.controller !== undefined;
+  }
+
+  /** Listeners are awaited in order. One that throws is reported via `onInternalError` and skipped. */
+  subscribe(listener: AgentListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** Aborts the in-flight model stream and tool through one signal. No-op when idle. */
+  abort(): void {
+    this.controller?.abort();
+  }
+
+  async prompt(text: string): Promise<PromptResult> {
+    if (this.controller) throw new Error("Agent is already running a prompt.");
+    const controller = new AbortController();
+    this.controller = controller;
+    try {
+      return await this.run(text, controller);
+    } finally {
+      this.controller = undefined;
+    }
+  }
+
+  private async run(text: string, controller: AbortController): Promise<PromptResult> {
+    const signal = controller.signal;
+    const hooks = this.opts.hooks ?? {};
+    const firstPrompt = !this.started;
+    this.started = true;
+    const firstNewIndex = this.history.length;
+
+    await this.log.writeHeader();
+    await this.emit({ type: "agent_start" });
+
+    let outcome: LoopOutcome;
+    try {
+      const contextBlocks: string[] = [];
+      if (firstPrompt) {
+        if (hooks.onSessionStart) {
+          try {
+            await hooks.onSessionStart();
+          } catch (err) {
+            this.internalError(err);
+          }
+        }
+        for (const provider of this.opts.contextProviders ?? []) {
+          try {
+            contextBlocks.push(...(await provider.blocks()));
+          } catch (err) {
+            this.internalError(err);
+          }
+        }
+      }
+
+      const userMessage: Message = {
+        role: "user",
+        content: [...contextBlocks, text].map((t) => ({ type: "text" as const, text: t })),
+      };
+      this.history.push(userMessage);
+      await this.emit({ type: "message_start", message: userMessage });
+      await this.emit({ type: "message_end", message: userMessage });
+      await this.append("user/message", {
+        text,
+        ...(contextBlocks.length > 0 ? { contextBlocks } : {}),
+      });
+
+      const env: LoopEnv = {
+        llm: this.opts.llm,
+        model: this.opts.model,
+        system: this.opts.system,
+        ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
+        tools: this.opts.tools,
+        limits: {
+          maxTurns: this.opts.limits?.maxTurns ?? DEFAULT_MAX_TURNS,
+          ...(this.opts.limits?.maxCostUsd !== undefined ? { maxCostUsd: this.opts.limits.maxCostUsd } : {}),
+          ...(this.opts.limits?.contextWindow !== undefined
+            ? { contextWindow: this.opts.limits.contextWindow }
+            : {}),
+        },
+        hooks,
+        messages: this.history,
+        usage: this.tracker,
+        ...(this.opts.costOf ? { costOf: this.opts.costOf } : {}),
+        now: this.now,
+        signal,
+        aborted: createAbortedPromise(signal),
+        emit: (event) => this.emit(event),
+        log: (type, data) => this.append(type, data),
+        internalError: (err) => this.internalError(err),
+      };
+      outcome = await runLoop(env);
+    } catch (err) {
+      this.internalError(err);
+      outcome = { stopReason: "error", error: err instanceof Error ? err.message : String(err) };
+    }
+
+    const result: PromptResult = {
+      stopReason: outcome.stopReason,
+      ...(outcome.detail !== undefined ? { detail: outcome.detail } : {}),
+      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+    };
+
+    await this.append("turn/end", {
+      reason: result.stopReason,
+      ...(result.detail !== undefined ? { detail: result.detail } : {}),
+    });
+    await this.emit({ type: "agent_end", ...result });
+
+    if (hooks.onTurnEnd) {
+      const thisPrompt = this.history.slice(firstNewIndex);
+      const finalAssistant = [...thisPrompt].reverse().find((m): m is AssistantMessage => m.role === "assistant");
+      try {
+        await hooks.onTurnEnd({
+          sessionId: this.opts.sessionId,
+          userText: text,
+          assistantText: textOf(finalAssistant),
+          messages: this.history.slice(),
+          stopReason: result.stopReason,
+        });
+      } catch (err) {
+        this.internalError(err);
+      }
+    }
+    return result;
+  }
+
+  private async emit(event: AgentEvent): Promise<void> {
+    for (const listener of [...this.listeners]) {
+      try {
+        await listener(event);
+      } catch (err) {
+        this.internalError(err);
+      }
+    }
+  }
+
+  /** Appends a `memory/capture` entry (written by the wiring layer, never by core itself). */
+  logMemoryCapture(data: unknown): Promise<void> {
+    return this.log.append("memory/capture", data);
+  }
+
+  private append<K extends EntryType>(type: K, data: EntryDataMap[K]): Promise<void> {
+    return this.log.append(type, data);
+  }
+
+  private internalError(err: unknown): void {
+    try {
+      this.opts.onInternalError?.(err);
+    } catch {
+      // The error handler itself must never crash the loop.
+    }
+  }
+}

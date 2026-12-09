@@ -1,0 +1,73 @@
+// `runCli`: argument routing. Returns the exit code; never calls `process.exit`.
+
+import pkg from "../../package.json";
+import { chatCommand, CHAT_HELP } from "./chat";
+import { CliError, errorMessage, type CliDeps } from "./deps";
+import { doctorCommand, DOCTOR_HELP } from "./doctor";
+import { runCommand, RUN_HELP } from "./run";
+import { setupCommand, SETUP_HELP } from "./setup";
+
+export const VERSION: string = pkg.version;
+
+export const MAIN_HELP = `karsa ${VERSION}: a small, general-purpose AI agent for your terminal.
+
+Usage: karsa <command> [options]
+
+Commands:
+  setup     Choose the memory provider and model, and write the config
+  doctor    Check that everything is in place
+  chat      Chat with the agent in this folder
+  run       Run one prompt without asking questions (karsa run -p "...")
+
+Options:
+  -h, --help       Show help (also: karsa <command> --help)
+  -v, --version    Show the version
+
+Karsa asks before it changes files or runs commands. It is a convenience, not a sandbox.
+Files live in ~/.karsa (set KARSA_HOME to use another folder).
+`;
+
+type Command = (args: string[], deps: CliDeps) => Promise<number>;
+
+const COMMANDS: Record<string, { run: Command; help: string }> = {
+  setup: { run: setupCommand, help: SETUP_HELP },
+  doctor: { run: doctorCommand, help: DOCTOR_HELP },
+  chat: { run: chatCommand, help: CHAT_HELP },
+  run: { run: runCommand, help: RUN_HELP },
+};
+
+export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
+  const [first, ...rest] = argv;
+  if (first === undefined || first === "--help" || first === "-h" || first === "help") {
+    if (first === "help" && rest[0] !== undefined && Object.hasOwn(COMMANDS, rest[0])) {
+      deps.stdout.write(COMMANDS[rest[0]]!.help);
+      return 0;
+    }
+    deps.stdout.write(MAIN_HELP);
+    return 0;
+  }
+  if (first === "--version" || first === "-v" || first === "version") {
+    deps.stdout.write(`karsa ${VERSION}\n`);
+    return 0;
+  }
+  if (!Object.hasOwn(COMMANDS, first)) {
+    deps.stderr.write(`error: unknown command "${first}". Run \`karsa --help\` for the list.\n`);
+    return 2;
+  }
+  try {
+    return await COMMANDS[first]!.run(rest, deps);
+  } catch (e) {
+    if (e instanceof CliError) {
+      deps.stderr.write(`error: ${e.message}\n`);
+      return e.exitCode;
+    }
+    // node:util parseArgs reports bad flags with a code starting with ERR_PARSE_ARGS.
+    const code = (e as { code?: unknown } | null)?.code;
+    if (typeof code === "string" && code.startsWith("ERR_PARSE_ARGS")) {
+      deps.stderr.write(`error: ${errorMessage(e)}\nRun \`karsa ${first} --help\` for usage.\n`);
+      return 2;
+    }
+    deps.stderr.write(`error: ${errorMessage(e)}\n`);
+    return 1;
+  }
+}

@@ -1,0 +1,10 @@
+: Hand-written from the OpenAI Chat Completions streaming documentation. NOT recorded from a live API.
+: Output cut off by the token limit (finish_reason "length").
+data: {"id":"chatcmpl-4","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant","content":"This answer is cut"},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-4","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":null}
+
+data: {"id":"chatcmpl-4","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}
+
+data: [DONE]
+

@@ -1,0 +1,322 @@
+// Adapter for OpenAI-style Chat Completions streaming (`POST {baseUrl}/chat/completions`) with tools.
+// Works with OpenAI and with servers that copy its wire format. Reasoning deltas
+// (`reasoning_content`, `reasoning`, ...) are never read: they are neither shown nor sent back.
+
+import {
+  defaultFetch,
+  defaultSleep,
+  describeHttpError,
+  errorText,
+  parseToolArgs,
+  redact,
+  textOf,
+  type FetchFn,
+  type SleepFn,
+} from "./http";
+import { fetchWithRetry } from "./retry";
+import { parseSse } from "./sse";
+import { RequestGuard, type TimeoutOptions } from "./timeouts";
+import type {
+  AssistantMessage,
+  Content,
+  LlmClient,
+  LlmRequest,
+  LlmStopReason,
+  Message,
+  StreamEvent,
+  ToolSpec,
+  Usage,
+} from "./types";
+
+export interface OpenAiCompatOptions extends TimeoutOptions {
+  /** Base URL including the version path, e.g. `https://api.openai.com/v1`. */
+  baseUrl: string;
+  /** Sent as a bearer token. An empty string (local servers) sends no `authorization` header. */
+  apiKey: string;
+  fetch?: FetchFn;
+  sleep?: SleepFn;
+  /** Extra request headers; they win over the defaults. */
+  headers?: Record<string, string>;
+  /** Name of the output-limit field. Default `max_tokens` (most compatible servers); OpenAI's newer models want `max_completion_tokens`. */
+  maxTokensParam?: "max_tokens" | "max_completion_tokens";
+}
+
+interface WireToolCall {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
+  /** Provider extras of the original tool call (for example extra_content), sent back unchanged. */
+  [extra: string]: unknown;
+}
+
+type WireMessage =
+  | { role: "system"; content: string }
+  | { role: "user"; content: string }
+  | { role: "assistant"; content: string | null; tool_calls?: WireToolCall[] }
+  | { role: "tool"; tool_call_id: string; content: string };
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Opaque content (thinking blocks and the like) is never sent: it belongs to other providers. */
+export function toWireMessages(system: string, messages: Message[]): WireMessage[] {
+  const out: WireMessage[] = [];
+  if (system !== "") out.push({ role: "system", content: system });
+  for (const m of messages) {
+    if (m.role === "user") {
+      out.push({ role: "user", content: textOf(m.content) });
+    } else if (m.role === "tool") {
+      out.push({ role: "tool", tool_call_id: m.toolCallId, content: textOf(m.content) });
+    } else {
+      const calls: WireToolCall[] = [];
+      for (const c of m.content) {
+        if (c.type === "tool_call") {
+          const extra = isRecord(c.providerData) ? c.providerData : {};
+          calls.push({ ...extra, id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.args ?? {}) } });
+        }
+      }
+      const text = textOf(m.content);
+      const wire: WireMessage = { role: "assistant", content: text === "" && calls.length > 0 ? null : text };
+      if (calls.length > 0) wire.tool_calls = calls;
+      out.push(wire);
+    }
+  }
+  return out;
+}
+
+export function toWireTools(tools: ToolSpec[]): unknown[] {
+  return tools.map((t) => ({
+    type: "function",
+    function: { name: t.name, description: t.description, parameters: t.parameters },
+  }));
+}
+
+interface WireUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number } | null;
+  prompt_cache_hit_tokens?: number;
+}
+
+const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+
+/** Internal `input` is the NON-cached prompt part: prompt tokens minus cache reads (and writes, if reported). */
+export function mapUsage(u: WireUsage | undefined | null): Usage {
+  if (!u) return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const cacheRead = num(u.prompt_tokens_details?.cached_tokens) || num(u.prompt_cache_hit_tokens);
+  const cacheWrite = num(u.prompt_tokens_details?.cache_write_tokens);
+  return {
+    input: Math.max(0, num(u.prompt_tokens) - cacheRead - cacheWrite),
+    output: num(u.completion_tokens),
+    cacheRead,
+    cacheWrite,
+  };
+}
+
+function mapFinish(reason: string | null | undefined, hasToolCalls: boolean): LlmStopReason {
+  switch (reason) {
+    case "tool_calls":
+    case "function_call":
+      return "tool_use";
+    case "length":
+      return "max_tokens";
+    case "content_filter":
+      return "refusal";
+    default:
+      // Some servers answer "stop" while still returning tool calls.
+      return hasToolCalls ? "tool_use" : "end_turn";
+  }
+}
+
+interface WireChunk {
+  error?: { message?: string; type?: string } | string;
+  choices?: Array<{
+    delta?: {
+      content?: string | null;
+      tool_calls?: Array<{
+        index?: number;
+        id?: string | null;
+        function?: { name?: string | null; arguments?: string | null };
+        [extra: string]: unknown;
+      }>;
+    };
+    finish_reason?: string | null;
+  }>;
+  usage?: WireUsage | null;
+}
+
+interface PendingCall {
+  id: string;
+  name: string;
+  args: string;
+  started: boolean;
+  ended: boolean;
+  extra: Record<string, unknown>;
+}
+
+export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClient {
+  const doFetch = options.fetch ?? defaultFetch;
+  const sleep = options.sleep ?? defaultSleep;
+  const url = `${options.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const maxTokensParam = options.maxTokensParam ?? "max_tokens";
+  const secrets = [options.apiKey];
+
+  async function* run(request: LlmRequest, signal: AbortSignal, guard: RequestGuard): AsyncGenerator<StreamEvent, void, void> {
+    {
+      if (signal.aborted) return;
+      const body: Record<string, unknown> = {
+        model: request.model,
+        messages: toWireMessages(request.system, request.messages),
+        stream: true,
+        stream_options: { include_usage: true },
+      };
+      if (request.maxTokens !== undefined) body[maxTokensParam] = request.maxTokens;
+      if (request.tools.length > 0) body.tools = toWireTools(request.tools);
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        accept: "text/event-stream",
+        ...(options.apiKey === "" ? {} : { authorization: `Bearer ${options.apiKey}` }),
+        ...options.headers,
+      };
+      const payload = JSON.stringify(body);
+
+      let res: Response;
+      try {
+        res = await fetchWithRetry(() => guard.send((s) => doFetch(url, { method: "POST", headers, body: payload, signal: s })), { signal, sleep });
+      } catch (e) {
+        if (signal.aborted) return;
+        yield { type: "error", error: redact(`Network error: ${errorText(e)}`, secrets) };
+        return;
+      }
+      if (!res.ok) {
+        yield { type: "error", error: await describeHttpError(res, secrets) };
+        return;
+      }
+      if (!res.body) {
+        yield { type: "error", error: "Empty response body" };
+        return;
+      }
+
+      let text = "";
+      const calls: PendingCall[] = [];
+      const byIndex = new Map<number, PendingCall>();
+      let finish: string | null | undefined;
+      let usage: WireUsage | undefined;
+
+      function* endOpen(): Generator<StreamEvent> {
+        for (const c of calls) {
+          if (c.started && !c.ended) {
+            c.ended = true;
+            yield { type: "tool_call_end", id: c.id };
+          }
+        }
+      }
+
+      try {
+        const bodyStream = guard.watchBody(res.body);
+        for await (const sse of parseSse(bodyStream, guard.signal)) {
+          let chunk: WireChunk;
+          try {
+            chunk = JSON.parse(sse.data) as WireChunk;
+          } catch {
+            yield { type: "error", error: "Malformed JSON in stream" };
+            return;
+          }
+          if (chunk.error) {
+            const e = chunk.error;
+            const msg = typeof e === "string" ? e : (e.message ?? e.type ?? "unknown error");
+            yield { type: "error", error: redact(`Provider error: ${msg}`, secrets) };
+            return;
+          }
+          if (chunk.usage) usage = chunk.usage;
+          const choice = chunk.choices?.[0];
+          if (!choice) continue;
+          const delta = choice.delta;
+          if (delta) {
+            if (typeof delta.content === "string" && delta.content !== "") {
+              text += delta.content;
+              yield { type: "text_delta", text: delta.content };
+            }
+            for (const [pos, tc] of (delta.tool_calls ?? []).entries()) {
+              const index = tc.index ?? pos;
+              let call = byIndex.get(index);
+              // Some servers reuse index 0 for every call but give each its own id.
+              if (call && tc.id && call.id !== "" && tc.id !== call.id) call = undefined;
+              if (!call) {
+                call = { id: tc.id ?? "", name: "", args: "", started: false, ended: false, extra: {} };
+                byIndex.set(index, call);
+                calls.push(call);
+              }
+              if (tc.id && call.id === "") call.id = tc.id;
+              for (const [k, v] of Object.entries(tc)) {
+                if (k !== "index" && k !== "id" && k !== "type" && k !== "function") call.extra[k] = v;
+              }
+              if (tc.function?.name) call.name += tc.function.name;
+              const argsDelta = tc.function?.arguments ?? "";
+              call.args += argsDelta;
+              if (!call.started && call.name !== "") {
+                yield* endOpen(); // calls arrive one after the other: the previous one is complete
+                if (call.id === "") call.id = `call_${calls.indexOf(call)}`;
+                call.started = true;
+                yield { type: "tool_call_start", id: call.id, name: call.name };
+                if (call.args !== "") yield { type: "tool_call_delta", id: call.id, argsDelta: call.args };
+              } else if (call.started && argsDelta !== "") {
+                yield { type: "tool_call_delta", id: call.id, argsDelta };
+              }
+            }
+          }
+          if (choice.finish_reason) finish = choice.finish_reason;
+        }
+      } catch (e) {
+        if (signal.aborted) return;
+        if (guard.idleTimedOut) {
+          yield { type: "error", error: guard.idleMessage() };
+          return;
+        }
+        yield { type: "error", error: redact(`Stream interrupted: ${errorText(e)}`, secrets) };
+        return;
+      }
+      if (signal.aborted) return;
+      if (guard.idleTimedOut) {
+        yield { type: "error", error: guard.idleMessage() };
+        return;
+      }
+      if (finish == null) {
+        yield { type: "error", error: "Stream ended before the model finished" };
+        return;
+      }
+
+      yield* endOpen();
+      const content: Content[] = [];
+      if (text !== "") content.push({ type: "text", text });
+      for (const c of calls) {
+        if (!c.started) continue;
+        const parsed = parseToolArgs(c.args);
+        content.push({
+          type: "tool_call",
+          id: c.id,
+          name: c.name,
+          args: parsed.args,
+          ...(parsed.argsError !== undefined ? { argsError: parsed.argsError } : {}),
+          ...(Object.keys(c.extra).length > 0 ? { providerData: c.extra } : {}),
+        });
+      }
+      const stopReason = mapFinish(finish, calls.some((c) => c.started));
+      const mapped = mapUsage(usage);
+      const message: AssistantMessage = { role: "assistant", content, usage: mapped, stopReason };
+      yield { type: "done", message, usage: mapped, stopReason };
+    }
+  }
+
+  return {
+    async *stream(request: LlmRequest, signal: AbortSignal): AsyncGenerator<StreamEvent, void, void> {
+      const guard = new RequestGuard(signal, options);
+      try {
+        yield* run(request, signal, guard);
+      } finally {
+        guard.dispose();
+      }
+    },
+  };
+}

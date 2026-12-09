@@ -1,0 +1,285 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ConfigError,
+  ConfigNotFoundError,
+  configPath,
+  encodeCwd,
+  loadConfig,
+  parseConfig,
+  permissionsPath,
+  resolveHome,
+  sessionDir,
+  stringifyConfig,
+  writeConfig,
+  type Config,
+} from "../../src/config";
+import { costOf } from "../../src/llm";
+
+const OPTS = { defaultMemoryProvider: "default-mem" };
+
+const MINIMAL = `
+[llm]
+provider = "openai-compat"
+model = "m1"
+base_url = "http://localhost:8080/v1"
+api_key_env = ""
+`;
+
+function expectKeyError(text: string, key: string): void {
+  let err: unknown;
+  try {
+    parseConfig(text, OPTS);
+  } catch (e) {
+    err = e;
+  }
+  expect(err).toBeInstanceOf(ConfigError);
+  expect((err as ConfigError).key).toBe(key);
+  expect((err as ConfigError).message).toContain(key);
+}
+
+describe("config defaults", () => {
+  test("a minimal config gets every default", () => {
+    const c = parseConfig(MINIMAL, OPTS);
+    expect(c.llm).toEqual({ provider: "openai-compat", model: "m1", baseUrl: "http://localhost:8080/v1", apiKeyEnv: "" });
+    expect(c.limits).toEqual({ maxTurns: 50 });
+    expect(c.bash).toEqual({ timeoutS: 120, maxTimeoutS: 600, envPassthrough: [] });
+    expect(c.memory).toEqual({ provider: "default-mem", settings: {} });
+    expect(c.permissions).toEqual({ rules: [] });
+    expect(c.pricing).toEqual({});
+  });
+
+  test("an explicit memory provider and its opaque table are kept", () => {
+    const c = parseConfig(
+      `${MINIMAL}\n[memory]\nprovider = "other"\n[memory.other]\ncommand = "x"\nnested = { a = 1 }\n`,
+      OPTS,
+    );
+    expect(c.memory.provider).toBe("other");
+    expect(c.memory.settings.other).toEqual({ command: "x", nested: { a: 1 } });
+  });
+
+  test("all documented keys are read", () => {
+    const c = parseConfig(
+      `
+[llm]
+provider = "anthropic"
+model = "claude-sonnet-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+context_window = 200000
+max_tokens = 4096
+effort = "high"
+auto_cache = false
+eager_input_streaming = false
+anthropic_version = "2026-10-21"
+[limits]
+max_turns = 7
+max_cost_usd = 1.5
+[bash]
+shell = "C:/Git/bin/bash.exe"
+timeout_s = 30
+max_timeout_s = 60
+env_passthrough = ["MY_TOKEN"]
+[[permissions.rules]]
+action = "bash"
+resource = "npm test*"
+effect = "allow"
+[pricing."my-model"]
+input = 1
+output = 2
+cache_read = 0.5
+`,
+      OPTS,
+    );
+    expect(c.llm).toEqual({
+      provider: "anthropic",
+      model: "claude-sonnet-5-5",
+      apiKeyEnv: "ANTHROPIC_API_KEY",
+      contextWindow: 200000,
+      maxTokens: 4096,
+      effort: "high",
+      autoCache: false,
+      eagerInputStreaming: false,
+      anthropicVersion: "2026-10-21",
+    });
+    expect(c.limits).toEqual({ maxTurns: 7, maxCostUsd: 1.5 });
+    expect(c.bash).toEqual({ shell: "C:/Git/bin/bash.exe", timeoutS: 30, maxTimeoutS: 60, envPassthrough: ["MY_TOKEN"] });
+    expect(c.permissions.rules).toEqual([{ action: "bash", resource: "npm test*", effect: "allow" }]);
+    expect(c.pricing["my-model"]).toEqual({ input: 1, output: 2, cacheRead: 0.5 });
+  });
+});
+
+describe("config validation names the offending key", () => {
+  test("not TOML", () => {
+    expect(() => parseConfig("[llm\nprovider=", OPTS)).toThrow(/not valid TOML/);
+  });
+  test("missing llm section", () => expectKeyError("", "llm"));
+  test("missing provider", () => expectKeyError(`[llm]\nmodel = "m"\n`, "llm.provider"));
+  test("unknown provider", () => expectKeyError(`[llm]\nprovider = "x"\nmodel = "m"\n`, "llm.provider"));
+  test("missing model", () => expectKeyError(`[llm]\nprovider = "anthropic"\napi_key_env = "K"\n`, "llm.model"));
+  test("openai-compat needs base_url", () =>
+    expectKeyError(`[llm]\nprovider = "openai-compat"\nmodel = "m"\n`, "llm.base_url"));
+  test("base_url must be http(s)", () =>
+    expectKeyError(`[llm]\nprovider = "openai-compat"\nmodel = "m"\nbase_url = "ftp://x"\n`, "llm.base_url"));
+  test("anthropic needs api_key_env", () => expectKeyError(`[llm]\nprovider = "anthropic"\nmodel = "m"\n`, "llm.api_key_env"));
+  test("api_key_env must be a variable name, and the value is not echoed", () => {
+    const secret = "sk-abc123-PRETEND-SECRET";
+    let err: unknown;
+    try {
+      parseConfig(`[llm]\nprovider = "anthropic"\nmodel = "m"\napi_key_env = "${secret}"\n`, OPTS);
+    } catch (e) {
+      err = e;
+    }
+    expect((err as ConfigError).key).toBe("llm.api_key_env");
+    expect((err as ConfigError).message).not.toContain(secret);
+  });
+  test("max_tokens_param", () => expectKeyError(`${MINIMAL}max_tokens_param = "nope"\n`, "llm.max_tokens_param"));
+  test("effort", () => expectKeyError(`${MINIMAL}effort = "huge"\n`, "llm.effort"));
+  test("context_window must be positive", () => expectKeyError(`${MINIMAL}context_window = 0\n`, "llm.context_window"));
+  test("max_tokens must be a whole number", () => expectKeyError(`${MINIMAL}max_tokens = 1.5\n`, "llm.max_tokens"));
+  test("auto_cache must be a boolean", () => expectKeyError(`${MINIMAL}auto_cache = "yes"\n`, "llm.auto_cache"));
+  test("unknown llm key (typo)", () => expectKeyError(`${MINIMAL}modle = "x"\n`, "llm.modle"));
+  test("max_turns", () => expectKeyError(`${MINIMAL}[limits]\nmax_turns = 0\n`, "limits.max_turns"));
+  test("max_cost_usd", () => expectKeyError(`${MINIMAL}[limits]\nmax_cost_usd = -1\n`, "limits.max_cost_usd"));
+  test("timeout_s", () => expectKeyError(`${MINIMAL}[bash]\ntimeout_s = "soon"\n`, "bash.timeout_s"));
+  test("max_timeout_s below timeout_s", () =>
+    expectKeyError(`${MINIMAL}[bash]\ntimeout_s = 100\nmax_timeout_s = 10\n`, "bash.max_timeout_s"));
+  test("env_passthrough", () => expectKeyError(`${MINIMAL}[bash]\nenv_passthrough = [1]\n`, "bash.env_passthrough"));
+  test("memory.provider must be a string", () => expectKeyError(`${MINIMAL}[memory]\nprovider = 5\n`, "memory.provider"));
+  test("rule effect", () =>
+    expectKeyError(`${MINIMAL}[[permissions.rules]]\naction = "bash"\nresource = "*"\neffect = "maybe"\n`, "permissions.rules[0].effect"));
+  test("rule resource is required", () =>
+    expectKeyError(`${MINIMAL}[[permissions.rules]]\naction = "bash"\neffect = "allow"\n`, "permissions.rules[0].resource"));
+  test("pricing input is required", () => expectKeyError(`${MINIMAL}[pricing."m"]\noutput = 1\n`, 'pricing."m".input'));
+  test("pricing must not be negative", () =>
+    expectKeyError(`${MINIMAL}[pricing."m"]\ninput = -1\noutput = 1\n`, 'pricing."m".input'));
+  test("unknown top-level section", () => expectKeyError(`${MINIMAL}[extra]\na = 1\n`, "(top level).extra"));
+});
+
+describe("writeConfig / loadConfig", () => {
+  let dir: string | undefined;
+  afterEach(async () => {
+    if (dir) await rm(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+
+  const full: Config = {
+    llm: {
+      provider: "anthropic",
+      model: "claude-sonnet-5-5",
+      baseUrl: "https://example.test",
+      apiKeyEnv: "ANTHROPIC_API_KEY",
+      contextWindow: 123456,
+      maxTokens: 999,
+      effort: "low",
+      autoCache: true,
+      eagerInputStreaming: false,
+      anthropicVersion: "v1",
+    },
+    limits: { maxTurns: 9, maxCostUsd: 2.25 },
+    bash: { shell: "/bin/zsh", timeoutS: 10, maxTimeoutS: 20, envPassthrough: ["A_TOKEN", "B_KEY"] },
+    memory: { provider: "p", settings: { p: { command: "x", list: [1, 2], sub: { k: "v" } }, q: { z: true } } },
+    permissions: {
+      rules: [
+        { action: "bash", resource: "npm test*", effect: "allow" },
+        { action: "write", resource: "*.env", effect: "deny" },
+      ],
+    },
+    pricing: { "a/b:c": { input: 1.5, output: 2, cacheRead: 0.1, cacheWrite: 0.2 }, plain: { input: 0, output: 0 } },
+  };
+
+  test("round trip through a file", async () => {
+    dir = await mkdtemp(join(tmpdir(), "karsa-cfg-"));
+    const path = join(dir, "nested", "config.toml");
+    await writeConfig(path, full);
+    expect(await loadConfig(path, OPTS)).toEqual(full);
+    expect(parseConfig(stringifyConfig(full), OPTS)).toEqual(full);
+  });
+
+  test("a minimal config round-trips too, and the file holds no key value", async () => {
+    dir = await mkdtemp(join(tmpdir(), "karsa-cfg-"));
+    const path = join(dir, "config.toml");
+    const c = parseConfig(MINIMAL, OPTS);
+    await writeConfig(path, c);
+    expect(await loadConfig(path, OPTS)).toEqual(c);
+    expect(await readFile(path, "utf8")).toContain('api_key_env = ""');
+  });
+
+  test("a missing file is a clear 'run karsa setup' error", async () => {
+    dir = await mkdtemp(join(tmpdir(), "karsa-cfg-"));
+    const path = join(dir, "config.toml");
+    const err = await loadConfig(path, OPTS).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConfigNotFoundError);
+    expect((err as Error).message).toContain("karsa setup");
+    expect((err as Error).message).toContain(path);
+  });
+
+  test("a validation error from a file names the file and the key", async () => {
+    dir = await mkdtemp(join(tmpdir(), "karsa-cfg-"));
+    const path = join(dir, "config.toml");
+    await Bun.write(path, `[llm]\nprovider = "anthropic"\n`);
+    const err = (await loadConfig(path, OPTS).catch((e: unknown) => e)) as ConfigError;
+    expect(err.key).toBe("llm.model");
+    expect(err.message).toContain(path);
+  });
+});
+
+describe("paths", () => {
+  test("home: KARSA_HOME wins, else ~/.karsa", () => {
+    expect(resolveHome({ KARSA_HOME: "/x/y" }, "/home/me")).toBe("/x/y");
+    expect(resolveHome({ KARSA_HOME: "  " }, join("/home", "me"))).toBe(join("/home", "me", ".karsa"));
+    expect(resolveHome({}, join("/home", "me"))).toBe(join("/home", "me", ".karsa"));
+  });
+
+  test("config path", () => {
+    expect(configPath("/h")).toBe(join("/h", "config.toml"));
+  });
+
+  test("a Windows drive path is encoded safely", () => {
+    const enc = encodeCwd("C:\\Users\\Me\\My Project");
+    expect(enc).toMatch(/^[A-Za-z0-9._-]+$/);
+    expect(enc).not.toMatch(/[:\\/ ]/);
+    expect(enc.startsWith("c-users-me-my-project-")).toBe(true);
+  });
+
+  test("encoding is deterministic and ignores case, slash direction and a trailing slash on Windows paths", () => {
+    expect(encodeCwd("C:\\Work\\App")).toBe(encodeCwd("c:/work/app/"));
+    expect(encodeCwd("C:\\Work\\App")).toBe(encodeCwd("C:\\Work\\App"));
+  });
+
+  test("different folders never share a name, even when their slugs collide", () => {
+    expect(encodeCwd("/a/b-c")).not.toBe(encodeCwd("/a-b/c"));
+    expect(encodeCwd("/a b")).not.toBe(encodeCwd("/a-b"));
+    expect(encodeCwd("/Work")).not.toBe(encodeCwd("/work"));
+  });
+
+  test("very long paths stay short; root and odd characters are safe", () => {
+    expect(encodeCwd("/" + "x".repeat(500)).length).toBeLessThan(80);
+    expect(encodeCwd("/")).toMatch(/^[a-f0-9]+$/);
+    expect(encodeCwd("D:\\prøject\\日本語")).toMatch(/^[A-Za-z0-9._-]+$/);
+  });
+
+  test("session dir and permissions path", () => {
+    const home = join("/h");
+    const cwd = "C:\\Work\\App";
+    const ms = Date.UTC(2026, 11, 9, 8, 7, 6);
+    const dir = sessionDir(home, cwd, "abc123", ms);
+    expect(dir).toBe(join(home, "sessions", encodeCwd(cwd), "20261209T080706_abc123"));
+    expect(permissionsPath(home, cwd)).toBe(join(home, "projects", encodeCwd(cwd), "permissions.json"));
+  });
+});
+
+describe("pricing overrides reach costOf", () => {
+  test("an override prices a model the table does not know, and wins over the table", () => {
+    const c = parseConfig(
+      `${MINIMAL}\n[pricing."my-local"]\ninput = 2\noutput = 4\n[pricing."claude-sonnet-5-5"]\ninput = 100\noutput = 100\n`,
+      OPTS,
+    );
+    const overrides = Object.fromEntries(Object.entries(c.pricing));
+    const usage = { input: 1_000_000, output: 500_000, cacheRead: 0, cacheWrite: 0 };
+    expect(costOf("my-local", usage)).toBeUndefined();
+    expect(costOf("my-local", usage, overrides)).toBe(4);
+    expect(costOf("claude-sonnet-5-5", usage, overrides)).toBe(150);
+  });
+});

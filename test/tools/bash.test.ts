@@ -1,0 +1,267 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createBashTool, filterEnv, type BashDetails } from "../../src/tools/bash";
+import { createTools } from "../../src/tools";
+import { byName, makeTmp, textOf } from "./helpers";
+
+let tmp: Awaited<ReturnType<typeof makeTmp>>;
+let outputsDir: string;
+beforeEach(async () => {
+  tmp = await makeTmp();
+  outputsDir = join(tmp.dir, "outputs");
+});
+afterEach(async () => {
+  await tmp.cleanup();
+});
+
+function bash(extra: Partial<Parameters<typeof createBashTool>[0]> = {}) {
+  return createBashTool({ cwd: tmp.dir, outputsDir, ...extra });
+}
+const details = (r: { details?: unknown }) => r.details as BashDetails;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("bash basics", () => {
+  test("exit 0 gives output and the exit line", async () => {
+    const r = await bash().execute("c1", { command: "echo hello" });
+    expect(r.isError).toBeUndefined();
+    expect(textOf(r)).toMatch(/^hello\n\[exit 0, \d+(\.\d+)?s\]$/);
+    expect(details(r)).toMatchObject({ exitCode: 0, truncated: false, timedOut: false });
+    expect(details(r).outputPath).toBe(join(outputsDir, "c1.txt"));
+    expect(await readFile(details(r).outputPath, "utf8")).toBe("hello\n");
+  });
+
+  test("non-zero exit is an error", async () => {
+    const r = await bash().execute("c2", { command: "echo boom; exit 3" });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toMatch(/\[exit 3, \d+(\.\d+)?s\]$/);
+    expect(details(r).exitCode).toBe(3);
+  });
+
+  test("stdout and stderr are both captured in arrival order", async () => {
+    const r = await bash().execute("c3", { command: "echo out1; sleep 0.2; echo err1 >&2; sleep 0.2; echo out2" });
+    const t = textOf(r);
+    expect(t.indexOf("out1")).toBeLessThan(t.indexOf("err1"));
+    expect(t.indexOf("err1")).toBeLessThan(t.indexOf("out2"));
+  });
+
+  test("runs in cwd", async () => {
+    const r = await bash().execute("c4", { command: "pwd -W 2>/dev/null || pwd" });
+    expect(textOf(r).toLowerCase()).toContain(tmp.dir.replace(/\\/g, "/").split("/").pop()!.toLowerCase());
+  });
+
+  test("quoting and backslashes reach the shell intact", async () => {
+    const r = await bash().execute("c5", { command: String.raw`echo "a b" 'c d' \\ "q\"x" '$HOME'` });
+    expect(textOf(r).split("\n")[0]).toBe(String.raw`a b c d \ q"x $HOME`);
+  });
+
+  test("the command variable does not leak, and quoting still survives", async () => {
+    const r = await bash().execute("c5b", {
+      command: String.raw`echo "${"$"}{KARSA_BASH_COMMAND:-unset}" "a b" \\ '$HOME'; env | grep -c KARSA_BASH_COMMAND`,
+    });
+    const first = textOf(r).split("\n")[0];
+    expect(first).toBe(String.raw`unset a b \ $HOME`);
+    expect(textOf(r).split("\n")[1]).toBe("0");
+  });
+
+  test("multi-line scripts work", async () => {
+    const r = await bash().execute("c6", { command: "for i in 1 2 3; do\n  echo n$i\ndone" });
+    expect(textOf(r)).toContain("n1\nn2\nn3\n");
+  });
+
+  test("non-ASCII output survives intact", async () => {
+    const text = "Halo dunia: café, naïve, ñandú, Selamat pagi 🚀 日本語";
+    const r = await bash().execute("c7", { command: `echo "${text}"` });
+    expect(textOf(r).split("\n")[0]).toBe(text);
+    expect(textOf(r)).not.toContain("�");
+    expect(await readFile(details(r).outputPath, "utf8")).toBe(text + "\n");
+  });
+
+  test("multi-byte characters split across chunks are not corrupted", async () => {
+    // Emit the bytes of "é🚀" one at a time with pauses so they arrive in separate chunks.
+    const cmd = `printf '\\303'; sleep 0.2; printf '\\251'; sleep 0.2; printf '\\360\\237'; sleep 0.2; printf '\\232\\200\\n'`;
+    const r = await bash().execute("c8", { command: cmd });
+    expect(textOf(r).split("\n")[0]).toBe("é🚀");
+  });
+});
+
+describe("bash truncation", () => {
+  test("big output is cut in the middle, with marker, and the full file is on disk", async () => {
+    const r = await bash().execute("big", { command: "seq 1 6000" });
+    const t = textOf(r);
+    const lines = t.split("\n");
+    expect(lines.length).toBeLessThanOrEqual(2000);
+    expect(lines[0]).toBe("1");
+    expect(lines[lines.length - 2]).toBe("6000");
+    expect(lines[lines.length - 1]).toMatch(/^\[exit 0, /);
+    const outputPath = details(r).outputPath;
+    expect(t).toMatch(new RegExp(`\\[\\d+ lines truncated; full output: ${outputPath.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}\\]`));
+    expect(details(r).truncated).toBe(true);
+    const full = (await readFile(outputPath, "utf8")).trimEnd().split("\n");
+    expect(full.length).toBe(6000);
+    expect(full[2999]).toBe("3000");
+  });
+
+  test("byte limit applies too", async () => {
+    const r = await bash().execute("wide", { command: "for i in $(seq 1 300); do printf '%0600d\\n' $i; done" });
+    expect(Buffer.byteLength(textOf(r))).toBeLessThanOrEqual(50 * 1024);
+    expect(textOf(r)).toContain("lines truncated; full output:");
+    expect(details(r).truncated).toBe(true);
+  });
+
+  test("output too large for memory sampling still truncates correctly", async () => {
+    // ~3 MB: more than the in-memory samples, so the sampled path is used.
+    const r = await bash().execute("huge", { command: "seq 1 450000" });
+    const t = textOf(r);
+    expect(t.startsWith("1\n")).toBe(true);
+    expect(t).toContain("450000\n[exit 0");
+    const m = /\[(\d+) lines truncated;/.exec(t)!;
+    const shown = t.split("\n").length - 2; // marker and exit line
+    expect(Number(m[1]) + shown).toBe(450000);
+  }, 30000);
+});
+
+describe("bash timeout and abort", () => {
+  test("timeout kills the command and the grandchild it started", async () => {
+    const marker = join(tmp.dir, "grandchild.txt").replace(/\\/g, "/");
+    // The background subshell would create the marker after 4s if it survived.
+    const cmd = `(sleep 4; echo alive > "${marker}") & sleep 60`;
+    const started = Date.now();
+    const r = await bash().execute("t1", { command: cmd, timeout_s: 1 });
+    const took = Date.now() - started;
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("[killed after 1s timeout]");
+    expect(details(r).timedOut).toBe(true);
+    expect(took).toBeLessThan(10000);
+    await sleep(5000);
+    expect(existsSync(join(tmp.dir, "grandchild.txt"))).toBe(false);
+  }, 30000);
+
+  test("control: without a timeout the same grandchild does write its marker", async () => {
+    const marker = join(tmp.dir, "control.txt").replace(/\\/g, "/");
+    const r = await bash().execute("t2", { command: `(sleep 1; echo alive > "${marker}") & wait` });
+    expect(r.isError).toBeUndefined();
+    expect(existsSync(join(tmp.dir, "control.txt"))).toBe(true);
+  }, 30000);
+
+  test("timeout_s is clamped to maxTimeoutS", async () => {
+    const r = await bash({ timeoutS: 1, maxTimeoutS: 1 }).execute("t3", { command: "sleep 30", timeout_s: 500 });
+    expect(textOf(r)).toContain("[killed after 1s timeout]");
+  }, 30000);
+
+  test("configured default timeout applies", async () => {
+    const r = await bash({ timeoutS: 1 }).execute("t4", { command: "sleep 30" });
+    expect(details(r).timedOut).toBe(true);
+  }, 30000);
+
+  test("abort signal interrupts and kills the process tree", async () => {
+    const marker = join(tmp.dir, "abort.txt").replace(/\\/g, "/");
+    const ac = new AbortController();
+    const p = bash().execute("a1", { command: `(sleep 4; echo alive > "${marker}") & sleep 60`, timeout_s: 100 }, ac.signal);
+    setTimeout(() => ac.abort(), 700);
+    const r = await p;
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toMatch(/\[interrupted\]$/);
+    await sleep(5000);
+    expect(existsSync(join(tmp.dir, "abort.txt"))).toBe(false);
+  }, 30000);
+
+  test("an already aborted signal does not run the command", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const marker = join(tmp.dir, "never.txt").replace(/\\/g, "/");
+    const r = await bash().execute("a2", { command: `echo x > "${marker}"` }, ac.signal);
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("[interrupted]");
+    expect(existsSync(join(tmp.dir, "never.txt"))).toBe(false);
+  });
+});
+
+describe("bash environment", () => {
+  test("secret-looking variables are removed; ordinary ones pass", async () => {
+    const baseEnv = { ...process.env, MY_API_KEY: "k1", DB_SECRET: "s1", gh_token: "t1", KARSA_PLAIN: "ok" };
+    const r = await bash({ baseEnv }).execute("e1", {
+      command: 'echo "key=[$MY_API_KEY] secret=[$DB_SECRET] token=[$gh_token] plain=[$KARSA_PLAIN]"',
+    });
+    expect(textOf(r).split("\n")[0]).toBe("key=[] secret=[] token=[] plain=[ok]");
+  });
+
+  test("envPassthrough keeps a listed variable", async () => {
+    const baseEnv = { ...process.env, MY_API_KEY: "k1", OTHER_SECRET: "s1" };
+    const r = await bash({ baseEnv, envPassthrough: ["MY_API_KEY"] }).execute("e2", {
+      command: 'echo "key=[$MY_API_KEY] other=[$OTHER_SECRET]"',
+    });
+    expect(textOf(r).split("\n")[0]).toBe("key=[k1] other=[]");
+  });
+
+  test("filterEnv drops undefined values and is case-insensitive", () => {
+    expect(filterEnv({ A: "1", B: undefined, My_Key: "x", Token2: "y", KEEP_ME: "z" }, ["keep_me"])).toEqual({
+      A: "1",
+      KEEP_ME: "z",
+    });
+  });
+});
+
+describe("bash progress and errors", () => {
+  test("onUpdate receives throttled chunks", async () => {
+    const updates: unknown[] = [];
+    await bash().execute(
+      "u1",
+      { command: "for i in 1 2 3 4 5 6; do echo tick$i; sleep 0.2; done" },
+      undefined,
+      (p) => updates.push(p),
+    );
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates.length).toBeLessThanOrEqual(6);
+    const joined = updates.map((u) => (u as { output: string }).output).join("");
+    expect(joined).toContain("tick1");
+    expect(joined).toContain("tick6");
+  });
+
+  test("an impossible shell is reported clearly", async () => {
+    const r = await bash({ shellPath: join(tmp.dir, "no-such-bash.exe") }).execute("s1", { command: "echo hi" });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("Configured shell not found");
+  });
+
+  test("invalid parameters", async () => {
+    const tool = bash();
+    for (const bad of [{}, { command: "" }, { command: 5 }, { command: "echo", timeout_s: 0 }, { command: "echo", timeout_s: 1.5 }, null]) {
+      const r = await tool.execute("p1", bad);
+      expect(r.isError).toBe(true);
+      expect(textOf(r)).toContain("Invalid parameters for bash");
+    }
+  });
+
+  test("describe", () => {
+    const d = bash().describe!({ command: "git status\n--short" });
+    expect(d).toEqual({ action: "bash", resource: "git status\n--short", summary: "Run: git status --short" });
+    const long = bash().describe!({ command: "x".repeat(200) });
+    expect(long.summary.length).toBeLessThan(100);
+    expect(long.resource).toBe("x".repeat(200));
+  });
+});
+
+describe("createTools", () => {
+  test("returns read, write, edit, bash with schemas and describe", () => {
+    const tools = createTools({ cwd: tmp.dir, outputsDir });
+    expect(tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash"]);
+    for (const t of tools) {
+      expect(typeof t.description).toBe("string");
+      expect((t.parameters as { type?: string }).type).toBe("object");
+      expect(typeof t.describe).toBe("function");
+    }
+  });
+
+  test("options reach the bash tool", async () => {
+    const tools = createTools({
+      cwd: tmp.dir,
+      outputsDir,
+      bash: { timeoutS: 1 },
+      baseEnv: { ...process.env, ZZ_TOKEN: "no" },
+    });
+    const r = await byName(tools, "bash").execute("x1", { command: 'echo "[$ZZ_TOKEN]"' });
+    expect(textOf(r).split("\n")[0]).toBe("[]");
+  });
+});

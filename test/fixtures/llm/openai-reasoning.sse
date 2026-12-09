@@ -1,0 +1,18 @@
+: Hand-written. Shape follows the OpenAI Chat Completions chunk format; the reasoning_content and
+: reasoning delta fields are the extension used by OpenAI-compatible reasoning servers. NOT recorded.
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1,"model":"some-reasoner","choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":"The user greets me. "},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1,"model":"some-reasoner","choices":[{"index":0,"delta":{"reasoning":"I should answer politely."},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1,"model":"some-reasoner","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1,"model":"some-reasoner","choices":[{"index":0,"delta":{"content":", wörld"},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1,"model":"some-reasoner","choices":[{"index":0,"delta":{"content":"!"},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1,"model":"some-reasoner","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}
+
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1,"model":"some-reasoner","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,"prompt_tokens_details":{"cached_tokens":100},"completion_tokens_details":{"reasoning_tokens":23}}}
+
+data: [DONE]
+

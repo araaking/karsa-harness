@@ -1,0 +1,64 @@
+import type { Message } from "../llm/types";
+import type { StopReason, ToolDescription } from "./types";
+
+/**
+ * Result of a permission check. `source` says who decided: a configured `rule`, the `user`
+ * (interactively), `unattended` (non-interactive run), or `default` (no gate installed,
+ * or the gate itself failed).
+ */
+export interface GateDecision {
+  decision: "allow" | "deny";
+  source: "rule" | "user" | "unattended" | "default";
+  reason?: string;
+}
+
+export interface ToolCallInfo {
+  id: string;
+  name: string;
+  args: unknown;
+  /** Output of the tool's `describe(params)`; absent when the tool has none or it threw. */
+  describe?: ToolDescription;
+}
+
+/**
+ * Handed to `Hooks.onTurnEnd`. `userText` is the user's own text WITHOUT injected context blocks.
+ * `assistantText` is the text of the final assistant message ("" if none).
+ */
+export interface TurnSnapshot {
+  sessionId: string;
+  userText: string;
+  assistantText: string;
+  messages: Message[];
+  stopReason: StopReason;
+}
+
+export interface Hooks {
+  /** Called once, at the first `prompt()` of a session, before the first user message is built. */
+  onSessionStart(): Promise<void>;
+  /** Called before each tool call that passes validation. A denied call is never executed. */
+  beforeToolCall(call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision>;
+  /**
+   * Fires ONCE PER `prompt()` call, after `agent_end` is emitted, for EVERY stop reason
+   * (the snapshot carries `stopReason`; consumers decide what to do with it). Note this is
+   * unrelated to the `turn_start` / `turn_end` events, which delimit one model call.
+   */
+  onTurnEnd(snapshot: TurnSnapshot): Promise<void>;
+}
+
+/** Supplies tagged blocks that are prepended to the FIRST user message of a session. */
+export interface ContextProvider {
+  blocks(): Promise<string[]>;
+}
+
+export interface PermissionRequest {
+  id: string;
+  toolCallId: string;
+  tool: string;
+  summary: string;
+  /** `name` is the label shown to the user (mirrors ACP's permission option name). */
+  options: { id: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" }[];
+}
+
+export type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
+
+export type AskPermission = (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionOutcome>;

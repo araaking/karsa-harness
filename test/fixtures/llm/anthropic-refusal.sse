@@ -1,0 +1,12 @@
+: Hand-written from the Anthropic Messages streaming documentation (stop_reason "refusal" with
+: stop_details). The docs describe stop_details on the response; that it arrives inside the
+: message_delta "delta" object is an ASSUMPTION of this fixture. NOT recorded from a live API.
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_07","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"cache_creation_input_tokens":30,"cache_read_input_tokens":0,"output_tokens":1}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"Request declined by the cyber safeguard."}},"usage":{"output_tokens":0}}
+
+event: message_stop
+data: {"type":"message_stop"}
+

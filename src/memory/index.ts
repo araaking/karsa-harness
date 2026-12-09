@@ -1,0 +1,55 @@
+import { createIngatanProvider } from "./ingatan/provider";
+import { createNoneProvider, createNoneSession } from "./none";
+import type { MemoryProvider, MemorySession, StartContext } from "./types";
+
+export type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "./types";
+export { createNoneProvider, createNoneSession } from "./none";
+
+const factories: Record<string, (settings: Record<string, unknown>) => MemoryProvider> = {
+  ingatan: (settings) => createIngatanProvider(settings),
+  none: () => createNoneProvider(),
+};
+
+/** Provider used when the config does not name one. */
+export const defaultMemoryProviderName = "ingatan";
+
+export const memoryProviderNames: readonly string[] = Object.keys(factories);
+
+export function createMemoryProvider(name: string, settings: Record<string, unknown> = {}): MemoryProvider {
+  const factory = Object.hasOwn(factories, name) ? factories[name] : undefined;
+  if (!factory) {
+    throw new Error(`Unknown memory provider "${name}". Valid providers: ${memoryProviderNames.join(", ")}.`);
+  }
+  return factory(settings);
+}
+
+/** Default time a provider gets to start before the session continues without memory. */
+export const START_TIMEOUT_MS = 35_000;
+
+/**
+ * Starts a provider. A memory failure must never kill the session: when `start` throws or
+ * times out, the session continues with the "none" session after `onWarning`.
+ */
+export async function startMemory(
+  provider: MemoryProvider,
+  ctx: StartContext,
+  onWarning: (message: string) => void,
+  timeoutMs: number = START_TIMEOUT_MS,
+): Promise<MemorySession> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const startPromise = (async () => provider.start({ ...ctx, onWarning: ctx.onWarning ?? onWarning }))();
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`start timed out after ${timeoutMs} ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([startPromise, timeout]);
+  } catch (e) {
+    // If start eventually succeeds after a timeout, shut that session down.
+    startPromise.then((s) => s.stop().catch(() => {}), () => {});
+    const reason = e instanceof Error ? e.message : String(e);
+    onWarning(`Memory provider "${provider.name}" could not start; continuing without memory. ${reason}`);
+    return createNoneSession();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}

@@ -1,0 +1,100 @@
+// Small helpers shared by the adapters: injectable fetch/sleep, error text, tool-argument parsing.
+// Nothing here reads the environment; keys only ever arrive as arguments.
+
+import type { Content } from "./types";
+
+export interface FetchInit {
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+  signal: AbortSignal;
+}
+
+/** Subset of the global `fetch` the adapters need; tests inject a fake. */
+export type FetchFn = (url: string, init: FetchInit) => Promise<Response>;
+
+/** Resolves after `ms`; resolves early (without throwing) when `signal` aborts. */
+export type SleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;
+
+export const defaultFetch: FetchFn = (url, init) => globalThis.fetch(url, init);
+
+export const defaultSleep: SleepFn = (ms, signal) =>
+  new Promise<void>((resolve) => {
+    if (signal?.aborted) return resolve();
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+
+export function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** Replaces every occurrence of each secret in `text`, so a key can never reach an error message. */
+export function redact(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const s of secrets) if (s.length > 0) out = out.split(s).join("[redacted]");
+  return out;
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+/** One readable line for a non-2xx response: status, provider error type and provider message. */
+export async function describeHttpError(res: Response, secrets: readonly string[]): Promise<string> {
+  let raw = "";
+  try {
+    raw = (await res.text()).trim();
+  } catch {
+    // body unreadable: status alone is enough
+  }
+  let message: string | undefined;
+  let kind: string | undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      const p = parsed as Record<string, unknown>;
+      const err = p.error;
+      if (err && typeof err === "object") {
+        const e = err as Record<string, unknown>;
+        message = str(e.message);
+        kind = str(e.type) ?? str(e.code);
+      } else {
+        message = str(err) ?? str(p.message);
+      }
+    }
+  } catch {
+    // not JSON
+  }
+  if (message === undefined && raw.length > 0) message = raw.length > 300 ? `${raw.slice(0, 300)}...` : raw;
+  const head = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${kind ? ` (${kind})` : ""}`;
+  return redact(message ? `${head}: ${message}` : head, secrets);
+}
+
+/** Parses accumulated tool-call argument JSON. Empty text means "no arguments". */
+export function parseToolArgs(raw: string): { args: unknown; argsError?: string } {
+  if (raw.trim() === "") return { args: {} };
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      return { args: {}, argsError: "Tool arguments must be a JSON object" };
+    }
+    return { args: value };
+  } catch (e) {
+    return { args: {}, argsError: `Invalid JSON in tool arguments: ${errorText(e)}` };
+  }
+}
+
+export function textOf(content: Content[]): string {
+  return content
+    .filter((c): c is Extract<Content, { type: "text" }> => c.type === "text")
+    .map((c) => c.text)
+    .join("\n");
+}
