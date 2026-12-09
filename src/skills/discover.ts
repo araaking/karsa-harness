@@ -1,0 +1,146 @@
+// Finding skills on disk. A skill is a folder `<root>/<name>/SKILL.md`.
+
+import { readFile, readdir, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { parseFrontmatter } from "./frontmatter";
+import { errnoCode, errorMessage } from "./util";
+
+export const SKILL_FILE = "SKILL.md";
+export const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+export const MAX_DESCRIPTION_CHARS = 1024;
+/** A SKILL.md larger than this is not read (it would flood the model anyway). */
+export const MAX_SKILL_FILE_BYTES = 1024 * 1024;
+
+export type SkillScope = "project" | "user";
+
+export interface SkillRoot {
+  dir: string;
+  scope: SkillScope;
+}
+
+export interface Skill {
+  name: string;
+  description: string;
+  /** Folder of the skill. */
+  dir: string;
+  /** Path of its SKILL.md. */
+  file: string;
+  scope: SkillScope;
+}
+
+export function isValidSkillName(name: string): boolean {
+  return NAME_PATTERN.test(name);
+}
+
+export type SkillCheck = { ok: true; name: string; description: string } | { ok: false; error: string };
+
+/** Checks the text of a SKILL.md: frontmatter, `name` equal to `expectedName`, `description`. */
+export function checkSkillText(text: string, expectedName: string): SkillCheck {
+  const fm = parseFrontmatter(text);
+  if (!fm) return { ok: false, error: "SKILL.md must start with a frontmatter block (--- ... ---)." };
+  const name = fm.meta.name;
+  const description = fm.meta.description;
+  if (name === undefined || name === "") return { ok: false, error: 'the frontmatter needs a "name".' };
+  if (!isValidSkillName(name)) {
+    return {
+      ok: false,
+      error: `the name "${name}" is not valid (lowercase letters, digits and hyphens, at most 64, starting with a letter or digit).`,
+    };
+  }
+  if (name !== expectedName) return { ok: false, error: `the name "${name}" must equal the folder name "${expectedName}".` };
+  if (description === undefined || description.trim() === "") {
+    return { ok: false, error: 'the frontmatter needs a "description".' };
+  }
+  if (description.length > MAX_DESCRIPTION_CHARS) {
+    return { ok: false, error: `the description is ${description.length} characters; the limit is ${MAX_DESCRIPTION_CHARS}.` };
+  }
+  return { ok: true, name, description: description.trim() };
+}
+
+export type LoadResult = { kind: "skill"; skill: Skill } | { kind: "invalid"; error: string } | { kind: "absent" };
+
+/** Loads `<root.dir>/<name>/SKILL.md`. `absent` when there is no such file; `invalid` when it breaks the rules. */
+export async function loadSkill(root: SkillRoot, name: string): Promise<LoadResult> {
+  if (!isValidSkillName(name)) return { kind: "absent" };
+  const dir = join(root.dir, name);
+  const file = join(dir, SKILL_FILE);
+  let text: string;
+  try {
+    const s = await stat(file);
+    if (!s.isFile()) return { kind: "absent" };
+    if (s.size > MAX_SKILL_FILE_BYTES) {
+      return { kind: "invalid", error: `${file} is larger than ${MAX_SKILL_FILE_BYTES} bytes.` };
+    }
+    text = await readFile(file, "utf8");
+  } catch (e) {
+    if (errnoCode(e) === "ENOENT" || errnoCode(e) === "ENOTDIR") return { kind: "absent" };
+    return { kind: "invalid", error: `cannot read ${file}: ${errorMessage(e)}` };
+  }
+  const check = checkSkillText(text, name);
+  if (!check.ok) return { kind: "invalid", error: `${file}: ${check.error}` };
+  return { kind: "skill", skill: { name, description: check.description, dir, file, scope: root.scope } };
+}
+
+async function folderNames(dir: string): Promise<string[]> {
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const name of entries) {
+    try {
+      if ((await stat(join(dir, name))).isDirectory()) out.push(name);
+    } catch {
+      // a broken link or a folder we cannot see: not a skill
+    }
+  }
+  return out.sort();
+}
+
+/**
+ * Every valid skill under the roots, sorted by name. `roots` is in precedence order: a name that
+ * is already taken by an earlier root is skipped. A skill that breaks the rules is skipped with
+ * a warning; nothing here throws.
+ */
+export async function discoverSkills(
+  roots: readonly SkillRoot[],
+  onWarning: (message: string) => void,
+): Promise<Skill[]> {
+  const found = new Map<string, Skill>();
+  for (const root of roots) {
+    for (const folder of await folderNames(root.dir)) {
+      if (found.has(folder)) continue;
+      if (!isValidSkillName(folder)) {
+        // Only complain about folders that look like skills.
+        try {
+          if ((await stat(join(root.dir, folder, SKILL_FILE))).isFile()) {
+            onWarning(`Skipped skill folder "${folder}" in ${root.dir}: the folder name is not a valid skill name.`);
+          }
+        } catch {
+          // not a skill folder at all
+        }
+        continue;
+      }
+      const loaded = await loadSkill(root, folder);
+      if (loaded.kind === "skill") found.set(folder, loaded.skill);
+      else if (loaded.kind === "invalid") onWarning(`Skipped skill "${folder}": ${loaded.error}`);
+    }
+  }
+  return [...found.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/** The skill the model would get for `name`: the first root with a valid one. Invalid ones warn and are skipped. */
+export async function findSkill(
+  roots: readonly SkillRoot[],
+  name: string,
+  onWarning: (message: string) => void,
+): Promise<Skill | undefined> {
+  for (const root of roots) {
+    const loaded = await loadSkill(root, name);
+    if (loaded.kind === "skill") return loaded.skill;
+    if (loaded.kind === "invalid") onWarning(`Skipped skill "${name}": ${loaded.error}`);
+  }
+  return undefined;
+}

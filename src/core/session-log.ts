@@ -11,6 +11,11 @@ export interface SessionHeader {
   createdAt: number;
   cwd: string;
   model: string;
+  /**
+   * The static system prompt of the session. Optional and added after `version: 1` shipped, so
+   * older logs do not have it and older readers ignore it.
+   */
+  system?: string;
 }
 
 export interface EntryDataMap {
@@ -26,8 +31,23 @@ export interface EntryDataMap {
   };
   "tool/result": { toolCallId: string; isError: boolean; content: Content[]; outputPath?: string };
   "turn/end": { reason: StopReason; detail?: string };
-  /** Reserved; nothing in core writes it. */
+  /** Written by the wiring layer (`Agent.logMemoryCapture`), never by core itself. */
   "memory/capture": unknown;
+  /** One background review run (written by the wiring layer through `Agent.logReview`). */
+  "review/run": ReviewRunData;
+}
+
+/** Outcome of one background review run. */
+export interface ReviewRunData {
+  kind: "memory" | "skill" | "combined";
+  reason: StopReason;
+  /** Names of every tool the review called, in order. */
+  toolCalls: string[];
+  /** Labels of the successful calls that saved something. */
+  saved: string[];
+  /** Where the review's own log is. */
+  logPath: string;
+  costUsd?: number;
 }
 
 export type EntryType = keyof EntryDataMap;
@@ -70,10 +90,12 @@ export function createFileSink(path: string): SessionSink {
 /**
  * Writes the header once, then envelopes with a strictly increasing `seq` starting at 1.
  * A sink failure is reported through `onError` and never throws.
+ * A resumed log continues after `resume.lastSeq` and, when `resume.headerWritten` is true, does
+ * not write a second header.
  */
 export class SessionLog {
-  private seq = 0;
-  private headerWritten = false;
+  private seq: number;
+  private headerWritten: boolean;
 
   constructor(
     private readonly opts: {
@@ -81,8 +103,12 @@ export class SessionLog {
       header: Omit<SessionHeader, "type" | "version" | "createdAt">;
       now: () => number;
       onError: (err: unknown) => void;
+      resume?: { lastSeq: number; headerWritten: boolean };
     },
-  ) {}
+  ) {
+    this.seq = opts.resume?.lastSeq ?? 0;
+    this.headerWritten = opts.resume?.headerWritten ?? false;
+  }
 
   async writeHeader(): Promise<void> {
     if (this.headerWritten) return;

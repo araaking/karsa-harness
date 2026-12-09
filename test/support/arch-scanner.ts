@@ -6,7 +6,7 @@ export interface SourceFile {
   source: string;
 }
 
-export type Rule = "import-boundary" | "forbidden-core-llm" | "memory-rule";
+export type Rule = "import-boundary" | "forbidden-core-llm" | "forbidden-acp" | "memory-rule";
 
 export interface Violation {
   path: string;
@@ -22,7 +22,12 @@ const ALLOWED_IMPORTS: Record<string, string[]> = {
   permissions: ["permissions", "core", "config"],
   memory: ["memory", "core", "config"],
   prompt: ["prompt", "core", "config"],
-  cli: ["cli", "core", "llm", "tools", "permissions", "memory", "config", "prompt"],
+  skills: ["skills", "core", "config"],
+  review: ["review", "core"],
+  // v0.3: the protocol layer sees only core; the MCP client is a tier-mate of tools/memory/skills.
+  acp: ["acp", "core"],
+  mcp: ["mcp", "core", "config"],
+  cli: ["cli", "core", "llm", "tools", "permissions", "memory", "config", "prompt", "skills", "review", "acp", "mcp"],
 };
 
 // Forbidden text inside src/core and src/llm. Matched against the raw source.
@@ -35,6 +40,9 @@ const FORBIDDEN_TEXT: { label: string; pattern: RegExp }[] = [
   { label: "ingatan", pattern: /ingatan/i },
   { label: ".karsa", pattern: /\.karsa/ },
 ];
+
+// Extra for src/acp: no process access at all (streams and callbacks are injected by cli).
+const FORBIDDEN_ACP_EXTRA: { label: string; pattern: RegExp }[] = [{ label: "process.", pattern: /\bprocess\./ }];
 
 function normalize(path: string): string {
   return path.replace(/\\/g, "/");
@@ -108,7 +116,8 @@ export function scanSources(files: SourceFile[]): Violation[] {
         if (!target) continue;
         const targetMod = moduleOf(target + "/");
         if (!targetMod) continue; // resolves outside src/
-        if (mod === "core" && targetMod === "llm" && isLlmTypes(target)) continue;
+        // core and review may use the plain types of the LLM layer, nothing else from it.
+        if ((mod === "core" || mod === "review") && targetMod === "llm" && isLlmTypes(target)) continue;
         if (!allowed.includes(targetMod)) {
           out.push({
             path,
@@ -133,10 +142,22 @@ export function scanSources(files: SourceFile[]): Violation[] {
       }
     }
 
+    // The protocol layer is as clean as core: no terminal, no env, no process, no ingatan, no .karsa.
+    if (mod === "acp") {
+      for (const { label, pattern } of [...FORBIDDEN_TEXT, ...FORBIDDEN_ACP_EXTRA]) {
+        if (pattern.test(file.source)) {
+          out.push({ path, rule: "forbidden-acp", message: `acp must not contain ${label}` });
+        }
+      }
+      for (const spec of specs) {
+        if (isReadline(spec)) out.push({ path, rule: "forbidden-acp", message: `acp must not import ${spec}` });
+      }
+    }
+
     // Memory rule: "ingatan" only in src/memory/ingatan/ and src/memory/index.ts.
-    // core and llm already report it under their own rule, so skip them here.
+    // core, llm and acp already report it under their own rule, so skip them here.
     const ingatanAllowed = path.startsWith("src/memory/ingatan/") || path === "src/memory/index.ts";
-    if (!ingatanAllowed && mod !== "core" && mod !== "llm" && /ingatan/i.test(file.source)) {
+    if (!ingatanAllowed && mod !== "core" && mod !== "llm" && mod !== "acp" && /ingatan/i.test(file.source)) {
       out.push({
         path,
         rule: "memory-rule",

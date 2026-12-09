@@ -1,0 +1,263 @@
+import { describe, expect, test } from "bun:test";
+import {
+  INTERRUPTED_TEXT,
+  parseSessionLog,
+  repairMessages,
+  replaySession,
+  type ReplayResult,
+  type SessionEntry,
+} from "../../src/core";
+import type { Message } from "../../src/llm/types";
+import { makeAgent, ok, textTool, toolWith, type Harness } from "../support/agent-helpers";
+import { errorTurn, maxTokensTurn, refusalTurn, textReply, toolCallTurn, waitUntilAborted } from "../support/fake-llm";
+
+/** The log text of a run, as the file sink would write it. */
+function logText(entries: readonly SessionEntry[]): string {
+  return entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+}
+
+function replayOf(h: Harness): ReplayResult {
+  const r = replaySession(logText(h.sink.entries));
+  if (!r.ok) throw new Error(r.error);
+  return r.replay;
+}
+
+/** The core claim: replaying the log gives the history the agent had, message for message. */
+function expectSameHistory(h: Harness): void {
+  expect(replayOf(h).messages).toEqual([...h.agent.messages]);
+}
+
+describe("replay: equals the agent's own history", () => {
+  test("a plain text prompt, with context blocks in the first user message only", async () => {
+    const h = makeAgent([textReply("one"), textReply("two")], {
+      contextProviders: [{ blocks: async () => ["<environment>x</environment>", "<skills>y</skills>"] }],
+    });
+    await h.agent.prompt("first");
+    await h.agent.prompt("second");
+    expectSameHistory(h);
+    const first = replayOf(h).messages[0]!;
+    expect(first.role === "user" && first.content.map((c) => (c.type === "text" ? c.text : ""))).toEqual([
+      "<environment>x</environment>",
+      "<skills>y</skills>",
+      "first",
+    ]);
+  });
+
+  test("tool calls and results, including an error result", async () => {
+    const h = makeAgent(
+      [
+        toolCallTurn([
+          { id: "a", name: "t", args: { n: 1 } },
+          { id: "b", name: "bad", args: {} },
+        ]),
+        textReply("done"),
+      ],
+      {
+        tools: [
+          textTool("t", () => "fine"),
+          toolWith("bad", async () => {
+            throw new Error("boom");
+          }),
+        ],
+      },
+    );
+    await h.agent.prompt("go");
+    expectSameHistory(h);
+    const tools = replayOf(h).messages.filter((m) => m.role === "tool");
+    expect(tools.map((m) => (m.role === "tool" ? m.isError : null))).toEqual([false, true]);
+  });
+
+  test("a denied call and an unknown tool become ordinary results", async () => {
+    const h = makeAgent(
+      [toolCallTurn([{ id: "a", name: "t", args: {} }, { id: "b", name: "nope", args: {} }]), textReply("ok")],
+      {
+        tools: [textTool("t", () => "never runs")],
+        hooks: { beforeToolCall: async () => ({ decision: "deny", source: "rule", reason: "no" }) },
+      },
+    );
+    await h.agent.prompt("go");
+    expectSameHistory(h);
+  });
+
+  test("an interrupted tool call (abort while the tool runs)", async () => {
+    const h = makeAgent([toolCallTurn([{ id: "a", name: "slow", args: {} }])], {
+      tools: [
+        toolWith("slow", (_id, _p, signal) => new Promise((_r, reject) => signal?.addEventListener("abort", () => reject(new Error("x")), { once: true }))),
+      ],
+    });
+    h.agent.subscribe((e) => {
+      if (e.type === "tool_execution_start") h.agent.abort();
+    });
+    const r = await h.agent.prompt("go");
+    expect(r.stopReason).toBe("cancelled");
+    expectSameHistory(h);
+    const tool = replayOf(h).messages.find((m) => m.role === "tool");
+    expect(tool && tool.role === "tool" && tool.content).toEqual([{ type: "text", text: INTERRUPTED_TEXT }]);
+  });
+
+  test("max_tokens with a dangling call, a refusal with calls, a partial streamed message", async () => {
+    const h = makeAgent(
+      [
+        maxTokensTurn({ text: "cut", calls: [{ id: "m", name: "t", args: { x: 1 } }] }),
+        refusalTurn("no"),
+        waitUntilAborted([{ type: "text_delta", text: "par" }]),
+        errorTurn("stream broke", [{ type: "text_delta", text: "half" }]),
+        textReply("end"),
+      ],
+      { tools: [textTool("t", () => "x")] },
+    );
+    await h.agent.prompt("one"); // max_tokens turn, then the loop goes on (call failed) and the model refuses
+    let aborted = false;
+    h.agent.subscribe((e) => {
+      if (e.type === "message_update" && !aborted) {
+        aborted = true;
+        h.agent.abort();
+      }
+    });
+    await h.agent.prompt("two"); // cancelled with partial text
+    await h.agent.prompt("three"); // stream error with partial text
+    expectSameHistory(h);
+    // The odd cases really happened: a partial message (no stop reason) is in the history twice.
+    expect(h.agent.messages.filter((m) => m.role === "assistant" && m.stopReason === undefined)).toHaveLength(2);
+  });
+
+  test("usage, cost and the model call count come back from the log", async () => {
+    const h = makeAgent([toolCallTurn([{ id: "a", name: "t", args: {} }]), textReply("ok")], {
+      tools: [textTool("t", () => "x")],
+      costOf: () => 0.5,
+    });
+    await h.agent.prompt("go");
+    const r = replayOf(h);
+    expect(r.usage).toEqual(h.agent.usage);
+    expect(r.cost).toBe(h.agent.cost);
+    expect(r.calls).toBe(2);
+    expect(r.lastCall).toEqual(h.agent.lastCallUsage);
+    expect(r.lastReason).toBe("end_turn");
+    expect(r.lastSeq).toBe(h.sink.entries.length - 1);
+    expect(r.header.system).toBe("You are a test.");
+  });
+
+  test("an unknown cost stays unknown (never 0)", async () => {
+    const h = makeAgent([textReply("a")]);
+    await h.agent.prompt("go");
+    expect(replayOf(h).cost).toBeUndefined();
+  });
+
+  test("a partial message does not count as a model call or add cost", async () => {
+    const h = makeAgent([waitUntilAborted([{ type: "text_delta", text: "p" }]), textReply("b")], { costOf: () => 1 });
+    let aborted = false;
+    h.agent.subscribe((e) => {
+      if (e.type === "message_update" && !aborted) {
+        aborted = true;
+        h.agent.abort();
+      }
+    });
+    await h.agent.prompt("one");
+    await h.agent.prompt("two");
+    const r = replayOf(h);
+    expect(r.calls).toBe(1);
+    expect(r.cost).toBe(1);
+  });
+
+  test("entries of types replay does not know are ignored", async () => {
+    const h = makeAgent([textReply("x")]);
+    await h.agent.prompt("go");
+    await h.agent.logMemoryCapture({ captured: true });
+    await h.agent.logReview({ kind: "memory", reason: "end_turn", toolCalls: [], saved: [], logPath: "p" });
+    expectSameHistory(h);
+  });
+});
+
+describe("replay: repairing a log that stops in the middle of a turn", () => {
+  const user = (text: string): Message => ({ role: "user", content: [{ type: "text", text }] });
+  const call = (...ids: string[]): Message => ({
+    role: "assistant",
+    content: ids.map((id) => ({ type: "tool_call" as const, id, name: "t", args: {} })),
+  });
+  const result = (id: string): Message => ({ role: "tool", toolCallId: id, content: [{ type: "text", text: "r" }], isError: false });
+
+  test("a call with no result gets an INTERRUPTED_TEXT error result", () => {
+    const { messages, repaired } = repairMessages([user("go"), call("a")]);
+    expect(repaired).toBe(1);
+    expect(messages[2]).toEqual({ role: "tool", toolCallId: "a", content: [{ type: "text", text: INTERRUPTED_TEXT }], isError: true });
+  });
+
+  test("two calls, one result: the missing one is added right after the existing results", () => {
+    const { messages } = repairMessages([user("go"), call("a", "b"), result("a"), user("next")]);
+    expect(messages.map((m) => (m.role === "tool" ? `tool:${m.toolCallId}` : m.role))).toEqual(["user", "assistant", "tool:a", "tool:b", "user"]);
+  });
+
+  test("a result without a call is dropped; a complete history is unchanged", () => {
+    const ok1 = [user("go"), call("a"), result("a")];
+    expect(repairMessages(ok1).messages).toEqual(ok1);
+    expect(repairMessages(ok1).repaired).toBe(0);
+    expect(repairMessages([user("go"), result("zzz")]).messages).toEqual([user("go")]);
+  });
+
+  test("a real crash: log cut after the assistant message; the result is valid for the next prompt", async () => {
+    const h = makeAgent([toolCallTurn([{ id: "a", name: "t", args: {} }]), textReply("done")], {
+      tools: [textTool("t", () => "x")],
+    });
+    await h.agent.prompt("go");
+    // Keep everything up to (and including) the assistant message with the call: a crash before the tool ran.
+    const entries = h.sink.entries;
+    const cut = entries.findIndex((e) => e.type === "assistant/message") + 1;
+    const r = replaySession(logText(entries.slice(0, cut)));
+    expect(r.ok && r.replay.repaired).toBe(1);
+    expect(r.ok && r.replay.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
+  });
+});
+
+describe("parseSessionLog", () => {
+  const header = { type: "session", version: 1, id: "s", createdAt: 1, cwd: "/w", model: "m" };
+  const env = (type: string, seq: number, data: unknown) => ({ type, seq, time: seq, data });
+  const lines = (...objs: unknown[]) => objs.map((o) => JSON.stringify(o)).join("\n") + "\n";
+
+  test("reads the header and the envelopes", () => {
+    const r = parseSessionLog(lines(header, env("user/message", 1, { text: "hi" })));
+    expect(r.ok && r.log.header.id).toBe("s");
+    expect(r.ok && r.log.entries).toHaveLength(1);
+    expect(r.ok && r.log.tornTail).toBe(false);
+  });
+
+  test("a torn last line is ignored and reported; validText holds only whole lines", () => {
+    const text = lines(header, env("user/message", 1, { text: "hi" })) + '{"type":"assistant/mess';
+    const r = parseSessionLog(text);
+    expect(r.ok && r.log.tornTail).toBe(true);
+    expect(r.ok && r.log.entries).toHaveLength(1);
+    expect(r.ok && r.log.validText).toBe(lines(header, env("user/message", 1, { text: "hi" })));
+  });
+
+  test("a complete last line without a trailing newline is kept", () => {
+    const r = parseSessionLog(lines(header).trimEnd() + "\n" + JSON.stringify(env("user/message", 1, { text: "x" })));
+    expect(r.ok && r.log.entries).toHaveLength(1);
+    expect(r.ok && r.log.tornTail).toBe(false);
+  });
+
+  test("an unknown version is rejected", () => {
+    const r = parseSessionLog(lines({ ...header, version: 2 }));
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.error).toContain("version");
+  });
+
+  test("a bad line in the middle is an error; an empty text and a missing header are errors", () => {
+    expect(parseSessionLog(lines(header, env("user/message", 1, { text: "a" })).replace("user/message", "user/mess") + "{bad\n" + lines(env("x", 3, {})) ).ok).toBe(false);
+    expect(parseSessionLog("").ok).toBe(false);
+    expect(parseSessionLog(lines(env("user/message", 1, { text: "a" }))).ok).toBe(false);
+    expect(parseSessionLog("not json\n").ok).toBe(false);
+  });
+
+  test("CRLF line endings and blank lines are fine", () => {
+    const text = lines(header, env("user/message", 1, { text: "hi" })).replace(/\n/g, "\r\n") + "\r\n";
+    const r = parseSessionLog(text);
+    expect(r.ok && r.log.entries).toHaveLength(1);
+  });
+
+  test("works with the real file sink output of an agent", async () => {
+    const h = makeAgent([textReply("hello")]);
+    await h.agent.prompt("hi");
+    const r = parseSessionLog(logText(h.sink.entries));
+    expect(r.ok && r.log.entries.length).toBe(h.sink.entries.length - 1);
+    expect(ok("x")).toBeDefined();
+  });
+});

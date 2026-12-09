@@ -26,6 +26,19 @@ export interface AgentOptions {
   /** Clock in ms; defaults to `Date.now`. */
   now?: () => number;
   onInternalError?: (err: unknown) => void;
+  /**
+   * Start from restored state instead of an empty history (resuming a session, or seeding a
+   * review agent). A non-empty `messages` counts as "already started": the context providers are
+   * not run again and `onSessionStart` is not called. The log continues after `lastSeq`; the
+   * header is not written again unless `headerWritten` is `false` (a log that does not exist yet).
+   * `usage` restores the cumulative usage and cost.
+   */
+  resume?: {
+    messages: Message[];
+    lastSeq: number;
+    headerWritten?: boolean;
+    usage?: { usage: Usage; cost: number | undefined; lastCall?: Usage; calls: number };
+  };
 }
 
 function textOf(message: Message | undefined): string {
@@ -46,12 +59,19 @@ export class Agent {
   constructor(options: AgentOptions) {
     this.opts = options;
     this.now = options.now ?? Date.now;
+    const resume = options.resume;
     this.log = new SessionLog({
       ...(options.sink ? { sink: options.sink } : {}),
-      header: { id: options.sessionId, cwd: options.cwd, model: options.model },
+      header: { id: options.sessionId, cwd: options.cwd, model: options.model, system: options.system },
       now: this.now,
       onError: (err) => this.internalError(err),
+      ...(resume ? { resume: { lastSeq: resume.lastSeq, headerWritten: resume.headerWritten ?? true } } : {}),
     });
+    if (resume) {
+      this.history.push(...resume.messages);
+      this.started = resume.messages.length > 0;
+      if (resume.usage) this.tracker.restore(resume.usage);
+    }
   }
 
   get sessionId(): string {
@@ -221,6 +241,11 @@ export class Agent {
   /** Appends a `memory/capture` entry (written by the wiring layer, never by core itself). */
   logMemoryCapture(data: unknown): Promise<void> {
     return this.log.append("memory/capture", data);
+  }
+
+  /** Appends a `review/run` entry (written by the wiring layer, never by core itself). */
+  logReview(data: EntryDataMap["review/run"]): Promise<void> {
+    return this.log.append("review/run", data);
   }
 
   private append<K extends EntryType>(type: K, data: EntryDataMap[K]): Promise<void> {

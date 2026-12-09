@@ -337,6 +337,8 @@ export function createIngatanProvider(
           },
         };
         if (t.name === "forget") tool.irreversible = true;
+        // These two only read; a background review does not count them as saving anything.
+        if (t.name === "recall" || t.name === "history") tool.readOnly = true;
         return tool;
       });
 

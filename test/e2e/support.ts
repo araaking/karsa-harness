@@ -3,6 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeOpenAi, type FakeOpenAi, type ScriptedResponse } from "./fake-openai";
 
+/** The background review is off unless a test asks for it, so a test only gets the model calls it scripted. */
+export const REVIEW_OFF = "\n[review]\nenabled = false\n";
+
 export const KEY_NAME = "FAKE_KEY";
 export const KEY_VALUE = "sk-fake-e2e-VALUE-never-to-be-printed-8841";
 
@@ -14,7 +17,7 @@ export interface Fixture {
   proj: string;
   fake: FakeOpenAi;
   /** Writes `config.toml` in `home` pointing at the fake server. `memory` omitted means the default provider. */
-  writeConfig(memory: "none" | "default", llmExtra?: string): void;
+  writeConfig(memory: "none" | "default", llmExtra?: string, extraToml?: string): void;
   cleanup(): Promise<void>;
 }
 
@@ -31,11 +34,11 @@ export function makeFixture(script: ScriptedResponse[]): Fixture {
     home,
     proj,
     fake,
-    writeConfig(memory, llmExtra = "") {
+    writeConfig(memory, llmExtra = "", extraToml = REVIEW_OFF) {
       const memoryPart = memory === "none" ? '\n[memory]\nprovider = "none"\n' : "";
       writeFileSync(
         join(home, "config.toml"),
-        `[llm]\nprovider = "openai-compat"\nmodel = "fake-model"\nbase_url = "${fake.baseUrl}"\napi_key_env = "${KEY_NAME}"\ncontext_window = 100000\n${llmExtra}${memoryPart}`,
+        `[llm]\nprovider = "openai-compat"\nmodel = "fake-model"\nbase_url = "${fake.baseUrl}"\napi_key_env = "${KEY_NAME}"\ncontext_window = 100000\n${llmExtra}${memoryPart}${extraToml}`,
       );
     },
     async cleanup() {

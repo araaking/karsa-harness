@@ -1,0 +1,87 @@
+// `karsa trajectory export`: a view of a session log as training/archive data. Never writes the log.
+
+import { mkdir, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { resolveHome } from "../config";
+import { toMessagesDocument, toShareGpt } from "../core";
+import { CliError, errorMessage, type CliDeps } from "./deps";
+import { readStoredSession, resolveSessionRef } from "./session-store";
+
+export const TRAJECTORY_HELP = `Usage: karsa trajectory export <session> [options]
+
+Writes one session as a trajectory: a view over its log. The log itself is never changed.
+
+<session> is a session id or "last" (looked up in this folder's sessions), or the path of a
+session.jsonl (or of a session folder).
+
+Options:
+      --format <f>    sharegpt (default): one JSON line with from/value turns, tool calls as
+                      <tool_call> and results as <tool_response>
+                      messages: one JSON document with the replayed messages
+      --out <file>    Write to this file instead of stdout
+  -h, --help          Show this help
+
+Tool output and file contents are copied as they are in the log; read the result before you share it.
+`;
+
+const FORMATS = ["sharegpt", "messages"] as const;
+
+export async function trajectoryCommand(args: string[], deps: CliDeps): Promise<number> {
+  const [sub, ...rest] = args;
+  if (sub === undefined || sub === "-h" || sub === "--help" || sub === "help") {
+    if (sub === undefined) throw new CliError("karsa trajectory needs a subcommand: export. See `karsa trajectory --help`.", 2);
+    deps.stdout.write(TRAJECTORY_HELP);
+    return 0;
+  }
+  if (sub !== "export") {
+    throw new CliError(`unknown subcommand "${sub}" for karsa trajectory. Use: export.`, 2);
+  }
+  const { values, positionals } = parseArgs({
+    args: rest,
+    options: {
+      format: { type: "string" },
+      out: { type: "string" },
+      help: { type: "boolean", short: "h" },
+    },
+    allowPositionals: true,
+    strict: true,
+  });
+  if (values.help) {
+    deps.stdout.write(TRAJECTORY_HELP);
+    return 0;
+  }
+  const ref = positionals[0];
+  if (ref === undefined || positionals.length > 1) {
+    throw new CliError("karsa trajectory export needs exactly one session: an id, \"last\", or a path. See `karsa trajectory --help`.", 2);
+  }
+  const format = values.format ?? "sharegpt";
+  if (!(FORMATS as readonly string[]).includes(format)) {
+    throw new CliError(`unknown format "${format}". Use one of: ${FORMATS.join(", ")}.`, 2);
+  }
+
+  const home = resolveHome(deps.env, deps.homedir ?? homedir());
+  const { dir, logPath } = await resolveSessionRef(home, deps.cwd, ref);
+  const stored = await readStoredSession(dir, logPath);
+  if (stored.tornTail) deps.stderr.write("warning: the last line of the log was cut off and was left out.\n");
+
+  const text =
+    format === "messages"
+      ? `${JSON.stringify(toMessagesDocument(stored.replay), null, 2)}\n`
+      : `${JSON.stringify(toShareGpt(stored.replay))}\n`;
+
+  if (values.out === undefined) {
+    deps.stdout.write(text);
+    return 0;
+  }
+  const target = isAbsolute(values.out) ? values.out : resolve(deps.cwd, values.out);
+  try {
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, text, "utf8");
+  } catch (e) {
+    throw new CliError(`Cannot write ${target}: ${errorMessage(e)}`);
+  }
+  deps.stderr.write(`Wrote ${target}\n`);
+  return 0;
+}

@@ -12,6 +12,12 @@ export interface LineReader {
   readLine(prompt?: string, signal?: AbortSignal): Promise<string | undefined>;
   /** Called when readline itself sees Ctrl+C (a TTY in raw mode). */
   onInterrupt(handler: () => void): () => void;
+  /**
+   * Prints one line while a prompt may be waiting for input. On a terminal with a pending prompt it
+   * clears the line, prints, and draws the prompt (and what was typed) again; otherwise it writes
+   * to `fallback`.
+   */
+  print(line: string, fallback: OutStream): void;
   close(): void;
 }
 
@@ -78,6 +84,16 @@ export function createLineReader(stdin: InStream, stdout: OutStream): LineReader
         signal?.addEventListener("abort", onAbort, { once: true });
         waiters.push(waiter);
       });
+    },
+    print(line, fallback) {
+      if (terminal && waiters.length > 0 && !closed) {
+        stdout.write(`[K${line}
+`);
+        rl.prompt(true);
+      } else {
+        fallback.write(`${line}
+`);
+      }
     },
     onInterrupt(handler) {
       interrupts.add(handler);

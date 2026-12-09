@@ -381,7 +381,7 @@ describe("karsa run: memory provider wiring", () => {
     expect(mem.calls.start[0]).toMatchObject({ cwd: sb.cwd, sessionId: "sess0001" });
     // Tools exposed to the model, the guidance in the system prompt, the context in the first user message.
     const first = h.llm.requests[0]!;
-    expect(first.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "fake_note", "fake_forget"]);
+    expect(first.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "fake_note", "fake_forget", "skill_view", "skill_manage"]);
     expect(first.system).toContain("FAKE-MEMORY-GUIDANCE");
     const userTexts = first.messages[0]!.content.map((c) => (c.type === "text" ? c.text : ""));
     expect(userTexts[0]).toContain("<environment>");
@@ -421,14 +421,14 @@ describe("karsa run: memory provider wiring", () => {
     expect(h.err.text()).toContain("could not start");
     expect(h.err.text()).toContain("memory server would not start");
     const llm = h.llm;
-    expect(llm.requests[0]!.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash"]);
+    expect(llm.requests[0]!.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "skill_view", "skill_manage"]);
   });
 
-  test("the none provider needs no wiring and adds no tools", async () => {
+  test("the none provider needs no wiring and adds no memory tools", async () => {
     await writeTestConfig(sb);
     const h = makeHarness(sb, { turns: [textReply("ok")] });
     await runCli(["run", "-p", "x"], h.deps);
     const llm = h.llm;
-    expect(llm.requests[0]!.tools).toHaveLength(4);
+    expect(llm.requests[0]!.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "skill_view", "skill_manage"]);
   });
 });

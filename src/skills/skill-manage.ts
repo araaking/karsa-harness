@@ -1,0 +1,243 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { Type } from "@sinclair/typebox";
+import type { Tool, ToolDescription, ToolResult } from "../core";
+import {
+  checkSkillText,
+  findSkill,
+  isValidSkillName,
+  loadSkill,
+  SKILL_FILE,
+  type Skill,
+  type SkillRoot,
+} from "./discover";
+import { isFile, isSymlink, readHead, resolveInSkill } from "./files";
+import { errnoCode, errorMessage, errorResult, looksBinary, textResult, validate } from "./util";
+
+export interface SkillManageOptions {
+  /** Skill roots, highest precedence first (the project root, then the user root). */
+  roots: readonly SkillRoot[];
+  /** The ONLY folder this tool writes to. */
+  userRoot: string;
+  onWarning: (message: string) => void;
+}
+
+/** Longest SKILL.md the tool accepts, in characters. */
+export const MAX_SKILL_CONTENT_CHARS = 100_000;
+/** Longest supporting file the tool writes, in bytes. */
+export const MAX_SUPPORT_FILE_BYTES = 256 * 1024;
+
+const ACTIONS = ["create", "patch", "write_file"] as const;
+
+const schema = Type.Object({
+  // `enum` is for the model; the value is checked against ACTIONS in execute (TypeBox does not check it).
+  action: Type.String({
+    enum: [...ACTIONS],
+    description:
+      "create: a new skill (content = the whole SKILL.md). patch: replace old_text with new_text in SKILL.md or in file_path. write_file: create or overwrite a supporting file (file_path, content).",
+  }),
+  name: Type.String({ minLength: 1, description: "Skill name: lowercase letters, digits and hyphens, at most 64." }),
+  content: Type.Optional(Type.String({ description: "create: the whole SKILL.md (frontmatter with name and description, then the body). write_file: the file's content." })),
+  old_text: Type.Optional(Type.String({ description: "patch: exact text to replace; must occur exactly once." })),
+  new_text: Type.Optional(Type.String({ description: "patch: the replacement text." })),
+  file_path: Type.Optional(Type.String({ description: "patch: a file in the skill folder instead of SKILL.md. write_file: where to write, for example references/notes.md (never SKILL.md)." })),
+});
+
+function countMatches(haystack: string, needle: string): number {
+  let count = 0;
+  let from = 0;
+  for (;;) {
+    const i = haystack.indexOf(needle, from);
+    if (i === -1) return count;
+    count++;
+    from = i + 1;
+  }
+}
+
+/** Replaces `oldText` when it occurs exactly once (same rules as the `edit` tool; line endings are kept). */
+export function replaceOnce(
+  content: string,
+  oldText: string,
+  newText: string,
+): { ok: true; updated: string } | { ok: false; error: string } {
+  if (oldText === "") return { ok: false, error: "old_text must not be empty." };
+  if (oldText === newText) return { ok: false, error: "old_text and new_text are identical; nothing to change." };
+  const crlf = (content.match(/\r\n/g) ?? []).length > (content.match(/(?<!\r)\n/g) ?? []).length;
+  const adapt = (s: string): string => {
+    const lf = s.replace(/\r\n/g, "\n");
+    return crlf ? lf.replace(/\n/g, "\r\n") : lf;
+  };
+  const n = countMatches(content, oldText);
+  if (n === 1) {
+    const i = content.indexOf(oldText);
+    return { ok: true, updated: content.slice(0, i) + adapt(newText) + content.slice(i + oldText.length) };
+  }
+  if (n > 1) {
+    return { ok: false, error: `old_text matches ${n} places; it must match exactly once. Add surrounding context to make it unique.` };
+  }
+  const lf = content.replace(/\r\n/g, "\n");
+  const lfOld = oldText.replace(/\r\n/g, "\n");
+  const m = countMatches(lf, lfOld);
+  if (m === 0) return { ok: false, error: "old_text was not found (0 matches). Check whitespace and exact wording." };
+  if (m > 1) {
+    return { ok: false, error: `old_text matches ${m} places (ignoring line endings); it must match exactly once. Add surrounding context to make it unique.` };
+  }
+  const i = lf.indexOf(lfOld);
+  const out = lf.slice(0, i) + newText.replace(/\r\n/g, "\n") + lf.slice(i + lfOld.length);
+  return { ok: true, updated: crlf ? out.replace(/\n/g, "\r\n") : out };
+}
+
+export function createSkillManageTool(options: SkillManageOptions): Tool {
+  const userRoot: SkillRoot = { dir: options.userRoot, scope: "user" };
+  const projectRoots = options.roots.filter((r) => r.scope === "project");
+
+  /** The skill to change: it must be the one the model gets, and it must live in the user root. */
+  async function editable(name: string): Promise<{ ok: true; skill: Skill } | { ok: false; error: string }> {
+    const effective = await findSkill(options.roots, name, options.onWarning);
+    if (!effective) return { ok: false, error: `Skill "${name}" not found. Use action "create" to make it.` };
+    if (effective.scope === "project") {
+      return {
+        ok: false,
+        error: `Skill "${name}" comes from the project (${effective.dir}) and Karsa never writes into the project folder. Create a skill with another name in your own skills instead, or edit the project file by hand.`,
+      };
+    }
+    return { ok: true, skill: effective };
+  }
+
+  async function create(name: string, content: string | undefined): Promise<ToolResult> {
+    if (content === undefined || content.trim() === "") return errorResult('action "create" needs content: the whole SKILL.md.');
+    if (content.length > MAX_SKILL_CONTENT_CHARS) {
+      return errorResult(`content is ${content.length} characters; the limit is ${MAX_SKILL_CONTENT_CHARS}.`);
+    }
+    const check = checkSkillText(content, name);
+    if (!check.ok) return errorResult(`Invalid SKILL.md: ${check.error}`);
+    for (const root of projectRoots) {
+      if ((await loadSkill(root, name)).kind !== "absent") {
+        return errorResult(`A project skill named "${name}" already exists and would hide a new one. Pick another name.`);
+      }
+    }
+    const dir = join(userRoot.dir, name);
+    const file = join(dir, SKILL_FILE);
+    try {
+      await mkdir(dir, { recursive: true });
+      await writeFile(file, content, { encoding: "utf8", flag: "wx" });
+    } catch (e) {
+      if (errnoCode(e) === "EEXIST") {
+        return errorResult(`Skill "${name}" already exists. Use action "patch" to change it or "write_file" to add a file.`);
+      }
+      return errorResult(`Cannot create the skill: ${errorMessage(e)}`);
+    }
+    return textResult(`Created skill "${name}" at ${file}.`, { action: "create", name, path: file });
+  }
+
+  async function patch(
+    name: string,
+    filePath: string | undefined,
+    oldText: string | undefined,
+    newText: string | undefined,
+  ): Promise<ToolResult> {
+    if (oldText === undefined || newText === undefined) return errorResult('action "patch" needs old_text and new_text.');
+    const target = await editable(name);
+    if (!target.ok) return errorResult(target.error);
+    const { skill } = target;
+    const rel = filePath ?? SKILL_FILE;
+    const resolved = await resolveInSkill(skill.dir, rel);
+    if (!resolved.ok) return errorResult(resolved.error);
+    if (!(await isFile(resolved.abs))) return errorResult(`File "${resolved.rel}" not found in skill "${name}".`);
+    const head = await readHead(resolved.abs, MAX_SKILL_CONTENT_CHARS * 4);
+    if (head.size > head.buf.length) return errorResult(`"${resolved.rel}" is too large to patch.`);
+    if (looksBinary(head.buf)) return errorResult(`"${resolved.rel}" looks like a binary file; patch only handles text.`);
+    const content = (await readFile(resolved.abs)).toString("utf8");
+    const replaced = replaceOnce(content, oldText, newText);
+    if (!replaced.ok) return errorResult(`${replaced.error} (${resolved.rel} in skill "${name}")`);
+    if (resolved.rel === SKILL_FILE) {
+      if (replaced.updated.length > MAX_SKILL_CONTENT_CHARS) {
+        return errorResult(`The patched SKILL.md would be ${replaced.updated.length} characters; the limit is ${MAX_SKILL_CONTENT_CHARS}.`);
+      }
+      const check = checkSkillText(replaced.updated, name);
+      if (!check.ok) return errorResult(`The patch would leave SKILL.md invalid, so nothing was written: ${check.error}`);
+    }
+    try {
+      await writeFile(resolved.abs, replaced.updated, "utf8");
+    } catch (e) {
+      return errorResult(`Cannot write ${resolved.abs}: ${errorMessage(e)}`);
+    }
+    return textResult(`Patched ${resolved.rel} in skill "${name}".`, { action: "patch", name, path: resolved.abs });
+  }
+
+  async function writeSupportFile(name: string, filePath: string | undefined, content: string | undefined): Promise<ToolResult> {
+    if (filePath === undefined || filePath.trim() === "") return errorResult('action "write_file" needs file_path.');
+    if (content === undefined) return errorResult('action "write_file" needs content.');
+    const bytes = Buffer.byteLength(content, "utf8");
+    if (bytes > MAX_SUPPORT_FILE_BYTES) {
+      return errorResult(`content is ${bytes} bytes; the limit for a supporting file is ${MAX_SUPPORT_FILE_BYTES}.`);
+    }
+    const target = await editable(name);
+    if (!target.ok) return errorResult(target.error);
+    const { skill } = target;
+    const resolved = await resolveInSkill(skill.dir, filePath);
+    if (!resolved.ok) return errorResult(resolved.error);
+    if (resolved.rel.toLowerCase() === SKILL_FILE.toLowerCase()) {
+      return errorResult('SKILL.md cannot be written with write_file; use action "patch" (or "create" for a new skill) so the frontmatter stays valid.');
+    }
+    try {
+      await mkdir(dirname(resolved.abs), { recursive: true });
+      // The folder now exists; make sure it really is inside the skill (a link could have led out).
+      const again = await resolveInSkill(skill.dir, filePath);
+      if (!again.ok) return errorResult(again.error);
+      if (await isSymlink(resolved.abs)) return errorResult(`"${resolved.rel}" is a symbolic link; Karsa will not write through it.`);
+      await writeFile(resolved.abs, content, "utf8");
+    } catch (e) {
+      return errorResult(`Cannot write ${resolved.rel}: ${errorMessage(e)}`);
+    }
+    return textResult(`Wrote ${resolved.rel} (${bytes} bytes) in skill "${name}".`, {
+      action: "write_file",
+      name,
+      path: resolved.abs,
+    });
+  }
+
+  return {
+    name: "skill_manage",
+    description:
+      "Create or improve a skill (reusable instructions) in the user's own skills folder. Actions: create (name, content = the whole SKILL.md with name and description in the frontmatter), " +
+      "patch (name, old_text, new_text, optional file_path; old_text must match exactly once), write_file (name, file_path such as references/notes.md, content). " +
+      "Skills of the project folder are read-only. There is no delete.",
+    parameters: schema,
+    describe(params): ToolDescription {
+      const p = (typeof params === "object" && params !== null ? params : {}) as {
+        action?: unknown;
+        name?: unknown;
+        file_path?: unknown;
+      };
+      const action = typeof p.action === "string" ? p.action : "?";
+      const name = typeof p.name === "string" ? p.name : "?";
+      const file = typeof p.file_path === "string" && p.file_path !== "" ? p.file_path : undefined;
+      const resource = file ? `${name}/${file}` : name;
+      return { action: "skill_manage", resource, summary: `Skill ${action}: ${resource}` };
+    },
+    async execute(_id, params): Promise<ToolResult> {
+      const v = validate("skill_manage", schema, params);
+      if (!v.ok) return errorResult(v.error);
+      const a = v.value;
+      if (!(ACTIONS as readonly string[]).includes(a.action)) {
+        return errorResult(`Unknown action "${a.action}". Use create, patch or write_file.`);
+      }
+      if (!isValidSkillName(a.name)) {
+        return errorResult(`"${a.name}" is not a valid skill name (lowercase letters, digits and hyphens, at most 64, starting with a letter or digit).`);
+      }
+      try {
+        switch (a.action) {
+          case "create":
+            return await create(a.name, a.content);
+          case "patch":
+            return await patch(a.name, a.file_path, a.old_text, a.new_text);
+          default:
+            return await writeSupportFile(a.name, a.file_path, a.content);
+        }
+      } catch (e) {
+        return errorResult(`skill_manage failed: ${errorMessage(e)}`);
+      }
+    },
+  };
+}

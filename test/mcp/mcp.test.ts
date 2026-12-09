@@ -1,0 +1,304 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { connectMcpServers, mapCallResult, mcpToolName, sanitizePart, type McpStdioServer, type McpTools } from "../../src/mcp";
+
+const SERVER = join(import.meta.dir, "fake-server.ts");
+
+function server(name: string, extraArgs: string[] = [], env: Record<string, string> = {}): McpStdioServer {
+  return { name, command: process.execPath, args: [SERVER, ...extraArgs], env };
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitDead(pid: number, ms = 8000): Promise<boolean> {
+  const start = Date.now();
+  while (alive(pid)) {
+    if (Date.now() - start > ms) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return true;
+}
+
+const open: McpTools[] = [];
+afterEach(async () => {
+  while (open.length > 0) await open.pop()!.stop();
+});
+
+async function connect(servers: McpStdioServer[], over: Partial<Parameters<typeof connectMcpServers>[1]> = {}) {
+  const warnings: string[] = [];
+  const result = await connectMcpServers(servers, {
+    cwd: process.cwd(),
+    env: process.env,
+    onWarning: (m) => warnings.push(m),
+    startTimeoutMs: 15_000,
+    ...over,
+  });
+  open.push(result);
+  return { ...result, warnings };
+}
+
+const byName = <T extends { name: string }>(tools: T[], name: string): T => tools.find((t) => t.name === name)!;
+
+describe("names", () => {
+  test("sanitising keeps letters, digits, underscore and dash", () => {
+    expect(sanitizePart("my server.v2/x y")).toBe("my_server_v2_x_y");
+    expect(sanitizePart("ok-name_1")).toBe("ok-name_1");
+  });
+
+  test("mcp__<server>__<tool>, valid for the model APIs", () => {
+    const taken = new Set<string>();
+    expect(mcpToolName("files", "read file", taken)).toBe("mcp__files__read_file");
+    expect(mcpToolName("a.b", "weird name!", taken)).toBe("mcp__a_b__weird_name_");
+    for (const n of taken) expect(n).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+  });
+
+  test("collisions get a numeric suffix, in order", () => {
+    const taken = new Set<string>();
+    expect(mcpToolName("s", "a b", taken)).toBe("mcp__s__a_b");
+    expect(mcpToolName("s", "a.b", taken)).toBe("mcp__s__a_b_2");
+    expect(mcpToolName("s", "a/b", taken)).toBe("mcp__s__a_b_3");
+    expect(taken.size).toBe(3);
+  });
+
+  test("a name that is too long is cut to 64 characters and stays unique", () => {
+    const taken = new Set<string>();
+    const long1 = mcpToolName("server", "x".repeat(100) + "1", taken);
+    const long2 = mcpToolName("server", "x".repeat(100) + "2", taken);
+    expect(long1.length).toBeLessThanOrEqual(64);
+    expect(long2.length).toBeLessThanOrEqual(64);
+    expect(long1).not.toBe(long2);
+    expect(long1).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    // the same name twice still dedupes within the limit
+    const again = mcpToolName("server", "x".repeat(100) + "1", taken);
+    expect(again.length).toBeLessThanOrEqual(64);
+    expect(taken.has(again)).toBe(true);
+    expect(taken.size).toBe(3);
+  });
+});
+
+describe("result mapping", () => {
+  test("text content is joined; isError passes through", () => {
+    expect(mapCallResult({ content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] })).toEqual({
+      content: [{ type: "text", text: "a\nb" }],
+    });
+    expect(mapCallResult({ content: [{ type: "text", text: "bad" }], isError: true })).toEqual({
+      content: [{ type: "text", text: "bad" }],
+      isError: true,
+    });
+  });
+  test("non-text content is summarised as text", () => {
+    const r = mapCallResult({
+      content: [
+        { type: "image", data: "QUJDRA==", mimeType: "image/png" },
+        { type: "audio", data: "AAAA", mimeType: "audio/wav" },
+        { type: "resource_link", name: "doc", uri: "file:///doc.md" },
+        { type: "resource", resource: { uri: "file:///x.txt", text: "embedded" } },
+        { type: "resource", resource: { uri: "file:///x.bin", blob: "AAAA" } },
+        { type: "future" },
+      ],
+    });
+    const text = (r.content[0] as { text: string }).text;
+    expect(text).toContain("[image: image/png");
+    expect(text).toContain("[audio: audio/wav");
+    expect(text).toContain("[resource_link] doc file:///doc.md");
+    expect(text).toContain("embedded");
+    expect(text).toContain("binary content not shown");
+    expect(text).toContain("[unsupported content: future]");
+    expect(text).not.toContain("QUJDRA"); // the data itself is never put in front of the model
+  });
+  test("structured content is the fallback; nothing at all gets a placeholder; junk does not throw", () => {
+    expect((mapCallResult({ content: [], structuredContent: { a: 1 } }).content[0] as { text: string }).text).toBe('{"a":1}');
+    expect((mapCallResult({ content: [] }).content[0] as { text: string }).text).toContain("no content");
+    expect(mapCallResult(null).isError).toBeUndefined();
+    expect(mapCallResult("what").content).toHaveLength(1);
+  });
+});
+
+describe("connecting to a stdio server", () => {
+  test("connects, lists tools with sanitised names, and calls one", async () => {
+    const { tools, warnings } = await connect([server("fake.srv")]);
+    expect(warnings).toEqual([]);
+    const names = tools.map((t) => t.name);
+    expect(names).toContain("mcp__fake_srv__echo");
+    expect(names).toContain("mcp__fake_srv__weird_name_");
+    for (const n of names) expect(n).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+
+    const echo = byName(tools, "mcp__fake_srv__echo");
+    expect(echo.description).toContain("fake.srv");
+    expect(echo.description).toContain("Echoes the text back.");
+    expect(echo.parameters).toMatchObject({ type: "object", required: ["text"] });
+    const res = await echo.execute("c1", { text: "hi" });
+    expect(res).toEqual({ content: [{ type: "text", text: "echo: hi" }] });
+  });
+
+  test("an error result from the server is isError; the connection stays usable", async () => {
+    const { tools } = await connect([server("s")]);
+    const res = await byName(tools, "mcp__s__fail").execute("c1", {});
+    expect(res.isError).toBe(true);
+    expect((res.content[0] as { text: string }).text).toContain("it failed on purpose");
+    expect((await byName(tools, "mcp__s__echo").execute("c2", { text: "still" })).isError).toBeUndefined();
+  });
+
+  test("an unknown tool or a protocol error becomes an isError result, never a throw", async () => {
+    const { tools } = await connect([server("s")]);
+    const echo = byName(tools, "mcp__s__echo");
+    expect((await echo.execute("c", "not an object")).isError).toBe(true);
+    expect((await echo.execute("c", [1])).isError).toBe(true);
+  });
+
+  test("annotations: destructiveHint is irreversible, readOnlyHint is readOnly; nothing is default-allowed by the tool itself", async () => {
+    const { tools } = await connect([server("s")]);
+    expect(byName(tools, "mcp__s__destroy").irreversible).toBe(true);
+    expect(byName(tools, "mcp__s__destroy").readOnly).toBeUndefined();
+    expect(byName(tools, "mcp__s__echo").readOnly).toBe(true);
+    expect(byName(tools, "mcp__s__echo").irreversible).toBeUndefined();
+    expect(byName(tools, "mcp__s__fail").irreversible).toBeUndefined();
+    expect(byName(tools, "mcp__s__fail").readOnly).toBeUndefined();
+  });
+
+  test("describe gives the tool name as action and resource (so allow_always saves the tool) and a short summary", async () => {
+    const { tools } = await connect([server("s")]);
+    const echo = byName(tools, "mcp__s__echo");
+    const d = echo.describe!({ text: "hello" });
+    expect(d.action).toBe("mcp__s__echo");
+    expect(d.resource).toBe("mcp__s__echo");
+    expect(d.summary).toContain("s: echo");
+    expect(d.summary).toContain("hello");
+    expect(echo.describe!({ text: "x".repeat(1000) }).summary.length).toBeLessThan(200);
+  });
+
+  test("mixed content is summarised, not dumped", async () => {
+    const { tools } = await connect([server("s")]);
+    const res = await byName(tools, "mcp__s__mixed").execute("c", {});
+    const text = (res.content[0] as { text: string }).text;
+    expect(text).toContain("first");
+    expect(text).toContain("[image: image/png");
+    expect(text).toContain("embedded text");
+    expect((await byName(tools, "mcp__s__empty").execute("c", {})).content[0]).toMatchObject({ type: "text" });
+  });
+
+  test("two servers: tools of both, names unique even when the servers have the same name", async () => {
+    const { tools, warnings } = await connect([server("same"), server("same")]);
+    expect(warnings).toEqual([]);
+    const names = tools.map((t) => t.name);
+    expect(new Set(names).size).toBe(names.length);
+    expect(names).toContain("mcp__same__echo");
+    expect(names).toContain("mcp__same__echo_2");
+  });
+
+  test("a server that exits at start is skipped with a warning; the others work", async () => {
+    const { tools, warnings } = await connect([server("bad", ["--fail-start"]), server("good")]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('"bad"');
+    expect(warnings[0]).toContain("skipped");
+    expect(tools.map((t) => t.name)).toContain("mcp__good__echo");
+    expect(tools.some((t) => t.name.startsWith("mcp__bad__"))).toBe(false);
+  });
+
+  test("a command that does not exist is skipped with a warning", async () => {
+    const { tools, warnings } = await connect([{ name: "ghost", command: "karsa-no-such-program-xyz", args: [], env: {} }]);
+    expect(tools).toEqual([]);
+    expect(warnings[0]).toContain('"ghost"');
+  });
+
+  test("a server whose tools/list fails is skipped with a warning", async () => {
+    const { tools, warnings } = await connect([server("broken", ["--list-error"])]);
+    expect(tools).toEqual([]);
+    expect(warnings[0]).toContain("skipped");
+  });
+
+  test("a server that never answers initialize is skipped after the start timeout", async () => {
+    const started = Date.now();
+    const { tools, warnings } = await connect([server("mute", ["--hang-init"])], { startTimeoutMs: 700 });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(tools).toEqual([]);
+    expect(warnings[0]).toContain('"mute"');
+  });
+
+  test("a call that takes too long times out as an isError result", async () => {
+    const { tools } = await connect([server("s")], { callTimeoutMs: 400 });
+    const res = await byName(tools, "mcp__s__slow").execute("c", {});
+    expect(res.isError).toBe(true);
+    expect((res.content[0] as { text: string }).text).toContain("failed");
+  });
+
+  test("an abort ends the call as an isError result", async () => {
+    const { tools } = await connect([server("s")]);
+    const ac = new AbortController();
+    const p = byName(tools, "mcp__s__slow").execute("c", {}, ac.signal);
+    setTimeout(() => ac.abort(), 100);
+    expect((await p).isError).toBe(true);
+  });
+
+  test("a server that dies during a call gives an isError result", async () => {
+    const { tools } = await connect([server("s")]);
+    const res = await byName(tools, "mcp__s__crash").execute("c", {});
+    expect(res.isError).toBe(true);
+  });
+
+  test("the server gets the given env plus its own entries, and runs in the given cwd", async () => {
+    const dir = process.cwd();
+    const { tools } = await connect([server("s", [], { FROM_SERVER: "server-value" })], {
+      cwd: dir,
+      env: { ...process.env, FROM_BASE: "base-value", KARSA_TEST_KEY: "must-not-pass" },
+    });
+    const who = byName(tools, "mcp__s__who");
+    const out = async (name: string) => JSON.parse(((await who.execute("c", { env: name })).content[0] as { text: string }).text);
+    expect((await out("FROM_SERVER")).value).toBe("server-value");
+    expect((await out("FROM_BASE")).value).toBe("base-value");
+    expect((await out("FROM_SERVER")).cwd.toLowerCase()).toBe(dir.toLowerCase());
+  });
+
+  test("the base env decides what the server can see: a variable left out is not there", async () => {
+    const env: Record<string, string | undefined> = { ...process.env };
+    delete env.KARSA_PROBE_SECRET;
+    process.env.KARSA_PROBE_SECRET = "the-llm-key";
+    try {
+      const { tools } = await connect([server("s")], { env });
+      const res = JSON.parse(((await byName(tools, "mcp__s__who").execute("c", { env: "KARSA_PROBE_SECRET" })).content[0] as { text: string }).text);
+      expect(res.value).toBeNull();
+    } finally {
+      delete process.env.KARSA_PROBE_SECRET;
+    }
+  });
+
+  test("stop() ends every server process, and is safe to call twice", async () => {
+    const r = await connect([server("a"), server("b")]);
+    const pids: number[] = [];
+    for (const name of ["mcp__a__who", "mcp__b__who"]) {
+      pids.push(JSON.parse(((await byName(r.tools, name).execute("c", {})).content[0] as { text: string }).text).pid);
+    }
+    expect(pids.every(alive)).toBe(true);
+    await r.stop();
+    await r.stop();
+    for (const pid of pids) expect(await waitDead(pid)).toBe(true);
+  });
+
+  test("a server that ignores stdin closing is killed after the grace period", async () => {
+    // the process below never exits by itself: it keeps stdin handlers off and sleeps
+    const stubborn: McpStdioServer = {
+      name: "stubborn",
+      command: process.execPath,
+      args: [join(import.meta.dir, "stubborn-server.ts")],
+      env: {},
+    };
+    const r = await connect([stubborn], { shutdownGraceMs: 300 });
+    const pid = JSON.parse(((await byName(r.tools, "mcp__stubborn__who").execute("c", {})).content[0] as { text: string }).text).pid;
+    expect(alive(pid)).toBe(true);
+    await r.stop();
+    expect(await waitDead(pid)).toBe(true);
+  });
+
+  test("no servers: no tools, stop is a no-op", async () => {
+    const r = await connect([]);
+    expect(r.tools).toEqual([]);
+    await r.stop();
+  });
+});

@@ -187,6 +187,8 @@ describe("writeConfig / loadConfig", () => {
       ],
     },
     pricing: { "a/b:c": { input: 1.5, output: 2, cacheRead: 0.1, cacheWrite: 0.2 }, plain: { input: 0, output: 0 } },
+    skills: { enabled: false },
+    review: { enabled: false, memoryInterval: 3, skillInterval: 0, maxIterations: 5, onExit: false, exitTimeoutS: 12.5 },
   };
 
   test("round trip through a file", async () => {

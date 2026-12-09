@@ -7,6 +7,8 @@ import {
   ConfigError,
   DEFAULT_MAX_TIMEOUT_S,
   DEFAULT_MAX_TURNS,
+  DEFAULT_REVIEW,
+  DEFAULT_SKILLS,
   DEFAULT_TIMEOUT_S,
   LLM_PROVIDERS,
   configPath,
@@ -285,6 +287,8 @@ function buildConfig(
     memory: { provider: memoryName, settings: memorySettings },
     permissions: existing?.permissions ?? { rules: [] },
     pricing: existing?.pricing ?? {},
+    skills: existing?.skills ?? { ...DEFAULT_SKILLS },
+    review: existing?.review ?? { ...DEFAULT_REVIEW },
   };
 }
 

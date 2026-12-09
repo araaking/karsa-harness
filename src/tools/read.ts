@@ -16,6 +16,7 @@ const MAX_FILE_BYTES = 64 * 1024 * 1024;
 export function createReadTool(options: { cwd: string }): Tool {
   return {
     name: "read",
+    readOnly: true,
     description:
       "Read a text file. Returns the raw text without line-number prefixes, at most 2000 lines or 50 KB per call. " +
       "Use offset (1-based line) and limit to read further.",

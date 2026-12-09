@@ -33,6 +33,8 @@ export interface KarsaRunOptions {
   memory: "none" | { sandbox: Sandbox };
   /** Extra environment (for example the API key variable). Must not contain KARSA_HOME or INGATAN_*. */
   env?: Record<string, string>;
+  /** Text fed to the process on stdin (for `chat`). Default: no input (closed). */
+  stdin?: string;
   timeoutMs?: number;
 }
 
@@ -71,8 +73,8 @@ export function assertSafeSpawn(args: string[], env: Record<string, string>, opt
 
   if (opts.memory === "none") {
     const command = args[0];
-    if (command !== "run" && command !== "chat" && command !== "doctor" && command !== "setup") {
-      throw new Error(`SAFETY: the e2e helper only runs run, chat, doctor or setup (got "${command}")`);
+    if (command !== "run" && command !== "chat" && command !== "doctor" && command !== "setup" && command !== "trajectory" && command !== "acp") {
+      throw new Error(`SAFETY: the e2e helper only runs run, chat, doctor, setup, trajectory or acp (got "${command}")`);
     }
     // Even when memory is off, never leave the real ingatan home reachable.
     const ih = env.INGATAN_HOME;
@@ -122,7 +124,7 @@ export async function runKarsa(args: string[], opts: KarsaRunOptions): Promise<K
   const proc = Bun.spawn([process.execPath, MAIN, ...args], {
     cwd: opts.cwd,
     env,
-    stdin: "ignore",
+    stdin: opts.stdin !== undefined ? new Blob([opts.stdin]) : "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -142,4 +144,89 @@ export async function runKarsa(args: string[], opts: KarsaRunOptions): Promise<K
     clearTimeout(timer);
     if (proc.exitCode === null) proc.kill(); // never leave a process behind, even when the caller throws
   }
+}
+
+/** A running `karsa` you talk to while it runs (`karsa acp`): same safety checks as `runKarsa`. */
+export interface KarsaProcess {
+  /** Every complete line written to stdout so far. */
+  readonly stdoutLines: string[];
+  /** Everything written to stderr so far. */
+  stderr(): string;
+  /** Writes one line to stdin. */
+  sendLine(line: string): void;
+  /** Closes stdin (end of input). */
+  endInput(): void;
+  /** Resolves with the exit code once the process ends; `null` when it had to be killed. */
+  readonly exited: Promise<number | null>;
+  /** Waits until `check()` is true (polling), or throws after `timeoutMs`. */
+  waitFor(check: () => boolean, what: string, timeoutMs?: number): Promise<void>;
+  kill(): void;
+}
+
+export function startKarsa(args: string[], opts: KarsaRunOptions): KarsaProcess {
+  if (!opts.karsaHome) throw new Error("SAFETY: karsaHome is required");
+  const env = buildEnv(opts);
+  assertSafeSpawn(args, env, opts);
+  const proc = Bun.spawn([process.execPath, MAIN, ...args], {
+    cwd: opts.cwd,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const stdoutLines: string[] = [];
+  let stderrText = "";
+  let killed = false;
+
+  const pump = async (stream: ReadableStream<Uint8Array>, onText: (t: string) => void): Promise<void> => {
+    const decoder = new TextDecoder();
+    for await (const chunk of stream) onText(decoder.decode(chunk, { stream: true }));
+  };
+  let buffer = "";
+  const out = pump(proc.stdout, (t) => {
+    buffer += t;
+    let i = buffer.indexOf("\n");
+    while (i >= 0) {
+      stdoutLines.push(buffer.slice(0, i));
+      buffer = buffer.slice(i + 1);
+      i = buffer.indexOf("\n");
+    }
+  });
+  const err = pump(proc.stderr, (t) => (stderrText += t));
+  const timeoutMs = opts.timeoutMs ?? 120_000;
+  const timer = setTimeout(() => {
+    killed = true;
+    proc.kill();
+  }, timeoutMs);
+  const exited = (async () => {
+    const code = await proc.exited;
+    await Promise.allSettled([out, err]);
+    clearTimeout(timer);
+    return killed ? null : code;
+  })();
+
+  return {
+    stdoutLines,
+    stderr: () => stderrText,
+    sendLine(line) {
+      proc.stdin.write(`${line}\n`);
+      proc.stdin.flush();
+    },
+    endInput() {
+      proc.stdin.end();
+    },
+    exited,
+    async waitFor(check, what, waitMs = 30_000) {
+      const start = Date.now();
+      while (!check()) {
+        if (Date.now() - start > waitMs) throw new Error(`timed out waiting for ${what}
+stderr: ${stderrText.slice(-1500)}`);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    },
+    kill() {
+      killed = true;
+      proc.kill();
+    },
+  };
 }

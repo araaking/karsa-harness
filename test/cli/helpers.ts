@@ -60,7 +60,11 @@ export async function waitFor(check: () => boolean, what: string, timeoutMs = 50
   }
 }
 
+export const REVIEW_OFF = "[review]\nenabled = false\n";
+
 export interface ConfigOptions {
+  /** Raw TOML for the [review] and [skills] tables. Default: the background review is OFF, so a test only gets model calls it scripted. */
+  review?: string;
   memory?: string;
   llmExtra?: string;
   extra?: string;
@@ -78,7 +82,8 @@ api_key_env = "${o.keyEnv ?? KEY_NAME}"
 ${window}${o.llmExtra ?? ""}
 [memory]
 provider = "${o.memory ?? "none"}"
-${o.extra ?? ""}`;
+${o.extra ?? ""}
+${o.review ?? REVIEW_OFF}`;
 }
 
 export async function writeTestConfig(sb: Sandbox, o: ConfigOptions = {}): Promise<void> {

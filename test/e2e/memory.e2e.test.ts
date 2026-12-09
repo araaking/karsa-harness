@@ -10,7 +10,8 @@ import { parseConfig } from "../../src/config";
 import { EPISODE_UNSUPPORTED_WARNING } from "../../src/memory/ingatan/provider";
 import { createSandbox, ingatanOnPath, type Sandbox } from "../memory/sandbox";
 import { toolResultText, type ChatRequestBody } from "./fake-openai";
-import { runKarsa } from "./karsa-process";
+import { AcpProcClient } from "./acp-client";
+import { runKarsa, startKarsa } from "./karsa-process";
 import { KEY_NAME, KEY_VALUE, assertLogShape, makeFixture, ofType, readSession, sessionFolders, type Fixture } from "./support";
 
 const available = ingatanOnPath();
@@ -146,6 +147,45 @@ describe.skipIf(!available)("e2e: real memory provider in the sandbox", () => {
       expect(config.memory.provider).toBe("ingatan");
       expect(config.llm.apiKeyEnv).toBe(KEY_NAME);
       console.log(`[e2e memory] scenario 8 wall time: ${((Date.now() - started) / 1000).toFixed(1)} s`);
+    },
+    TIMEOUT,
+  );
+});
+
+describe.skipIf(!available)("e2e v0.3: karsa acp with the real memory provider in the sandbox", () => {
+  test(
+    "9. a session over ACP uses the real memory (recall, default-allowed), stdout stays protocol, warnings go to stderr, EOF exits 0 and stops the memory server",
+    async () => {
+      const sb = sandbox!;
+      fx = makeFixture([
+        { toolCalls: [{ id: "call_mem_1", name: "ingatan_recall", args: { query: "anything at all" } }] },
+        { text: "Checked memory." },
+      ]);
+      fx.writeConfig("default");
+      const proc = startKarsa(["acp"], { karsaHome: fx.home, cwd: sb.cwd, memory: { sandbox: sb }, env: withKey, timeoutMs: 280_000 });
+      const client = new AcpProcClient(proc);
+      try {
+        await client.call("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const { sessionId } = await client.call("session/new", { cwd: sb.cwd, mcpServers: [] });
+        const res = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Check your memory." }] });
+        expect(res.result).toEqual({ stopReason: "end_turn" });
+        // no permission question: memory reads are allowed by default
+        expect(client.messages.some((m) => m.method === "session/request_permission")).toBe(false);
+        const call = client.updates().filter((u) => u.toolCallId === "call_mem_1");
+        expect(call[0]).toMatchObject({ sessionUpdate: "tool_call", kind: "search" });
+        expect(call.map((u) => u.status ?? "-")).toEqual(["pending", "-", "in_progress", "completed"]);
+        const request = fx.fake.requests[0]!.body;
+        expect(userTextOf(request)).toContain("<ingatan-context>");
+        proc.endInput();
+        expect(await proc.exited).toBe(0);
+        client.close();
+        expect(client.badLines).toEqual([]);
+        assertRecordingStderr(proc.stderr());
+        expect(proc.stdoutLines.join("\n")).not.toContain("ingatan-context");
+      } finally {
+        client.close();
+        proc.kill();
+      }
     },
     TIMEOUT,
   );

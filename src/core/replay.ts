@@ -1,0 +1,276 @@
+// Rebuilds the agent's message history from a session log. Pure: text in, data out.
+
+import type { Message, ToolCallContent, Usage } from "../llm/types";
+import { INTERRUPTED_TEXT } from "./loop";
+import type { Envelope, EntryType, SessionHeader } from "./session-log";
+import type { StopReason } from "./types";
+import { addUsage, emptyUsage } from "./usage";
+
+/** Any envelope of a log. Entry types this version does not know are kept and ignored by replay. */
+export type LogEnvelope = { type: string; seq: number; time: number; data: unknown };
+
+export interface ParsedLog {
+  header: SessionHeader;
+  entries: LogEnvelope[];
+  /** The last line was cut off (a crash in the middle of a write) and is ignored. */
+  tornTail: boolean;
+  /** The valid part of the text: the header and every whole line, each ending in a newline. */
+  validText: string;
+}
+
+export type ParseResult = { ok: true; log: ParsedLog } | { ok: false; error: string };
+
+export const SUPPORTED_LOG_VERSION = 1;
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function asEnvelope(v: unknown): LogEnvelope | undefined {
+  if (!isObject(v)) return undefined;
+  if (typeof v.type !== "string" || typeof v.seq !== "number" || !Number.isFinite(v.seq)) return undefined;
+  return { type: v.type, seq: v.seq, time: typeof v.time === "number" ? v.time : 0, data: v.data };
+}
+
+/**
+ * Parses the JSONL text of a session log: the header, then envelopes. A last line that does not
+ * parse is a torn write and is ignored (`tornTail`); a bad line anywhere else, a missing header
+ * or an unknown `version` is an error.
+ */
+export function parseSessionLog(text: string): ParseResult {
+  const raw = text.split("\n");
+  if (raw[raw.length - 1] === "") raw.pop();
+  // Keep original line numbers for messages; skip blank lines.
+  const lines: { n: number; text: string }[] = [];
+  raw.forEach((l, i) => {
+    const t = l.endsWith("\r") ? l.slice(0, -1) : l;
+    if (t.trim() !== "") lines.push({ n: i + 1, text: t });
+  });
+  if (lines.length === 0) return { ok: false, error: "The session log is empty." };
+
+  let header: SessionHeader;
+  try {
+    const first: unknown = JSON.parse(lines[0]!.text);
+    if (!isObject(first) || first.type !== "session") {
+      return { ok: false, error: "This is not a Karsa session log (the first line is not a session header)." };
+    }
+    if (first.version !== SUPPORTED_LOG_VERSION) {
+      return {
+        ok: false,
+        error: `Unsupported session log version ${JSON.stringify(first.version)}; this Karsa reads version ${SUPPORTED_LOG_VERSION}.`,
+      };
+    }
+    header = first as unknown as SessionHeader;
+  } catch {
+    return { ok: false, error: "This is not a Karsa session log (the first line is not valid JSON)." };
+  }
+
+  const entries: LogEnvelope[] = [];
+  const valid: string[] = [lines[0]!.text];
+  let tornTail = false;
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    let env: LogEnvelope | undefined;
+    try {
+      env = asEnvelope(JSON.parse(line.text));
+    } catch {
+      env = undefined;
+    }
+    if (!env) {
+      if (i === lines.length - 1) {
+        tornTail = true;
+        break;
+      }
+      return { ok: false, error: `Line ${line.n} of the session log is not a valid entry.` };
+    }
+    entries.push(env);
+    valid.push(line.text);
+  }
+  return { ok: true, log: { header, entries, tornTail, validText: `${valid.join("\n")}\n` } };
+}
+
+function synthetic(id: string): Message {
+  return { role: "tool", toolCallId: id, content: [{ type: "text", text: INTERRUPTED_TEXT }], isError: true };
+}
+
+/**
+ * Makes a history valid for both LLM APIs: every tool call of an assistant message gets a result
+ * right after its results (a call whose result is missing, for example after a crash in the middle
+ * of a turn, gets an error result with `INTERRUPTED_TEXT`), and a tool message that answers no
+ * pending call is dropped. Returns a new array; the messages themselves are not copied.
+ */
+export function repairMessages(messages: readonly Message[]): { messages: Message[]; repaired: number } {
+  const out: Message[] = [];
+  let pending: string[] = [];
+  let repaired = 0;
+  const flush = (): void => {
+    for (const id of pending) {
+      out.push(synthetic(id));
+      repaired++;
+    }
+    pending = [];
+  };
+  for (const m of messages) {
+    if (m.role === "tool") {
+      const i = pending.indexOf(m.toolCallId);
+      if (i < 0) continue; // an orphan result
+      pending.splice(i, 1);
+      out.push(m);
+      continue;
+    }
+    flush();
+    out.push(m);
+    if (m.role === "assistant") {
+      pending = m.content.filter((c): c is ToolCallContent => c.type === "tool_call").map((c) => c.id);
+    }
+  }
+  flush();
+  return { messages: out, repaired };
+}
+
+export interface ReplayResult {
+  header: SessionHeader;
+  /** The history as the agent had it, repaired. */
+  messages: Message[];
+  /** Highest `seq` in the log (0 when there are no entries). */
+  lastSeq: number;
+  /** Cumulative usage over the model calls in the log. */
+  usage: Usage;
+  /** Cumulative cost; `undefined` when any call's cost was unknown (never 0 for unknown). */
+  cost: number | undefined;
+  /** Usage of the last complete model call, if any. */
+  lastCall?: Usage;
+  /** Number of complete model calls. */
+  calls: number;
+  /** Reason of the last `turn/end`, if any. */
+  lastReason?: StopReason;
+  /** Synthetic results added by the repair. */
+  repaired: number;
+}
+
+type Data<K extends EntryType> = Envelope<K>["data"];
+
+/** Replays parsed envelopes into the history the model saw. */
+export function replayEntries(header: SessionHeader, entries: readonly LogEnvelope[]): ReplayResult {
+  const raw: Message[] = [];
+  let lastSeq = 0;
+  let usage = emptyUsage();
+  let costSum = 0;
+  let costKnown = true;
+  let lastCall: Usage | undefined;
+  let calls = 0;
+  let lastReason: StopReason | undefined;
+
+  for (const e of entries) {
+    if (e.seq > lastSeq) lastSeq = e.seq;
+    if (!isObject(e.data)) continue;
+    switch (e.type) {
+      case "user/message": {
+        const d = e.data as unknown as Data<"user/message">;
+        if (typeof d.text !== "string") break;
+        const blocks = Array.isArray(d.contextBlocks) ? d.contextBlocks.filter((b) => typeof b === "string") : [];
+        raw.push({ role: "user", content: [...blocks, d.text].map((t) => ({ type: "text" as const, text: t })) });
+        break;
+      }
+      case "assistant/message": {
+        const d = e.data as unknown as Data<"assistant/message">;
+        if (!isObject(d.message) || d.message.role !== "assistant") break;
+        raw.push(d.message);
+        usage = addUsage(usage, d.usage ?? emptyUsage());
+        // A partial message (stream failed or was cancelled) has no stop reason and cost nothing.
+        if (d.message.stopReason !== undefined) {
+          calls++;
+          lastCall = { ...(d.usage ?? emptyUsage()) };
+          if (typeof d.cost === "number" && Number.isFinite(d.cost)) costSum += d.cost;
+          else costKnown = false;
+        }
+        break;
+      }
+      case "tool/result": {
+        const d = e.data as unknown as Data<"tool/result">;
+        if (typeof d.toolCallId !== "string" || !Array.isArray(d.content)) break;
+        raw.push({ role: "tool", toolCallId: d.toolCallId, content: d.content, isError: d.isError === true });
+        break;
+      }
+      case "turn/end": {
+        const d = e.data as unknown as Data<"turn/end">;
+        if (typeof d.reason === "string") lastReason = d.reason;
+        break;
+      }
+      default:
+        break; // tool/call, permission/decision, memory/capture, review/run, and anything newer
+    }
+  }
+
+  const fixed = repairMessages(raw);
+  return {
+    header,
+    messages: fixed.messages,
+    lastSeq,
+    usage,
+    cost: costKnown ? costSum : undefined,
+    ...(lastCall ? { lastCall } : {}),
+    calls,
+    ...(lastReason !== undefined ? { lastReason } : {}),
+    repaired: fixed.repaired,
+  };
+}
+
+export type ReplayParse =
+  | { ok: true; log: ParsedLog; replay: ReplayResult }
+  | { ok: false; error: string };
+
+/** `parseSessionLog` followed by `replayEntries`. */
+export function replaySession(text: string): ReplayParse {
+  const parsed = parseSessionLog(text);
+  if (!parsed.ok) return parsed;
+  return { ok: true, log: parsed.log, replay: replayEntries(parsed.log.header, parsed.log.entries) };
+}
+
+/**
+ * One step of a conversation as a person would see it (what a UI shows when a session is loaded):
+ * the user's own text (never the injected context blocks), assistant text, tool calls and their results.
+ */
+export type ConversationItem =
+  | { kind: "user"; text: string }
+  | { kind: "assistant_text"; text: string }
+  | { kind: "tool_call"; id: string; name: string; args: unknown }
+  | { kind: "tool_result"; id: string; isError: boolean; text: string };
+
+/**
+ * Walks the log entries in order and lists the conversation. Unlike `replayEntries` it keeps the
+ * user's own text apart from the context blocks, and does not repair anything: a call without a
+ * result stays without one (the caller decides how to show it).
+ */
+export function conversationItems(entries: readonly LogEnvelope[]): ConversationItem[] {
+  const out: ConversationItem[] = [];
+  for (const e of entries) {
+    if (!isObject(e.data)) continue;
+    switch (e.type) {
+      case "user/message": {
+        const d = e.data as unknown as Data<"user/message">;
+        if (typeof d.text === "string") out.push({ kind: "user", text: d.text });
+        break;
+      }
+      case "assistant/message": {
+        const d = e.data as unknown as Data<"assistant/message">;
+        if (!isObject(d.message) || d.message.role !== "assistant" || !Array.isArray(d.message.content)) break;
+        for (const c of d.message.content) {
+          if (c.type === "text" && c.text !== "") out.push({ kind: "assistant_text", text: c.text });
+          else if (c.type === "tool_call") out.push({ kind: "tool_call", id: c.id, name: c.name, args: c.args });
+        }
+        break;
+      }
+      case "tool/result": {
+        const d = e.data as unknown as Data<"tool/result">;
+        if (typeof d.toolCallId !== "string" || !Array.isArray(d.content)) break;
+        const text = d.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+        out.push({ kind: "tool_result", id: d.toolCallId, isError: d.isError === true, text });
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return out;
+}

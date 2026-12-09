@@ -102,6 +102,11 @@ suite("ingatan integration (real binary, sandboxed)", () => {
           expect(t.irreversible).toBeUndefined();
         }
 
+        // Only the tools that read are marked read-only (a background review counts the others as saving).
+        for (const t of session.tools) {
+          expect(t.readOnly === true).toBe(t.name === "ingatan_recall" || t.name === "ingatan_history");
+        }
+
         const recall = session.tools.find((t) => t.name === "ingatan_recall")!;
         expect((recall.parameters as { required?: string[] }).required).toContain("query");
         expect(recall.describe?.({ query: "x" })).toMatchObject({ action: "recall", resource: "" });

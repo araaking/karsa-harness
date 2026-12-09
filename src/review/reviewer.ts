@@ -1,0 +1,341 @@
+// The background reviewer: after a prompt ends it may run a separate agent over a digest of the
+// conversation, to save what is worth keeping. One review at a time; a new user prompt cancels it.
+// The agent factory, the tools and the gate come from the caller (cli); this file knows none of them.
+
+import type { AgentEvent, PromptResult, ReviewRunData, StopReason } from "../core";
+import { addUsage, emptyUsage } from "../core";
+import type { Message, Usage } from "../llm/types";
+import { digestHistory, DIGEST_TAIL } from "./digest";
+import { Nudges, type ReviewKind } from "./nudge";
+import { buildReviewPrompt } from "./prompts";
+
+/** The main agent, as far as the reviewer needs it. `Agent` satisfies it. */
+export interface ReviewSource {
+  subscribe(listener: (event: AgentEvent) => void | Promise<void>): () => void;
+  readonly messages: readonly Message[];
+  logReview(data: ReviewRunData): Promise<void>;
+}
+
+/** The review agent, as far as the reviewer needs it. `Agent` satisfies it. */
+export interface ReviewAgent {
+  prompt(text: string): Promise<PromptResult>;
+  abort(): void;
+  subscribe(listener: (event: AgentEvent) => void | Promise<void>): () => void;
+  readonly usage: Usage;
+  readonly cost: number | undefined;
+}
+
+export interface ReviewRun {
+  agent: ReviewAgent;
+  /** Where the review's own log is written (recorded in the main log). */
+  logPath: string;
+  /** The tools the review agent has, named in its prompt. */
+  toolNames: string[];
+}
+
+export interface ReviewRequest {
+  kind: ReviewKind;
+  /** 1, 2, ... within the session. */
+  index: number;
+  /** A digest of the main conversation that starts with a user message and has no orphan tool result. */
+  history: Message[];
+}
+
+export interface ReviewOutcome {
+  kind: ReviewKind;
+  reason: StopReason;
+  /** Labels of the successful calls that saved something. */
+  saved: string[];
+  /** Names of all tool calls the review made. */
+  toolCalls: string[];
+  /** Cost of this review; `undefined` when unknown. */
+  costUsd: number | undefined;
+  error?: string;
+}
+
+export interface ReviewerOptions {
+  source: ReviewSource;
+  /** Builds the review agent for one run. May throw; that is reported as a failed review. */
+  createRun(request: ReviewRequest): ReviewRun;
+  memoryPossible: boolean;
+  skillPossible: boolean;
+  memoryInterval: number;
+  skillInterval: number;
+  /** Label of a successful tool call that saved something (for example "skill_manage create foo"); `undefined` for a read. */
+  labelSave(toolName: string, args: unknown): string | undefined;
+  /** Whether a tool of the MAIN agent saves to memory or to a skill, so its nudge counter starts over. */
+  saveKind?(toolName: string): "memory" | "skill" | undefined;
+  /** Called once per finished review (also a cancelled or failed one). */
+  onOutcome(outcome: ReviewOutcome): void;
+  /** Number of the last review log that already exists, so numbering continues. Default 0. */
+  startIndex?: number;
+  /** Messages the digest keeps. Default 24. */
+  tail?: number;
+  /** Timer seam: runs `fn` after `ms` and returns a cancel function. Default `setTimeout`. */
+  setTimer?(fn: () => void, ms: number): () => void;
+  /** Called when a review fails to start or throws; for a warning line. */
+  onInternalError?(err: unknown): void;
+}
+
+export type FinishResult = "none" | "done" | "timeout" | "skipped";
+
+export interface FinishOptions {
+  /** How long to wait for the review. */
+  timeoutMs: number;
+  /** Aborting this skips the wait (Ctrl+C); the review is cancelled. */
+  skip?: AbortSignal;
+  /** Called once, when there is a review to wait for. */
+  onWait?(): void;
+}
+
+export interface Reviewer {
+  /** At least one kind of review can run. */
+  readonly available: boolean;
+  readonly running: boolean;
+  /** Review work done so far (cost is `undefined` when any review's cost was unknown). */
+  readonly totals: { runs: number; usage: Usage; cost: number | undefined };
+  /** Runs one last review if something happened since the previous one, and waits for it (or for the one running). */
+  finish(options: FinishOptions): Promise<FinishResult>;
+  /** Stops listening and cancels a running review. */
+  dispose(): void;
+}
+
+interface Current {
+  kind: ReviewKind;
+  run: ReviewRun | undefined;
+  done: Promise<void>;
+  cancelled: boolean;
+}
+
+const defaultTimer = (fn: () => void, ms: number): (() => void) => {
+  const id = setTimeout(fn, ms);
+  return () => clearTimeout(id);
+};
+
+/** How long a cancelled review gets to wind down before `finish` stops waiting for it. */
+const CANCEL_GRACE_MS = 2000;
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function createReviewer(options: ReviewerOptions): Reviewer {
+  const nudges = new Nudges({
+    memoryInterval: options.memoryInterval,
+    skillInterval: options.skillInterval,
+    memoryPossible: options.memoryPossible,
+    skillPossible: options.skillPossible,
+  });
+  const setTimer = options.setTimer ?? defaultTimer;
+  let current: Current | undefined;
+  let index = options.startIndex ?? 0;
+  let toolIterations = 0;
+  /** `end_turn` prompts since the last review that was not cancelled. */
+  let sinceReview = 0;
+  let disposed = false;
+  const totals = { runs: 0, usage: emptyUsage(), cost: 0 as number | undefined };
+
+  const internalError = (err: unknown): void => {
+    try {
+      options.onInternalError?.(err);
+    } catch {
+      // a reporting problem must never break the conversation
+    }
+  };
+
+  async function execute(kind: ReviewKind, history: Message[], cur: Current, consumed: number): Promise<void> {
+    const toolCalls: string[] = [];
+    const saved: string[] = [];
+    let result: PromptResult;
+    let usage: Usage | undefined;
+    let cost: number | undefined;
+    let logPath = "";
+    try {
+      const run = options.createRun({ kind, index: ++index, history });
+      cur.run = run;
+      logPath = run.logPath;
+      const args = new Map<string, unknown>();
+      const names = new Map<string, string>();
+      const off = run.agent.subscribe((event) => {
+        if (event.type === "tool_execution_start") {
+          args.set(event.toolCallId, event.args);
+          names.set(event.toolCallId, event.toolName);
+          toolCalls.push(event.toolName);
+        } else if (event.type === "tool_execution_end" && !event.isError) {
+          const label = options.labelSave(event.toolName, args.get(event.toolCallId));
+          if (label !== undefined) saved.push(label);
+        }
+      });
+      if (cur.cancelled) {
+        // Cancelled while the agent was being built: never start it.
+        off();
+        result = { stopReason: "cancelled" };
+      } else {
+        try {
+          result = await run.agent.prompt(buildReviewPrompt(kind, run.toolNames));
+        } catch (e) {
+          result = { stopReason: "error", error: messageOf(e) };
+        } finally {
+          off();
+        }
+      }
+      usage = run.agent.usage;
+      cost = run.agent.cost;
+    } catch (e) {
+      internalError(e);
+      result = { stopReason: "error", error: messageOf(e) };
+    }
+
+    if (cur.cancelled || result.stopReason === "cancelled") {
+      // Nothing was concluded: the work is still due.
+      nudges.rearm(kind);
+      sinceReview += consumed;
+    }
+    totals.runs++;
+    if (usage) totals.usage = addUsage(totals.usage, usage);
+    if (cost === undefined) totals.cost = undefined;
+    else if (totals.cost !== undefined) totals.cost += cost;
+
+    const outcome: ReviewOutcome = {
+      kind,
+      reason: result.stopReason,
+      saved,
+      toolCalls,
+      costUsd: cost,
+      ...(result.error !== undefined ? { error: result.error } : {}),
+    };
+    try {
+      await options.source.logReview({
+        kind,
+        reason: result.stopReason,
+        toolCalls,
+        saved,
+        logPath,
+        ...(cost !== undefined ? { costUsd: cost } : {}),
+      });
+    } catch (e) {
+      internalError(e);
+    }
+    try {
+      options.onOutcome(outcome);
+    } catch (e) {
+      internalError(e);
+    }
+  }
+
+  /** Starts a review of `kind` unless one is already running. */
+  function start(kind: ReviewKind): Current | undefined {
+    if (current || disposed) return undefined;
+    nudges.consume(kind);
+    const consumed = sinceReview;
+    sinceReview = 0;
+    const history = digestHistory(options.source.messages, options.tail ?? DIGEST_TAIL);
+    const cur: Current = { kind, run: undefined, done: Promise.resolve(), cancelled: false };
+    current = cur;
+    cur.done = execute(kind, history, cur, consumed).finally(() => {
+      if (current === cur) current = undefined;
+    });
+    return cur;
+  }
+
+  function cancelCurrent(): void {
+    if (!current) return;
+    current.cancelled = true;
+    try {
+      current.run?.agent.abort();
+    } catch (e) {
+      internalError(e);
+    }
+  }
+
+  const off = options.source.subscribe((event) => {
+    switch (event.type) {
+      case "agent_start":
+        // A new user prompt always wins over a review.
+        cancelCurrent();
+        toolIterations = 0;
+        break;
+      case "turn_end":
+        if (event.message.role === "assistant" && event.message.content.some((c) => c.type === "tool_call")) {
+          toolIterations++;
+        }
+        break;
+      case "tool_execution_end": {
+        const kind = event.isError ? undefined : options.saveKind?.(event.toolName);
+        if (kind) nudges.noteSaved(kind);
+        break;
+      }
+      case "agent_end": {
+        nudges.promptEnded({ stopReason: event.stopReason, toolIterations });
+        if (event.stopReason === "end_turn") sinceReview++;
+        if (!current) {
+          const kind = nudges.dueKind();
+          if (kind) start(kind);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  });
+
+  return {
+    get available() {
+      return nudges.available;
+    },
+    get running() {
+      return current !== undefined;
+    },
+    get totals() {
+      return { runs: totals.runs, usage: { ...totals.usage }, cost: totals.cost };
+    },
+    async finish(opts: FinishOptions): Promise<FinishResult> {
+      if (disposed || !nudges.available) return "none";
+      let waiting = current;
+      if (!waiting) {
+        if (sinceReview <= 0) return "none";
+        const kind = nudges.anyKind();
+        if (!kind) return "none";
+        waiting = start(kind);
+        if (!waiting) return "none";
+      }
+      opts.onWait?.();
+
+      const target = waiting;
+      let cancelTimer: (() => void) | undefined;
+      let onSkip: (() => void) | undefined;
+      const outcome = await new Promise<FinishResult>((resolve) => {
+        void target.done.then(() => resolve("done"));
+        cancelTimer = setTimer(() => resolve("timeout"), Math.max(0, opts.timeoutMs));
+        if (opts.skip) {
+          if (opts.skip.aborted) resolve("skipped");
+          else {
+            onSkip = () => resolve("skipped");
+            opts.skip.addEventListener("abort", onSkip, { once: true });
+          }
+        }
+      });
+      cancelTimer?.();
+      if (onSkip) opts.skip?.removeEventListener("abort", onSkip);
+      if (outcome !== "done") {
+        cancelCurrent();
+        // Give the cancelled run a moment to write its log; never wait for it forever.
+        let cancelGrace: (() => void) | undefined;
+        await Promise.race([
+          target.done,
+          new Promise<void>((resolve) => {
+            cancelGrace = setTimer(resolve, CANCEL_GRACE_MS);
+          }),
+        ]);
+        cancelGrace?.();
+      }
+      return outcome;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      off();
+      cancelCurrent();
+    },
+  };
+}

@@ -55,7 +55,39 @@ export interface Config {
   };
   permissions: { rules: ConfigRule[] };
   pricing: Record<string, PriceEntry>;
+  skills: SkillsConfig;
+  review: ReviewConfig;
 }
+
+export interface SkillsConfig {
+  /** Index in the first message, `skill_view` and `skill_manage`. Default true. */
+  enabled: boolean;
+}
+
+/** Background review ("self-improvement"). An interval of 0 turns that kind off. */
+export interface ReviewConfig {
+  enabled: boolean;
+  /** Review memory after this many user prompts that ended normally. */
+  memoryInterval: number;
+  /** Review skills after this many tool-calling model calls in prompts that ended normally. */
+  skillInterval: number;
+  /** Model calls one review may make. */
+  maxIterations: number;
+  /** One last review when `chat` exits. */
+  onExit: boolean;
+  /** Seconds `chat` waits for that review (and for one already running) before giving up. */
+  exitTimeoutS: number;
+}
+
+export const DEFAULT_SKILLS: SkillsConfig = { enabled: true };
+export const DEFAULT_REVIEW: ReviewConfig = {
+  enabled: true,
+  memoryInterval: 10,
+  skillInterval: 10,
+  maxIterations: 8,
+  onExit: true,
+  exitTimeoutS: 60,
+};
 
 export interface ParseOptions {
   /** Provider used when `[memory] provider` is absent. config knows no providers itself. */
@@ -326,6 +358,33 @@ function parsePricing(root: Table): Config["pricing"] {
   return out;
 }
 
+function parseSkills(root: Table): SkillsConfig {
+  const t = section(root, "skills");
+  rejectUnknown(t, "skills", ["enabled"]);
+  return { enabled: optBool(t, "skills", "enabled") ?? DEFAULT_SKILLS.enabled };
+}
+
+function parseReview(root: Table): ReviewConfig {
+  const t = section(root, "review");
+  rejectUnknown(t, "review", [
+    "enabled",
+    "memory_interval",
+    "skill_interval",
+    "max_iterations",
+    "on_exit",
+    "exit_timeout_s",
+  ]);
+  const d = DEFAULT_REVIEW;
+  return {
+    enabled: optBool(t, "review", "enabled") ?? d.enabled,
+    memoryInterval: optNumber(t, "review", "memory_interval", { integer: true, min: 0 }) ?? d.memoryInterval,
+    skillInterval: optNumber(t, "review", "skill_interval", { integer: true, min: 0 }) ?? d.skillInterval,
+    maxIterations: optNumber(t, "review", "max_iterations", { integer: true, min: 1 }) ?? d.maxIterations,
+    onExit: optBool(t, "review", "on_exit") ?? d.onExit,
+    exitTimeoutS: optNumber(t, "review", "exit_timeout_s", { min: 0 }) ?? d.exitTimeoutS,
+  };
+}
+
 /** Parses and validates config text; applies defaults. Throws `ConfigError` naming the offending key. */
 export function parseConfig(text: string, options: ParseOptions): Config {
   let root: Table;
@@ -334,7 +393,7 @@ export function parseConfig(text: string, options: ParseOptions): Config {
   } catch (e) {
     throw new ConfigError(`Config is not valid TOML: ${e instanceof Error ? (e.message.split("\n")[0] ?? "") : String(e)}`);
   }
-  rejectUnknown(root, "(top level)", ["llm", "limits", "bash", "memory", "permissions", "pricing"]);
+  rejectUnknown(root, "(top level)", ["llm", "limits", "bash", "memory", "permissions", "pricing", "skills", "review"]);
   return {
     llm: parseLlm(root),
     limits: parseLimits(root),
@@ -342,6 +401,8 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     memory: parseMemory(root, options.defaultMemoryProvider),
     permissions: parsePermissions(root),
     pricing: parsePricing(root),
+    skills: parseSkills(root),
+    review: parseReview(root),
   };
 }
 
@@ -402,6 +463,18 @@ export function toToml(config: Config): Table {
     pricing[model] = entry;
   }
   if (Object.keys(pricing).length > 0) out.pricing = pricing;
+  // Only what differs from the defaults is written, so a fresh config stays short.
+  if (config.skills.enabled !== DEFAULT_SKILLS.enabled) out.skills = { enabled: config.skills.enabled };
+  const review: Table = {};
+  const r = config.review;
+  const d = DEFAULT_REVIEW;
+  if (r.enabled !== d.enabled) review.enabled = r.enabled;
+  if (r.memoryInterval !== d.memoryInterval) review.memory_interval = r.memoryInterval;
+  if (r.skillInterval !== d.skillInterval) review.skill_interval = r.skillInterval;
+  if (r.maxIterations !== d.maxIterations) review.max_iterations = r.maxIterations;
+  if (r.onExit !== d.onExit) review.on_exit = r.onExit;
+  if (r.exitTimeoutS !== d.exitTimeoutS) review.exit_timeout_s = r.exitTimeoutS;
+  if (Object.keys(review).length > 0) out.review = review;
   return out;
 }
 

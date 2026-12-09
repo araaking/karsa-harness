@@ -36,6 +36,8 @@ export interface Tool {
   describe?(params: unknown): ToolDescription;
   /** Cannot be undone; permission policy treats it more strictly. */
   irreversible?: boolean;
+  /** Changes nothing (it only reads); used to tell what a background review actually saved. */
+  readOnly?: boolean;
   execute(
     toolCallId: string,
     params: unknown,

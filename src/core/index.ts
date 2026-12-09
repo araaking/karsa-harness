@@ -12,12 +12,28 @@ export type {
 } from "./hooks";
 export { CONTEXT_LIMIT_FRACTION, INTERRUPTED_TEXT } from "./loop";
 export {
+  conversationItems,
+  parseSessionLog,
+  repairMessages,
+  replayEntries,
+  replaySession,
+  SUPPORTED_LOG_VERSION,
+  type ConversationItem,
+  type LogEnvelope,
+  type ParsedLog,
+  type ParseResult,
+  type ReplayParse,
+  type ReplayResult,
+} from "./replay";
+export { toMessagesDocument, toShareGpt, type ShareGptEntry, type ShareGptTurn } from "./trajectory";
+export {
   createFileSink,
   createMemorySink,
   type EntryDataMap,
   type EntryType,
   type Envelope,
   type MemorySink,
+  type ReviewRunData,
   type SessionEntry,
   type SessionHeader,
   type SessionSink,
@@ -31,4 +47,5 @@ export type {
   ToolDescription,
   ToolResult,
 } from "./types";
+export type { Content, Message, StreamEvent, Usage } from "../llm/types";
 export { addUsage, contextTokens, emptyUsage, UsageTracker } from "./usage";

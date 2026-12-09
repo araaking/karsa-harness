@@ -1,0 +1,218 @@
+// Translates the agent's events into ACP `session/update` payloads for one session.
+//
+// Tool call life: `tool_call` (pending) as soon as the call is known (the model started streaming it,
+// or at the latest when the loop announces it) -> `in_progress` only once the permission gate has
+// allowed it -> `completed` or `failed`. The loop announces `tool_execution_start` BEFORE it asks the
+// gate, so "execution starts" is not an event: the wiring layer calls `executionApproved` after an allow.
+// Every call that was announced is closed (`failed` if nothing better is known) before a turn ends.
+
+import { contextTokens, type AgentEvent, type Tool, type ToolResult, type Usage } from "../core";
+import { callLocations, callTitle, describeCall, isReadOnlyTool, toolKind, type ToolKind } from "./tool-meta";
+
+export interface SessionUpdate {
+  sessionUpdate: string;
+  [key: string]: unknown;
+}
+
+export type SendUpdate = (update: SessionUpdate) => void | Promise<void>;
+
+export interface ToolCallSnapshot {
+  toolCallId: string;
+  title: string;
+  kind: ToolKind;
+  rawInput?: unknown;
+  locations?: { path: string }[];
+}
+
+export interface TranslatorOptions {
+  tools: readonly Tool[];
+  /** The session's working directory (relative tool paths are shown against it). */
+  cwd: string;
+  /** Model context window; without it no `usage_update` is sent (`size` is required by the protocol). */
+  contextWindow: number | undefined;
+  /** Usage of the last model call and the cumulative cost, read when a model call ends. */
+  usage(): { lastCall: Usage | undefined; cost: number | undefined };
+  send: SendUpdate;
+}
+
+interface CallState extends ToolCallSnapshot {
+  name: string;
+  status: "pending" | "in_progress";
+}
+
+function textOf(result: ToolResult): string {
+  return result.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+}
+
+export function textBlock(text: string): { type: "text"; text: string } {
+  return { type: "text", text };
+}
+
+export function toolContent(text: string): { type: "content"; content: { type: "text"; text: string } }[] {
+  return text === "" ? [] : [{ type: "content", content: textBlock(text) }];
+}
+
+export const UNFINISHED_CALL_TEXT = "The model's response ended before this call could run.";
+
+export class TurnTranslator {
+  private readonly calls = new Map<string, CallState>();
+
+  constructor(private readonly opts: TranslatorOptions) {}
+
+  /** Handler for `agent.subscribe`. */
+  readonly listener = async (event: AgentEvent): Promise<void> => {
+    switch (event.type) {
+      case "agent_start":
+        this.calls.clear();
+        break;
+      case "message_update":
+        if (event.delta.type === "text_delta") {
+          if (event.delta.text !== "") {
+            await this.send({ sessionUpdate: "agent_message_chunk", content: textBlock(event.delta.text) });
+          }
+        } else if (event.delta.type === "tool_call_start") {
+          await this.announce(event.delta.id, event.delta.name);
+        }
+        break;
+      case "message_end":
+        // A message with `usage` is a complete model response (a partial one has none).
+        if (event.message.role === "assistant" && event.message.usage !== undefined) await this.reportUsage();
+        break;
+      case "tool_execution_start":
+        await this.refine(event.toolCallId, event.toolName, event.args);
+        break;
+      case "tool_execution_end":
+        await this.complete(event.toolCallId, event.toolName, event.result, event.isError);
+        break;
+      case "turn_end":
+      case "agent_end":
+        await this.finish();
+        break;
+      default:
+        break;
+    }
+  };
+
+  /** What a permission request shows about a call: the current title, kind, input and locations. */
+  snapshot(toolCallId: string, fallbackTitle: string): ToolCallSnapshot {
+    const s = this.calls.get(toolCallId);
+    if (!s) return { toolCallId, title: fallbackTitle, kind: "other" };
+    return {
+      toolCallId,
+      title: s.title,
+      kind: s.kind,
+      ...(s.rawInput !== undefined ? { rawInput: s.rawInput } : {}),
+      ...(s.locations ? { locations: s.locations } : {}),
+    };
+  }
+
+  /** The gate allowed this call: it is about to run. */
+  async executionApproved(toolCallId: string): Promise<void> {
+    const s = this.calls.get(toolCallId);
+    if (!s) return;
+    s.status = "in_progress";
+    await this.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId,
+      status: "in_progress",
+      title: s.title,
+      ...(s.rawInput !== undefined ? { rawInput: s.rawInput } : {}),
+      ...(s.locations ? { locations: s.locations } : {}),
+    });
+  }
+
+  /** Calls that were announced and have no final status yet. */
+  get open(): string[] {
+    return [...this.calls.keys()];
+  }
+
+  /** Gives every announced call that is still open the final status `failed`. */
+  async finish(): Promise<void> {
+    for (const id of [...this.calls.keys()]) {
+      this.calls.delete(id);
+      await this.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: id,
+        status: "failed",
+        content: toolContent(UNFINISHED_CALL_TEXT),
+      });
+    }
+  }
+
+  /** `usage_update` for the last model call; nothing when the context window is unknown. */
+  async reportUsage(): Promise<void> {
+    const size = this.opts.contextWindow;
+    if (size === undefined) return;
+    const { lastCall, cost } = this.opts.usage();
+    if (!lastCall) return;
+    await this.send({
+      sessionUpdate: "usage_update",
+      used: contextTokens(lastCall),
+      size,
+      ...(cost !== undefined ? { cost: { amount: cost, currency: "USD" } } : {}),
+    });
+  }
+
+  private async send(update: SessionUpdate): Promise<void> {
+    await this.opts.send(update);
+  }
+
+  private async announce(id: string, name: string): Promise<void> {
+    if (this.calls.has(id)) return;
+    const kind = toolKind(name, isReadOnlyTool(this.opts.tools, name));
+    this.calls.set(id, { toolCallId: id, name, title: name, kind, status: "pending" });
+    await this.send({ sessionUpdate: "tool_call", toolCallId: id, title: name, name, kind, status: "pending" });
+  }
+
+  /** The loop announced a call with its arguments: shows the final title, input and locations. */
+  private async refine(id: string, name: string, args: unknown): Promise<void> {
+    const description = describeCall(this.opts.tools, name, args);
+    const title = callTitle(name, description);
+    const locations = callLocations(description, this.opts.cwd);
+    const known = this.calls.get(id);
+    if (!known) {
+      const kind = toolKind(name, isReadOnlyTool(this.opts.tools, name));
+      this.calls.set(id, {
+        toolCallId: id,
+        name,
+        title,
+        kind,
+        rawInput: args,
+        ...(locations ? { locations } : {}),
+        status: "pending",
+      });
+      await this.send({
+        sessionUpdate: "tool_call",
+        toolCallId: id,
+        title,
+        name,
+        kind,
+        status: "pending",
+        rawInput: args,
+        ...(locations ? { locations } : {}),
+      });
+      return;
+    }
+    known.title = title;
+    known.rawInput = args;
+    if (locations) known.locations = locations;
+    await this.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId: id,
+      title,
+      rawInput: args,
+      ...(locations ? { locations } : {}),
+    });
+  }
+
+  private async complete(id: string, name: string, result: ToolResult, isError: boolean): Promise<void> {
+    if (!this.calls.has(id)) await this.announce(id, name);
+    this.calls.delete(id);
+    await this.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId: id,
+      status: isError ? "failed" : "completed",
+      content: toolContent(textOf(result)),
+    });
+  }
+}

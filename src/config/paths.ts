@@ -67,3 +67,57 @@ export function sessionOutputsDir(dir: string): string {
 export function permissionsPath(home: string, cwd: string): string {
   return join(home, "projects", encodeCwd(cwd), "permissions.json");
 }
+
+/** `<home>/skills/`: the user's skills, one folder per skill with a `SKILL.md`. */
+export function skillsDir(home: string): string {
+  return join(home, "skills");
+}
+
+/** `<project>/.agents/skills/`: skills that belong to a project (read-only for Karsa). */
+export function projectSkillsDir(cwd: string): string {
+  return join(cwd, ".agents", "skills");
+}
+
+/** `<session dir>/reviews/`: the logs of the background reviews of one session. */
+export function reviewsDir(dir: string): string {
+  return join(dir, "reviews");
+}
+
+export function reviewLogPath(dir: string, n: number): string {
+  return join(reviewsDir(dir), `${n}.jsonl`);
+}
+
+/** `<home>/sessions/<encoded-cwd>/`: where every session of one working directory lives. */
+export function sessionsRoot(home: string, cwd: string): string {
+  return join(home, "sessions", encodeCwd(cwd));
+}
+
+const SESSION_FOLDER = /^(\d{8}T\d{6})_(.+)$/;
+
+/** Splits a session folder name (`<timestamp>_<id>`); `undefined` when it is not one. */
+export function parseSessionFolder(name: string): { stamp: string; id: string } | undefined {
+  const m = SESSION_FOLDER.exec(name);
+  return m ? { stamp: m[1]!, id: m[2]! } : undefined;
+}
+
+export type SessionPick = { ok: true; name: string } | { ok: false; error: string };
+
+/**
+ * Chooses a session folder from the names found in `sessionsRoot`. `last` is the newest (the UTC
+ * timestamp prefix sorts the same as time; a tie falls back to the whole name); anything else must
+ * be a session id (or a whole folder name) that matches exactly one folder. Pure.
+ */
+export function pickSessionFolder(names: readonly string[], ref: string): SessionPick {
+  const sessions = names
+    .map((name) => ({ name, parsed: parseSessionFolder(name) }))
+    .filter((s): s is { name: string; parsed: { stamp: string; id: string } } => s.parsed !== undefined)
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  if (sessions.length === 0) return { ok: false, error: "There are no sessions for this folder yet." };
+  if (ref === "last") return { ok: true, name: sessions[sessions.length - 1]!.name };
+  const hits = sessions.filter((s) => s.parsed.id === ref || s.name === ref);
+  if (hits.length === 1) return { ok: true, name: hits[0]!.name };
+  if (hits.length > 1) {
+    return { ok: false, error: `The session id "${ref}" matches more than one session; use the folder name.` };
+  }
+  return { ok: false, error: `No session "${ref}" found for this folder. Use "last" for the newest one.` };
+}

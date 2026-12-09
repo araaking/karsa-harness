@@ -37,6 +37,23 @@ export class UsageTracker {
     else this.costSum += cost;
   }
 
+  /**
+   * Seeds the tracker from an earlier run of the same session (resume). `cost` is the known total,
+   * or `undefined` when any earlier call's cost was unknown. Meant to be called before `record`.
+   */
+  restore(state: { usage: Usage; cost: number | undefined; lastCall?: Usage; calls: number }): void {
+    this.total = { ...state.usage };
+    this.last = state.lastCall ? { ...state.lastCall } : undefined;
+    this.count = state.calls;
+    if (state.cost === undefined) {
+      this.costKnown = false;
+      this.costSum = 0;
+    } else {
+      this.costKnown = true;
+      this.costSum = state.cost;
+    }
+  }
+
   get usage(): Usage {
     return { ...this.total };
   }

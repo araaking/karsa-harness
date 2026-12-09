@@ -17,6 +17,7 @@ describe("session log: header and envelopes", () => {
       createdAt: 1000,
       cwd: "/work",
       model: "fake-model",
+      system: "You are a test.",
     });
   });
 

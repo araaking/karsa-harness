@@ -1,11 +1,13 @@
 // `runCli`: argument routing. Returns the exit code; never calls `process.exit`.
 
 import pkg from "../../package.json";
+import { acpCommand, ACP_HELP } from "./acp";
 import { chatCommand, CHAT_HELP } from "./chat";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { doctorCommand, DOCTOR_HELP } from "./doctor";
 import { runCommand, RUN_HELP } from "./run";
 import { setupCommand, SETUP_HELP } from "./setup";
+import { trajectoryCommand, TRAJECTORY_HELP } from "./trajectory";
 
 export const VERSION: string = pkg.version;
 
@@ -14,10 +16,12 @@ export const MAIN_HELP = `karsa ${VERSION}: a small, general-purpose AI agent fo
 Usage: karsa <command> [options]
 
 Commands:
-  setup     Choose the memory provider and model, and write the config
-  doctor    Check that everything is in place
-  chat      Chat with the agent in this folder
-  run       Run one prompt without asking questions (karsa run -p "...")
+  setup       Choose the memory provider and model, and write the config
+  doctor      Check that everything is in place
+  chat        Chat with the agent in this folder (karsa chat --resume last continues the last one)
+  run         Run one prompt without asking questions (karsa run -p "...")
+  trajectory  Export a session as training data (karsa trajectory export <session>)
+  acp         Run as an Agent Client Protocol agent for an editor or UI (Zed, troupe)
 
 Options:
   -h, --help       Show help (also: karsa <command> --help)
@@ -34,6 +38,8 @@ const COMMANDS: Record<string, { run: Command; help: string }> = {
   doctor: { run: doctorCommand, help: DOCTOR_HELP },
   chat: { run: chatCommand, help: CHAT_HELP },
   run: { run: runCommand, help: RUN_HELP },
+  trajectory: { run: trajectoryCommand, help: TRAJECTORY_HELP },
+  acp: { run: acpCommand, help: ACP_HELP },
 };
 
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {

@@ -34,3 +34,22 @@ describe("buildSystemPrompt", () => {
     expect(buildSystemPrompt({ memoryGuidance: "" }).toLowerCase()).not.toContain("ingatan");
   });
 });
+
+describe("buildSystemPrompt: skills line", () => {
+  test("is absent by default and present, once and short, when skills are on", () => {
+    const base = buildSystemPrompt({ memoryGuidance: "" });
+    expect(base).not.toContain("skill_view");
+    expect(buildSystemPrompt({ memoryGuidance: "", skills: false })).toBe(base);
+    const withSkills = buildSystemPrompt({ memoryGuidance: "", skills: true });
+    expect(withSkills.startsWith(base)).toBe(true);
+    expect(withSkills.match(/skill_view/g)).toHaveLength(1);
+    expect(withSkills.slice(base.length).split(/\s+/).length).toBeLessThan(50);
+  });
+
+  test("stays constant for a config, and guidance still comes last", () => {
+    const a = buildSystemPrompt({ memoryGuidance: "G", skills: true });
+    expect(a).toBe(buildSystemPrompt({ memoryGuidance: "G", skills: true }));
+    expect(a.endsWith("G")).toBe(true);
+    expect(a.indexOf("skill_view")).toBeLessThan(a.indexOf("G"));
+  });
+});
