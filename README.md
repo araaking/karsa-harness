@@ -6,7 +6,7 @@ Karsa will not make a model smarter. What it offers is a small codebase you can 
 
 ## Status
 
-**Version 0.4. Experimental.**
+**Version 0.4. Experimental.** (See [CHANGELOG.md](CHANGELOG.md) for what changed, release by release.)
 
 What works, and is covered by automated tests:
 
