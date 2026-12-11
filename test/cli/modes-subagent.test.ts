@@ -71,7 +71,7 @@ describe("the subagent tool in a chat", () => {
     // The child's answer reaches the parent model as the tool result (with its footer).
     const parentSecond = JSON.stringify(h.llm.requests[2]!.messages);
     expect(parentSecond).toContain("child answer: build then push");
-    expect(parentSecond).toContain("[subagent: 1 model call]");
+    expect(parentSecond).toContain("[subagent: 1 model call, cost unknown]");
     // The child's one request: only the delegated prompt, and no subagent tool for itself.
     const childReq = h.llm.requests[1]!;
     expect(JSON.stringify(childReq.messages)).toContain("find the deploy steps");

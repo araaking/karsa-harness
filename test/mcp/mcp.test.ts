@@ -115,6 +115,11 @@ describe("result mapping", () => {
     expect(text).toContain("binary content not shown");
     expect(text).toContain("[unsupported content: future]");
   });
+  test("images with empty data/mimeType are summarised, never inlined as garbage", () => {
+    const r = mapCallResult({ content: [{ type: "image", data: "", mimeType: "" }, { type: "image", data: "QUJD" }] });
+    expect(r.content.every((c) => c.type === "text")).toBe(true);
+    expect(JSON.stringify(r)).toContain("[image:");
+  });
   test("structured content is the fallback; nothing at all gets a placeholder; junk does not throw", () => {
     expect((mapCallResult({ content: [], structuredContent: { a: 1 } }).content[0] as { text: string }).text).toBe('{"a":1}');
     expect((mapCallResult({ content: [] }).content[0] as { text: string }).text).toContain("no content");

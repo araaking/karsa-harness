@@ -109,8 +109,10 @@ export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
   if (ctx.allow.some((v) => matchesAllowFlag(v, call, action, resource, ctx))) return { kind: "allow", step: "explicit" };
   if (ctx.allowAll && !irreversible && !isSkillDelete(call)) return { kind: "allow", step: "explicit" };
 
-  // 4. Saved "always" rules.
-  if (ctx.saved.some((r) => matchesSaved(r, call, action, resource, ctx))) return { kind: "allow", step: "saved" };
+  // 4. Saved "always" rules. A bash command the shell scan flagged (warn — blocks already denied
+  // above) is never waved through by a saved prefix: the saved approval was for a narrower shape.
+  const scanFlagged = action === "bash" && hasScanFindings(resource);
+  if (!scanFlagged && ctx.saved.some((r) => matchesSaved(r, call, action, resource, ctx))) return { kind: "allow", step: "saved" };
 
   // 5. Session grants ("allow this tool for the rest of this session"). Never for irreversible tools,
   // and never for a call that touches a secret file.

@@ -74,6 +74,11 @@ export interface TelegramConfig {
   tokenEnv?: string;
   /** Chat ids allowed to talk to the bot; empty denies everyone. */
   allowedChatIds: number[];
+  /**
+   * User ids allowed to talk in GROUP chats. A whitelisted group otherwise trusts every member,
+   * so groups require the sender to be listed here (private chats are their own user already).
+   */
+  allowedUserIds?: number[];
   /** Working directory of Telegram sessions. */
   cwd?: string;
 }
@@ -428,7 +433,7 @@ function parseSkills(root: Table): SkillsConfig {
   return { enabled: optBool(t, "skills", "enabled") ?? DEFAULT_SKILLS.enabled };
 }
 
-function parseReview(root: Table): ReviewConfig {
+function parseReview(root: Table, mainProvider: string): ReviewConfig {
   const t = section(root, "review");
   rejectUnknown(t, "review", [
     "enabled",
@@ -479,6 +484,11 @@ function parseReview(root: Table): ReviewConfig {
       fail("review.api_key_env", "must be the NAME of an environment variable, not the key itself.");
     }
     out.apiKeyEnv = apiKeyEnv;
+  }
+  // Switching the review provider without naming its key env would send the MAIN provider's key
+  // to a different provider's endpoint. Refuse the combination instead of misconfiguring quietly.
+  if (provider !== undefined && provider !== mainProvider && apiKeyEnv === undefined) {
+    fail("review.api_key_env", "is required when review.provider differs from llm.provider (the main key must never be sent to another provider).");
   }
   const contextWindow = optNumber(t, "review", "context_window", { integer: true, min: 1 });
   if (contextWindow !== undefined) out.contextWindow = contextWindow;
@@ -532,22 +542,29 @@ function parseSubagent(root: Table): SubagentConfig | undefined {
 function parseTelegram(root: Table): TelegramConfig | undefined {
   if (root.telegram === undefined) return undefined;
   const t = section(root, "telegram");
-  rejectUnknown(t, "telegram", ["token_env", "allowed_chat_ids", "cwd"]);
+  rejectUnknown(t, "telegram", ["token_env", "allowed_chat_ids", "allowed_user_ids", "cwd"]);
   const tokenEnv = optString(t, "telegram", "token_env");
-  if (tokenEnv !== undefined && tokenEnv !== "" && !isEnvVarName(tokenEnv)) {
-    fail("telegram.token_env", "must be the NAME of an environment variable, not the token itself.");
-  }
-  const rawIds = t.allowed_chat_ids;
-  let allowedChatIds: number[] = [];
-  if (rawIds !== undefined) {
-    if (!Array.isArray(rawIds) || rawIds.some((x) => typeof x !== "number" || !Number.isInteger(x))) {
-      fail("telegram.allowed_chat_ids", "must be an array of integers (chat ids).");
+  if (tokenEnv !== undefined) {
+    if (tokenEnv.trim() === "") fail("telegram.token_env", "must not be empty (omit it to use the default TELEGRAM_BOT_TOKEN).");
+    if (!isEnvVarName(tokenEnv)) {
+      fail("telegram.token_env", "must be the NAME of an environment variable, not the token itself.");
     }
-    allowedChatIds = [...(rawIds as number[])];
   }
+  const intList = (key: string): number[] => {
+    const raw = t[key];
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw) || raw.some((x) => typeof x !== "number" || !Number.isInteger(x))) {
+      fail(`telegram.${key}`, "must be an array of integers.");
+    }
+    return [...(raw as number[])];
+  };
+  const allowedChatIds = intList("allowed_chat_ids");
+  const allowedUserIds = intList("allowed_user_ids");
   const cwd = optString(t, "telegram", "cwd");
+  if (cwd !== undefined && cwd.trim() === "") fail("telegram.cwd", "must not be empty.");
   return {
     allowedChatIds,
+    ...(allowedUserIds.length > 0 ? { allowedUserIds } : {}),
     ...(tokenEnv !== undefined ? { tokenEnv } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
   };
@@ -581,15 +598,16 @@ export function parseConfig(text: string, options: ParseOptions): Config {
   const ui = parseUi(root);
   const subagent = parseSubagent(root);
   const telegram = parseTelegram(root);
+  const llm = parseLlm(root);
   return {
-    llm: parseLlm(root),
+    llm,
     limits: parseLimits(root),
     bash: parseBash(root),
     memory: parseMemory(root, options.defaultMemoryProvider),
     permissions: parsePermissions(root),
     pricing: parsePricing(root),
     skills: parseSkills(root),
-    review: parseReview(root),
+    review: parseReview(root, llm.provider),
     ...(compaction ? { compaction } : {}),
     ...(mode ? { mode } : {}),
     ...(ui ? { ui } : {}),
@@ -706,6 +724,9 @@ export function toToml(config: Config): Table {
     const t: Table = {};
     if (config.telegram.tokenEnv !== undefined) t.token_env = config.telegram.tokenEnv;
     if (config.telegram.allowedChatIds.length > 0) t.allowed_chat_ids = config.telegram.allowedChatIds;
+    if (config.telegram.allowedUserIds !== undefined && config.telegram.allowedUserIds.length > 0) {
+      t.allowed_user_ids = config.telegram.allowedUserIds;
+    }
     if (config.telegram.cwd !== undefined) t.cwd = config.telegram.cwd;
     out.telegram = t;
   }

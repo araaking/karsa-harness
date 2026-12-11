@@ -113,6 +113,67 @@ describe("redactSecrets", () => {
     expect(out).toContain("[REDACTED]");
   });
 
+  test("masks JSON-shaped and prefixed secrets, quoted ENV values, truncated PEM and hex blobs", () => {
+    const text = [
+      `{"password": "hunter2secret", "api_key":"rawkey123456"}`,
+      "authorization: basic dXNlcjpwYXNzd29yZA==",
+      "go to https://x.test/cb?token=abc123456secrettoken and session_token=zzz999888",
+      "my_password=hunter2 aws_secret_access_key=wJalrXUtnFEMI1234567890",
+      'STRIPE_SECRET_KEY="hunter2" CUSTOM_TOKEN = hunter2',
+      "temp creds ASIAIOSFODNN7EXAMPLE at https://tokenonly@host.test/x",
+      `blob ${"0123456789abcdef".repeat(4)} end`,
+      "-----BEGIN PRIVATE KEY-----\nMIItruncatedwithoutend",
+    ].join("\n");
+    const out = redactSecrets(text);
+    for (const leaked of [
+      "hunter2secret",
+      "rawkey123456",
+      "dXNlcjpwYXNzd29yZA==",
+      "abc123456secrettoken",
+      "zzz999888",
+      "hunter2",
+      "wJalrXUtnFEMI1234567890",
+      "ASIAIOSFODNN7EXAMPLE",
+      "tokenonly@",
+      "0123456789abcdef".repeat(4),
+      "MIItruncatedwithoutend",
+    ]) {
+      expect(out).not.toContain(leaked);
+    }
+  });
+
+  test("tool-call args carrying secrets are masked in BOTH export formats", async () => {
+    const replay = await replayed(
+      [
+        toolCallTurn([{ id: "c1", name: "t", args: { password: "hunter2secret", api_key: "rawkey123456", note: "keep me" } }]),
+        textReply("done"),
+      ],
+      { tools: [textTool("t", () => "ok")] },
+    );
+    expect(JSON.stringify(toShareGpt(replay))).not.toContain("hunter2secret");
+    expect(JSON.stringify(toShareGpt(replay))).not.toContain("rawkey123456");
+    expect(JSON.stringify(toShareGpt(replay))).toContain("keep me");
+    const doc = JSON.stringify(toMessagesDocument(replay));
+    expect(doc).not.toContain("hunter2secret");
+    expect(doc).not.toContain("rawkey123456");
+    expect(doc).toContain("keep me");
+  });
+
+  test("thinking blocks are dropped from the messages document too", async () => {
+    const replay = await replayed([textReply("answer")]);
+    replay.messages[1] = {
+      role: "assistant",
+      content: [
+        { type: "thinking", text: "private reasoning", signature: "sig123" },
+        { type: "text", text: "answer" },
+      ],
+    };
+    const doc = toMessagesDocument(replay, { redact: false });
+    expect(JSON.stringify(doc)).not.toContain("private reasoning");
+    expect(JSON.stringify(doc)).not.toContain("sig123");
+    expect(doc.messages[1]).toEqual({ role: "assistant", content: [{ type: "text", text: "answer" }] });
+  });
+
   test("exports redact by default and keep everything with redact: false", async () => {
     const replay = await replayed([textReply("the key is sk-prod-1234567890abcdef ok")]);
     const redacted = JSON.stringify(toShareGpt(replay));

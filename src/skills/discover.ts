@@ -45,14 +45,22 @@ const PLATFORM_ALIASES: Record<string, string[]> = {
   linux: ["linux"],
 };
 
-/** True when the skill's `platforms:`/`tools:` conditions (if any) hold for this session. */
+/**
+ * True when the skill's `platforms:`/`tools:` conditions (if any) hold for this session.
+ * Fail-closed: a condition that is PRESENT but empty, or that cannot be checked (no tool set
+ * known), does not hold — a skill must never apply everywhere just because its condition
+ * failed to parse or was never evaluated.
+ */
 export function skillApplies(skill: Pick<Skill, "platforms" | "tools">, opts: DiscoverOptions = {}): boolean {
-  if (skill.platforms !== undefined && skill.platforms.length > 0) {
+  if (skill.platforms !== undefined) {
+    if (skill.platforms.length === 0) return false;
     const platform = opts.platform ?? process.platform;
     const accepted = PLATFORM_ALIASES[platform] ?? [platform];
     if (!skill.platforms.some((p) => accepted.includes(p.toLowerCase()))) return false;
   }
-  if (skill.tools !== undefined && skill.tools.length > 0 && opts.availableTools !== undefined) {
+  if (skill.tools !== undefined) {
+    if (skill.tools.length === 0) return false;
+    if (opts.availableTools === undefined) return false;
     if (!skill.tools.every((t) => opts.availableTools!.has(t))) return false;
   }
   return true;
@@ -61,11 +69,16 @@ export function skillApplies(skill: Pick<Skill, "platforms" | "tools">, opts: Di
 function listValue(raw: string | undefined): string[] | undefined {
   if (raw === undefined) return undefined;
   const inner = raw.trim().replace(/^\[/, "").replace(/\]$/, "");
+  // Items may be quoted (`platforms: ["windows", 'linux']`): unquote each one, or it would
+  // never match a platform/tool name and the skill would silently apply nowhere.
   const items = inner
     .split(",")
-    .map((s) => s.trim())
+    .map((s) => {
+      const t = s.trim();
+      return t.length >= 2 && (t.startsWith('"') || t.startsWith("'")) && t.endsWith(t[0]!) ? t.slice(1, -1) : t;
+    })
     .filter((s) => s !== "");
-  return items.length > 0 ? items : undefined;
+  return items;
 }
 
 export function isValidSkillName(name: string): boolean {

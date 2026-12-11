@@ -17,6 +17,7 @@ import {
 
 export const SKILL_MANAGE = "skill_manage";
 export const SKILL_VIEW = "skill_view";
+export const SKILLS_LIST = "skills_list";
 
 /** Everything a review agent is built from; assembled once per session by `openSession`. */
 export interface ReviewKit {
@@ -56,13 +57,17 @@ export function reviewTools(kit: ReviewKit, kind: ReviewKind): Tool[] {
 
 /**
  * The gate of a review: unattended (nothing is ever asked), `skill_manage` explicitly allowed;
- * `read` inside the working directory, `skill_view` and non-irreversible memory tools by default;
- * everything else that would ask is denied.
+ * `read` inside the working directory, `skill_view`/`skills_list` and non-irreversible memory
+ * tools by default; everything else that would ask is denied.
+ *
+ * Deleting a skill is the curator's consolidation tool and nobody else's: in every non-curate
+ * review kind a `skill_manage delete` is denied here even though skill_manage is allowed —
+ * enforcement must not rest on the review prompt merely saying "never delete".
  */
-export function reviewGate(kit: ReviewKit, tools: readonly Tool[]): Hooks["beforeToolCall"] {
+export function reviewGate(kit: ReviewKit, tools: readonly Tool[], kind?: ReviewKind): Hooks["beforeToolCall"] {
   const memoryNames = new Set(kit.memoryTools.filter((t) => !t.irreversible).map((t) => t.name));
   const skillNames = new Set(kit.skillTools.map((t) => t.name));
-  return createGate({
+  const inner = createGate({
     cwd: kit.cwd,
     mode: "unattended",
     rules: kit.rules,
@@ -70,10 +75,27 @@ export function reviewGate(kit: ReviewKit, tools: readonly Tool[]): Hooks["befor
     allowAll: false,
     store: createMemoryRuleStore(),
     irreversibleTools: new Set(tools.filter((t) => t.irreversible).map((t) => t.name)),
-    defaultAllowTools: new Set([...memoryNames, ...(skillNames.has(SKILL_VIEW) ? [SKILL_VIEW] : [])]),
+    defaultAllowTools: new Set([
+      ...memoryNames,
+      ...(skillNames.has(SKILL_VIEW) ? [SKILL_VIEW] : []),
+      ...(skillNames.has(SKILLS_LIST) ? [SKILLS_LIST] : []),
+    ]),
     knownTools: new Set(tools.map((t) => t.name)),
     ...(kit.platform ? { platform: kit.platform } : {}),
   });
+  return async (call, signal) => {
+    if (kind !== "curate" && call.name === SKILL_MANAGE) {
+      const args = (typeof call.args === "object" && call.args !== null ? call.args : {}) as Record<string, unknown>;
+      if (args.action === "delete") {
+        return {
+          decision: "deny",
+          source: "unattended",
+          reason: "only a curator review may delete skills; ordinary reviews never delete (delete the skill folder by hand if it must go)",
+        };
+      }
+    }
+    return inner(call, signal);
+  };
 }
 
 /** Builds the review agent for one run: its own log, the digest as history, a bounded number of model calls. */
@@ -92,7 +114,7 @@ export function createReviewRun(kit: ReviewKit, request: ReviewRequest): ReviewR
       ...(kit.contextWindow !== undefined ? { contextWindow: kit.contextWindow } : {}),
     },
     // No onTurnEnd: a review is never captured as a memory episode.
-    hooks: { beforeToolCall: reviewGate(kit, tools) },
+    hooks: { beforeToolCall: reviewGate(kit, tools, request.kind) },
     sink: createFileSink(logPath),
     costOf: kit.costOf,
     now: kit.now,

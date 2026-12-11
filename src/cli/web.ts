@@ -3,6 +3,7 @@
 // the same way and answered with a POST. Binds loopback by default; an optional token
 // (flag or KARSA_WEB_TOKEN) guards the API.
 
+import { timingSafeEqual } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
@@ -22,10 +23,10 @@ export const SERVE_HELP = `Usage: karsa serve [options]
 Starts a small web UI for Karsa (sessions, chat, permission questions in the browser).
 
 Options:
-      --host <addr>   Address to bind (default 127.0.0.1; the UI has no login besides --token)
+      --host <addr>   Address to bind (default 127.0.0.1; a non-loopback address REQUIREs --token)
       --port <n>      Port to bind (default 8787; 0 picks a free one)
-      --token <t>     Require this token as the x-karsa-token header for API calls
-                      (default: the KARSA_WEB_TOKEN environment variable, if set)
+      --token <t>     Require this token (x-karsa-token header; ?token= only for the page and the
+                      event stream). Default: the KARSA_WEB_TOKEN environment variable, if set
   -h, --help          Show this help
 
 Ctrl+C stops the server and closes its sessions.
@@ -69,6 +70,7 @@ button{cursor:pointer} .ev{color:#666} .err{color:#b00}
 #perm{display:none;padding:8px;border-top:1px solid #c90;background:#fff8e6}
 </style></head><body>
 <div id="side"><h3>Sessions</h3><div id="list"></div>
+<select id="mode"><option value="">mode: config default</option><option>minimal</option><option>standard</option><option>parallel</option></select>
 <button id="newbtn">New session in server folder</button></div>
 <div id="main"><div id="log"></div>
 <div id="perm"></div>
@@ -90,7 +92,7 @@ else if(ev.type==="tool_execution_end")line(ev.isError?"  error":"  ok","ev");
 else if(ev.type==="agent_end")line(ev.stopReason==="end_turn"?"":"["+ev.stopReason+"]","err");}
 function showPerm(req){const p=$("perm");p.style.display="block";p.textContent="Permission needed: "+req.summary+" ";
 for(const o of req.options){const b=document.createElement("button");b.textContent=o.name;b.onclick=async()=>{p.style.display="none";await api("/api/sessions/"+current+"/permission",{method:"POST",body:JSON.stringify({id:req.id,optionId:o.id})});};p.appendChild(b);}}
-$("newbtn").onclick=async()=>{const d=await api("/api/sessions",{method:"POST",body:"{}"});await refresh();open({sessionId:d.sessionId});};
+$("newbtn").onclick=async()=>{const m=$("mode").value;const d=await api("/api/sessions",{method:"POST",body:JSON.stringify(m?{mode:m}:{})});await refresh();open({sessionId:d.sessionId});};
 $("cancel").onclick=async()=>{if(current)await api("/api/sessions/"+current+"/cancel",{method:"POST",body:"{}"});};
 $("bar").onsubmit=async e=>{e.preventDefault();if(!current){line("open a session first","err");return;}const t=$("text").value;$("text").value="";line("\\n> "+t);try{const r=await api("/api/sessions/"+current+"/prompt",{method:"POST",body:JSON.stringify({text:t})});if(r.stopReason!=="end_turn")line("stopped: "+r.stopReason,"err");}catch(err){line(String(err),"err");}};
 refresh().catch(e=>line(String(e),"err"));
@@ -111,7 +113,12 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
   if (text === "") return {};
-  const v: unknown = JSON.parse(text);
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    throw new CliError("request body is not valid JSON", 400);
+  }
   if (typeof v !== "object" || v === null || Array.isArray(v)) throw new CliError("request body must be a JSON object", 400);
   return v as Record<string, unknown>;
 }
@@ -127,9 +134,29 @@ export interface CreateWebServerOptions {
   onWarning?: (m: string) => void;
 }
 
+function isLoopbackHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return h === "localhost" || h === "::1" || h === "[::1]" || h.startsWith("127.");
+}
+
+function tokenEquals(given: string, expected: string): boolean {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 export function createWebServer(opts: CreateWebServerOptions): WebServer {
   const { deps, loaded } = opts;
   const home = loaded.home;
+  const bindHost = opts.host ?? "127.0.0.1";
+  // A non-loopback bind without a token would hand the machine to the network. Refuse it
+  // outright instead of warning and carrying on: --token (or KARSA_WEB_TOKEN) is required there.
+  if (!isLoopbackHost(bindHost) && (opts.token === undefined || opts.token === "")) {
+    throw new CliError(
+      `Refusing to bind the web UI to ${bindHost} without a token: pass --token <t> (or set KARSA_WEB_TOKEN). The UI can run commands, so it must never be open to the network unauthenticated.`,
+      2,
+    );
+  }
   const sessions = new Map<string, WebSession>();
   const warn = opts.onWarning ?? ((m: string) => void deps.stderr.write(`warning: ${m}\n`));
 
@@ -144,7 +171,16 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
     }
   }
 
-  async function openWebSession(body: { cwd?: unknown; resumeId?: unknown }): Promise<WebSession> {
+  async function openWebSession(body: { cwd?: unknown; resumeId?: unknown; mode?: unknown }): Promise<WebSession> {
+    const mode =
+      typeof body.mode === "string" && body.mode !== ""
+        ? body.mode === "minimal" || body.mode === "standard" || body.mode === "parallel"
+          ? body.mode
+          : undefined
+        : undefined;
+    if (typeof body.mode === "string" && body.mode !== "" && mode === undefined) {
+      throw new CliError(`mode must be minimal, standard or parallel (got "${body.mode}").`, 400);
+    }
     const resumeId = typeof body.resumeId === "string" && body.resumeId !== "" ? body.resumeId : undefined;
     let resume;
     let cwd = deps.cwd;
@@ -193,11 +229,21 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
       allowAll: false,
       ask,
       onWarning: warn,
+      ...(mode !== undefined ? { sessionMode: mode } : {}),
       ...(resume !== undefined ? { resume, cwd } : { cwd }),
     });
     ws.session = session;
     ws.id = session.sessionId;
+    const showThinking = loaded.config.ui?.showThinking === true;
     session.agent.subscribe((event: AgentEvent) => {
+      // Thinking deltas are private by default: never stream them unless opted in.
+      if (
+        !showThinking &&
+        event.type === "message_update" &&
+        (event.delta.type === "thinking_delta" || event.delta.type === "thinking_end")
+      ) {
+        return;
+      }
       broadcast(ws, "agent", event);
     });
     ws.reviewer = await startReviewer({
@@ -213,15 +259,18 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
     return ws;
   }
 
-  async function closeWebSession(ws: WebSession): Promise<void> {
+  async function closeWebSession(ws: WebSession, skipReview = false): Promise<void> {
     sessions.delete(ws.id);
+    // Stop any running prompt first: resolving pendings alone would let its tools keep running
+    // after this session already reported itself closed.
+    ws.session.agent.abort();
     for (const res of ws.subscribers) res.end();
     ws.subscribers.clear();
     for (const pending of ws.pending.values()) pending.resolve({ outcome: "cancelled" });
     ws.pending.clear();
     try {
       const review = loaded.config.review;
-      if (ws.reviewer && review.onExit && review.exitTimeoutS > 0) {
+      if (!skipReview && ws.reviewer && review.onExit && review.exitTimeoutS > 0) {
         await ws.reviewer.finish({ timeoutMs: review.exitTimeoutS * 1000 });
       }
     } catch (e) {
@@ -232,17 +281,61 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
     }
   }
 
-  function authorized(req: IncomingMessage, url: URL): boolean {
+  /**
+   * Token check. The `?token=` query form is accepted ONLY where a browser cannot set a header:
+   * the page bootstrap (`GET /`) and the SSE stream. Every API call needs the header, so a token
+   * that leaks into a URL (history, proxy logs, Referer) buys an attacker nothing but the page.
+   */
+  function authorized(req: IncomingMessage, url: URL, allowQuery = false): boolean {
     if (opts.token === undefined || opts.token === "") return true;
     const header = req.headers["x-karsa-token"];
-    const query = url.searchParams.get("token");
-    return header === opts.token || query === opts.token;
+    if (typeof header === "string" && tokenEquals(header, opts.token)) return true;
+    return allowQuery && url.searchParams.get("token") === opts.token;
+  }
+
+  function hostnameOf(value: string | undefined): string | undefined {
+    if (value === undefined) return undefined;
+    try {
+      return new URL(`http://${value}`).hostname.toLowerCase();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * DNS-rebinding / CSRF posture for a loopback bind: the Host header must name a loopback host
+   * (a rebinding attacker's domain would not), and a state-changing request carrying an Origin
+   * must come from a loopback origin (a drive-by page's form POST would not).
+   */
+  function requestTargetOk(req: IncomingMessage): boolean {
+    if (!isLoopbackHost(bindHost)) return true; // token is the defense when bound wide
+    const host = hostnameOf(req.headers.host);
+    if (host !== undefined && !isLoopbackHost(host)) return false;
+    const origin = req.headers.origin;
+    if (origin !== undefined && (req.method === "POST" || req.method === "DELETE" || req.method === "PUT")) {
+      let originHost: string;
+      try {
+        originHost = new URL(origin).hostname.toLowerCase();
+      } catch {
+        return false;
+      }
+      if (!isLoopbackHost(originHost)) return false;
+    }
+    return true;
   }
 
   const server: Server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
+      if (!requestTargetOk(req)) {
+        json(res, 403, { error: "forbidden host or origin" });
+        return;
+      }
       if (req.method === "GET" && url.pathname === "/") {
+        if (!authorized(req, url, true)) {
+          json(res, 401, { error: "unauthorized" });
+          return;
+        }
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(PAGE);
         return;
@@ -251,7 +344,8 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
         json(res, 404, { error: "not found" });
         return;
       }
-      if (!authorized(req, url)) {
+      const isEvents = req.method === "GET" && url.pathname.endsWith("/events");
+      if (!authorized(req, url, isEvents)) {
         json(res, 401, { error: "unauthorized" });
         return;
       }
@@ -274,7 +368,7 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
         if (req.method === "POST") {
           const body = await readJson(req);
           const ws = await openWebSession(body);
-          json(res, 200, { sessionId: ws.id, modes: ws.session.mode, model: ws.session.model });
+          json(res, 200, { sessionId: ws.id, mode: ws.session.mode, model: ws.session.model });
           return;
         }
         json(res, 405, { error: "method not allowed" });
@@ -385,7 +479,9 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
       });
     },
     async close() {
-      for (const ws of [...sessions.values()]) await closeWebSession(ws);
+      // Server shutdown skips exit reviews (Ctrl+C semantics) and closes sessions in parallel,
+      // so stopping the server cannot stall for exit_timeout_s per open session.
+      await Promise.all([...sessions.values()].map((ws) => closeWebSession(ws, true)));
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };

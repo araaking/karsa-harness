@@ -120,6 +120,55 @@ describe("openai-compat: streaming", () => {
     ]);
   });
 
+  test("images inside TOOL results are sent as parts; text-only results keep the string form", async () => {
+    const { toWireMessages } = await import("../../src/llm/openai-compat");
+    const wire = toWireMessages("sys", [
+      {
+        role: "tool",
+        toolCallId: "c1",
+        content: [
+          { type: "text", text: "screenshot:" },
+          { type: "image", data: "QUJD", mediaType: "image/png" },
+        ],
+      },
+      { role: "tool", toolCallId: "c2", content: [{ type: "text", text: "plain" }] },
+      {
+        role: "tool",
+        toolCallId: "c3",
+        content: [{ type: "image", data: "REVG", mediaType: "image/jpeg" }],
+      },
+    ]);
+    const tools = wire.filter((m) => m.role === "tool");
+    expect(tools[0]).toMatchObject({
+      content: [
+        { type: "text", text: "screenshot:" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,QUJD" } },
+      ],
+    });
+    expect(tools[1]).toMatchObject({ content: "plain" });
+    expect(tools[2]).toMatchObject({
+      content: [{ type: "image_url", image_url: { url: "data:image/jpeg;base64,REVG" } }],
+    });
+  });
+
+  test("a delta carrying both reasoning fields is not doubled", async () => {
+    const events = await collect(
+      client([
+        () =>
+          sseResponse([
+            'data: {"choices":[{"index":0,"delta":{"reasoning_content":"THINK","reasoning":"THINK","content":"hi"},"finish_reason":null}]}\n\n',
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      ]).client,
+    );
+    const deltas = events.filter((e) => e.type === "thinking_delta");
+    expect(deltas.map((d) => (d.type === "thinking_delta" ? d.text : ""))).toEqual(["THINK"]);
+    const done = events.at(-1) as Extract<StreamEvent, { type: "done" }>;
+    expect(done.message.content).toContainEqual({ type: "thinking", text: "THINK" });
+  });
+
   test("thinking blocks are never sent back to the server", async () => {
     const { toWireMessages } = await import("../../src/llm/openai-compat");
     const wire = toWireMessages("sys", [

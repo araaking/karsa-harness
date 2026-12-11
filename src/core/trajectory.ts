@@ -28,15 +28,24 @@ export const REDACTED = "[REDACTED]";
  * truncated value is replaced, the surrounding text is kept. This is a sharing safeguard, not
  * a guarantee — review an export before publishing it.
  */
+/** Does this key/name look like it carries a secret? (Shared by the text patterns and redactDeep.) */
+function looksSecretName(name: string): boolean {
+  return /(?:api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?token|token|secret|password|passwd|pwd|credential|private[_-]?key)/i.test(
+    name,
+  );
+}
+
 export function redactSecrets(text: string): string {
   let out = text;
-  out = out.replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, REDACTED);
-  // scheme://user:password@host
-  out = out.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, `$1${REDACTED}@`);
+  // PEM blocks; a truncated PEM (BEGIN without END — exactly what cut-off tool output looks like)
+  // masks everything from BEGIN to the end of the text as well.
+  out = out.replace(/-----BEGIN [^-]+-----[\s\S]*?(?:-----END [^-]+-----|$)/g, REDACTED);
+  // scheme://user:password@host and scheme://token@host
+  out = out.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+(?::[^/\s@]+)?@/gi, `$1${REDACTED}@`);
   out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, `Bearer ${REDACTED}`);
-  out = out.replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/g, `Basic ${REDACTED}`);
+  out = out.replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, `Basic ${REDACTED}`);
   out = out.replace(/\b(?:sk|rk|pk)-(?:proj-)?[A-Za-z0-9_-]{8,}/g, REDACTED);
-  out = out.replace(/\bAKIA[0-9A-Z]{16}\b/g, REDACTED);
+  out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, REDACTED);
   out = out.replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, REDACTED);
   out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, REDACTED);
   out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, REDACTED);
@@ -44,13 +53,20 @@ export function redactSecrets(text: string): string {
   out = out.replace(/\bhf_[A-Za-z0-9]{20,}\b/g, REDACTED);
   // JWT: three base64url segments, header starting with eyJ
   out = out.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, REDACTED);
-  // name = value / name: value where the name looks secret (value may be quoted).
+  // Long opaque blobs (64+ hex chars: hashes are 40, keys-as-hex are longer).
+  out = out.replace(/\b[0-9a-fA-F]{64,}\b/g, REDACTED);
+  // name [=:] value where the name looks secret. The name may be QUOTED (JSON: `"password": "…"`)
+  // and may carry a prefix (`my_password`, `aws_secret_access_key`: `_` is a word char, so no `\b`
+  // anchor before the secret-looking part). The value may be quoted or bare.
   out = out.replace(
-    /(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|pwd|client[_-]?secret|private[_-]?key)\b\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;"']+)/gi,
+    /((?:["']?[\w-]*?(?:api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?token|token|secret|password|passwd|pwd|credential|private[_-]?key)[\w-]*["']?)\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;"'\]]+)/gi,
     `$1${REDACTED}`,
   );
-  // ENV_STYLE_KEY=value
-  out = out.replace(/\b([A-Za-z][A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*=)[^\s"']+/g, `$1${REDACTED}`);
+  // ENV_STYLE_KEY=value (spaces around `=` allowed, value may be quoted)
+  out = out.replace(
+    /\b([A-Za-z][\w-]*(?:KEY|SECRET|TOKEN|PASSWORD)[\w-]*\s*=\s*)("[^"]*"|'[^']*'|[^\s"']+)/g,
+    `$1${REDACTED}`,
+  );
   return out;
 }
 
@@ -59,7 +75,11 @@ function redactDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(redactDeep);
   if (typeof value === "object" && value !== null) {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = redactDeep(v);
+    for (const [k, v] of Object.entries(value)) {
+      // A secret-looking KEY redacts its whole string value — this is the JSON tool-args shape
+      // (`{password: "hunter2"}`) where the bare value alone carries no recognizable pattern.
+      out[k] = typeof v === "string" && v !== "" && looksSecretName(k) ? REDACTED : redactDeep(v);
+    }
     return out;
   }
   return value;
@@ -155,12 +175,17 @@ export function toMessagesDocument(
   messages: Message[];
 } {
   const redact = opts.redact ?? true;
+  // Thinking blocks are dropped in BOTH export formats (they are the model's private reasoning,
+  // and for Anthropic they carry provider signatures that mean nothing outside the session).
+  const withoutThinking = replay.messages.map((m) =>
+    m.role === "assistant" ? { ...m, content: m.content.filter((c) => c.type !== "thinking") } : m,
+  );
   return {
     session_id: replay.header.id,
     model: replay.header.model,
     ...(typeof replay.header.system === "string"
       ? { system: redact ? redactSecrets(replay.header.system) : replay.header.system }
       : {}),
-    messages: redact ? (redactDeep(replay.messages) as Message[]) : replay.messages,
+    messages: redact ? (redactDeep(withoutThinking) as Message[]) : withoutThinking,
   };
 }

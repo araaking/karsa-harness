@@ -83,6 +83,7 @@ export function createSkills(options: SkillsOptions): Skills {
         roots,
         userRoot: options.userRoot,
         onWarning: options.onWarning,
+        condition,
         ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
       }),
     ],

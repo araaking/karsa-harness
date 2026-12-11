@@ -324,6 +324,41 @@ describe("anthropic: request", () => {
     expect("system" in calls[0]!.body).toBe(false);
   });
 
+  test("images inside TOOL results become image blocks (image-only results keep content)", () => {
+    const msgs: Message[] = [
+      {
+        role: "tool",
+        toolCallId: "shot",
+        content: [
+          { type: "text", text: "here is the screenshot" },
+          { type: "image", data: "QUJD", mediaType: "image/png" },
+        ],
+      },
+      { role: "tool", toolCallId: "onlyimg", content: [{ type: "image", data: "REVG", mediaType: "image/jpeg" }] },
+    ];
+    const wire = toWireMessages(msgs);
+    expect(wire).toEqual([
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "shot",
+            content: [
+              { type: "text", text: "here is the screenshot" },
+              { type: "image", source: { type: "base64", media_type: "image/png", data: "QUJD" } },
+            ],
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "onlyimg",
+            content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: "REVG" } }],
+          },
+        ],
+      },
+    ]);
+  });
+
   test("toWireMessages merges consecutive same-role messages and puts tool results first", () => {
     const msgs: Message[] = [
       { role: "user", content: [{ type: "text", text: "a" }] },

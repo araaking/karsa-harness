@@ -149,7 +149,7 @@ Every key of `config.toml`. Unknown keys are an error, so a typo is caught early
 | `[mode] default` | `"standard"` | Session mode when no `--mode` flag is given: `minimal`, `standard` or `parallel` |
 | `[ui] show_thinking` | `false` | Stream the model's thinking to the terminal (and as ACP thought chunks) |
 | `[subagent] enabled` / `model` / `max_turns` | `true` / main model / `10` | The `subagent` delegation tool |
-| `[telegram] token_env` / `allowed_chat_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / current folder | [Telegram bot](#telegram-bot-karsa-telegram) settings |
+| `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / current folder | [Telegram bot](#telegram-bot-karsa-telegram) settings |
 
 The shell the model uses never sees your API key: environment variables whose names contain `KEY`, `SECRET` or `TOKEN` are removed, and the variable named by `api_key_env` is removed whatever it is called.
 
@@ -368,7 +368,7 @@ karsa serve                      # http://127.0.0.1:8787
 karsa serve --port 9000 --token mysecret
 ```
 
-A small single-page UI: session list (every project), chat with streamed events over Server-Sent Events, and permission questions answered with buttons. It binds loopback by default; `--token` (or the `KARSA_WEB_TOKEN` env var) requires the `x-karsa-token` header for API calls. The server counts on you to keep it local or behind your own proxy — it has no other login.
+A small single-page UI: session list (every project), chat with streamed events over Server-Sent Events, and permission questions answered with buttons. It binds loopback by default; `--token` (or the `KARSA_WEB_TOKEN` env var) requires the `x-karsa-token` header for API calls — and is **required** for any non-loopback `--host` (the server refuses to start otherwise). Loopback binds also reject non-loopback `Host`/`Origin` headers, so a web page you visit cannot drive the UI through your browser. The `?token=` query form works only for the page itself and the event stream, never for API calls.
 
 ## Telegram bot (`karsa telegram`)
 
@@ -376,9 +376,10 @@ A small single-page UI: session list (every project), chat with streamed events 
 [telegram]
 token_env = "TELEGRAM_BOT_TOKEN"
 allowed_chat_ids = [123456789]
+allowed_user_ids = [123456789]   # group chats also require the sender to be listed here
 ```
 
-Long polling (no webhook, no public server). Allowed chats get a full chat session each: prompts, permission questions as messages (reply with a number or `y`/`a`/`s`/`n`), and `/new`, `/sessions`, `/resume <id>`, `/compact`, `/cancel`, `/help`. Chats that are not allowed get one reply telling them their chat id (so you can copy it into the config) and nothing else. The bot token is read from the environment variable named by `token_env`, never from the config file.
+Long polling (no webhook, no public server). Allowed chats get a full chat session each: prompts, permission questions as messages (reply with a number or `y`/`a`/`s`/`n`), and `/new`, `/sessions`, `/resume <id>`, `/compact`, `/cancel`, `/help`. Chats that are not allowed get one reply telling them their chat id (so you can copy it into the config) and nothing else; in a whitelisted **group**, only senders listed in `allowed_user_ids` may talk (every member otherwise shares the group chat id). The bot token is read from the environment variable named by `token_env`, never from the config file.
 
 ## Files on disk
 

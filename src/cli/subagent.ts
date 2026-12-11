@@ -59,7 +59,12 @@ export function createSubagentTool(run: RunSubagent): Tool {
           isError: true,
         };
       }
-      const cost = outcome.costUsd !== undefined && outcome.costUsd > 0 ? `, $${outcome.costUsd.toFixed(4)}` : "";
+      const cost =
+        outcome.costUsd === undefined
+          ? ", cost unknown"
+          : outcome.costUsd > 0
+            ? `, $${outcome.costUsd.toFixed(4)}`
+            : "";
       const footer = `[subagent: ${outcome.modelCalls} model call${outcome.modelCalls === 1 ? "" : "s"}${cost}]`;
       const isError = outcome.stopReason === "error" || outcome.stopReason === "cancelled";
       return {

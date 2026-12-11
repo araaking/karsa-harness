@@ -58,6 +58,20 @@ function handler(api: FakeApi, factory: ReturnType<typeof fakeFactory>) {
 }
 
 describe("splitTelegramText", () => {
+  test("never severs a surrogate pair at the chunk boundary", () => {
+    const text = "a".repeat(4095) + "\u{1F600}" + "b".repeat(10);
+    const parts = splitTelegramText(text);
+    expect(parts.join("")).toBe(text);
+    for (const p of parts) {
+      expect(p.length).toBeLessThanOrEqual(4096);
+      const first = p.charCodeAt(0);
+      const last = p.charCodeAt(p.length - 1);
+      expect(first >= 0xdc00 && first <= 0xdfff).toBe(false); // no lone low surrogate at the start
+      expect(last >= 0xd800 && last <= 0xdbff).toBe(false); // no lone high surrogate at the end
+    }
+    expect(parts.some((p) => p.includes("\u{1F600}"))).toBe(true);
+  });
+
   test("keeps short text whole, wraps long lines by characters, respects lines when they fit", () => {
     expect(splitTelegramText("hello")).toEqual(["hello"]);
     expect(splitTelegramText("")).toEqual([]);
@@ -91,6 +105,38 @@ describe("parseTelegramAnswer", () => {
 });
 
 describe("telegram handler", () => {
+  test("a whitelisted GROUP still requires the sender in allowed_user_ids", async () => {
+    const api = new FakeApi();
+    const factory = fakeFactory([textReply("hi")]);
+    const h = createTelegramHandler({
+      api,
+      allowedChatIds: [42],
+      allowedUserIds: [999],
+      listingCwd: "/work",
+      home: "/none",
+      maxTurns: 50,
+      openSessionFor: factory.openSessionFor,
+    });
+    const groupMsg = (fromId: number, text: string) => ({
+      message: { chat: { id: 42, type: "group" }, from: { id: fromId }, text },
+    });
+    await h.handle(groupMsg(555, "hello"));
+    expect(factory.made).toHaveLength(0); // unlisted member: no session, no tools
+    expect(api.texts()).toContain("allowed_user_ids");
+    await h.handle(groupMsg(999, "hello"));
+    expect(factory.made).toHaveLength(1); // listed member works
+    await h.close();
+  });
+
+  test("an unauthorized /cancel does not act", async () => {
+    const api = new FakeApi();
+    const factory = fakeFactory([textReply("hi")]);
+    const h = handler(api, factory);
+    await h.handle(msg(7, "/cancel"));
+    expect(factory.made).toHaveLength(0);
+    expect(api.texts()).not.toContain("Cancelling");
+    await h.close();
+  });
   test("an unauthorized chat gets its id back and no session is created", async () => {
     const api = new FakeApi();
     const factory = fakeFactory([textReply("hi")]);

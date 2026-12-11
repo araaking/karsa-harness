@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { loadCliConfig } from "../../src/cli/session";
 import { createWebServer, type WebServer } from "../../src/cli/web";
@@ -114,5 +115,61 @@ describe("karsa serve (web UI)", () => {
     expect((await fetch(`${base}/api/sessions`)).status).toBe(401);
     expect((await fetch(`${base}/api/sessions`, { headers: headers("sekret") })).status).toBe(200);
     expect((await fetch(`${base}/api/sessions`, { headers: headers("wrong") })).status).toBe(401);
+  });
+
+  test("?token= bootstraps the page and the event stream only — never the API", async () => {
+    await startWeb([textReply("x")], "sekret");
+    expect((await fetch(`${base}/`)).status).toBe(401); // the page itself is guarded too
+    expect((await fetch(`${base}/?token=sekret`)).status).toBe(200);
+    expect((await fetch(`${base}/api/sessions?token=sekret`)).status).toBe(401); // header required here
+    const created = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: headers("sekret"),
+      body: JSON.stringify({ cwd: sb.cwd, mode: "minimal" }),
+    });
+    expect(created.status).toBe(200);
+    const createdBody = (await created.json()) as { sessionId: string; mode: string };
+    expect(createdBody.mode).toBe("minimal"); // per-session mode honored, key is `mode` (not `modes`)
+    const events = await fetch(`${base}/api/sessions/${createdBody.sessionId}/events?token=sekret`);
+    expect(events.status).toBe(200); // EventSource cannot set headers: query allowed here
+    await events.body?.cancel();
+  });
+
+  test("a cross-origin POST and a rebinding Host are refused on a loopback bind", async () => {
+    await startWeb([], "sekret");
+    const raw = (headersIn: Record<string, string>) =>
+      new Promise<number>((resolvePromise, rejectPromise) => {
+        const req = httpRequest(
+          `${base}/api/sessions`,
+          { method: "POST", headers: { "content-type": "application/json", "x-karsa-token": "sekret", ...headersIn } },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolvePromise(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", rejectPromise);
+        req.end("{}");
+      });
+    expect(await raw({ origin: "https://evil.example" })).toBe(403);
+    expect(await raw({ host: "evil.example" })).toBe(403);
+    expect(await raw({ origin: "http://127.0.0.1" })).toBe(200);
+  });
+
+  test("malformed JSON is a 400, not a 500", async () => {
+    await startWeb([]);
+    const res = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: headers(),
+      body: "{not json",
+    });
+    expect(res.status).toBe(400);
+  });
+
+  test("binding a non-loopback host without a token is refused", async () => {
+    const hh = makeHarness(sb, { turns: [] });
+    const loaded = await loadCliConfig(hh.deps);
+    expect(() =>
+      createWebServer({ deps: hh.deps, loaded, host: "0.0.0.0", port: 0 }),
+    ).toThrow(/without a token/);
   });
 });

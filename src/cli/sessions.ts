@@ -65,7 +65,7 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
     return chatCommand(["--resume", values.resume, ...forward], deps);
   }
   if (values.branch !== undefined) {
-    const source = await loadSessionForChat(home, deps.cwd, values.branch);
+    const source = await loadSessionForChat(home, deps.cwd, values.branch, { repair: false }); // branching never rewrites the parent log
     const atSeq = parseBranchAt(values.at, source.replay.lastSeq);
     const branched = await branchStoredSession(home, source, {
       newId: deps.newSessionId?.() ?? randomUUID().slice(0, 8),

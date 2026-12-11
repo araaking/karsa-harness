@@ -18,6 +18,9 @@ function partToText(part: unknown): string {
       return typeof part.text === "string" ? part.text : "";
     case "audio":
       return `[audio: ${typeof part.mimeType === "string" ? part.mimeType : "unknown type"}, ${size(part.data)} not shown]`;
+    case "image":
+      // Reached only when the image fields were unusable (empty data/mimeType): summarise, never inline garbage.
+      return `[image: ${typeof part.mimeType === "string" && part.mimeType !== "" ? part.mimeType : "unknown type"}, ${size(part.data)} not shown]`;
     case "resource_link":
       return `[resource_link] ${String(part.name ?? "")} ${String(part.uri ?? "")}`.trimEnd();
     case "resource": {
@@ -42,7 +45,11 @@ export function mapCallResult(res: unknown): ToolResult {
     else content.push({ type: "text", text });
   };
   for (const part of parts) {
-    if (isObject(part) && part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string") {
+    if (
+      isObject(part) && part.type === "image" &&
+      typeof part.data === "string" && part.data !== "" &&
+      typeof part.mimeType === "string" && part.mimeType !== ""
+    ) {
       content.push({ type: "image", data: part.data, mediaType: part.mimeType });
     } else {
       pushText(partToText(part));

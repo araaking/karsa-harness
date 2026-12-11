@@ -246,10 +246,15 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     nudges.consume(kind);
     const consumed = sinceReview;
     sinceReview = 0;
-    // Every Nth skill review becomes a curator run over the whole library.
+    // Every Nth skill review becomes a curator run over the whole library. A `combined` run
+    // counts as a skill review for the cadence AND can convert: with the default equal intervals
+    // both counters come due together, so skill-only runs may never occur on their own — gating
+    // conversion on kind === "skill" alone would starve the curator forever.
     const curatorInterval = options.curatorInterval ?? 0;
     const runKind: ReviewKind =
-      kind === "skill" && curatorInterval > 0 && (skillRuns + 1) % curatorInterval === 0 ? "curate" : kind;
+      (kind === "skill" || kind === "combined") && curatorInterval > 0 && (skillRuns + 1) % curatorInterval === 0
+        ? "curate"
+        : kind;
     const history = digestHistory(options.source.messages, options.tail ?? DIGEST_TAIL);
     const cur: Current = { kind: runKind, run: undefined, done: Promise.resolve(), cancelled: false };
     current = cur;

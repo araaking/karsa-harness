@@ -55,7 +55,7 @@ function textOf(message: Message | undefined): string {
 }
 
 export class Agent {
-  private readonly opts: AgentOptions;
+  private opts: AgentOptions;
   private readonly history: Message[] = [];
   private readonly tracker = new UsageTracker();
   private readonly listeners = new Set<AgentListener>();
@@ -161,6 +161,22 @@ export class Agent {
   }
 
   /**
+   * Absorbs usage a child agent spent (`Agent.usage`/`cost` of a subagent run) into this
+   * agent's totals, so cost guards and status lines account for delegated work. The child's
+   * last call does not become this agent's last call (see `UsageTracker.addExternal`).
+   */
+  absorbUsage(usage: Usage, cost: number | undefined): void {
+    this.tracker.addExternal(usage, cost);
+  }
+
+  /** Replaces the context providers for subsequent prompts; returns false once started (too late). */
+  setContextProviders(providers: readonly ContextProvider[]): boolean {
+    if (this.started) return false;
+    this.opts = { ...this.opts, contextProviders: [...providers] };
+    return true;
+  }
+
+  /**
    * Compacts the older history into a summary now (the chat `/compact` command), whatever the
    * current window usage is. `false` when running, when compaction is disabled, or when there
    * is nothing older to drop. The compaction is logged like an automatic one, so replay and
@@ -208,7 +224,9 @@ export class Agent {
     try {
       const first = await this.run(input, controller);
       // Queued follow-ups run as their own prompt cycles under the same controller, in order.
-      while (this.followUpQueue.length > 0) {
+      // An abort stops the draining here: the finally below settles whatever is still queued as
+      // cancelled instead of running phantom prompt cycles under a dead controller.
+      while (this.followUpQueue.length > 0 && !controller.signal.aborted) {
         const next = this.followUpQueue.shift()!;
         try {
           next.resolve(await this.run(next.input, controller));

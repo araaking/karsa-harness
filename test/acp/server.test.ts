@@ -58,6 +58,13 @@ class FakeHost implements SessionHost {
       agent,
       tools: [],
       contextWindow: undefined,
+      // A capable host: modes/models switching exists (the server advertises blocks only then).
+      setMode(mode) {
+        session.mode = mode;
+      },
+      setModel(modelId) {
+        session.model = modelId;
+      },
       async close() {
         host.closeLog.push(`start:${id}`);
         await tick(host.closeDelayMs);
@@ -168,6 +175,17 @@ describe("server: sessions", () => {
         currentModeId: "standard",
       },
       configOptions: [
+        {
+          id: "mode",
+          name: "Mode",
+          type: "enum",
+          currentValue: "standard",
+          options: [
+            { value: "minimal", name: "Minimal (read-only)" },
+            { value: "standard", name: "Standard" },
+            { value: "parallel", name: "Parallel" },
+          ],
+        },
         {
           id: "thinking",
           name: "Show thinking",

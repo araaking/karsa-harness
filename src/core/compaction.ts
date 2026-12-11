@@ -51,7 +51,20 @@ function textOf(content: readonly Content[]): string {
 }
 
 function lineOf(message: Message): string {
-  if (message.role === "user") return `USER: ${flatten(textOf(message.content), 600)}`;
+  if (message.role === "user") {
+    const text = textOf(message.content);
+    if (text.startsWith("<compaction>")) {
+      // A previous compaction's summary message being recompacted: keep its summary VERBATIM
+      // instead of truncating it into a `USER:` line, so repeated compactions do not eat it.
+      const inner = text
+        .replace(/^<compaction>\n?/, "")
+        .replace(/\n?<\/compaction>$/, "")
+        .replace(COMPACTION_PREFIX, "")
+        .trim();
+      if (inner !== "") return inner;
+    }
+    return `USER: ${flatten(text, 600)}`;
+  }
   if (message.role === "tool") return `TOOL RESULT: ${flatten(textOf(message.content), 200)}`;
   const calls = message.content
     .filter((c) => c.type === "tool_call")

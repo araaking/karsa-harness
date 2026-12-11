@@ -232,28 +232,33 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         )
       : undefined;
     const skillWarned = new Set<string>();
-    const skills = config.skills.enabled
-      ? createSkills({
-          projectRoot: projectSkillsDir(cwd),
-          userRoot: skillsDir(home),
-          ...(deps.platform ? { platform: deps.platform } : {}),
-          availableTools: new Set([
-            ...base.map((t) => t.name),
-            ...memory.tools.map((t) => t.name),
-            ...(opts.extraTools ?? []).map((t) => t.name),
-            SKILL_VIEW_TOOL,
-            SKILLS_LIST_TOOL,
-            "skill_manage",
-            ...(subagentTool ? [SUBAGENT_TOOL] : []),
-          ]),
-          // Every skill call looks at the folders again; say each problem once.
-          onWarning: (m) => {
-            if (skillWarned.has(m)) return;
-            skillWarned.add(m);
-            onWarning(m);
-          },
-        })
-      : undefined;
+    // Skills are (re)built per MODE: their `tools:` conditions must be judged against the tools
+    // the mode actually offers (a `tools: [bash]` skill must not appear in a minimal session).
+    const makeSkills = (forMode: SessionModeName) => {
+      if (!config.skills.enabled) return undefined;
+      const offered = filterToolsForMode(
+        [...base, ...memory!.tools, ...(opts.extraTools ?? []), ...(subagentTool ? [subagentTool] : [])],
+        forMode,
+      );
+      return createSkills({
+        projectRoot: projectSkillsDir(cwd),
+        userRoot: skillsDir(home),
+        ...(deps.platform ? { platform: deps.platform } : {}),
+        availableTools: new Set([
+          ...offered.map((t) => t.name),
+          SKILL_VIEW_TOOL,
+          SKILLS_LIST_TOOL,
+          "skill_manage",
+        ]),
+        // Every skill call looks at the folders again; say each problem once.
+        onWarning: (m) => {
+          if (skillWarned.has(m)) return;
+          skillWarned.add(m);
+          onWarning(m);
+        },
+      });
+    };
+    let skills = makeSkills(currentMode);
     const tools = [
       ...base,
       ...memory.tools,
@@ -331,14 +336,22 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
           : opts.systemPrompt
         : buildSystemPrompt({ memoryGuidance: memory.guidance, skills: skills !== undefined });
 
+    const agentRef: { agent?: Agent } = {};
     runSubagentImpl = async (promptText, signal) => {
-      const childModel = subagentCfg.model ?? model;
+      // The parent's CURRENT model (it may have been switched live via ACP set_model), unless
+      // the config pins a subagent model of its own.
+      const childModel = subagentCfg.model ?? agentRef.agent?.model ?? model;
       const childLlm =
         subagentCfg.model !== undefined
           ? (deps.createLlmClient ?? buildLlmClient)({ ...config.llm, model: childModel }, apiKey)
           : llm;
-      const childWindow =
-        subagentCfg.model !== undefined ? contextWindowOf(childModel, config.llm.contextWindow) : contextWindow;
+      const childWindow = contextWindowOf(childModel, config.llm.contextWindow);
+      // The child shares the session's remaining cost budget instead of spending a fresh one
+      // per delegation (its spend is also absorbed into the parent's totals when it returns).
+      const maxCost = config.limits.maxCostUsd;
+      const parentCost = agentRef.agent?.cost;
+      const childMaxCost =
+        maxCost === undefined ? undefined : parentCost === undefined ? maxCost : Math.max(0, maxCost - parentCost);
       let calls = 0;
       const child = new Agent({
         llm: childLlm,
@@ -349,6 +362,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         cwd,
         limits: {
           maxTurns: subagentCfg.maxTurns,
+          ...(childMaxCost !== undefined ? { maxCostUsd: childMaxCost } : {}),
           ...(childWindow !== undefined ? { contextWindow: childWindow } : {}),
           ...(config.compaction !== undefined ? { compaction: { ...config.compaction } } : {}),
         },
@@ -383,10 +397,15 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       try {
         await emitPlan("in_progress");
         const result = await child.prompt(promptText);
+        agentRef.agent?.absorbUsage(child.usage, child.cost);
         await emitPlan(result.stopReason === "end_turn" ? "completed" : "failed");
         const last = [...child.messages].reverse().find((m) => m.role === "assistant");
         const text = last ? last.content.map((c) => (c.type === "text" ? c.text : "")).join("") : "";
         return { text, modelCalls: calls, costUsd: child.cost, stopReason: result.stopReason };
+      } catch (e) {
+        agentRef.agent?.absorbUsage(child.usage, child.cost);
+        await emitPlan("failed");
+        throw e;
       } finally {
         signal?.removeEventListener("abort", onAbort);
       }
@@ -405,7 +424,10 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         ...(config.limits.maxCostUsd !== undefined ? { maxCostUsd: config.limits.maxCostUsd } : {}),
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         ...(config.compaction !== undefined ? { compaction: { ...config.compaction } } : {}),
-        parallelTools: currentMode === "parallel" ? true : (config.limits.parallelTools ?? false),
+        // An explicitly chosen mode wins over the config: --mode standard means sequential
+        // even when [limits] parallel_tools is on. Only the config default defers to it.
+        parallelTools:
+          currentMode === "parallel" ? true : opts.sessionMode !== undefined ? false : (config.limits.parallelTools ?? false),
       },
       hooks: {
         beforeToolCall: gate,
@@ -433,6 +455,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         : {}),
     });
 
+    agentRef.agent = agent;
+
     const readTool = base.find((t) => t.name === "read");
     if (!readTool) throw new Error("internal: the read tool is missing");
     // Review agents may run on their own model/provider ([review] model/provider/...); without
@@ -442,7 +466,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       reviewCfg.model !== undefined ||
       reviewCfg.provider !== undefined ||
       reviewCfg.baseUrl !== undefined ||
-      reviewCfg.apiKeyEnv !== undefined;
+      reviewCfg.apiKeyEnv !== undefined ||
+      reviewCfg.contextWindow !== undefined;
     let reviewLlm = llm;
     let reviewModel = model;
     let reviewContextWindow = contextWindow;
@@ -455,20 +480,38 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         ...(reviewCfg.apiKeyEnv !== undefined ? { apiKeyEnv: reviewCfg.apiKeyEnv } : {}),
       };
       let reviewKey = apiKey;
+      let reviewFellBack = false;
+      let endpointDiffers =
+        (reviewCfg.provider !== undefined && reviewCfg.provider !== config.llm.provider) ||
+        (reviewCfg.baseUrl !== undefined && reviewCfg.baseUrl !== config.llm.baseUrl);
       if (reviewCfg.apiKeyEnv !== undefined && reviewCfg.apiKeyEnv !== config.llm.apiKeyEnv) {
         const v = reviewCfg.apiKeyEnv === "" ? "" : deps.env[reviewCfg.apiKeyEnv];
-        if (v !== undefined && v !== "") reviewKey = v;
-        else if (reviewCfg.apiKeyEnv !== "") {
+        if (v !== undefined && v !== "") {
+          reviewKey = v;
+          endpointDiffers = false;
+        } else if (reviewCfg.apiKeyEnv !== "" && endpointDiffers) {
+          // Never present the MAIN provider's key to a DIFFERENT endpoint. Reviews fall back
+          // to the main client/model wholesale instead (chat itself is unaffected).
+          onWarning(
+            `The environment variable ${reviewCfg.apiKeyEnv} (review.api_key_env) is not set; reviews use the main model instead of a separate one.`,
+          );
+          reviewFellBack = true;
+          reviewLlmConfig.provider = config.llm.provider;
+          reviewLlmConfig.model = config.llm.model;
+          reviewLlmConfig.baseUrl = config.llm.baseUrl;
+          reviewLlmConfig.apiKeyEnv = config.llm.apiKeyEnv;
+        } else if (reviewCfg.apiKeyEnv !== "") {
           onWarning(
             `The environment variable ${reviewCfg.apiKeyEnv} (review.api_key_env) is not set; reviews use the main provider's key.`,
           );
         }
       }
       reviewLlm = (deps.createLlmClient ?? buildLlmClient)(reviewLlmConfig, reviewKey);
-      reviewModel = reviewCfg.model ?? model;
-      reviewContextWindow =
-        reviewCfg.contextWindow ??
-        (reviewCfg.model !== undefined ? contextWindowOf(reviewModel, config.llm.contextWindow) : contextWindow);
+      reviewModel = reviewFellBack ? model : (reviewCfg.model ?? model);
+      reviewContextWindow = reviewFellBack
+        ? contextWindow
+        : (reviewCfg.contextWindow ??
+          (reviewCfg.model !== undefined ? contextWindowOf(reviewModel, config.llm.contextWindow) : contextWindow));
     }
     const reviewKit: ReviewKit = {
       llm: reviewLlm,
@@ -494,20 +537,41 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       agent,
       sessionId,
       dir,
-      model,
+      get model() {
+        return agent.model; // live: ACP set_model switches the agent's model
+      },
       get mode() {
         return currentMode;
       },
       setMode(next: SessionModeName) {
         currentMode = next;
+        // A live switch is explicit: standard is sequential even if the config enabled parallel.
+        agent.setParallelTools(next === "parallel");
+        if (skills) {
+          // Rebuild the skills against the new mode's tool set so `tools:` conditions follow the
+          // switch (the already-sent <skills> index block itself cannot be unsent).
+          const fresh = makeSkills(next);
+          if (fresh) {
+            const freshByName = new Map(fresh.tools.map((t) => [t.name, t]));
+            const swapped = tools.map((t) => freshByName.get(t.name) ?? t);
+            agent.setTools(filterToolsForMode(swapped, next));
+            agent.setContextProviders(
+              contextProviders.map((p) => (p === skills!.contextProvider ? fresh.contextProvider : p)),
+            );
+            reviewKit.skillTools = fresh.tools;
+            skills = fresh;
+            return;
+          }
+        }
         agent.setTools(filterToolsForMode(tools, next));
-        agent.setParallelTools(next === "parallel" ? true : (config.limits.parallelTools ?? false));
       },
       config,
       contextWindow,
       memory,
       tools,
-      skills,
+      get skills() {
+        return skills;
+      },
       reviewKit,
       resumedMessages: resume ? resume.replay.messages.length : 0,
       costOf: priced,

@@ -64,8 +64,8 @@ export interface ClientFs {
   canRead: boolean;
   /** The client advertised `writeTextFile`. */
   canWrite: boolean;
-  readTextFile(path: string): Promise<string>;
-  writeTextFile(path: string, content: string): Promise<void>;
+  readTextFile(path: string, signal?: AbortSignal): Promise<string>;
+  writeTextFile(path: string, content: string, signal?: AbortSignal): Promise<void>;
 }
 
 export interface TerminalExitStatus {
@@ -75,11 +75,11 @@ export interface TerminalExitStatus {
 
 /** The client's terminal, when it advertised it in `initialize` (`terminal: true`). */
 export interface ClientTerminal {
-  create(command: string, args: string[], cwd: string): Promise<string>;
-  output(terminalId: string): Promise<{ output: string; exitStatus?: TerminalExitStatus | null; truncated?: boolean }>;
-  waitForExit(terminalId: string): Promise<TerminalExitStatus | null>;
-  kill(terminalId: string): Promise<void>;
-  release(terminalId: string): Promise<void>;
+  create(command: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string>;
+  output(terminalId: string, signal?: AbortSignal): Promise<{ output: string; exitStatus?: TerminalExitStatus | null; truncated?: boolean }>;
+  waitForExit(terminalId: string, signal?: AbortSignal): Promise<TerminalExitStatus | null>;
+  kill(terminalId: string, signal?: AbortSignal): Promise<void>;
+  release(terminalId: string, signal?: AbortSignal): Promise<void>;
 }
 
 export interface AcpModel {
@@ -214,6 +214,10 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
   const entries = new Map<string, Entry>();
   const opening = new Set<string>();
   const closers = new Set<Promise<void>>();
+  /** Close operations in flight per session id, so `session/delete` can await a close it did not start. */
+  const pendingClose = new Map<string, Promise<void>>();
+  /** `deleteStored` of a just-closed session, kept so a following delete can still remove its log. */
+  const closedDeleteStored = new Map<string, () => Promise<void>>();
   let initialized = false;
   let clientCapabilities: Record<string, unknown> | undefined;
 
@@ -239,13 +243,20 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     return {
       canRead,
       canWrite,
-      async readTextFile(path) {
-        const r = obj(await conn.request("fs/read_text_file", { sessionId: slot.id ?? "", path }), "fs/read_text_file");
+      async readTextFile(path, signal) {
+        const r = obj(
+          await conn.request("fs/read_text_file", { sessionId: slot.id ?? "", path }, signal !== undefined ? { signal } : undefined),
+          "fs/read_text_file",
+        );
         if (typeof r.content !== "string") throw new Error("fs/read_text_file returned no content.");
         return r.content;
       },
-      async writeTextFile(path, content) {
-        await conn.request("fs/write_text_file", { sessionId: slot.id ?? "", path, content });
+      async writeTextFile(path, content, signal) {
+        await conn.request(
+          "fs/write_text_file",
+          { sessionId: slot.id ?? "", path, content },
+          signal !== undefined ? { signal } : undefined,
+        );
       },
     };
   }
@@ -266,35 +277,37 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
         ...(typeof e.signal === "string" || e.signal === null ? { signal: e.signal as string | null } : {}),
       };
     };
+    const req = (method: string, params: unknown, signal?: AbortSignal): Promise<unknown> =>
+      conn.request(method, params, signal !== undefined ? { signal } : undefined);
     return {
-      async create(command, args, cwd) {
+      async create(command, args, cwd, signal) {
         const r = obj(
-          await conn.request("terminal/create", { sessionId: slot.id ?? "", command, args, cwd }),
+          await req("terminal/create", { sessionId: slot.id ?? "", command, args, cwd }, signal),
           "terminal/create",
         );
         if (typeof r.terminalId !== "string") throw new Error("terminal/create returned no terminalId.");
         return r.terminalId;
       },
-      async output(terminalId) {
-        const r = obj(await conn.request("terminal/output", { sessionId: slot.id ?? "", terminalId }), "terminal/output");
+      async output(terminalId, signal) {
+        const r = obj(await req("terminal/output", { sessionId: slot.id ?? "", terminalId }, signal), "terminal/output");
         return {
           output: typeof r.output === "string" ? r.output : "",
           exitStatus: exitOf(r),
           truncated: r.truncated === true,
         };
       },
-      async waitForExit(terminalId) {
+      async waitForExit(terminalId, signal) {
         const r = obj(
-          await conn.request("terminal/wait_for_exit", { sessionId: slot.id ?? "", terminalId }),
+          await req("terminal/wait_for_exit", { sessionId: slot.id ?? "", terminalId }, signal),
           "terminal/wait_for_exit",
         );
         return exitOf(r);
       },
-      async kill(terminalId) {
-        await conn.request("terminal/kill", { sessionId: slot.id ?? "", terminalId });
+      async kill(terminalId, signal) {
+        await req("terminal/kill", { sessionId: slot.id ?? "", terminalId }, signal);
       },
-      async release(terminalId) {
-        await conn.request("terminal/release", { sessionId: slot.id ?? "", terminalId });
+      async release(terminalId, signal) {
+        await req("terminal/release", { sessionId: slot.id ?? "", terminalId }, signal);
       },
     };
   }
@@ -389,6 +402,9 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
   };
 
   function modesBlock(session: HostSession): unknown {
+    // Advertised only when the session can actually switch: advertising modes that
+    // `session/set_mode` then refuses (-32601) would be a broken promise in the response.
+    if (session.setMode === undefined) return undefined;
     return {
       availableModes: MODE_IDS.map((id) => ({ id, name: MODE_NAMES[id] ?? id })),
       currentModeId: session.mode ?? "standard",
@@ -396,8 +412,12 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
   }
 
   function modelsBlock(session: HostSession): unknown {
+    if (session.setModel === undefined) return undefined;
+    // An explicitly empty list means "nothing selectable here" — advertise nothing rather than
+    // an empty availableModels array with a stray currentModelId.
+    if (session.availableModels !== undefined && session.availableModels.length === 0) return undefined;
     const available = session.availableModels ?? (session.model !== undefined ? [{ modelId: session.model }] : []);
-    if (available.length === 0 && session.model === undefined) return undefined;
+    if (available.length === 0) return undefined;
     return {
       availableModels: available.map((m) => ({ modelId: m.modelId, ...(m.name !== undefined ? { name: m.name } : {}) })),
       currentModelId: session.model ?? available[0]?.modelId,
@@ -441,8 +461,9 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
   /** The modes/models/configOptions fields of a session/new|load|resume response. */
   function sessionExtras(entry: Entry): Record<string, unknown> {
     const models = modelsBlock(entry.session);
+    const modes = modesBlock(entry.session);
     return {
-      modes: modesBlock(entry.session),
+      ...(modes !== undefined ? { modes } : {}),
       ...(models !== undefined ? { models } : {}),
       configOptions: configOptionsOf(entry),
     };
@@ -553,10 +574,17 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     const entry = entries.get(id);
     if (!entry) return {}; // closing is idempotent
     entries.delete(id);
+    if (host.delete === undefined && entry.session.deleteStored !== undefined) {
+      closedDeleteStored.set(id, () => entry.session.deleteStored!());
+    }
     // The answer does not wait: the review and the cleanup run in the background.
     const done = closeEntry(entry);
     closers.add(done);
-    void done.finally(() => closers.delete(done));
+    pendingClose.set(id, done);
+    void done.finally(() => {
+      closers.delete(done);
+      if (pendingClose.get(id) === done) pendingClose.delete(id);
+    });
     return {};
   }
 
@@ -582,7 +610,9 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
 
   async function applyModel(entry: Entry, modelId: string): Promise<void> {
     const available = entry.session.availableModels;
-    if (available !== undefined && available.length > 0 && !available.some((m) => m.modelId === modelId)) {
+    // An explicitly provided list (even empty) bounds what may be picked; only an ABSENT list
+    // leaves the choice to the host.
+    if (available !== undefined && !available.some((m) => m.modelId === modelId)) {
       throw invalidParams(
         `Unknown model "${modelId}". Available models: ${available.map((m) => m.modelId).join(", ")}.`,
       );
@@ -628,8 +658,10 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
           throw invalidParams(`The thinking option takes "on" or "off" (got "${value}").`);
         }
         const on = value === "on";
-        entry.translator.setShowThinking(on);
+        // Host first: if applying the option throws, the translator (and thus configOptionsOf)
+        // must not already claim the new state.
         await entry.session.setShowThinking?.(on);
+        entry.translator.setShowThinking(on);
         break;
       }
       default:
@@ -643,15 +675,36 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     const p = asParams(params);
     const id = reqString(p, "sessionId");
     const entry = entries.get(id);
-    if (host.delete === undefined && entry?.session.deleteStored === undefined) {
+    const finishing = pendingClose.get(id);
+    if (host.delete === undefined && entry?.session.deleteStored === undefined && finishing === undefined) {
       throw new RpcError(ErrorCode.MethodNotFound, "session/delete is not supported by this agent.");
     }
-    if (entry) {
-      entries.delete(id);
-      await closeEntry(entry);
+    // Claim the id for the whole operation: a concurrent load must not resurrect the session
+    // from the log this delete is about to remove (and the log must not be removed from under a
+    // session that a load just registered).
+    opening.add(id);
+    try {
+      // A close started earlier (session/close answers without waiting) must FINISH first:
+      // the log goes away only after the exit review and the session's own cleanup are done.
+      if (finishing !== undefined) await finishing;
+      else if (entry) {
+        entries.delete(id);
+        const done = closeEntry(entry);
+        pendingClose.set(id, done);
+        try {
+          await done;
+        } finally {
+          if (pendingClose.get(id) === done) pendingClose.delete(id);
+        }
+      }
+      if (host.delete !== undefined) await host.delete(id);
+      else if (entry?.session.deleteStored !== undefined) await entry.session.deleteStored();
+      else if (closedDeleteStored.has(id)) await closedDeleteStored.get(id)!();
+      else throw sessionNotFound(id);
+      closedDeleteStored.delete(id);
+    } finally {
+      opening.delete(id);
     }
-    if (host.delete !== undefined) await host.delete(id);
-    else await entry!.session.deleteStored!();
     return {};
   }
 

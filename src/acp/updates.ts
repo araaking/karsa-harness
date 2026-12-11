@@ -79,6 +79,9 @@ export class TurnTranslator {
             await this.send({ sessionUpdate: "agent_message_chunk", content: textBlock(event.delta.text) });
           }
         } else if (event.delta.type === "thinking_delta") {
+          // Thought chunks go out only when thinking was explicitly opted into (config or the
+          // client's own `thinking` config option) — never by default. plan/compaction updates
+          // are standard v1 kinds sent as-is; `notice` is never sent. (See PLAN v0.4.)
           if (this.opts.showThinking === true && event.delta.text !== "") {
             await this.send({ sessionUpdate: "agent_thought_chunk", content: textBlock(event.delta.text) });
           }

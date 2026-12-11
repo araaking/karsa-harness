@@ -7,7 +7,9 @@ import {
   findSkill,
   isValidSkillName,
   loadSkill,
+  skillApplies,
   SKILL_FILE,
+  type DiscoverOptions,
   type Skill,
   type SkillRoot,
 } from "./discover";
@@ -23,9 +25,11 @@ export interface SkillManageOptions {
   onWarning: (message: string) => void;
   /** Fetch override for `import_url` (tests). Default global `fetch`. */
   fetch?: typeof fetch;
+  /** Session conditions (`platforms:`/`tools:`): mutating actions act on the skill the session actually sees. */
+  condition?: DiscoverOptions;
 }
 
-/** Longest response `import_url` will read, in characters. */
+/** Longest response `import_url` will read, in BYTES (enforced while streaming, not after buffering). */
 export const MAX_IMPORT_CHARS = 512 * 1024;
 
 /** Longest SKILL.md the tool accepts, in characters. */
@@ -42,13 +46,41 @@ const schema = Type.Object({
     description:
       "create: a new skill (content = the whole SKILL.md). patch: replace old_text with new_text in SKILL.md or in file_path. write_file: create or overwrite a supporting file (file_path, content). delete: remove a skill of the user's own folder (never a project skill). import_url: fetch a SKILL.md from url (http/https) and create it as a skill; the name comes from its frontmatter.",
   }),
-  name: Type.String({ description: "Skill name: lowercase letters, digits and hyphens, at most 64. For import_url the name is taken from the fetched frontmatter; a given name must match it." }),
+  name: Type.Optional(Type.String({ description: "Skill name: lowercase letters, digits and hyphens, at most 64. Omit for import_url (the name comes from the fetched frontmatter); if given there it must match." })),
   content: Type.Optional(Type.String({ description: "create: the whole SKILL.md (frontmatter with name and description, then the body). write_file: the file's content." })),
   old_text: Type.Optional(Type.String({ description: "patch: exact text to replace; must occur exactly once." })),
   new_text: Type.Optional(Type.String({ description: "patch: the replacement text." })),
   file_path: Type.Optional(Type.String({ description: "patch: a file in the skill folder instead of SKILL.md. write_file: where to write, for example references/notes.md (never SKILL.md)." })),
   url: Type.Optional(Type.String({ minLength: 1, description: "import_url: the http(s) URL of a SKILL.md file." })),
 });
+
+class ImportTooLarge extends Error {}
+
+/** Reads a response body under a BYTE cap, aborting the stream the moment the cap is passed. */
+async function readCapped(response: Response): Promise<string> {
+  const body = (response as { body?: ReadableStream<Uint8Array> | null }).body;
+  if (body !== undefined && body !== null && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let total = 0;
+    let out = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_IMPORT_CHARS) {
+        await reader.cancel().catch(() => {});
+        throw new ImportTooLarge("import body exceeds the byte cap");
+      }
+      out += decoder.decode(value, { stream: true });
+    }
+    return out + decoder.decode();
+  }
+  // Bodies without a reader (test doubles): still byte-checked before use.
+  const text = await response.text();
+  if (new TextEncoder().encode(text).byteLength > MAX_IMPORT_CHARS) throw new ImportTooLarge("import body exceeds the byte cap");
+  return text;
+}
 
 function countMatches(haystack: string, needle: string): number {
   let count = 0;
@@ -100,7 +132,7 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
 
   /** The skill to change: it must be the one the model gets, and it must live in the user root. */
   async function editable(name: string): Promise<{ ok: true; skill: Skill } | { ok: false; error: string }> {
-    const effective = await findSkill(options.roots, name, options.onWarning);
+    const effective = await findSkill(options.roots, name, options.onWarning, options.condition ?? {});
     if (!effective) return { ok: false, error: `Skill "${name}" not found. Use action "create" to make it.` };
     if (effective.scope === "project") {
       return {
@@ -119,7 +151,10 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     const check = checkSkillText(content, name);
     if (!check.ok) return errorResult(`Invalid SKILL.md: ${check.error}`);
     for (const root of projectRoots) {
-      if ((await loadSkill(root, name)).kind !== "absent") {
+      const existing = await loadSkill(root, name);
+      // Only an APPLICABLE project skill would hide the new one; a conditional skill that does
+      // not apply in this session does not shadow (same rule as discovery).
+      if (existing.kind === "skill" && skillApplies(existing.skill, options.condition ?? {})) {
         return errorResult(`A project skill named "${name}" already exists and would hide a new one. Pick another name.`);
       }
     }
@@ -205,7 +240,7 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
   }
 
   async function removeSkill(name: string): Promise<ToolResult> {
-    const effective = await findSkill(options.roots, name, options.onWarning);
+    const effective = await findSkill(options.roots, name, options.onWarning, options.condition ?? {});
     if (!effective) return errorResult(`Skill "${name}" not found.`);
     if (effective.scope === "project") {
       return errorResult(
@@ -244,17 +279,29 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
       return errorResult(`Cannot fetch ${url}: ${errorMessage(e)}`);
     }
     if (!response.ok) return errorResult(`Fetching ${url} failed with HTTP ${response.status}.`);
+    // A redirect may not smuggle the import to a non-http(s) scheme.
+    if (response.url !== "") {
+      let final: URL;
+      try {
+        final = new URL(response.url);
+      } catch {
+        return errorResult(`The fetch of ${url} redirected somewhere invalid. Nothing was imported.`);
+      }
+      if (final.protocol !== "http:" && final.protocol !== "https:") {
+        return errorResult(`The fetch of ${url} redirected to a non-http(s) URL (${final.protocol}). Nothing was imported.`);
+      }
+    }
     const declared = Number(response.headers.get("content-length") ?? "");
     if (Number.isFinite(declared) && declared > MAX_IMPORT_CHARS) {
-      return errorResult(`The file at ${url} is ${declared} bytes; the import limit is ${MAX_IMPORT_CHARS}.`);
+      return errorResult(`The file at ${url} is ${declared} bytes; the import limit is ${MAX_IMPORT_CHARS} bytes.`);
     }
     let content: string;
     try {
-      content = await response.text();
+      content = await readCapped(response);
     } catch (e) {
+      if (e instanceof ImportTooLarge) return errorResult(`The file at ${url} is larger than the import limit (${MAX_IMPORT_CHARS} bytes). Nothing was imported.`);
       return errorResult(`Cannot read ${url}: ${errorMessage(e)}`);
     }
-    if (content.length > MAX_IMPORT_CHARS) return errorResult(`The file at ${url} is too large to import (limit ${MAX_IMPORT_CHARS} characters).`);
     const fm = parseFrontmatter(content);
     const name = fm?.meta.name;
     if (name === undefined || !isValidSkillName(name)) {
@@ -296,19 +343,20 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
         return errorResult(`Unknown action "${a.action}". Use create, patch, write_file, delete or import_url.`);
       }
       try {
-        if (a.action === "import_url") return await importUrl(a.url, a.name, signal);
-        if (!isValidSkillName(a.name)) {
-          return errorResult(`"${a.name}" is not a valid skill name (lowercase letters, digits and hyphens, at most 64, starting with a letter or digit).`);
+        const name = typeof a.name === "string" ? a.name : "";
+        if (a.action === "import_url") return await importUrl(a.url, name, signal);
+        if (!isValidSkillName(name)) {
+          return errorResult(`"${name}" is not a valid skill name (lowercase letters, digits and hyphens, at most 64, starting with a letter or digit).`);
         }
         switch (a.action) {
           case "create":
-            return await create(a.name, a.content);
+            return await create(name, a.content);
           case "patch":
-            return await patch(a.name, a.file_path, a.old_text, a.new_text);
+            return await patch(name, a.file_path, a.old_text, a.new_text);
           case "delete":
-            return await removeSkill(a.name);
+            return await removeSkill(name);
           default:
-            return await writeSupportFile(a.name, a.file_path, a.content);
+            return await writeSupportFile(name, a.file_path, a.content);
         }
       } catch (e) {
         return errorResult(`skill_manage failed: ${errorMessage(e)}`);

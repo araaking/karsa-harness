@@ -1,7 +1,7 @@
 // `karsa chat`: an interactive loop on plain readline.
 
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { extname, isAbsolute, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { formatListedSession, listStoredSessions } from "./acp-store";
@@ -124,7 +124,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     throw new CliError("Give either --branch or --resume, not both.", 2);
   }
   if (values.branch !== undefined) {
-    const source = await loadSessionForChat(loaded.home, deps.cwd, values.branch);
+    const source = await loadSessionForChat(loaded.home, deps.cwd, values.branch, { repair: false }); // branching never rewrites the parent log
     const atSeq = parseBranchAt(values.at, source.replay.lastSeq);
     resume = await branchStoredSession(loaded.home, source, {
       newId: deps.newSessionId?.() ?? randomUUID().slice(0, 8),
@@ -247,8 +247,14 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
       const image = parseImageLine(text);
       if (image !== undefined) {
         const mediaType = IMAGE_MEDIA[extname(image.path).toLowerCase()]!;
-        const filePath = isAbsolute(image.path) ? image.path : resolve(deps.cwd, image.path);
+        // Relative image paths belong to the SESSION's folder (a resumed session runs in its own
+        // header cwd), not to wherever this chat process happened to be launched.
+        const sessionCwd = resume?.replay.header.cwd || deps.cwd;
+        const filePath = isAbsolute(image.path) ? image.path : resolve(sessionCwd, image.path);
         try {
+          const info = await stat(filePath);
+          if (!info.isFile()) throw new Error("not a file");
+          if (info.size > 20 * 1024 * 1024) throw new Error(`the file is ${info.size} bytes; images are limited to 20 MB`);
           const data = await readFile(filePath);
           await agent.promptContent([
             { type: "image", data: data.toString("base64"), mediaType },

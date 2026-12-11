@@ -87,7 +87,21 @@ export function toWireMessages(messages: Message[]): WireMessage[] {
     if (m.role === "tool") {
       const text = textOf(m.content);
       const block: WireBlock = { type: "tool_result", tool_use_id: m.toolCallId };
-      if (text !== "") block.content = text;
+      const hasImage = m.content.some((c) => c.type === "image");
+      if (hasImage) {
+        // Images inside a tool result (MCP screenshots…) become content blocks — dropping them
+        // silently would also leave an image-only result with no content at all.
+        const parts: WireBlock[] = [];
+        for (const c of m.content) {
+          if (c.type === "text" && c.text !== "") parts.push({ type: "text", text: c.text });
+          else if (c.type === "image") {
+            parts.push({ type: "image", source: { type: "base64", media_type: c.mediaType, data: c.data } });
+          }
+        }
+        block.content = parts;
+      } else if (text !== "") {
+        block.content = text;
+      }
       if (m.isError) block.is_error = true;
       push("user", [block]);
     } else if (m.role === "user") {

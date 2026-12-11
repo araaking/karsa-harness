@@ -232,14 +232,14 @@ function clientReadTool(fs: ClientFs, cwd: string): Tool {
       const resource = raw !== "" ? absOf(raw) : raw;
       return { action: "read", resource, summary: `Read ${resource}` };
     },
-    async execute(_id, params) {
+    async execute(_id, params, signal) {
       const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, unknown>;
       const path = typeof p.path === "string" ? p.path : "";
       if (path === "") return errResult("read needs a path.");
       const abs = absOf(path);
       let content: string;
       try {
-        content = await fs.readTextFile(abs);
+        content = await fs.readTextFile(abs, signal);
       } catch (e) {
         return errResult(`Cannot read ${abs}: ${errorMessage(e)}`);
       }
@@ -247,6 +247,7 @@ function clientReadTool(fs: ClientFs, cwd: string): Tool {
       if (lines[lines.length - 1] === "") lines.pop();
       const offset = typeof p.offset === "number" && p.offset >= 1 ? Math.floor(p.offset) : 1;
       const limit = typeof p.limit === "number" && p.limit >= 1 ? Math.floor(p.limit) : 2000;
+      if (lines.length === 0 && offset <= 1) return okResult("", { path: abs, totalLines: 0 }); // an empty file reads as empty, not as an error
       if (offset > lines.length) return errResult(`offset ${offset} is beyond the end of the file (${lines.length} lines).`);
       const slice = lines.slice(offset - 1, offset - 1 + Math.min(limit, 2000)).join("\n");
       const capped = truncateMiddle(slice);
@@ -275,14 +276,14 @@ function clientWriteTool(fs: ClientFs, cwd: string): Tool {
       const resource = raw !== "" ? absOf(raw) : raw;
       return { action: "write", resource, summary: `Write ${resource}` };
     },
-    async execute(_id, params) {
+    async execute(_id, params, signal) {
       const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, unknown>;
       const path = typeof p.path === "string" ? p.path : "";
       const content = typeof p.content === "string" ? p.content : undefined;
       if (path === "" || content === undefined) return errResult("write needs a path and content.");
       const abs = absOf(path);
       try {
-        await fs.writeTextFile(abs, content);
+        await fs.writeTextFile(abs, content, signal);
       } catch (e) {
         return errResult(`Cannot write ${abs}: ${errorMessage(e)}`);
       }
@@ -318,25 +319,41 @@ function clientBashTool(
       const started = Date.now();
       let id: string;
       try {
-        id = await term.create(command, [], cwd);
+        id = await term.create(command, [], cwd, signal);
       } catch (e) {
         return errResult(`The client terminal could not start the command: ${errorMessage(e)}`);
       }
       try {
-        const waitP = term.waitForExit(id).then(
+        const waitP = term.waitForExit(id, signal).then(
           (v) => ({ kind: "exit" as const, v }),
           () => ({ kind: "exit" as const, v: null }),
         );
-        const timeoutP = new Promise<{ kind: "timeout" }>((res) => setTimeout(() => res({ kind: "timeout" }), timeoutMs));
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutP = new Promise<{ kind: "timeout" }>((res) => {
+          timer = setTimeout(() => res({ kind: "timeout" }), timeoutMs);
+        });
         const abortP = new Promise<{ kind: "abort" }>((res) => {
           if (signal === undefined) return;
           if (signal.aborted) res({ kind: "abort" });
           else signal.addEventListener("abort", () => res({ kind: "abort" }), { once: true });
         });
         const raced = await Promise.race([waitP, timeoutP, abortP]);
-        if (raced.kind !== "exit") await term.kill(id).catch(() => {});
+        if (timer !== undefined) clearTimeout(timer);
+        let exitStatus = raced.kind === "exit" ? raced.v : null;
+        if (raced.kind !== "exit") {
+          // Kill, then give the EXIT a short grace to actually land before collecting output —
+          // fetching output/release immediately can lose the final output and leave the client's
+          // process running. Cleanup calls deliberately carry NO abort signal: an aborted signal
+          // would cancel the very requests that end the terminal.
+          await term.kill(id).catch(() => {});
+          const grace = await Promise.race([
+            term.waitForExit(id).then((v) => v, () => null),
+            new Promise<null>((res) => setTimeout(() => res(null), 2000)),
+          ]);
+          exitStatus = grace;
+        }
         const out = await term.output(id).catch(() => ({ output: "", exitStatus: null }));
-        const exitStatus = raced.kind === "exit" ? raced.v : out.exitStatus;
+        if (exitStatus === null) exitStatus = out.exitStatus ?? null;
         const exitCode = exitStatus?.exitCode ?? null;
         const durationS = (Date.now() - started) / 1000;
         const body = truncateMiddle(out.output);
@@ -468,8 +485,8 @@ function createHost(ctx: HostContext): SessionHost {
         // The ACP server owns the translator flag; nothing session-side to flip.
       },
       deleteStored: async () => {
-        const dir = await findStoredSessionDirAnywhere(home, session.sessionId);
-        if (dir !== undefined) await rm(dir, { recursive: true, force: true });
+        // This session's OWN folder — never an id lookup that could match another project's log.
+        await rm(session.dir, { recursive: true, force: true });
       },
       close() {
         closed ??= (async () => {

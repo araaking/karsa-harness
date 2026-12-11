@@ -38,6 +38,18 @@ export class UsageTracker {
   }
 
   /**
+   * Adds usage spent by a CHILD agent (subagent) to the totals WITHOUT touching `last`:
+   * the child's final call says nothing about this agent's context-window occupancy, so the
+   * context guard must keep reading this agent's own last call. Cost knowledge follows record.
+   */
+  addExternal(usage: Usage, cost: number | undefined): void {
+    this.total = addUsage(this.total, usage);
+    this.count++;
+    if (cost === undefined || !Number.isFinite(cost)) this.costKnown = false;
+    else this.costSum += cost;
+  }
+
+  /**
    * Seeds the tracker from an earlier run of the same session (resume). `cost` is the known total,
    * or `undefined` when any earlier call's cost was unknown. Meant to be called before `record`.
    */

@@ -58,7 +58,7 @@ type WireMessage =
   | { role: "system"; content: string }
   | { role: "user"; content: string | WirePart[] }
   | { role: "assistant"; content: string | null; tool_calls?: WireToolCall[] }
-  | { role: "tool"; tool_call_id: string; content: string };
+  | { role: "tool"; tool_call_id: string; content: string | WirePart[] };
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -82,7 +82,18 @@ export function toWireMessages(system: string, messages: Message[]): WireMessage
       }
       out.push({ role: "user", content: hasImage ? parts : textOf(m.content) });
     } else if (m.role === "tool") {
-      out.push({ role: "tool", tool_call_id: m.toolCallId, content: textOf(m.content) });
+      // Tool-result images (e.g. from an MCP screenshot tool) ride along as parts — the plain
+      // string form is kept when there are none, for servers that only accept that.
+      const parts: WirePart[] = [];
+      let hasImage = false;
+      for (const c of m.content) {
+        if (c.type === "text" && c.text !== "") parts.push({ type: "text", text: c.text });
+        else if (c.type === "image") {
+          hasImage = true;
+          parts.push({ type: "image_url", image_url: { url: `data:${c.mediaType};base64,${c.data}` } });
+        }
+      }
+      out.push({ role: "tool", tool_call_id: m.toolCallId, content: hasImage ? parts : textOf(m.content) });
     } else {
       const calls: WireToolCall[] = [];
       for (const c of m.content) {
@@ -252,11 +263,15 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
           if (!choice) continue;
           const delta = choice.delta;
           if (delta) {
-            for (const r of [delta.reasoning_content, delta.reasoning]) {
-              if (typeof r === "string" && r !== "") {
-                reasoning += r;
-                yield { type: "thinking_delta", text: r };
-              }
+            // Servers that mirror one reasoning stream into BOTH fields must not double it:
+            // take reasoning_content when present, else reasoning — never both from one delta.
+            const r =
+              typeof delta.reasoning_content === "string" && delta.reasoning_content !== ""
+                ? delta.reasoning_content
+                : delta.reasoning;
+            if (typeof r === "string" && r !== "") {
+              reasoning += r;
+              yield { type: "thinking_delta", text: r };
             }
             if (typeof delta.content === "string" && delta.content !== "") {
               text += delta.content;

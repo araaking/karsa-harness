@@ -28,7 +28,7 @@ export interface McpRemoteServer {
   name: string;
   url: string;
   /** Static headers for every request (for example an Authorization bearer the client supplied). */
-  headers: Record<string, string>;
+  headers?: Record<string, string>;
   transport: "http" | "sse";
 }
 
@@ -96,13 +96,15 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
   let stderrTail = "";
   let transport: StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
   if (isRemote(server)) {
-    const headers = Object.keys(server.headers).length > 0 ? server.headers : undefined;
+    const headers = server.headers !== undefined && Object.keys(server.headers).length > 0 ? server.headers : undefined;
     const url = new URL(server.url);
     // The SSE transport has no headers option for its stream request; wrap fetch for both,
     // and also pass requestInit headers where the transport honours them (every POST).
     const fetchWithHeaders = (url: string | URL, init?: RequestInit): Promise<Response> => {
       const merged = new Headers(init?.headers);
-      if (headers !== undefined) for (const [k, v] of Object.entries(headers)) merged.set(k, v);
+      // Static headers fill in gaps only: a header the transport itself set for THIS request
+      // (session id, protocol version, …) must never be overwritten by a static one.
+      if (headers !== undefined) for (const [k, v] of Object.entries(headers)) if (!merged.has(k)) merged.set(k, v);
       return fetch(url, { ...init, headers: merged });
     };
     transport =

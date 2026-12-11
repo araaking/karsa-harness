@@ -28,6 +28,7 @@ Runs a Telegram bot for this Karsa (long polling; no public server needed). Conf
   [telegram]
   token_env = "TELEGRAM_BOT_TOKEN"   # env var holding the bot token from @BotFather
   allowed_chat_ids = [123456789]     # chats that may talk to the bot (empty denies everyone)
+  allowed_user_ids = [123456789]     # group chats ALSO require the sender to be listed here
   cwd = "/path/to/project"           # optional working folder for new sessions
 
 Commands in the chat: /new, /sessions, /resume <id>, /compact, /cancel, /help.
@@ -69,6 +70,12 @@ export interface TelegramHandler {
 export interface TelegramHandlerOptions {
   api: TelegramApiLike;
   allowedChatIds: readonly number[];
+  /**
+   * User ids allowed to speak in GROUP chats. A whitelisted group chat id alone would trust
+   * every member with prompts and permission answers, so group messages additionally require
+   * the SENDER (`message.from.id`) to be listed here. Private chats need no entry.
+   */
+  allowedUserIds?: readonly number[];
   /** Folder whose sessions `/sessions` lists. */
   listingCwd: string;
   home: string;
@@ -76,6 +83,19 @@ export interface TelegramHandlerOptions {
   maxCostUsd?: number;
   openSessionFor(chatId: number, resumeRef?: string): Promise<TelegramSessionLike>;
   onError?(message: string): void;
+}
+
+/** First `limit` UTF-16 units of `line`, cut on a code-point boundary (never inside a surrogate pair). */
+function takeCodePoints(line: string, limit: number): { head: string; rest: string } {
+  let units = 0;
+  let end = 0;
+  for (const ch of line) {
+    if (units + ch.length > limit) break;
+    units += ch.length;
+    end += ch.length;
+  }
+  if (end === 0 && line !== "") end = [...line][0]!.length; // degenerate limit: always make progress
+  return { head: line.slice(0, end), rest: line.slice(end) };
 }
 
 /** Splits a reply into Telegram-sized chunks (4096), preferring line boundaries. */
@@ -93,8 +113,11 @@ export function splitTelegramText(text: string, limit = 4096): string[] {
     if (cur !== "") chunks.push(cur);
     cur = "";
     while (line.length > limit) {
-      chunks.push(line.slice(0, limit));
-      line = line.slice(limit);
+      // By code points, not UTF-16 units: slicing at 4096 could sever an emoji's surrogate
+      // pair, and Telegram would reject both halves (losing the reply entirely).
+      const { head, rest } = takeCodePoints(line, limit);
+      chunks.push(head);
+      line = rest;
     }
     cur = line;
   }
@@ -289,6 +312,32 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
     const text = typeof message?.text === "string" ? message.text : "";
     if (chatId === undefined) return;
 
+    // Authorization FIRST — including the immediate shortcuts below. A whitelisted chat id is
+    // enough in a PRIVATE chat (the chat id IS the user id there), but in a group every member
+    // shares that id, so the sender must be listed in allowed_user_ids too; otherwise any group
+    // member could prompt the agent and answer its permission questions.
+    const chatType = typeof chat?.type === "string" ? chat.type : "private";
+    const from = asRecord(message?.from);
+    const fromId = typeof from?.id === "number" ? from.id : undefined;
+    const isGroup = chatType === "group" || chatType === "supergroup";
+    if (!opts.allowedChatIds.includes(chatId)) {
+      // Same onboarding reply handleText sends (chained messages never get here unauthorized).
+      if (text.trim() !== "") {
+        await sendText(
+          chatId,
+          `Not authorized. Your chat id is ${chatId}. Add it to [telegram] allowed_chat_ids in ~/.karsa/config.toml to use this bot.`,
+        ).catch(() => {});
+      }
+      return;
+    }
+    if (isGroup && (fromId === undefined || !(opts.allowedUserIds ?? []).includes(fromId))) {
+      await sendText(
+        chatId,
+        `Group chats also require the sender in [telegram] allowed_user_ids (your user id is ${fromId ?? "?"}). Ask the bot owner to add it.`,
+      ).catch(() => {});
+      return;
+    }
+
     // Permission answers and /cancel act immediately, ahead of a running prompt.
     const ask = pending.get(chatId);
     if (ask !== undefined) {
@@ -308,6 +357,10 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
     const prev = chains.get(chatId) ?? Promise.resolve();
     const next = prev.then(() => handleText(chatId, text)).catch((e) => report(`handling a message failed: ${errorMessage(e)}`));
     chains.set(chatId, next);
+    const cleanup = (): void => {
+      if (chains.get(chatId) === next) chains.delete(chatId);
+    };
+    void next.then(cleanup, cleanup);
     await next;
   }
 
@@ -337,7 +390,15 @@ export function createTelegramApi(token: string, fetchFn: typeof fetch = fetch):
       });
       const body = (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined;
       if (!res.ok || body?.ok === false) {
-        throw new Error(`Telegram ${method} failed: ${String(body?.description ?? `HTTP ${res.status}`)}`);
+        const err = new Error(
+          `Telegram ${method} failed: ${String(body?.description ?? `HTTP ${res.status}`)}`,
+        ) as Error & { retryAfterMs?: number };
+        const params = body?.parameters as Record<string, unknown> | undefined;
+        const retryAfter = params?.retry_after;
+        if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0) {
+          err.retryAfterMs = retryAfter * 1000;
+        }
+        throw err;
       }
       return body?.result;
     },
@@ -430,6 +491,7 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
   handler = createTelegramHandler({
     api,
     allowedChatIds: cfg.allowedChatIds,
+    allowedUserIds: cfg.allowedUserIds ?? [],
     listingCwd: sessionCwd,
     home,
     maxTurns: loaded.config.limits.maxTurns,
@@ -444,14 +506,24 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
   );
   try {
     let offset = 0;
+    let backoffMs = 2000;
     while (!abortCtl.signal.aborted) {
       let updates: unknown;
       try {
         updates = await api.request("getUpdates", { offset, timeout: 30 }, abortCtl.signal);
+        backoffMs = 2000; // a successful poll resets the failure backoff
       } catch (e) {
         if (abortCtl.signal.aborted) break;
-        warn(`getUpdates failed: ${errorMessage(e)}; retrying in 2s`);
-        await sleep(2000, abortCtl.signal);
+        // Honor Telegram's retry_after when it sends one; otherwise exponential backoff
+        // 2s → 60s instead of hammering the API every 2 seconds through an outage.
+        const retryAfterMs = (e as { retryAfterMs?: unknown }).retryAfterMs;
+        const delay =
+          typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+            ? Math.min(retryAfterMs, 300_000)
+            : backoffMs;
+        warn(`getUpdates failed: ${errorMessage(e)}; retrying in ${Math.round(delay / 1000)}s`);
+        if (typeof retryAfterMs !== "number") backoffMs = Math.min(backoffMs * 2, 60_000);
+        await sleep(delay, abortCtl.signal);
         continue;
       }
       const list = Array.isArray(updates) ? updates : [];

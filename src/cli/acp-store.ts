@@ -31,16 +31,26 @@ export async function findSessionFolder(home: string, cwd: string, sessionId: st
   return pick.ok ? join(root, pick.name) : undefined;
 }
 
-/** The folder of one stored session in ANY project, by exact id; `undefined` when there is none. */
+/**
+ * The folder of one stored session in ANY project, by exact id; `undefined` when there is none.
+ * An id matching sessions in MORE THAN ONE project is ambiguous and throws: callers that DELETE
+ * by this result must never silently pick the first hit and erase another project's log.
+ */
 export async function findStoredSessionDirAnywhere(home: string, sessionId: string): Promise<string | undefined> {
   if (sessionId === "last") return undefined;
   const base = join(home, "sessions");
+  const hits: string[] = [];
   for (const rootName of await names(base)) {
     const root = join(base, rootName);
     const pick = pickSessionFolder(await names(root), sessionId);
-    if (pick.ok) return join(root, pick.name);
+    if (pick.ok) hits.push(join(root, pick.name));
   }
-  return undefined;
+  if (hits.length > 1) {
+    throw new Error(
+      `The session id "${sessionId}" matches sessions in more than one project:\n${hits.map((h) => `  ${h}`).join("\n")}\nRefusing to guess.`,
+    );
+  }
+  return hits[0];
 }
 
 /** The conversation of a stored session as a person would see it; `undefined` when there is no such session. */

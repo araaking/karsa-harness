@@ -76,6 +76,25 @@ describe("parallel tool execution", () => {
     expect(asked).toEqual(["c1", "c2"]);
   });
 
+  test("an abort during a later permission question does not invoke the already-approved call", async () => {
+    const { state, tools } = timedTools();
+    const h = makeAgent([twoCalls(), textReply("done")], {
+      tools,
+      limits: { parallelTools: true },
+      hooks: {
+        beforeToolCall: async (call) => {
+          if (call.id === "c2") await sleep(40); // user deliberates; the abort lands here
+          return { decision: "allow" as const, source: "rule" as const };
+        },
+      },
+    });
+    const p = h.agent.prompt("go");
+    setTimeout(() => h.agent.abort(), 10);
+    const r = await p;
+    expect(r.stopReason).toBe("cancelled");
+    expect(state.maxActive).toBe(0); // c1 was approved but never invoked after the abort
+  });
+
   test("a denied call in a parallel turn is not executed, the rest still run", async () => {
     const { state, tools } = timedTools();
     const h = makeAgent([twoCalls(), textReply("done")], {
@@ -145,6 +164,27 @@ describe("steering and follow-ups", () => {
     expect(h.events.filter((e) => e.type === "agent_start")).toHaveLength(2);
     expect(h.llm.requests[2]!.messages.at(-1)).toMatchObject({ role: "user" });
     expect(JSON.stringify(h.llm.requests[2]!.messages.at(-1))).toContain("and then this");
+  });
+
+  test("an aborted follow-up resolves cancelled and never runs a phantom prompt cycle", async () => {
+    const holder: { agent?: Agent; follow?: Promise<{ stopReason: string }> } = {};
+    const t = toolWith("t", async () => {
+      holder.follow = holder.agent!.followUp("PHANTOM-FOLLOWUP");
+      await sleep(40);
+      return ok("r");
+    });
+    const h = makeAgent([toolCallTurn([{ id: "c1", name: "t", args: {} }]), textReply("one")], { tools: [t] });
+    holder.agent = h.agent;
+    const p = h.agent.prompt("go");
+    setTimeout(() => h.agent.abort(), 10);
+    const first = await p;
+    expect(first.stopReason).toBe("cancelled");
+    const followResult = await holder.follow!;
+    expect(followResult.stopReason).toBe("cancelled");
+    // No phantom cycle: the queued text never enters history/log and no second prompt starts.
+    expect(JSON.stringify(h.agent.messages)).not.toContain("PHANTOM-FOLLOWUP");
+    expect(h.llm.calls).toBe(1);
+    expect(h.events.filter((e) => e.type === "agent_start")).toHaveLength(1);
   });
 
   test("followUp while idle behaves like prompt", async () => {

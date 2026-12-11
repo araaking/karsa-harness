@@ -92,9 +92,13 @@ export async function loadSessionForResume(home: string, cwd: string, ref: strin
 }
 
 /** Reads one session folder for resuming, repairing a torn last line first (see above). */
-export async function loadStoredSessionDir(dir: string, logPath: string = sessionLogPath(dir)): Promise<StoredSession> {
+export async function loadStoredSessionDir(
+  dir: string,
+  logPath: string = sessionLogPath(dir),
+  repair = true,
+): Promise<StoredSession> {
   const stored = await readStoredSession(dir, logPath);
-  if (stored.tornTail) {
+  if (repair && stored.tornTail) {
     try {
       await writeFile(logPath, stored.validText, "utf8");
     } catch (e) {
@@ -144,22 +148,35 @@ export async function findSessionDirAnywhere(home: string, ref: string): Promise
 }
 
 /**
- * Resolves a chat `--resume` reference: a path to a log/folder, an id in this folder's sessions,
- * or (fallback) an id in any other project. The returned session keeps its own header `cwd`,
- * so the caller should run the session in that folder.
+ * Resolves a chat `--resume` reference: a path to a log/folder, `last` (the newest session in ANY
+ * project), an id in this folder's sessions, or (fallback) an id in any other project. The
+ * returned session keeps its own header `cwd`, so the caller should run the session in that folder.
+ *
+ * A session FOUND in this folder whose log fails to load surfaces that error as-is: falling back
+ * to another project's session with the same id would silently continue the wrong conversation.
+ * `repair: false` reads without rewriting a torn tail (branching must not touch the parent log).
  */
-export async function loadSessionForChat(home: string, cwd: string, ref: string): Promise<StoredSession> {
+export async function loadSessionForChat(
+  home: string,
+  cwd: string,
+  ref: string,
+  opts?: { repair?: boolean },
+): Promise<StoredSession> {
+  const repair = opts?.repair ?? true;
   if (looksLikePath(ref)) {
     const { dir, logPath } = await resolveSessionRef(home, cwd, ref);
-    return loadStoredSessionDir(dir, logPath);
+    return loadStoredSessionDir(dir, logPath, repair);
   }
-  try {
-    const dir = await findSessionDir(home, cwd, ref);
-    return loadStoredSessionDir(dir);
-  } catch {
+  if (ref === "last") {
     const dir = await findSessionDirAnywhere(home, ref);
-    return loadStoredSessionDir(dir);
+    return loadStoredSessionDir(dir, sessionLogPath(dir), repair);
   }
+  const pick = pickSessionFolder(await folderNames(sessionsRoot(home, cwd)), ref);
+  if (pick.ok) {
+    return loadStoredSessionDir(join(sessionsRoot(home, cwd), pick.name), undefined, repair);
+  }
+  const dir = await findSessionDirAnywhere(home, ref);
+  return loadStoredSessionDir(dir, sessionLogPath(dir), repair);
 }
 
 /** Parses a `--at <seq>` branch point; `undefined` means the whole log. */
@@ -204,7 +221,8 @@ export async function branchStoredSession(
   try {
     await mkdir(dir, { recursive: true });
     const text = `${[JSON.stringify(header), ...entries.map((e) => JSON.stringify(e))].join("\n")}\n`;
-    await writeFile(logPath, text, "utf8");
+    // `wx`: a (timestamp, id) collision must fail loudly instead of overwriting an existing log.
+    await writeFile(logPath, text, { encoding: "utf8", flag: "wx" });
   } catch (e) {
     throw new CliError(`Cannot create the branch in ${dir}: ${errorMessage(e)}`);
   }

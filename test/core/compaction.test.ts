@@ -73,11 +73,11 @@ describe("tryCompactMessages (pure)", () => {
 });
 
 describe("agent compaction (automatic at the window threshold)", () => {
-  const limits = { contextWindow: 100, compaction: { keepRecent: 4 } };
+  const limits = { contextWindow: 100_000, compaction: { keepRecent: 4 } };
 
   test("instead of stopping, the history is compacted and the model is called again", async () => {
     const turns = [
-      ...longTurns(3, (i) => usage(i === 2 ? 90 : 10)),
+      ...longTurns(3, (i) => usage(i === 2 ? 90_000 : 10_000)),
       textReply("continued", { usage: usage(10) }),
     ];
     const h = makeAgent(turns, { tools: [longTool], limits });
@@ -94,10 +94,10 @@ describe("agent compaction (automatic at the window threshold)", () => {
   });
 
   test("with compaction disabled the 85% guard still stops", async () => {
-    const turns = [...longTurns(3, (i) => usage(i === 2 ? 90 : 10)), textReply("never")];
+    const turns = [...longTurns(3, (i) => usage(i === 2 ? 90_000 : 10_000)), textReply("never")];
     const h = makeAgent(turns, {
       tools: [longTool],
-      limits: { contextWindow: 100, compaction: { enabled: false, keepRecent: 4 } },
+      limits: { contextWindow: 100_000, compaction: { enabled: false, keepRecent: 4 } },
     });
     const r = await h.agent.prompt("go");
     expect(r).toEqual({ stopReason: "max_tokens", detail: "context_limit" });

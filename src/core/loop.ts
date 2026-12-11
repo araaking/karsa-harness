@@ -10,7 +10,12 @@ import type {
   ToolSpec,
   Usage,
 } from "../llm/types";
-import { resolveCompactionSettings, tryCompactMessages, type CompactionSettings } from "./compaction";
+import {
+  estimateMessagesChars,
+  resolveCompactionSettings,
+  tryCompactMessages,
+  type CompactionSettings,
+} from "./compaction";
 import type { AgentEvent } from "./events";
 import type { GateDecision, Hooks } from "./hooks";
 import type { EntryDataMap, EntryType } from "./session-log";
@@ -167,6 +172,12 @@ async function tryCompact(env: LoopEnv): Promise<boolean> {
   if (!settings.enabled) return false;
   const result = tryCompactMessages(env.messages, settings);
   if (!result) return false;
+  // Fit check: bypassing the guard is only honest when the compacted history plausibly fits the
+  // window. If even the kept tail alone is too big, stop cleanly with the guard's message instead
+  // of spending a model call that the provider will reject with a context-length error.
+  if (env.limits.contextWindow !== undefined && estimateMessagesChars(result.messages) / 4 >= env.limits.contextWindow) {
+    return false;
+  }
   env.messages.splice(0, env.messages.length, ...result.messages);
   env.usage.clearLastCall();
   await env.log("compaction/run", {
@@ -273,14 +284,11 @@ async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<ModelResult
         return true;
       }
       case "thinking_end": {
-        if (ev.signature !== undefined) {
-          for (let i = content.length - 1; i >= 0; i--) {
-            const c = content[i]!;
-            if (c.type === "thinking") {
-              c.signature = ev.signature;
-              break;
-            }
-          }
+        // The signature belongs to the block that just ended: only the CURRENT last block counts.
+        // (Searching deeper could stamp it onto an older block a later segment has superseded.)
+        const last = content[content.length - 1];
+        if (ev.signature !== undefined && last?.type === "thinking") {
+          last.signature = ev.signature;
         }
         return true;
       }
@@ -432,18 +440,11 @@ async function processCall(
   await env.emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.args });
   const result = await produce();
   const isError = result.isError === true;
-  await env.emit({
-    type: "tool_execution_end",
-    toolCallId: call.id,
-    toolName: call.name,
-    result,
-    isError,
-    durationMs: env.now() - started,
-  });
+  // History entry and log entry land together, BEFORE any emit is awaited: with parallel calls a
+  // listener that delays this call's events must not let a later-finishing call overtake it in
+  // the log, or replay order would diverge from the live history order.
   const message: ToolMessage = { role: "tool", toolCallId: call.id, content: result.content, isError };
   env.messages.push(message);
-  await env.emit({ type: "message_start", message });
-  await env.emit({ type: "message_end", message });
   const details = result.details;
   const outputPath =
     isPlainObject(details) && typeof details.outputPath === "string" ? details.outputPath : undefined;
@@ -453,6 +454,16 @@ async function processCall(
     content: result.content,
     ...(outputPath !== undefined ? { outputPath } : {}),
   });
+  await env.emit({
+    type: "tool_execution_end",
+    toolCallId: call.id,
+    toolName: call.name,
+    result,
+    isError,
+    durationMs: env.now() - started,
+  });
+  await env.emit({ type: "message_start", message });
+  await env.emit({ type: "message_end", message });
   return result;
 }
 
@@ -534,6 +545,9 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
 /** Runs one approved tool call. Never throws. */
 async function executePrepared(env: LoopEnv, call: ToolCallContent, tool: Tool): Promise<ToolResult> {
   const interrupted = () => textResult(INTERRUPTED_TEXT, true);
+  // Never invoke a tool once aborted — in the parallel path approval can predate the abort by
+  // several permission questions, and an approved-but-not-started tool must not run its effects.
+  if (env.signal.aborted) return interrupted();
   let settled = false;
   let updates: Promise<void> = Promise.resolve();
   const onUpdate = (partial: unknown): void => {

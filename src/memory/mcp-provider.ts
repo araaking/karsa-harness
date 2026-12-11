@@ -7,7 +7,8 @@
 //   [memory.mcp]
 //   command = "my-memory-server"        # required (binary on PATH, run without a shell)
 //   args = ["serve"]                    # optional
-//   env = { SOME_TOKEN = "..." }        # optional extra environment for the server
+//   env = { SOME_TOKEN = "..." }        # optional extra env for the server (values are LITERAL —
+//                                      # they land in your config file; Karsa's own secrets are never passed through)
 //   context_tool = "brief"              # optional: called once per session for the context block
 //   tool_prefix = "memory"              # optional tool name prefix (default "memory")
 //
@@ -74,17 +75,32 @@ function toolName(prefix: string, raw: string, taken: Set<string>): string {
   return name;
 }
 
-/** Kills a process; on Windows the whole tree, because a launcher may start a child. */
-function killTree(pid: number): void {
-  try {
-    if (process.platform === "win32") {
-      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true }).on("error", () => {});
-    } else {
-      process.kill(pid);
+/** Kills a process; on Windows the whole tree, because a launcher may start a child. Resolves when the kill is done. */
+function killTree(pid: number): Promise<void> {
+  return new Promise((resolve) => {
+    try {
+      if (process.platform === "win32") {
+        const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
+        const giveUp = setTimeout(() => {
+          killer.kill();
+          resolve();
+        }, 5_000);
+        killer.on("error", () => {
+          clearTimeout(giveUp);
+          resolve();
+        });
+        killer.on("close", () => {
+          clearTimeout(giveUp);
+          resolve();
+        });
+      } else {
+        process.kill(pid);
+        resolve();
+      }
+    } catch {
+      resolve(); // already gone
     }
-  } catch {
-    // already gone
-  }
+  });
 }
 
 interface ListedTool {
@@ -101,9 +117,19 @@ interface Connection {
   close(): Promise<void>;
 }
 
+const SECRET_ENV_NAME = /(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE[_-]?KEY|\bAUTH\b)/i;
+
+/**
+ * The server's environment: Karsa's own process env MINUS secret-shaped variables (LLM API keys,
+ * web/telegram tokens, …). A configured third-party memory server must never inherit the keys
+ * Karsa itself runs on. Variables the user names explicitly in `[memory.mcp] env` are added
+ * afterwards on purpose — those are the operator's deliberate choice for this server.
+ */
 function childEnv(extra: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined) out[k] = v;
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !SECRET_ENV_NAME.test(k)) out[k] = v;
+  }
   return { ...out, ...extra };
 }
 
@@ -127,8 +153,9 @@ async function connect(settings: Required<Pick<GenericSettings, "command">> & Ge
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       const killer = new Promise<void>((resolve) => {
         killTimer = setTimeout(() => {
-          if (pid) killTree(pid);
-          resolve();
+          // Awaited: a fire-and-forget taskkill races process exit and can orphan the server tree.
+          if (pid) void killTree(pid).then(resolve, resolve);
+          else resolve();
         }, SHUTDOWN_GRACE_MS);
       });
       try {
@@ -241,7 +268,11 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
           );
         }
         effective = { command: argv[0]!, args: argv.slice(1) };
-        io.info(`After setup, put this in ~/.karsa/config.toml so later runs find it:\n  [memory.mcp]\n  command = "${effective.command}"`);
+        const argsLine =
+          effective.args.length > 0 ? `\n  args = [${effective.args.map((a) => JSON.stringify(a)).join(", ")}]` : "";
+        io.info(
+          `After setup, put this in ~/.karsa/config.toml so later runs find it:\n  [memory.mcp]\n  command = ${JSON.stringify(effective.command)}${argsLine}`,
+        );
       }
       const conn = await connect(requireCommand(effective), opts.cwd);
       try {

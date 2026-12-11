@@ -415,6 +415,20 @@ describe("reviewer: the review at exit", () => {
     expect(rig.outcomes.map((o) => o.kind)).toEqual(["skill", "skill", "curate"]);
   });
 
+  test("combined reviews count toward the cadence and convert too (equal default intervals)", async () => {
+    // Both counters due together -> kind "combined" every time. Conversion must not require
+    // kind === "skill" exactly, or the curator would never run under the default intervals.
+    const rig = makeRig({ memoryInterval: 1, skillInterval: 1, curatorInterval: 2 });
+    createReviewer(rig.options);
+    for (let i = 0; i < 4; i++) {
+      await rig.source.prompt({ toolIterations: 1 });
+      rig.runs[i]!.agent.finish();
+      await flush();
+    }
+    expect(rig.runs.map((x) => x.request.kind)).toEqual(["combined", "curate", "combined", "curate"]);
+    expect(rig.source.logs.map((l) => l.kind)).toEqual(["combined", "curate", "combined", "curate"]);
+  });
+
   test("without a curator interval every skill review stays a skill review", async () => {
     const rig = makeRig({ memoryPossible: false, skillInterval: 1 });
     createReviewer(rig.options);
