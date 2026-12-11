@@ -13,12 +13,30 @@ export interface TerminalAskOptions {
 
 type Option = PermissionRequest["options"][number];
 
+/** The gate's id for "allow this tool for the rest of the session" (its kind is `allow_always`, the ACP vocabulary). */
+const SESSION_ID = "allow_session";
+
+const isSession = (o: Option): boolean => o.id === SESSION_ID;
+
 /** Maps one typed answer to an option; `undefined` when it is not valid for this request. */
 export function pickOption(answer: string, options: PermissionRequest["options"]): Option | undefined {
   const a = answer.trim().toLowerCase();
   if (/^\d+$/.test(a)) return options[Number(a) - 1];
-  const kind = a === "y" || a === "yes" ? "allow_once" : a === "a" || a === "always" ? "allow_always" : a === "n" || a === "no" ? "reject_once" : undefined;
-  return kind ? options.find((o) => o.kind === kind) : undefined;
+  if (a === "y" || a === "yes") return options.find((o) => o.kind === "allow_once");
+  if (a === "a" || a === "always") return options.find((o) => o.kind === "allow_always" && !isSession(o));
+  if (a === "s" || a === "session") return options.find(isSession);
+  if (a === "n" || a === "no") return options.find((o) => o.kind === "reject_once");
+  return undefined;
+}
+
+/** The letters that are valid for this request, in the order of the numbered choices. */
+export function offeredLetters(options: PermissionRequest["options"]): string[] {
+  return [
+    options.some((o) => o.kind === "allow_once") ? "y" : "",
+    options.some((o) => o.kind === "allow_always" && !isSession(o)) ? "a" : "",
+    options.some(isSession) ? "s" : "",
+    options.some((o) => o.kind === "reject_once") ? "n" : "",
+  ].filter(Boolean);
 }
 
 export function createTerminalAsk(opts: TerminalAskOptions): AskPermission {
@@ -27,12 +45,9 @@ export function createTerminalAsk(opts: TerminalAskOptions): AskPermission {
     const say = (s: string) => void opts.out.write(`${s}\n`);
     say(`Permission needed (${req.tool}): ${req.summary}`);
     req.options.forEach((o, i) => say(`  ${i + 1}) ${o.name}`));
-    const letters = [
-      req.options.some((o) => o.kind === "allow_once") ? "y" : "",
-      req.options.some((o) => o.kind === "allow_always") ? "a" : "",
-      req.options.some((o) => o.kind === "reject_once") ? "n" : "",
-    ].filter(Boolean);
+    const letters = offeredLetters(req.options);
     const prompt = `Choose 1-${req.options.length} or ${letters.join("/")}: `;
+    const list = letters.length > 1 ? `${letters.slice(0, -1).join(", ")} or ${letters[letters.length - 1]}` : letters.join("");
     for (;;) {
       const answer = await opts.reader.readLine(prompt, signal);
       if (answer === undefined || signal.aborted) {
@@ -42,7 +57,9 @@ export function createTerminalAsk(opts: TerminalAskOptions): AskPermission {
       const chosen = pickOption(answer, req.options);
       if (chosen) return { outcome: "selected", optionId: chosen.id };
       const a = answer.trim().toLowerCase();
-      say(a === "a" || a === "always" ? "Always is not offered for this call." : "Please answer with a number, y, a or n.");
+      if (a === "a" || a === "always") say("Always is not offered for this call.");
+      else if (a === "s" || a === "session") say("Allowing for the session is not offered for this call.");
+      else say(`Please answer with a number 1-${req.options.length}, ${list}.`);
     }
   };
 }

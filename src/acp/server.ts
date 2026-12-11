@@ -1,11 +1,14 @@
 // The ACP agent: the methods of Agent Client Protocol v1 that Karsa implements, on top of a
 // `SessionHost` supplied by the wiring layer (cli), which owns the real Karsa sessions.
 //
-// Implemented: initialize, session/new, session/load, session/resume, session/list, session/close,
+// Implemented: initialize, authenticate, session/new, session/load, session/resume, session/list,
+// session/close, session/delete, session/set_mode, session/set_model, session/set_config_option,
 // session/prompt, session/cancel. Everything else is "method not found" (-32601).
+// The client's fs and terminal (when advertised) are used through requests WE send
+// (fs/read_text_file, terminal/create, …); incoming calls to those methods are not ours to answer.
 
-import type { AgentListener, AskPermission, ConversationItem, GateDecision, PromptResult, Tool, ToolCallInfo, Usage } from "../core";
-import { promptToText } from "./content";
+import type { AgentListener, AskPermission, Content, ConversationItem, GateDecision, PromptResult, Tool, ToolCallInfo, Usage } from "../core";
+import { promptToParts, promptToText } from "./content";
 import {
   createConnection,
   ErrorCode,
@@ -21,6 +24,7 @@ import {
   asParams,
   decodeCursor,
   encodeCursor,
+  optAbsolutePaths,
   optString,
   parseMcpServers,
   reqString,
@@ -28,7 +32,11 @@ import {
 } from "./params";
 import { createAsk } from "./permission";
 import { conversationToUpdates } from "./replay";
-import { TurnTranslator } from "./updates";
+import { TurnTranslator, type PlanEntry } from "./updates";
+
+/** Session mode ids, in display order (mirrors the wiring layer's mode names). */
+export const MODE_IDS = ["minimal", "standard", "parallel"] as const;
+const MODE_NAMES: Record<string, string> = { minimal: "Minimal (read-only)", standard: "Standard", parallel: "Parallel" };
 
 export const PROTOCOL_VERSION = 1;
 export const DEFAULT_PAGE_SIZE = 50;
@@ -36,10 +44,55 @@ export const DEFAULT_PAGE_SIZE = 50;
 /** The part of `Agent` the server drives. */
 export interface SessionAgent {
   prompt(text: string): Promise<PromptResult>;
+  /** Rich prompt (text + images); falls back to `prompt(text)` when absent. */
+  promptContent?(parts: Content[]): Promise<PromptResult>;
   abort(): void;
   subscribe(listener: AgentListener): () => void;
   readonly cost: number | undefined;
   readonly lastCallUsage: Usage | undefined;
+}
+
+export interface PlanEntryUpdate {
+  content: string;
+  status: "pending" | "in_progress" | "completed" | "failed";
+  priority?: "high" | "medium" | "low";
+}
+
+/** The client's file system, when it advertised it in `initialize` (`fs/readTextFile` etc.). */
+export interface ClientFs {
+  /** The client advertised `readTextFile`. */
+  canRead: boolean;
+  /** The client advertised `writeTextFile`. */
+  canWrite: boolean;
+  readTextFile(path: string): Promise<string>;
+  writeTextFile(path: string, content: string): Promise<void>;
+}
+
+export interface TerminalExitStatus {
+  exitCode?: number | null;
+  signal?: string | null;
+}
+
+/** The client's terminal, when it advertised it in `initialize` (`terminal: true`). */
+export interface ClientTerminal {
+  create(command: string, args: string[], cwd: string): Promise<string>;
+  output(terminalId: string): Promise<{ output: string; exitStatus?: TerminalExitStatus | null; truncated?: boolean }>;
+  waitForExit(terminalId: string): Promise<TerminalExitStatus | null>;
+  kill(terminalId: string): Promise<void>;
+  release(terminalId: string): Promise<void>;
+}
+
+export interface AcpModel {
+  modelId: string;
+  name?: string;
+}
+
+export interface ConfigOptionDef {
+  id: string;
+  name: string;
+  type: "enum";
+  currentValue: string;
+  options: { value: string; name: string }[];
 }
 
 /** One open Karsa session, as the server sees it. */
@@ -48,6 +101,19 @@ export interface HostSession {
   agent: SessionAgent;
   tools: readonly Tool[];
   contextWindow: number | undefined;
+  /** Forward thinking deltas as `agent_thought_chunk` updates. */
+  showThinking?: boolean;
+  /** Current session mode id (`minimal` | `standard` | `parallel`). */
+  mode?: string;
+  /** Current model id. */
+  model?: string;
+  /** Models `session/set_model` may pick from. */
+  availableModels?: readonly AcpModel[];
+  setMode?(mode: string): void | Promise<void>;
+  setModel?(modelId: string): void | Promise<void>;
+  setShowThinking?(on: boolean): void | Promise<void>;
+  /** Deletes this session's stored log (called after the session was closed). */
+  deleteStored?(): Promise<void>;
   /**
    * Ends the session: runs the post-session review (bounded), stops the session's MCP servers and
    * memory. Resolves when all of that is done; never throws.
@@ -63,6 +129,16 @@ export interface OpenParams {
   ask: AskPermission;
   /** Called after the gate decided a call (before it runs); lets the server report `in_progress`. */
   onGateDecision(call: ToolCallInfo, decision: GateDecision): Promise<void>;
+  /** The client's fs, when advertised; the host delegates read/write tools to it. */
+  clientFs?: ClientFs | null;
+  /** The client's terminal, when advertised; the host delegates the bash tool to it. */
+  clientTerminal?: ClientTerminal | null;
+  /** Extra folders the session may read in (`additionalDirectories`). */
+  additionalDirectories?: string[];
+  /** Client-supplied system prompt (unstable ACP field); replaces the static one. */
+  systemPrompt?: string;
+  /** Plan updates to forward as `plan_update` notifications. */
+  onPlan?(entries: PlanEntryUpdate[]): void | Promise<void>;
 }
 
 export interface SessionSummary {
@@ -82,6 +158,8 @@ export interface SessionHost {
   readConversation(sessionId: string, cwd: string): Promise<ConversationItem[]>;
   /** Newest first. `hasMore` says whether a further page exists. */
   list(params: { cwd?: string; offset: number; limit: number }): Promise<{ sessions: SessionSummary[]; hasMore: boolean }>;
+  /** Deletes a stored session's log by id (for `session/delete` of a session that is not open). */
+  delete?(sessionId: string): Promise<void>;
 }
 
 export interface AcpServerOptions {
@@ -111,6 +189,7 @@ interface Slot {
 interface Entry {
   id: string;
   cwd: string;
+  additionalDirectories?: string[];
   session: HostSession;
   translator: TurnTranslator;
   unsubscribe(): void;
@@ -118,6 +197,10 @@ interface Entry {
   cancelled: boolean;
   closing: boolean;
   settled: Promise<void> | undefined;
+}
+
+function asRecord(v: unknown): Record<string, unknown> | undefined {
+  return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
 }
 
 function messageOf(err: unknown): string {
@@ -142,10 +225,101 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     }
   };
 
-  function openParams(cwd: string, mcpServers: McpServerSpec[], slot: Slot): OpenParams {
+  /** Builds the client-fs delegate when the client advertised it in `initialize`. */
+  function clientFsFor(slot: Slot): ClientFs | null {
+    const fs = asRecord(clientCapabilities?.fs);
+    const canRead = fs?.readTextFile === true;
+    const canWrite = fs?.writeTextFile === true;
+    if (!canRead && !canWrite) return null;
+    const obj = (v: unknown, method: string): Record<string, unknown> => {
+      const r = asRecord(v);
+      if (r === undefined) throw new Error(`${method} returned an unexpected result from the client.`);
+      return r;
+    };
+    return {
+      canRead,
+      canWrite,
+      async readTextFile(path) {
+        const r = obj(await conn.request("fs/read_text_file", { sessionId: slot.id ?? "", path }), "fs/read_text_file");
+        if (typeof r.content !== "string") throw new Error("fs/read_text_file returned no content.");
+        return r.content;
+      },
+      async writeTextFile(path, content) {
+        await conn.request("fs/write_text_file", { sessionId: slot.id ?? "", path, content });
+      },
+    };
+  }
+
+  /** Builds the client-terminal delegate when the client advertised it in `initialize`. */
+  function clientTerminalFor(slot: Slot): ClientTerminal | null {
+    if (clientCapabilities?.terminal !== true) return null;
+    const obj = (v: unknown, method: string): Record<string, unknown> => {
+      const r = asRecord(v);
+      if (r === undefined) throw new Error(`${method} returned an unexpected result from the client.`);
+      return r;
+    };
+    const exitOf = (r: Record<string, unknown>): TerminalExitStatus | null => {
+      const e = asRecord(r.exitStatus);
+      if (e === undefined) return null;
+      return {
+        ...(typeof e.exitCode === "number" || e.exitCode === null ? { exitCode: e.exitCode as number | null } : {}),
+        ...(typeof e.signal === "string" || e.signal === null ? { signal: e.signal as string | null } : {}),
+      };
+    };
+    return {
+      async create(command, args, cwd) {
+        const r = obj(
+          await conn.request("terminal/create", { sessionId: slot.id ?? "", command, args, cwd }),
+          "terminal/create",
+        );
+        if (typeof r.terminalId !== "string") throw new Error("terminal/create returned no terminalId.");
+        return r.terminalId;
+      },
+      async output(terminalId) {
+        const r = obj(await conn.request("terminal/output", { sessionId: slot.id ?? "", terminalId }), "terminal/output");
+        return {
+          output: typeof r.output === "string" ? r.output : "",
+          exitStatus: exitOf(r),
+          truncated: r.truncated === true,
+        };
+      },
+      async waitForExit(terminalId) {
+        const r = obj(
+          await conn.request("terminal/wait_for_exit", { sessionId: slot.id ?? "", terminalId }),
+          "terminal/wait_for_exit",
+        );
+        return exitOf(r);
+      },
+      async kill(terminalId) {
+        await conn.request("terminal/kill", { sessionId: slot.id ?? "", terminalId });
+      },
+      async release(terminalId) {
+        await conn.request("terminal/release", { sessionId: slot.id ?? "", terminalId });
+      },
+    };
+  }
+
+  function openParams(
+    cwd: string,
+    mcpServers: McpServerSpec[],
+    slot: Slot,
+    extra?: { additionalDirectories?: string[]; systemPrompt?: string },
+  ): OpenParams {
     return {
       cwd,
       mcpServers,
+      ...(extra?.additionalDirectories !== undefined ? { additionalDirectories: extra.additionalDirectories } : {}),
+      ...(extra?.systemPrompt !== undefined ? { systemPrompt: extra.systemPrompt } : {}),
+      clientFs: clientFsFor(slot),
+      clientTerminal: clientTerminalFor(slot),
+      async onPlan(entries: PlanEntryUpdate[]) {
+        const plan: PlanEntry[] = entries.map((e) => ({
+          content: e.content,
+          status: e.status,
+          ...(e.priority !== undefined ? { priority: e.priority } : {}),
+        }));
+        await slot.translator?.planUpdate(plan);
+      },
       ask: createAsk({
         conn: { request: (m, p, o) => conn.request(m, p, o) },
         sessionId: () => slot.id ?? "",
@@ -162,19 +336,21 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     };
   }
 
-  function register(session: HostSession, cwd: string, slot: Slot): Entry {
+  function register(session: HostSession, cwd: string, slot: Slot, additionalDirectories?: string[]): Entry {
     const translator = new TurnTranslator({
       tools: session.tools,
       cwd,
       contextWindow: session.contextWindow,
       usage: () => ({ lastCall: session.agent.lastCallUsage, cost: session.agent.cost }),
       send: (update) => conn.notify("session/update", { sessionId: session.id, update }),
+      ...(session.showThinking !== undefined ? { showThinking: session.showThinking } : {}),
     });
     slot.id = session.id;
     slot.translator = translator;
     const entry: Entry = {
       id: session.id,
       cwd,
+      ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
       session,
       translator,
       unsubscribe: session.agent.subscribe(translator.listener),
@@ -212,6 +388,66 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     return entry;
   };
 
+  function modesBlock(session: HostSession): unknown {
+    return {
+      availableModes: MODE_IDS.map((id) => ({ id, name: MODE_NAMES[id] ?? id })),
+      currentModeId: session.mode ?? "standard",
+    };
+  }
+
+  function modelsBlock(session: HostSession): unknown {
+    const available = session.availableModels ?? (session.model !== undefined ? [{ modelId: session.model }] : []);
+    if (available.length === 0 && session.model === undefined) return undefined;
+    return {
+      availableModels: available.map((m) => ({ modelId: m.modelId, ...(m.name !== undefined ? { name: m.name } : {}) })),
+      currentModelId: session.model ?? available[0]?.modelId,
+    };
+  }
+
+  function configOptionsOf(entry: Entry): ConfigOptionDef[] {
+    const out: ConfigOptionDef[] = [];
+    const { session } = entry;
+    if (session.setMode !== undefined) {
+      out.push({
+        id: "mode",
+        name: "Mode",
+        type: "enum",
+        currentValue: session.mode ?? "standard",
+        options: MODE_IDS.map((id) => ({ value: id, name: MODE_NAMES[id] ?? id })),
+      });
+    }
+    if (session.setModel !== undefined && session.availableModels !== undefined && session.availableModels.length > 0) {
+      out.push({
+        id: "model",
+        name: "Model",
+        type: "enum",
+        currentValue: session.model ?? session.availableModels[0]!.modelId,
+        options: session.availableModels.map((m) => ({ value: m.modelId, name: m.name ?? m.modelId })),
+      });
+    }
+    out.push({
+      id: "thinking",
+      name: "Show thinking",
+      type: "enum",
+      currentValue: entry.translator.showThinkingOn ? "on" : "off",
+      options: [
+        { value: "off", name: "Off" },
+        { value: "on", name: "On" },
+      ],
+    });
+    return out;
+  }
+
+  /** The modes/models/configOptions fields of a session/new|load|resume response. */
+  function sessionExtras(entry: Entry): Record<string, unknown> {
+    const models = modelsBlock(entry.session);
+    return {
+      modes: modesBlock(entry.session),
+      ...(models !== undefined ? { models } : {}),
+      configOptions: configOptionsOf(entry),
+    };
+  }
+
   // ---- methods ----
 
   async function initialize(params: unknown): Promise<unknown> {
@@ -227,9 +463,9 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
       protocolVersion: PROTOCOL_VERSION,
       agentCapabilities: {
         loadSession: true,
-        promptCapabilities: { image: false, audio: false, embeddedContext: true },
-        mcpCapabilities: { http: false, sse: false },
-        sessionCapabilities: { list: {}, resume: {}, close: {} },
+        promptCapabilities: { image: true, audio: false, embeddedContext: true },
+        mcpCapabilities: { http: true, sse: true },
+        sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {} },
       },
       agentInfo: options.agentInfo,
       authMethods: [],
@@ -240,10 +476,17 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     const p = asParams(params);
     const cwd = absolutePath(reqString(p, "cwd"), "cwd");
     const mcpServers = parseMcpServers(p.mcpServers);
+    const additionalDirectories = optAbsolutePaths(p, "additionalDirectories");
+    const systemPrompt = optString(p, "systemPrompt");
     const slot: Slot = {};
-    const session = await host.create(openParams(cwd, mcpServers, slot));
-    register(session, cwd, slot);
-    return { sessionId: session.id };
+    const session = await host.create(
+      openParams(cwd, mcpServers, slot, {
+        ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
+        ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+      }),
+    );
+    const entry = register(session, cwd, slot, additionalDirectories);
+    return { sessionId: session.id, ...sessionExtras(entry) };
   }
 
   async function openStored(params: unknown, replay: boolean): Promise<unknown> {
@@ -251,26 +494,34 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     const sessionId = reqString(p, "sessionId");
     const cwd = absolutePath(reqString(p, "cwd"), "cwd");
     const mcpServers = parseMcpServers(p.mcpServers);
+    const additionalDirectories = optAbsolutePaths(p, "additionalDirectories");
+    const systemPrompt = optString(p, "systemPrompt");
 
     const existing = entries.get(sessionId);
     if (existing && !existing.closing) {
-      // Already open in this process: reuse it (it keeps its own MCP servers).
+      // Already open in this process: reuse it (it keeps its own MCP servers and folders).
       if (existing.cwd !== cwd) throw invalidParams(`Session ${sessionId} is open with a different cwd (${existing.cwd}).`);
       if (existing.running) throw invalidRequest(`Session ${sessionId} is busy with a prompt.`);
       if (replay) {
         const items = await host.readConversation(sessionId, cwd);
         await sendReplay(existing, items);
       }
-      return {};
+      return sessionExtras(existing);
     }
     if (opening.has(sessionId)) throw invalidRequest(`Session ${sessionId} is already being opened.`);
     opening.add(sessionId);
     try {
       const slot: Slot = { id: sessionId };
-      const { session, conversation } = await host.open(sessionId, openParams(cwd, mcpServers, slot));
-      const entry = register(session, cwd, slot);
+      const { session, conversation } = await host.open(
+        sessionId,
+        openParams(cwd, mcpServers, slot, {
+          ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
+          ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+        }),
+      );
+      const entry = register(session, cwd, slot, additionalDirectories);
       if (replay) await sendReplay(entry, conversation);
-      return {};
+      return sessionExtras(entry);
     } finally {
       opening.delete(sessionId);
     }
@@ -309,11 +560,106 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     return {};
   }
 
+  /** `authenticate`: this agent advertises no auth methods, so there is nothing to do. */
+  async function authenticate(params: unknown): Promise<unknown> {
+    asParams(params);
+    return {};
+  }
+
+  async function applyMode(entry: Entry, modeId: string): Promise<void> {
+    if (!(MODE_IDS as readonly string[]).includes(modeId)) {
+      throw invalidParams(`Unknown mode "${modeId}". Available modes: ${MODE_IDS.join(", ")}.`);
+    }
+    if (!entry.session.setMode) {
+      throw new RpcError(ErrorCode.MethodNotFound, "session/set_mode is not supported by this session.");
+    }
+    await entry.session.setMode(modeId);
+    await conn.notify("session/update", {
+      sessionId: entry.id,
+      update: { sessionUpdate: "current_mode_update", currentModeId: modeId },
+    });
+  }
+
+  async function applyModel(entry: Entry, modelId: string): Promise<void> {
+    const available = entry.session.availableModels;
+    if (available !== undefined && available.length > 0 && !available.some((m) => m.modelId === modelId)) {
+      throw invalidParams(
+        `Unknown model "${modelId}". Available models: ${available.map((m) => m.modelId).join(", ")}.`,
+      );
+    }
+    if (!entry.session.setModel) {
+      throw new RpcError(ErrorCode.MethodNotFound, "session/set_model is not supported by this session.");
+    }
+    await entry.session.setModel(modelId);
+    await conn.notify("session/update", {
+      sessionId: entry.id,
+      update: { sessionUpdate: "current_model_update", currentModelId: modelId },
+    });
+  }
+
+  async function setMode(params: unknown): Promise<unknown> {
+    const p = asParams(params);
+    const entry = need(reqString(p, "sessionId"));
+    await applyMode(entry, reqString(p, "modeId"));
+    return {};
+  }
+
+  async function setModel(params: unknown): Promise<unknown> {
+    const p = asParams(params);
+    const entry = need(reqString(p, "sessionId"));
+    await applyModel(entry, reqString(p, "modelId"));
+    return {};
+  }
+
+  async function setConfigOption(params: unknown): Promise<unknown> {
+    const p = asParams(params);
+    const entry = need(reqString(p, "sessionId"));
+    const configId = reqString(p, "configId");
+    const value = reqString(p, "value");
+    switch (configId) {
+      case "mode":
+        await applyMode(entry, value);
+        break;
+      case "model":
+        await applyModel(entry, value);
+        break;
+      case "thinking": {
+        if (value !== "on" && value !== "off") {
+          throw invalidParams(`The thinking option takes "on" or "off" (got "${value}").`);
+        }
+        const on = value === "on";
+        entry.translator.setShowThinking(on);
+        await entry.session.setShowThinking?.(on);
+        break;
+      }
+      default:
+        throw invalidParams(`Unknown config option "${configId}". Known options: mode, model, thinking.`);
+    }
+    return { configOptions: configOptionsOf(entry) };
+  }
+
+  /** `session/delete`: close the session if open, then remove its stored log. */
+  async function deleteSession(params: unknown): Promise<unknown> {
+    const p = asParams(params);
+    const id = reqString(p, "sessionId");
+    const entry = entries.get(id);
+    if (host.delete === undefined && entry?.session.deleteStored === undefined) {
+      throw new RpcError(ErrorCode.MethodNotFound, "session/delete is not supported by this agent.");
+    }
+    if (entry) {
+      entries.delete(id);
+      await closeEntry(entry);
+    }
+    if (host.delete !== undefined) await host.delete(id);
+    else await entry!.session.deleteStored!();
+    return {};
+  }
+
   /** `session/prompt`. The agent's `prompt` is called before the first await, so a cancel that follows finds it running. */
   async function prompt(params: unknown, ctx: RequestContext): Promise<unknown> {
     const p = asParams(params);
     const sessionId = reqString(p, "sessionId");
-    const text = promptToText(p.prompt);
+    const parts = promptToParts(p.prompt);
     const entry = need(sessionId);
     if (entry.running) throw invalidRequest(`Session ${sessionId} is already running a prompt.`);
 
@@ -326,7 +672,10 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     try {
       let result: PromptResult;
       try {
-        result = await entry.session.agent.prompt(text);
+        result =
+          entry.session.agent.promptContent !== undefined
+            ? await entry.session.agent.promptContent(parts)
+            : await entry.session.agent.prompt(promptToText(p.prompt));
       } catch (err) {
         if (entry.cancelled) result = { stopReason: "cancelled" };
         else throw new RpcError(ErrorCode.InternalError, redact(messageOf(err)));
@@ -359,11 +708,16 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
   type Handler = (params: unknown, ctx: RequestContext) => Promise<unknown>;
   const handlers: Record<string, Handler> = {
     initialize: (p) => initialize(p),
+    authenticate: (p) => authenticate(p),
     "session/new": (p) => newSession(p),
     "session/load": (p) => openStored(p, true),
     "session/resume": (p) => openStored(p, false),
     "session/list": (p) => list(p),
     "session/close": (p) => closeSession(p),
+    "session/delete": (p) => deleteSession(p),
+    "session/set_mode": (p) => setMode(p),
+    "session/set_model": (p) => setModel(p),
+    "session/set_config_option": (p) => setConfigOption(p),
     "session/prompt": (p, ctx) => prompt(p, ctx),
     // `session/cancel` is a notification; answered here only if a client sends it as a request.
     "session/cancel": async (p) => {

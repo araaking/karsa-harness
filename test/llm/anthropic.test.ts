@@ -108,15 +108,24 @@ describe("anthropic: streaming", () => {
     expect((call as { argsError?: string }).argsError).toContain("Invalid JSON");
   });
 
-  test("thinking blocks produce no stream events and no text; they are kept as an opaque block", async () => {
+  test("thinking blocks stream as thinking deltas and are kept signed in the history", async () => {
     const events = await collect(client([fx("anthropic-thinking.sse")]).client);
-    expect(events.map((e) => e.type)).toEqual(["text_delta", "text_delta", "text_delta", "done"]);
-    expect(JSON.stringify(events.slice(0, -1))).not.toContain("greets me");
+    expect(events.map((e) => e.type)).toEqual([
+      "thinking_delta",
+      "thinking_delta",
+      "thinking_end",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "done",
+    ]);
+    // Thinking never leaks into the answer text.
+    expect(events.filter((e) => e.type === "text_delta").map((e) => (e as { text: string }).text).join("")).toBe("Hello, wörld!");
     expect(lastDone(events).message.content).toEqual([
       {
-        type: "opaque",
-        provider: "anthropic",
-        data: { type: "thinking", thinking: "The user greets me. I should answer politely.", signature: "EqQBCgIYAhIMfakeSignatureForFixture" },
+        type: "thinking",
+        text: "The user greets me. I should answer politely.",
+        signature: "EqQBCgIYAhIMfakeSignatureForFixture",
       },
       { type: "text", text: "Hello, wörld!" },
     ]);
@@ -256,7 +265,7 @@ describe("anthropic: request", () => {
     const { client: c, calls } = client([fx("anthropic-thinking-tool.sse"), fx("anthropic-text.sse")]);
     const first = await collect(c, { ...REQUEST, system: "SYS", tools: [READ_TOOL] });
     const assistant = lastDone(first).message;
-    expect(assistant.content.map((b) => b.type)).toEqual(["opaque", "opaque", "text", "tool_call"]);
+    expect(assistant.content.map((b) => b.type)).toEqual(["thinking", "opaque", "text", "tool_call"]);
 
     const second: LlmRequest = {
       ...REQUEST,

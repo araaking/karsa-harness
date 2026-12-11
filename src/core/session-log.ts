@@ -16,10 +16,14 @@ export interface SessionHeader {
    * older logs do not have it and older readers ignore it.
    */
   system?: string;
+  /** For a branch: the session this one was branched from (its log prefix was copied). */
+  parentId?: string;
+  /** For a branch: the last copied entry `seq` in the parent session. */
+  branchFromSeq?: number;
 }
 
 export interface EntryDataMap {
-  "user/message": { text: string; contextBlocks?: string[] };
+  "user/message": { text: string; contextBlocks?: string[]; parts?: Content[] };
   "assistant/message": { message: Message; usage: Usage; cost?: number };
   "tool/call": { toolCallId: string; name: string; args: unknown };
   "permission/decision": {
@@ -35,11 +39,16 @@ export interface EntryDataMap {
   "memory/capture": unknown;
   /** One background review run (written by the wiring layer through `Agent.logReview`). */
   "review/run": ReviewRunData;
+  /**
+   * A context compaction: everything replayed before this entry was replaced by `summary`,
+   * keeping the newest `keepRecent` messages (see `applyCompaction` in compaction.ts).
+   */
+  "compaction/run": { summary: string; keepRecent: number; droppedMessages: number };
 }
 
 /** Outcome of one background review run. */
 export interface ReviewRunData {
-  kind: "memory" | "skill" | "combined";
+  kind: "memory" | "skill" | "combined" | "curate";
   reason: StopReason;
   /** Names of every tool the review called, in order. */
   toolCalls: string[];

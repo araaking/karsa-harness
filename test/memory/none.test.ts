@@ -19,11 +19,12 @@ describe("none provider", () => {
 
 describe("registry", () => {
   test("names", () => {
-    expect([...memoryProviderNames].sort()).toEqual(["ingatan", "none"]);
+    expect([...memoryProviderNames].sort()).toEqual(["ingatan", "mcp", "none"]);
   });
-  test("creates both providers", () => {
+  test("creates all providers", () => {
     expect(createMemoryProvider("none", {}).name).toBe("none");
     expect(createMemoryProvider("ingatan", {}).name).toBe("ingatan");
+    expect(createMemoryProvider("mcp", {}).name).toBe("mcp");
   });
   test("unknown name lists the valid ones", () => {
     expect(() => createMemoryProvider("nope", {})).toThrow(/Unknown memory provider "nope".*ingatan.*none/);

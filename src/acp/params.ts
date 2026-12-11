@@ -37,9 +37,21 @@ export function absolutePath(value: string, key: string): string {
   return value;
 }
 
-/** What a client tells us about an MCP server. Only `stdio` is supported. */
+/** An optional array of absolute paths (`additionalDirectories`); absent counts as none. */
+export function optAbsolutePaths(p: Params, key: string): string[] | undefined {
+  const v = p[key];
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) {
+    throw invalidParams(`${key} must be an array of absolute path strings.`);
+  }
+  return (v as string[]).map((x) => absolutePath(x, key));
+}
+
+/** What a client tells us about an MCP server: stdio, streamable HTTP, or SSE. */
 export type McpServerSpec =
   | { kind: "stdio"; name: string; command: string; args: string[]; env: Record<string, string> }
+  | { kind: "http"; name: string; url: string; headers: Record<string, string> }
+  | { kind: "sse"; name: string; url: string; headers: Record<string, string> }
   | { kind: "unsupported"; name: string; type: string };
 
 function stringArray(v: unknown, what: string): string[] {
@@ -70,6 +82,20 @@ export function parseMcpServers(v: unknown): McpServerSpec[] {
     const name = raw.name;
     if (typeof name !== "string" || name === "") throw invalidParams(`mcpServers[${i}].name is required.`);
     const type = raw.type;
+    if (type === "http" || type === "sse") {
+      const url = raw.url;
+      if (typeof url !== "string" || url === "") throw invalidParams(`mcpServers[${i}].url is required.`);
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw invalidParams(`mcpServers[${i}].url is not a valid URL.`);
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw invalidParams(`mcpServers[${i}].url must be http(s).`);
+      }
+      return { kind: type, name, url, headers: parseEnv(raw.headers, `mcpServers[${i}].headers`) };
+    }
     if (type !== undefined && type !== null && type !== "stdio") {
       return { kind: "unsupported", name, type: String(type) };
     }

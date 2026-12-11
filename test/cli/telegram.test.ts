@@ -1,0 +1,195 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { runCli } from "../../src/cli/cli";
+import {
+  createTelegramHandler,
+  parseTelegramAnswer,
+  splitTelegramText,
+  type TelegramApiLike,
+  type TelegramSessionLike,
+} from "../../src/cli/telegram";
+import type { PermissionRequest } from "../../src/core";
+import { makeAgent } from "../support/agent-helpers";
+import { textReply } from "../support/fake-llm";
+import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
+
+class FakeApi implements TelegramApiLike {
+  sent: { chat_id: number; text: string }[] = [];
+  async request(method: string, payload: unknown): Promise<unknown> {
+    if (method === "sendMessage") {
+      const p = payload as { chat_id: number; text: string };
+      this.sent.push(p);
+    }
+    return true;
+  }
+  texts(): string {
+    return this.sent.map((s) => s.text).join("\n---\n");
+  }
+}
+
+const msg = (chatId: number, text: string) => ({ message: { chat: { id: chatId }, text } });
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
+function fakeFactory(turns: Parameters<typeof makeAgent>[0]) {
+  const made: TelegramSessionLike[] = [];
+  return {
+    made,
+    openSessionFor: async (): Promise<TelegramSessionLike> => {
+      const h = makeAgent(turns);
+      const s: TelegramSessionLike = {
+        sessionId: h.agent.sessionId,
+        agent: h.agent,
+        async close() {},
+      };
+      made.push(s);
+      return s;
+    },
+  };
+}
+
+function handler(api: FakeApi, factory: ReturnType<typeof fakeFactory>) {
+  return createTelegramHandler({
+    api,
+    allowedChatIds: [42],
+    listingCwd: "/work",
+    home: "/none",
+    maxTurns: 50,
+    openSessionFor: factory.openSessionFor,
+  });
+}
+
+describe("splitTelegramText", () => {
+  test("keeps short text whole, wraps long lines by characters, respects lines when they fit", () => {
+    expect(splitTelegramText("hello")).toEqual(["hello"]);
+    expect(splitTelegramText("")).toEqual([]);
+    const long = "a".repeat(5000);
+    const parts = splitTelegramText(long);
+    expect(parts.map((p) => p.length)).toEqual([4096, 904]);
+    expect(parts.join("")).toBe(long);
+    const lines = "one\ntwo\nthree";
+    expect(splitTelegramText(lines, 5)).toEqual(["one", "two", "three"]);
+    expect(splitTelegramText("one\n\ntwo", 20)).toEqual(["one\n\ntwo"]);
+  });
+});
+
+describe("parseTelegramAnswer", () => {
+  const options = [
+    { id: "allow_once", name: "Allow once", kind: "allow_once" as const },
+    { id: "allow_always", name: "Always", kind: "allow_always" as const },
+    { id: "allow_session", name: "Session", kind: "allow_always" as const },
+    { id: "reject_once", name: "Reject", kind: "reject_once" as const },
+  ];
+  test("numbers, ids and y/a/s/n", () => {
+    expect(parseTelegramAnswer("2", options)).toEqual({ outcome: "selected", optionId: "allow_always" });
+    expect(parseTelegramAnswer("allow_session", options)).toEqual({ outcome: "selected", optionId: "allow_session" });
+    expect(parseTelegramAnswer("y", options)).toEqual({ outcome: "selected", optionId: "allow_once" });
+    expect(parseTelegramAnswer("a", options)).toEqual({ outcome: "selected", optionId: "allow_always" });
+    expect(parseTelegramAnswer("s", options)).toEqual({ outcome: "selected", optionId: "allow_session" });
+    expect(parseTelegramAnswer("n", options)).toEqual({ outcome: "selected", optionId: "reject_once" });
+    expect(parseTelegramAnswer("maybe", options)).toBeUndefined();
+    expect(parseTelegramAnswer("9", options)).toBeUndefined();
+  });
+});
+
+describe("telegram handler", () => {
+  test("an unauthorized chat gets its id back and no session is created", async () => {
+    const api = new FakeApi();
+    const factory = fakeFactory([textReply("hi")]);
+    const h = handler(api, factory);
+    await h.handle(msg(7, "hello"));
+    expect(factory.made).toHaveLength(0);
+    expect(api.texts()).toContain("Not authorized");
+    expect(api.texts()).toContain("7");
+    await h.close();
+  });
+
+  test("a plain message creates a session and replies with the final answer", async () => {
+    const api = new FakeApi();
+    const factory = fakeFactory([textReply("the answer")]);
+    const h = handler(api, factory);
+    await h.handle(msg(42, "question"));
+    expect(factory.made).toHaveLength(1);
+    expect(api.texts()).toContain("the answer");
+    await h.handle(msg(42, "/help"));
+    expect(api.texts()).toContain("/new start a new session");
+    await h.close();
+  });
+
+  test("a permission question is answered by the next chat message", async () => {
+    const api = new FakeApi();
+    const factory = fakeFactory([textReply("unused")]);
+    const h = handler(api, factory);
+    const req: PermissionRequest = {
+      id: "rq1",
+      toolCallId: "c1",
+      tool: "write",
+      summary: "Write file x",
+      options: [
+        { id: "allow_once", name: "Allow once", kind: "allow_once" },
+        { id: "reject_once", name: "Reject", kind: "reject_once" },
+      ],
+    };
+    const ask = h.askFor(42);
+    const pending = ask(req, new AbortController().signal);
+    await tick();
+    expect(api.texts()).toContain("Permission needed: Write file x");
+    expect(api.texts()).toContain("1) Allow once");
+    await h.handle(msg(42, "1"));
+    await expect(pending).resolves.toEqual({ outcome: "selected", optionId: "allow_once" });
+    await h.close();
+  });
+
+  test("/cancel aborts a running prompt immediately", async () => {
+    const api = new FakeApi();
+    let aborted = false;
+    let release!: () => void;
+    const session: TelegramSessionLike = {
+      sessionId: "sx",
+      agent: {
+        messages: [],
+        abort() {
+          aborted = true;
+          release();
+        },
+        async prompt() {
+          await new Promise<void>((r) => {
+            release = r;
+          });
+          return { stopReason: "cancelled" as const };
+        },
+      },
+      async close() {},
+    };
+    const h = createTelegramHandler({
+      api,
+      allowedChatIds: [42],
+      listingCwd: "/work",
+      home: "/none",
+      maxTurns: 50,
+      openSessionFor: async () => session,
+    });
+    const running = h.handle(msg(42, "long task"));
+    await tick();
+    await tick();
+    await h.handle(msg(42, "/cancel"));
+    expect(aborted).toBe(true);
+    await running;
+    await h.close();
+  });
+});
+
+describe("karsa telegram command", () => {
+  let sb: Sandbox;
+  beforeEach(async () => {
+    sb = await makeSandbox();
+  });
+  afterEach(async () => {
+    await sb.cleanup();
+  });
+
+  test("without the token env var it fails clearly", async () => {
+    await writeTestConfig(sb, { extra: '[telegram]\ntoken_env = "TG_TOKEN_X"\nallowed_chat_ids = [1]\n' });
+    const h = makeHarness(sb, { env: { TG_TOKEN_X: undefined } });
+    expect(await runCli(["telegram"], h.deps)).toBe(1);
+    expect(h.err.text()).toContain("TG_TOKEN_X");
+  });
+});

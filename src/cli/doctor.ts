@@ -21,7 +21,9 @@ Exit code: 1 when any check FAILs; warnings do not fail.
 const LABEL = { pass: "pass", warn: "warn", fail: "FAIL", skip: "skip" } as const;
 
 export function formatCheck(c: Check): string {
-  return `[${LABEL[c.status]}] ${c.name}: ${c.detail}`;
+  // A multi-line detail (a check's continuation lines) is indented under its line.
+  const [first = "", ...rest] = c.detail.split("\n");
+  return [`[${LABEL[c.status]}] ${c.name}: ${first}`, ...rest.map((l) => `       ${l}`)].join("\n");
 }
 
 export async function doctorCommand(args: string[], deps: CliDeps): Promise<number> {

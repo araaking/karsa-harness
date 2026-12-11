@@ -10,6 +10,7 @@ import type {
   ToolSpec,
   Usage,
 } from "../llm/types";
+import { resolveCompactionSettings, tryCompactMessages, type CompactionSettings } from "./compaction";
 import type { AgentEvent } from "./events";
 import type { GateDecision, Hooks } from "./hooks";
 import type { EntryDataMap, EntryType } from "./session-log";
@@ -25,6 +26,8 @@ export interface ResolvedLimits {
   maxTurns: number;
   maxCostUsd?: number;
   contextWindow?: number;
+  compaction?: CompactionSettings;
+  parallelTools?: boolean;
 }
 
 /** Everything the loop needs; the Agent builds one per `prompt()`. */
@@ -47,6 +50,10 @@ export interface LoopEnv {
   emit(event: AgentEvent): Promise<void>;
   log<K extends EntryType>(type: K, data: EntryDataMap[K]): Promise<void>;
   internalError(err: unknown): void;
+  /** Takes the queued steering texts (see `Agent.steer`); empty when none. */
+  takeSteering?: () => string[];
+  /** Whether a steering text is queued (so an `end_turn` can still continue the prompt). */
+  hasSteering?: () => boolean;
 }
 
 export interface LoopOutcome {
@@ -86,10 +93,32 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
     parameters: t.parameters,
   }));
   let modelCalls = 0;
+  let compactedSinceLastCall = false;
   for (;;) {
     if (env.signal.aborted) return { stopReason: "cancelled" };
+    // Steering texts queued while idle or during the previous turn enter the history here:
+    // after the previous turn's tool results, before the next model call.
+    if (env.takeSteering) {
+      for (const text of env.takeSteering()) {
+        const msg: Message = { role: "user", content: [{ type: "text", text }] };
+        env.messages.push(msg);
+        await env.emit({ type: "message_start", message: msg });
+        await env.emit({ type: "message_end", message: msg });
+        await env.log("user/message", { text });
+      }
+    }
     const guard = checkGuards(env, modelCalls);
-    if (guard) return guard;
+    if (guard?.detail === "context_limit" && !compactedSinceLastCall) {
+      // Nearly out of window: make room by summarizing the older history, then call the model
+      // anyway (the guard is bypassed for this one call; its reported usage re-arms the guard).
+      if (await tryCompact(env)) {
+        compactedSinceLastCall = true;
+      } else {
+        return guard;
+      }
+    } else if (guard) {
+      return guard;
+    }
     modelCalls++;
 
     await env.emit({ type: "turn_start" });
@@ -99,7 +128,13 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
       message: turn.message ?? { role: "assistant", content: [] },
       toolResults: turn.toolResults,
     });
-    if (turn.outcome) return turn.outcome;
+    compactedSinceLastCall = false;
+    if (turn.outcome) {
+      // A steering text queued during this turn keeps the prompt alive past a normal end:
+      // the model gets one more turn with the steering message in its history.
+      if (turn.outcome.stopReason === "end_turn" && env.hasSteering?.()) continue;
+      return turn.outcome;
+    }
   }
 }
 
@@ -111,14 +146,36 @@ function checkGuards(env: LoopEnv, modelCalls: number): LoopOutcome | undefined 
     return { stopReason: "max_turn_requests", detail: "max_cost" };
   }
   const last = usage.lastCall;
+  const fraction = limits.compaction?.thresholdFraction ?? CONTEXT_LIMIT_FRACTION;
   if (
     limits.contextWindow !== undefined &&
     last !== undefined &&
-    contextTokens(last) >= limits.contextWindow * CONTEXT_LIMIT_FRACTION
+    contextTokens(last) >= limits.contextWindow * fraction
   ) {
     return { stopReason: "max_tokens", detail: "context_limit" };
   }
   return undefined;
+}
+
+/**
+ * Replaces the older history with a summary, in place, and records it in the log (replay reads
+ * the same entry and does the same replacement). `false` when compaction is off or there is
+ * nothing (smaller) to compact to.
+ */
+async function tryCompact(env: LoopEnv): Promise<boolean> {
+  const settings = resolveCompactionSettings(env.limits.compaction);
+  if (!settings.enabled) return false;
+  const result = tryCompactMessages(env.messages, settings);
+  if (!result) return false;
+  env.messages.splice(0, env.messages.length, ...result.messages);
+  env.usage.clearLastCall();
+  await env.log("compaction/run", {
+    summary: result.summary,
+    keepRecent: settings.keepRecent,
+    droppedMessages: result.droppedMessages,
+  });
+  await env.emit({ type: "compaction", droppedMessages: result.droppedMessages, summary: result.summary });
+  return true;
 }
 
 interface TurnResult {
@@ -163,6 +220,9 @@ async function runTurn(env: LoopEnv, specs: ToolSpec[]): Promise<TurnResult> {
   }
   if (calls.length === 0) return { message, toolResults: [], outcome: { stopReason: "end_turn" } };
 
+  if (env.limits.parallelTools && calls.length > 1) {
+    return { message, toolResults: await processCallsParallel(env, calls) };
+  }
   const toolResults: ToolResult[] = [];
   for (const call of calls) {
     if (env.signal.aborted) {
@@ -204,6 +264,24 @@ async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<ModelResult
         const last = content[content.length - 1];
         if (last && last.type === "text") last.text += ev.text;
         else content.push({ type: "text", text: ev.text });
+        return true;
+      }
+      case "thinking_delta": {
+        const last = content[content.length - 1];
+        if (last && last.type === "thinking") last.text += ev.text;
+        else content.push({ type: "thinking", text: ev.text });
+        return true;
+      }
+      case "thinking_end": {
+        if (ev.signature !== undefined) {
+          for (let i = content.length - 1; i >= 0; i--) {
+            const c = content[i]!;
+            if (c.type === "thinking") {
+              c.signature = ev.signature;
+              break;
+            }
+          }
+        }
         return true;
       }
       case "tool_call_start":
@@ -378,19 +456,31 @@ async function processCall(
   return result;
 }
 
-/** Validates, gates and runs one tool call. Never throws. */
-async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolResult> {
+type PreparedCall = { ready: true; tool: Tool } | { ready: false; result: ToolResult };
+
+/**
+ * Validates one call and asks the permission gate. Split from execution so the parallel path
+ * can ask every question sequentially first (one prompt at a time for the user) and only then
+ * run the approved calls concurrently.
+ */
+async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<PreparedCall> {
   const interrupted = () => textResult(INTERRUPTED_TEXT, true);
   const tool = env.tools.find((t) => t.name === call.name);
-  if (!tool) return textResult(`Unknown tool: ${call.name}`, true);
+  if (!tool) return { ready: false, result: textResult(`Unknown tool: ${call.name}`, true) };
   if (call.argsError !== undefined) {
-    return textResult(
-      `Invalid arguments for ${call.name}: the arguments were not valid JSON (${call.argsError}). Call the tool again with valid JSON.`,
-      true,
-    );
+    return {
+      ready: false,
+      result: textResult(
+        `Invalid arguments for ${call.name}: the arguments were not valid JSON (${call.argsError}). Call the tool again with valid JSON.`,
+        true,
+      ),
+    };
   }
   if (!isPlainObject(call.args)) {
-    return textResult(`Invalid arguments for ${call.name}: the arguments must be a JSON object.`, true);
+    return {
+      ready: false,
+      result: textResult(`Invalid arguments for ${call.name}: the arguments must be a JSON object.`, true),
+    };
   }
 
   // Permission gate.
@@ -408,7 +498,7 @@ async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolRe
     try {
       const info = { id: call.id, name: call.name, args: call.args, ...(describe ? { describe } : {}) };
       const raced = await Promise.race([gate(info, env.signal), env.aborted]);
-      if (raced === ABORTED) return interrupted();
+      if (raced === ABORTED) return { ready: false, result: interrupted() };
       decision = raced;
     } catch (err) {
       env.internalError(err);
@@ -429,14 +519,21 @@ async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolRe
     ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
   });
   if (decision.decision === "deny") {
-    return textResult(
-      `Permission denied: ${decision.reason ?? "no reason given"}. Do not retry the same call; choose a different approach or ask the user.`,
-      true,
-    );
+    return {
+      ready: false,
+      result: textResult(
+        `Permission denied: ${decision.reason ?? "no reason given"}. Do not retry the same call; choose a different approach or ask the user.`,
+        true,
+      ),
+    };
   }
-  if (env.signal.aborted) return interrupted();
+  if (env.signal.aborted) return { ready: false, result: interrupted() };
+  return { ready: true, tool };
+}
 
-  // Execute.
+/** Runs one approved tool call. Never throws. */
+async function executePrepared(env: LoopEnv, call: ToolCallContent, tool: Tool): Promise<ToolResult> {
+  const interrupted = () => textResult(INTERRUPTED_TEXT, true);
   let settled = false;
   let updates: Promise<void> = Promise.resolve();
   const onUpdate = (partial: unknown): void => {
@@ -461,4 +558,41 @@ async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolRe
     return textResult(`Tool ${call.name} returned an invalid result.`, true);
   }
   return value as unknown as ToolResult;
+}
+
+/** Validates, gates and runs one tool call (the sequential path). Never throws. */
+async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolResult> {
+  const prepared = await prepareCall(env, call);
+  if (!prepared.ready) return prepared.result;
+  return executePrepared(env, call, prepared.tool);
+}
+
+/**
+ * Parallel execution for one turn: gates are asked one by one in call order (the user never
+ * sees overlapping questions), then the approved calls run concurrently. Results are returned
+ * in call order; their `tool` messages land in history in completion order, which both APIs
+ * accept because each result carries its call id.
+ */
+async function processCallsParallel(env: LoopEnv, calls: ToolCallContent[]): Promise<ToolResult[]> {
+  const results: ToolResult[] = new Array(calls.length) as ToolResult[];
+  const pending: { index: number; call: ToolCallContent; tool: Tool }[] = [];
+  for (let i = 0; i < calls.length; i++) {
+    const call = calls[i]!;
+    if (env.signal.aborted) {
+      results[i] = await processCall(env, call, async () => textResult(INTERRUPTED_TEXT, true));
+      continue;
+    }
+    const prepared = await prepareCall(env, call);
+    if (!prepared.ready) {
+      results[i] = await processCall(env, call, async () => prepared.result);
+    } else {
+      pending.push({ index: i, call, tool: prepared.tool });
+    }
+  }
+  await Promise.all(
+    pending.map(async (p) => {
+      results[p.index] = await processCall(env, p.call, () => executePrepared(env, p.call, p.tool));
+    }),
+  );
+  return results;
 }

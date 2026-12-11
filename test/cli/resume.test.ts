@@ -73,7 +73,7 @@ describe("karsa chat --resume", () => {
   test("an unknown id and an empty folder are clear errors; no session is created", async () => {
     const none = makeHarness(sb, { stdin: scriptedStdin(["/exit"]) });
     expect(await runCli(["chat", "--resume", "last"], none.deps)).toBe(1);
-    expect(none.err.text()).toContain("error: There are no sessions for this folder yet.");
+    expect(none.err.text()).toContain("error: There are no sessions yet.");
 
     await firstSession();
     const bad = makeHarness(sb, { stdin: scriptedStdin(["/exit"]) });
@@ -144,14 +144,14 @@ describe("karsa chat --resume", () => {
     expect(mem2.calls.stops).toBe(1);
   });
 
-  test("a session of another working folder is not found", async () => {
+  test("a session of another working folder is found by the global fallback", async () => {
     await firstSession();
     const other = await makeSandbox();
     try {
       const h = makeHarness(sb, { stdin: scriptedStdin(["/exit"]) });
       const deps = { ...h.deps, cwd: other.cwd };
-      expect(await runCli(["chat", "--resume", "last"], deps)).toBe(1);
-      expect(h.err.text()).toContain("no sessions");
+      expect(await runCli(["chat", "--resume", "last"], deps)).toBe(0);
+      expect(h.out.text()).toContain("Resumed session sess0001");
     } finally {
       await other.cleanup();
     }

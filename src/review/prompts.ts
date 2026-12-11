@@ -43,11 +43,27 @@ const COMBINED = [
   `If nothing is worth saving in either place, reply "${NOTHING_TO_SAVE}" and stop.`,
 ].join("\n");
 
+const CURATOR = [
+  "You are curating the user's skill library. Look at the existing skills (load the relevant ones with skill_view first) and leave the library tidier and more accurate than you found it.",
+  "",
+  "Consolidate: when two skills teach the same procedure, merge them into the better one (patch it with the missing steps) and delete the redundant one. When a skill has grown a grab-bag of unrelated notes, move the distinct procedure into its own skill. Patch instructions that this conversation proved wrong, dated or incomplete; add supporting files (references/<topic>.md) instead of bloating a SKILL.md.",
+  "Delete a skill only when it is redundant, obsolete, or wrong in a way that patching cannot fix. Never delete a project skill (skill_manage refuses those anyway, and that refusal is final).",
+  "Do not invent improvements: every change must be grounded in a skill you actually loaded or in the conversation above.",
+  `If the library is already in good shape, reply "${NOTHING_TO_SAVE}" and stop.`,
+].join("\n");
+
+/** The curator prompt: periodic consolidation of the skill library (see reviewer.ts). */
+export function buildCuratorPrompt(toolNames: readonly string[]): string {
+  const tools = toolNames.length > 0 ? toolNames.join(", ") : "none";
+  return `${CURATOR}\n\nYou can only call these tools: ${tools}. Any other tool fails, so do not try it. Save only through them, and keep your final reply to one short line.`;
+}
+
 /**
  * The user message that starts a review. `toolNames` are the tools the review agent really has;
  * the model is told so it does not burn model calls on tools that do not exist for it.
  */
 export function buildReviewPrompt(kind: ReviewKind, toolNames: readonly string[]): string {
+  if (kind === "curate") return buildCuratorPrompt(toolNames);
   const body = kind === "memory" ? MEMORY : kind === "skill" ? SKILL : COMBINED;
   const tools = toolNames.length > 0 ? toolNames.join(", ") : "none";
   return `${body}\n\nYou can only call these tools: ${tools}. Any other tool fails, so do not try it. Save only through them, and keep your final reply to one short line.`;

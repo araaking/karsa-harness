@@ -21,9 +21,11 @@ Options:
                       <tool_call> and results as <tool_response>
                       messages: one JSON document with the replayed messages
       --out <file>    Write to this file instead of stdout
+      --no-redact     Do not mask secrets (API keys, tokens, passwords) in the export
   -h, --help          Show this help
 
-Tool output and file contents are copied as they are in the log; read the result before you share it.
+Secrets are masked by default; tool output and file contents are otherwise copied as they are
+in the log, so still read the result before you share it.
 `;
 
 const FORMATS = ["sharegpt", "messages"] as const;
@@ -43,6 +45,8 @@ export async function trajectoryCommand(args: string[], deps: CliDeps): Promise<
     options: {
       format: { type: "string" },
       out: { type: "string" },
+      "no-redact": { type: "boolean" },
+      redact: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
     allowPositionals: true,
@@ -66,10 +70,11 @@ export async function trajectoryCommand(args: string[], deps: CliDeps): Promise<
   const stored = await readStoredSession(dir, logPath);
   if (stored.tornTail) deps.stderr.write("warning: the last line of the log was cut off and was left out.\n");
 
+  const trajOpts = { redact: values["no-redact"] === true ? false : true };
   const text =
     format === "messages"
-      ? `${JSON.stringify(toMessagesDocument(stored.replay), null, 2)}\n`
-      : `${JSON.stringify(toShareGpt(stored.replay))}\n`;
+      ? `${JSON.stringify(toMessagesDocument(stored.replay, trajOpts), null, 2)}\n`
+      : `${JSON.stringify(toShareGpt(stored.replay, trajOpts))}\n`;
 
   if (values.out === undefined) {
     deps.stdout.write(text);

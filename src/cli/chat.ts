@@ -1,14 +1,23 @@
 // `karsa chat`: an interactive loop on plain readline.
 
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { extname, isAbsolute, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { formatListedSession, listStoredSessions } from "./acp-store";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { createTerminalAsk } from "./ask";
 import { createLineReader } from "./io";
 import { createNotices } from "./notices";
 import { createRenderer } from "./render";
 import { startReviewer } from "./review";
-import { loadCliConfig, openSession } from "./session";
-import { loadSessionForResume, type StoredSession } from "./session-store";
+import { loadCliConfig, openSession, parseSessionMode } from "./session";
+import {
+  branchStoredSession,
+  loadSessionForChat,
+  parseBranchAt,
+  type StoredSession,
+} from "./session-store";
 
 export const CHAT_HELP = `Usage: karsa chat [options]
 
@@ -17,13 +26,25 @@ Starts an interactive session in the current folder. Permission questions are as
 Options:
       --allow <x>       Allow a tool by name, or a bash command by prefix, without asking (repeatable)
       --allow-all       Allow every tool call except those marked irreversible, without asking
+                        (hard-denied commands are still refused)
       --model <id>      Use this model instead of the one in the config
-      --resume <id>     Continue an earlier session of this folder (a session id, or "last"); it
-                        keeps writing to the same log
+      --mode <m>        minimal (read-only tools only), standard, or parallel (concurrent tools)
+      --show-thinking   Show the model's thinking while it works (see also [ui] show_thinking)
+      --resume <id>     Continue an earlier session (a session id, or "last"): looked up in
+                        this folder first, then in every project; a path works too. It keeps
+                        writing to the same log and runs in that session's own folder
+      --list            List this folder's sessions and leave (see also: karsa sessions)
+      --branch <id>     Start a new session from a copy of an earlier session's log, then chat
+                        in the branch; the original is untouched
+      --at <seq>        With --branch: copy entries up to this seq instead of the whole log
   -h, --help            Show this help
 
 In the chat:
   /help                 List the commands
+  /sessions             List this folder's sessions
+  /compact              Compact the earlier conversation into a summary, freeing the window
+  image:<path>          Send an image file (png, jpg, gif, webp) to the model, optionally
+                        followed by a caption: image:shot.png what changed here?
   /exit, /quit          Leave
   Ctrl+C                Stops the running turn; at the prompt it leaves
 
@@ -33,6 +54,8 @@ keeping (memory, skills). See [review] in the config; it can be turned off.
 
 export const CHAT_COMMANDS_HELP = `Commands:
   /help        Show this list
+  /sessions    List this folder's sessions (resume one with: karsa chat --resume <id>)
+  /compact     Compact the earlier conversation into a summary, freeing the context window
   /exit        Leave the chat (also /quit, or Ctrl+C at the prompt)
 Ctrl+C while the model is working stops that turn.
 Anything else you type is sent to the model.`;
@@ -41,9 +64,41 @@ const CHAT_OPTIONS = {
   allow: { type: "string", multiple: true },
   "allow-all": { type: "boolean" },
   model: { type: "string" },
+  mode: { type: "string" },
+  "show-thinking": { type: "boolean" },
   resume: { type: "string" },
+  branch: { type: "string" },
+  at: { type: "string" },
+  list: { type: "boolean" },
   help: { type: "boolean", short: "h" },
 } as const;
+
+const IMAGE_MEDIA: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+};
+
+/**
+ * A chat line that means "send this image": `image:<path> [caption…]`, or a bare single-token
+ * path ending in an image extension. Anything else is a normal prompt.
+ */
+export function parseImageLine(line: string): { path: string; caption?: string } | undefined {
+  const t = line.trim();
+  if (t.toLowerCase().startsWith("image:")) {
+    const rest = t.slice("image:".length).trim();
+    if (rest === "") return undefined;
+    const m = /^("[^"]+"|\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+    if (!m) return undefined;
+    const path = (m[1] as string).replace(/^"|"$/g, "");
+    if (!IMAGE_MEDIA[extname(path).toLowerCase()]) return undefined;
+    return { path, ...(m[2]?.trim() ? { caption: m[2].trim() } : {}) };
+  }
+  if (/^\S+$/.test(t) && IMAGE_MEDIA[extname(t).toLowerCase()]) return { path: t };
+  return undefined;
+}
 
 export const EXIT_REVIEW_NOTICE =
   "Reviewing the session to save what is worth keeping... press Ctrl+C to skip";
@@ -58,8 +113,29 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
   const warn = (m: string) => void deps.stderr.write(`warning: ${m}\n`);
 
   const loaded = await loadCliConfig(deps);
+  if (values.list === true) {
+    const page = await listStoredSessions(loaded.home, { cwd: deps.cwd, offset: 0, limit: 50 });
+    if (page.sessions.length === 0) out(`No sessions for ${deps.cwd} yet.`);
+    for (const s of page.sessions) out(formatListedSession(s));
+    return 0;
+  }
   let resume: StoredSession | undefined;
-  if (values.resume !== undefined) resume = await loadSessionForResume(loaded.home, deps.cwd, values.resume);
+  if (values.branch !== undefined && values.resume !== undefined) {
+    throw new CliError("Give either --branch or --resume, not both.", 2);
+  }
+  if (values.branch !== undefined) {
+    const source = await loadSessionForChat(loaded.home, deps.cwd, values.branch);
+    const atSeq = parseBranchAt(values.at, source.replay.lastSeq);
+    resume = await branchStoredSession(loaded.home, source, {
+      newId: deps.newSessionId?.() ?? randomUUID().slice(0, 8),
+      nowMs: deps.now(),
+      ...(atSeq !== undefined ? { atSeq } : {}),
+    });
+    out(`Branched session ${source.replay.header.id} -> ${resume.replay.header.id}.`);
+  } else if (values.resume !== undefined) {
+    if (values.at !== undefined) throw new CliError("--at only makes sense together with --branch.", 2);
+    resume = await loadSessionForChat(loaded.home, deps.cwd, values.resume);
+  }
 
   const reader = createLineReader(deps.stdin, deps.stdout);
   let renderer: ReturnType<typeof createRenderer> | undefined;
@@ -74,8 +150,11 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
       allow: values.allow ?? [],
       allowAll: values["allow-all"] === true,
       ...(values.model !== undefined ? { model: values.model } : {}),
+      ...(parseSessionMode(values.mode) !== undefined ? { sessionMode: parseSessionMode(values.mode) } : {}),
       ask,
       onWarning: warn,
+      // A session resumed from another folder runs in its own folder (tools, memory, rules).
+      ...(resume?.replay.header.cwd ? { cwd: resume.replay.header.cwd } : {}),
       ...(resume ? { resume } : {}),
     });
   } catch (e) {
@@ -94,6 +173,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     maxTurns: loaded.config.limits.maxTurns,
     ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
     ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
+    showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,
     now: deps.now,
   });
   agent.subscribe(renderer.listener);
@@ -144,8 +224,43 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         out(CHAT_COMMANDS_HELP);
         continue;
       }
+      if (text === "/compact") {
+        const done = await agent.compactNow();
+        out(
+          done
+            ? "Conversation compacted."
+            : "Nothing to compact (compaction is off, or the history is already short).",
+        );
+        continue;
+      }
+      if (text === "/sessions") {
+        const page = await listStoredSessions(loaded.home, { cwd: deps.cwd, offset: 0, limit: 50 });
+        if (page.sessions.length === 0) out("No sessions for this folder yet.");
+        for (const s of page.sessions) out(formatListedSession(s));
+        if (page.sessions.length > 0) out("Resume one with: karsa chat --resume <id>");
+        continue;
+      }
       if (/^[/][A-Za-z]+$/.test(text)) {
         out(`Unknown command ${text}. Type /help for the list.`);
+        continue;
+      }
+      const image = parseImageLine(text);
+      if (image !== undefined) {
+        const mediaType = IMAGE_MEDIA[extname(image.path).toLowerCase()]!;
+        const filePath = isAbsolute(image.path) ? image.path : resolve(deps.cwd, image.path);
+        try {
+          const data = await readFile(filePath);
+          await agent.promptContent([
+            { type: "image", data: data.toString("base64"), mediaType },
+            { type: "text", text: image.caption ?? "What is in this image?" },
+          ]);
+        } catch (e) {
+          if (e instanceof CliError) throw e;
+          out(`Could not send the image ${image.path}: ${errorMessage(e)}`);
+          continue;
+        }
+        out("");
+        notices.flush();
         continue;
       }
       try {

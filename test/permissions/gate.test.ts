@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createMemoryRuleStore, type Rule } from "../../src/permissions";
 import {
-  answering, bash, CWD, fileCall, kindsOf, makeGate, plain, select, signal, verdictOf, type GateSetup,
+  answering, bash, CWD, fileCall, KNOWN, kindsOf, makeGate, plain, select, signal, verdictOf, type GateSetup,
 } from "./helpers";
 
 type Expect = "allow" | "deny" | "ask";
@@ -44,22 +44,22 @@ describe("decision table (defaults)", () => {
     expect(result.reason).toContain("catastrophic");
   });
 
-  test("compound command: request has no allow_always", async () => {
+  test("compound command: no saved rule, but the session grant is offered", async () => {
     const { asked } = await verdictOf({}, bash("git status; rm x"));
-    expect(kindsOf(asked)).toEqual(["allow_once", "reject_once"]);
+    expect(kindsOf(asked)).toEqual(["allow_once", "allow_always", "reject_once"]); // allow_always = the session grant
   });
 
   test("simple command: request offers all three options", async () => {
     const { asked } = await verdictOf({}, bash("git push"));
-    expect(kindsOf(asked)).toEqual(["allow_once", "allow_always", "reject_once"]);
+    expect(kindsOf(asked)).toEqual(["allow_once", "allow_always", "allow_always", "reject_once"]); // saved rule + session grant
     expect(asked?.tool).toBe("bash");
     expect(asked?.toolCallId).toBe("c1");
     expect(asked?.summary).toBe("run git push");
   });
 
-  test("bash without a safe prefix (env assignment) gets no allow_always", async () => {
+  test("bash without a safe prefix (env assignment) gets no saved rule, only the session grant", async () => {
     const { asked } = await verdictOf({}, bash("FOO=1 git status"));
-    expect(kindsOf(asked)).toEqual(["allow_once", "reject_once"]);
+    expect(kindsOf(asked)).toEqual(["allow_once", "allow_always", "reject_once"]); // allow_always = the session grant
   });
 
   test("read inside cwd allows; outside asks; write inside asks", async () => {
@@ -72,9 +72,9 @@ describe("decision table (defaults)", () => {
     expect(await classify({}, fileCall("write", "/etc/x"))).toBe("ask");
   });
 
-  test("read outside cwd never offers allow_always", async () => {
+  test("read outside cwd offers no saved rule, only the session grant", async () => {
     const { asked } = await verdictOf({}, fileCall("read", "/etc/passwd"));
-    expect(kindsOf(asked)).toEqual(["allow_once", "reject_once"]);
+    expect(kindsOf(asked)).toEqual(["allow_once", "allow_always", "reject_once"]); // allow_always = the session grant
   });
 
   test("a call without describe uses the tool name as action and an empty resource", async () => {
@@ -200,7 +200,7 @@ describe("irreversible tools", () => {
   test("ask by default, without allow_always", async () => {
     const { asked, result } = await verdictOf({}, plain("forget"));
     expect(asked).toBeDefined();
-    expect(kindsOf(asked)).toEqual(["allow_once", "reject_once"]);
+    expect(kindsOf(asked)).toEqual(["allow_once", "reject_once"]); // never a session grant either
     expect(result.decision).toBe("deny");
   });
   test("allow-all does not cover them; unattended denies", async () => {
@@ -442,21 +442,171 @@ describe("secret files and option names", () => {
   test("options carry human-readable names", async () => {
     const names = async (call: Parameters<typeof verdictOf>[1]) =>
       (await verdictOf({}, call)).asked?.options.map((o) => o.name);
-    expect(await names(bash("git status --short; x"))).toEqual(["Allow once", "Reject"]);
+    expect(await names(bash("git status --short; x"))).toEqual(["Allow once", "Allow all bash commands for this session", "Reject"]);
     expect(await names(bash("git push origin"))).toEqual([
       "Allow once",
       "Always allow `git push` commands in this project",
+      "Allow all bash commands for this session",
       "Reject",
     ]);
     expect(await names(fileCall("write", `${CWD}/a`))).toEqual([
       "Allow once",
       "Always allow write inside this project",
+      "Allow write for this session",
       "Reject",
     ]);
     expect(await names(plain("mystery"))).toEqual([
       "Allow once",
       "Always allow the tool `mystery` in this project",
+      "Allow mystery for this session",
       "Reject",
     ]);
+  });
+});
+
+describe("session grants", () => {
+  const SESSION = "allow_session";
+
+  /** An interactive gate whose every answer is "allow for this session". */
+  function granted(s: GateSetup = {}) {
+    const { ask, requests } = answering(select(SESSION));
+    const made = makeGate({ ...s, mode: "interactive", ask });
+    return { ...made, requests };
+  }
+
+  test("the option is allow_always-kinded, named by scope, and offered even for compound bash", async () => {
+    const { asked } = await verdictOf({}, bash("git status; rm x"));
+    const opt = asked?.options.find((o) => o.id === SESSION);
+    expect(opt).toEqual({ id: SESSION, name: "Allow all bash commands for this session", kind: "allow_always" });
+    expect(asked?.options.map((o) => o.id)).toEqual(["allow_once", SESSION, "reject_once"]);
+    const w = await verdictOf({}, fileCall("write", `${CWD}/a.ts`));
+    expect(w.asked?.options.map((o) => o.id)).toEqual(["allow_once", "allow_always", SESSION, "reject_once"]);
+  });
+
+  test("choosing it allows this call and later calls of the same tool without asking; nothing is saved", async () => {
+    const { gate, store, requests } = granted();
+    expect(await gate(bash("git push"), signal)).toEqual({ decision: "allow", source: "user" });
+    expect(requests).toHaveLength(1);
+    expect(await gate(bash("npm test && rm -rf ./build; echo x | tee y > z"), signal)).toEqual({ decision: "allow", source: "rule" });
+    expect(requests).toHaveLength(1);
+    expect(store.list()).toEqual([]);
+  });
+
+  test("it is per tool: a bash grant does not cover write", async () => {
+    const { gate, requests } = granted();
+    await gate(bash("git push"), signal);
+    const r = await gate(fileCall("write", `${CWD}/a.ts`, "c2"), signal);
+    expect(requests).toHaveLength(2); // write asked again
+    expect(requests[1]?.tool).toBe("write");
+    expect(r.decision).toBe("allow");
+  });
+
+  test("it does not leak to a new gate (a new session)", async () => {
+    const first = granted();
+    await first.gate(bash("git push"), signal);
+    const { ask, requests } = answering(select("reject_once"));
+    const second = makeGate({ mode: "interactive", ask });
+    await second.gate(bash("git push"), signal);
+    expect(requests).toHaveLength(1);
+  });
+
+  test("hard deny still wins over a session grant", async () => {
+    const { gate } = granted();
+    await gate(bash("git push"), signal);
+    const r = await gate(bash("rm -rf ~"), signal);
+    expect(r).toMatchObject({ decision: "deny", source: "rule" });
+  });
+
+  test("config deny rules still win over a session grant", async () => {
+    const rules: Rule[] = [{ action: "bash", resource: "git push*", effect: "deny" }];
+    const { gate, requests } = granted({ rules });
+    await gate(bash("npm test"), signal);
+    const r = await gate(bash("git push origin"), signal);
+    expect(r).toMatchObject({ decision: "deny", source: "rule" });
+    expect(requests).toHaveLength(1);
+  });
+
+  test("a config ask rule is not overridden, and the option is not offered for it", async () => {
+    const rules: Rule[] = [{ action: "write", resource: "*", effect: "ask" }];
+    const { asked } = await verdictOf({ rules }, fileCall("write", `${CWD}/a.ts`));
+    expect(asked?.options.map((o) => o.id)).not.toContain(SESSION);
+  });
+
+  test("it comes after config allow and saved rules (those are not asked either) and before built-in allows", async () => {
+    // Config allow / saved rules answer first: no question at all, with or without a grant.
+    const store = createMemoryRuleStore([{ kind: "bash_prefix", prefix: "git push" }]);
+    const { gate, requests } = granted({ store, allow: ["npm test"] });
+    expect((await gate(bash("git push"), signal)).source).toBe("rule");
+    expect((await gate(bash("npm test"), signal)).source).toBe("rule");
+    expect(requests).toHaveLength(0);
+    // Reported step: a grant sits between "saved" and "builtin".
+    const { evaluate } = await import("../../src/permissions/policy");
+    const ctx = {
+      cwd: CWD, platform: "linux" as const, rules: [], allow: [], allowAll: false, saved: [],
+      irreversibleTools: new Set(["forget"]), defaultAllowTools: new Set(["note"]), knownTools: KNOWN,
+      sessionGrants: new Set(["bash", "note"]),
+    };
+    expect(evaluate(bash("make"), ctx)).toEqual({ kind: "allow", step: "session" });
+    expect(evaluate(bash("git status"), ctx)).toEqual({ kind: "allow", step: "session" }); // would be builtin without the grant
+    expect(evaluate(bash("git status"), { ...ctx, sessionGrants: new Set() })).toEqual({ kind: "allow", step: "builtin" });
+    const saved = [{ kind: "bash_prefix" as const, prefix: "make" }];
+    expect(evaluate(bash("make"), { ...ctx, saved })).toEqual({ kind: "allow", step: "saved" });
+  });
+
+  test("irreversible tools never get the option, and a forged allow_session is not a grant", async () => {
+    const { asked } = await verdictOf({}, plain("forget"));
+    expect(asked?.options.map((o) => o.id)).toEqual(["allow_once", "reject_once"]);
+    const { ask, requests } = answering(select(SESSION));
+    const { gate } = makeGate({ mode: "interactive", ask });
+    expect(await gate(plain("forget"), signal)).toMatchObject({ decision: "deny", reason: "the request was cancelled" });
+    await gate(plain("forget", "c2"), signal);
+    expect(requests).toHaveLength(2); // still asked
+  });
+
+  test("secret files still ask under a grant (bash, write, edit, read)", async () => {
+    const { gate, requests } = granted();
+    await gate(bash("git push"), signal);
+    await gate(fileCall("write", `${CWD}/ok.ts`, "c2"), signal);
+    const before = requests.length;
+    expect(before).toBe(2);
+    const calls = [
+      bash("cat .env"), bash("npm test && cat ./config/.env.production"), bash("echo x > ~/.ssh/id_rsa"),
+      fileCall("write", `${CWD}/.env`), fileCall("edit", `${CWD}/key.pem`), fileCall("read", "/home/u/.npmrc"),
+    ];
+    for (const c of calls) await gate(c, signal);
+    // Every one of them was asked — except the redirect onto ~/.ssh/id_rsa, which the shell
+    // scan now blocks outright instead of asking.
+    expect(requests.length).toBe(before + calls.length - 1);
+    for (const q of requests.slice(before)) expect(q.options.map((o) => o.id)).not.toContain(SESSION);
+  });
+});
+
+describe("skill deletes ask every time", () => {
+  const manageCall = (action: string, name = "foo", id = "c1") => ({
+    id,
+    name: "skill_manage",
+    args: { action, name },
+    describe: { action: "skill_manage", resource: name, summary: `Skill ${action}: ${name}` },
+  });
+
+  test("the request offers only once/reject: no saved rule, no session grant", async () => {
+    const { asked } = await verdictOf({}, manageCall("delete"));
+    expect(asked?.options.map((o) => o.id)).toEqual(["allow_once", "reject_once"]);
+  });
+
+  test("patching still offers always + session (the contrast case)", async () => {
+    const { asked } = await verdictOf({}, manageCall("patch"));
+    expect(asked?.options.map((o) => o.id)).toEqual(["allow_once", "allow_always", "allow_session", "reject_once"]);
+  });
+
+  test("--allow-all does not cover a delete, but an explicit tool allow does", async () => {
+    expect(await classify({ allowAll: true }, manageCall("delete"))).toBe("ask");
+    expect(await classify({ allow: ["skill_manage"] }, manageCall("delete"))).toBe("allow");
+  });
+
+  test("a saved whole-tool rule from earlier does not cover a delete", async () => {
+    const store = createMemoryRuleStore([{ kind: "tool", tool: "skill_manage" }]);
+    expect(await classify({ store }, manageCall("patch"))).toBe("allow");
+    expect(await classify({ store }, manageCall("delete"))).toBe("ask");
   });
 });

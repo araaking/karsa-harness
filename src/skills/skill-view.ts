@@ -1,6 +1,13 @@
 import { Type } from "@sinclair/typebox";
 import type { Tool, ToolDescription, ToolResult } from "../core";
-import { discoverSkills, findSkill, isValidSkillName, SKILL_FILE, type SkillRoot } from "./discover";
+import {
+  discoverSkills,
+  findSkill,
+  isValidSkillName,
+  SKILL_FILE,
+  type DiscoverOptions,
+  type SkillRoot,
+} from "./discover";
 import {
   capText,
   isFile,
@@ -17,6 +24,8 @@ export interface SkillViewOptions {
   /** Skill roots, highest precedence first. */
   roots: readonly SkillRoot[];
   onWarning: (message: string) => void;
+  /** Platform/tools conditions: skills that do not apply here are reported as absent. */
+  condition?: DiscoverOptions;
 }
 
 const schema = Type.Object({
@@ -54,9 +63,9 @@ export function createSkillViewTool(options: SkillViewOptions): Tool {
       const { name, file_path: filePath } = v.value;
       if (!isValidSkillName(name)) return errorResult(`"${name}" is not a valid skill name.`);
       try {
-        const skill = await findSkill(options.roots, name, options.onWarning);
+        const skill = await findSkill(options.roots, name, options.onWarning, options.condition);
         if (!skill) {
-          const names = (await discoverSkills(options.roots, () => {})).map((s) => s.name);
+          const names = (await discoverSkills(options.roots, () => {}, options.condition)).map((s) => s.name);
           const shown = names.slice(0, NAME_LIST_LIMIT).join(", ");
           return errorResult(
             names.length === 0

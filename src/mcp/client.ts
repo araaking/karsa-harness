@@ -1,9 +1,11 @@
-// A generic stdio MCP client: connects to the servers a client (ACP) hands us and exposes their
-// tools to the agent. Servers are started without a shell (on Windows a .cmd/.bat launcher such as npx runs through cmd.exe, as the MCP client library does it) with the environment we
-// are given, and are stopped when the session ends.
+// A generic MCP client: connects to the servers a client (ACP) hands us — stdio processes,
+// streamable-HTTP endpoints, or SSE endpoints — and exposes their tools to the agent. Stdio
+// servers are started without a shell (on Windows a .cmd/.bat launcher such as npx runs through
+// cmd.exe, as the MCP client library does it) with the environment we are given, and are
+// stopped when the session ends.
 
 import { spawn } from "node:child_process";
-import { Client } from "@modelcontextprotocol/client";
+import { Client, SSEClientTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { Tool } from "../core";
 import { mcpToolName } from "./names";
@@ -20,6 +22,20 @@ export interface McpStdioServer {
   args: string[];
   /** Extra variables for this server, on top of the base environment. */
   env: Record<string, string>;
+}
+
+export interface McpRemoteServer {
+  name: string;
+  url: string;
+  /** Static headers for every request (for example an Authorization bearer the client supplied). */
+  headers: Record<string, string>;
+  transport: "http" | "sse";
+}
+
+export type McpServerInput = McpStdioServer | McpRemoteServer;
+
+function isRemote(server: McpServerInput): server is McpRemoteServer {
+  return (server as McpRemoteServer).transport !== undefined;
 }
 
 export interface ConnectOptions {
@@ -72,36 +88,59 @@ interface Annotations {
   destructiveHint?: unknown;
 }
 
-async function connectOne(server: McpStdioServer, taken: Set<string>, options: ConnectOptions): Promise<Running> {
+async function connectOne(server: McpServerInput, taken: Set<string>, options: ConnectOptions): Promise<Running> {
   const startTimeout = options.startTimeoutMs ?? START_TIMEOUT_MS;
   const callTimeout = options.callTimeoutMs ?? CALL_TIMEOUT_MS;
   const grace = options.shutdownGraceMs ?? SHUTDOWN_GRACE_MS;
 
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(options.env)) if (v !== undefined) env[k] = v;
-  Object.assign(env, server.env);
-
-  const transport = new StdioClientTransport({
-    command: server.command,
-    args: server.args,
-    cwd: options.cwd,
-    env,
-    stderr: "pipe",
-  });
   let stderrTail = "";
-  transport.stderr?.on("data", (d: Buffer | string) => {
-    stderrTail = (stderrTail + d.toString()).slice(-STDERR_TAIL_CHARS);
-  });
+  let transport: StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
+  if (isRemote(server)) {
+    const headers = Object.keys(server.headers).length > 0 ? server.headers : undefined;
+    const url = new URL(server.url);
+    // The SSE transport has no headers option for its stream request; wrap fetch for both,
+    // and also pass requestInit headers where the transport honours them (every POST).
+    const fetchWithHeaders = (url: string | URL, init?: RequestInit): Promise<Response> => {
+      const merged = new Headers(init?.headers);
+      if (headers !== undefined) for (const [k, v] of Object.entries(headers)) merged.set(k, v);
+      return fetch(url, { ...init, headers: merged });
+    };
+    transport =
+      server.transport === "sse"
+        ? new SSEClientTransport(url, {
+            fetch: fetchWithHeaders,
+            ...(headers !== undefined ? { requestInit: { headers } } : {}),
+          })
+        : new StreamableHTTPClientTransport(url, {
+            fetch: fetchWithHeaders,
+            ...(headers !== undefined ? { requestInit: { headers } } : {}),
+          });
+  } else {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(options.env)) if (v !== undefined) env[k] = v;
+    Object.assign(env, server.env);
+    const stdio = new StdioClientTransport({
+      command: server.command,
+      args: server.args,
+      cwd: options.cwd,
+      env,
+      stderr: "pipe",
+    });
+    stdio.stderr?.on("data", (d: Buffer | string) => {
+      stderrTail = (stderrTail + d.toString()).slice(-STDERR_TAIL_CHARS);
+    });
+    transport = stdio;
+  }
   const client = new Client({ name: "karsa", version: options.clientVersion ?? "0.3.0" });
 
   let closing: Promise<void> | undefined;
   const close = (): Promise<void> => {
     closing ??= (async () => {
-      const pid = transport.pid;
       let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const livePid = transport instanceof StdioClientTransport ? transport.pid : undefined;
       const killer = new Promise<void>((resolve) => {
         killTimer = setTimeout(() => {
-          if (pid) killTree(pid);
+          if (livePid) killTree(livePid);
           resolve();
         }, grace);
       });
@@ -171,7 +210,7 @@ async function connectOne(server: McpStdioServer, taken: Set<string>, options: C
  * Connects to every server in parallel. A server that does not start or list its tools is skipped
  * with a warning; the others still work. Never throws.
  */
-export async function connectMcpServers(servers: readonly McpStdioServer[], options: ConnectOptions): Promise<McpTools> {
+export async function connectMcpServers(servers: readonly McpServerInput[], options: ConnectOptions): Promise<McpTools> {
   const taken = new Set<string>();
   const results = await Promise.all(
     servers.map(async (server): Promise<Running | undefined> => {

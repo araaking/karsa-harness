@@ -1,6 +1,7 @@
 // Adapter for OpenAI-style Chat Completions streaming (`POST {baseUrl}/chat/completions`) with tools.
 // Works with OpenAI and with servers that copy its wire format. Reasoning deltas
-// (`reasoning_content`, `reasoning`, ...) are never read: they are neither shown nor sent back.
+// (`reasoning_content`, `reasoning`) stream as `thinking_delta` events and are kept in the
+// history as thinking blocks, but are never sent back to the server.
 
 import {
   defaultFetch,
@@ -49,9 +50,13 @@ interface WireToolCall {
   [extra: string]: unknown;
 }
 
+type WirePart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
 type WireMessage =
   | { role: "system"; content: string }
-  | { role: "user"; content: string }
+  | { role: "user"; content: string | WirePart[] }
   | { role: "assistant"; content: string | null; tool_calls?: WireToolCall[] }
   | { role: "tool"; tool_call_id: string; content: string };
 
@@ -59,13 +64,23 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** Opaque content (thinking blocks and the like) is never sent: it belongs to other providers. */
+/** Thinking and opaque blocks are never sent back: reasoning is provider-local by convention here. */
 export function toWireMessages(system: string, messages: Message[]): WireMessage[] {
   const out: WireMessage[] = [];
   if (system !== "") out.push({ role: "system", content: system });
   for (const m of messages) {
     if (m.role === "user") {
-      out.push({ role: "user", content: textOf(m.content) });
+      // With images the content becomes parts; without, the plain string form is kept.
+      const parts: WirePart[] = [];
+      let hasImage = false;
+      for (const c of m.content) {
+        if (c.type === "text" && c.text !== "") parts.push({ type: "text", text: c.text });
+        else if (c.type === "image") {
+          hasImage = true;
+          parts.push({ type: "image_url", image_url: { url: `data:${c.mediaType};base64,${c.data}` } });
+        }
+      }
+      out.push({ role: "user", content: hasImage ? parts : textOf(m.content) });
     } else if (m.role === "tool") {
       out.push({ role: "tool", tool_call_id: m.toolCallId, content: textOf(m.content) });
     } else {
@@ -134,6 +149,8 @@ interface WireChunk {
   choices?: Array<{
     delta?: {
       content?: string | null;
+      reasoning_content?: string | null;
+      reasoning?: string | null;
       tool_calls?: Array<{
         index?: number;
         id?: string | null;
@@ -199,6 +216,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
       }
 
       let text = "";
+      let reasoning = "";
       const calls: PendingCall[] = [];
       const byIndex = new Map<number, PendingCall>();
       let finish: string | null | undefined;
@@ -234,6 +252,12 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
           if (!choice) continue;
           const delta = choice.delta;
           if (delta) {
+            for (const r of [delta.reasoning_content, delta.reasoning]) {
+              if (typeof r === "string" && r !== "") {
+                reasoning += r;
+                yield { type: "thinking_delta", text: r };
+              }
+            }
             if (typeof delta.content === "string" && delta.content !== "") {
               text += delta.content;
               yield { type: "text_delta", text: delta.content };
@@ -289,6 +313,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
 
       yield* endOpen();
       const content: Content[] = [];
+      if (reasoning !== "") content.push({ type: "thinking", text: reasoning });
       if (text !== "") content.push({ type: "text", text });
       for (const c of calls) {
         if (!c.started) continue;

@@ -1,6 +1,7 @@
 // Rebuilds the agent's message history from a session log. Pure: text in, data out.
 
 import type { Message, ToolCallContent, Usage } from "../llm/types";
+import { applyCompaction } from "./compaction";
 import { INTERRUPTED_TEXT } from "./loop";
 import type { Envelope, EntryType, SessionHeader } from "./session-log";
 import type { StopReason } from "./types";
@@ -169,7 +170,16 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
         const d = e.data as unknown as Data<"user/message">;
         if (typeof d.text !== "string") break;
         const blocks = Array.isArray(d.contextBlocks) ? d.contextBlocks.filter((b) => typeof b === "string") : [];
-        raw.push({ role: "user", content: [...blocks, d.text].map((t) => ({ type: "text" as const, text: t })) });
+        const parts = Array.isArray(d.parts)
+          ? d.parts.filter((p) => p !== null && typeof p === "object" && typeof (p as { type?: unknown }).type === "string")
+          : undefined;
+        raw.push({
+          role: "user",
+          content: [
+            ...blocks.map((t) => ({ type: "text" as const, text: t })),
+            ...(parts !== undefined ? parts : [{ type: "text" as const, text: d.text }]),
+          ],
+        });
         break;
       }
       case "assistant/message": {
@@ -195,6 +205,17 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
       case "turn/end": {
         const d = e.data as unknown as Data<"turn/end">;
         if (typeof d.reason === "string") lastReason = d.reason;
+        break;
+      }
+      case "compaction/run": {
+        const d = e.data as unknown as Data<"compaction/run">;
+        if (typeof d.summary === "string") {
+          const keep = typeof d.keepRecent === "number" && d.keepRecent >= 4 ? Math.floor(d.keepRecent) : 20;
+          const compacted = applyCompaction(raw, d.summary, keep);
+          raw.splice(0, raw.length, ...compacted);
+          // The token count that triggered the compaction no longer describes the window.
+          lastCall = undefined;
+        }
         break;
       }
       default:
@@ -235,7 +256,8 @@ export type ConversationItem =
   | { kind: "user"; text: string }
   | { kind: "assistant_text"; text: string }
   | { kind: "tool_call"; id: string; name: string; args: unknown }
-  | { kind: "tool_result"; id: string; isError: boolean; text: string };
+  | { kind: "tool_result"; id: string; isError: boolean; text: string }
+  | { kind: "compaction"; text: string };
 
 /**
  * Walks the log entries in order and lists the conversation. Unlike `replayEntries` it keeps the
@@ -266,6 +288,11 @@ export function conversationItems(entries: readonly LogEnvelope[]): Conversation
         if (typeof d.toolCallId !== "string" || !Array.isArray(d.content)) break;
         const text = d.content.map((c) => (c.type === "text" ? c.text : "")).join("");
         out.push({ kind: "tool_result", id: d.toolCallId, isError: d.isError === true, text });
+        break;
+      }
+      case "compaction/run": {
+        const d = e.data as unknown as Data<"compaction/run">;
+        if (typeof d.summary === "string") out.push({ kind: "compaction", text: d.summary });
         break;
       }
       default:

@@ -98,7 +98,9 @@ describe("karsa chat: permission questions", () => {
     expect(out).toContain("Permission needed (write):");
     expect(out).toContain("1) Allow once");
     expect(out).toMatch(/2\) Always allow write inside this project/);
-    expect(out).toMatch(/3\) Reject/);
+    expect(out).toContain("3) Allow write for this session");
+    expect(out).toContain("4) Reject");
+    expect(out).toContain("Choose 1-4 or y/a/s/n: ");
     expect(await Bun.file(outFile()).text()).toBe("hello");
     expect(await Bun.file(permissionsPath(sb.home, sb.cwd)).exists()).toBe(false);
   });
@@ -134,7 +136,7 @@ describe("karsa chat: permission questions", () => {
     expect(await Bun.file(permissionsPath(sb.home, sb.cwd)).exists()).toBe(false);
   });
 
-  test("numbers pick an option: 2 is always, 3 is reject", async () => {
+  test("numbers pick an option: 2 is always, 4 is reject", async () => {
     const always = makeHarness(sb, {
       turns: [toolCallTurn([WRITE]), textReply("ok")],
       stdin: scriptedStdin(["go", "2", "/exit"]),
@@ -147,7 +149,7 @@ describe("karsa chat: permission questions", () => {
     await Bun.file(permissionsPath(sb.home, sb.cwd)).delete();
     const reject = makeHarness(sb, {
       turns: [toolCallTurn([WRITE]), textReply("ok")],
-      stdin: scriptedStdin(["go", "3", "/exit"]),
+      stdin: scriptedStdin(["go", "4", "/exit"]),
     });
     await runCli(["chat"], reject.deps);
     expect(await Bun.file(outFile()).exists()).toBe(false);
@@ -163,13 +165,36 @@ describe("karsa chat: permission questions", () => {
     });
     expect(await runCli(["chat"], h.deps)).toBe(0);
     const out = h.out.text();
-    expect(out).toContain("Please answer with a number, y, a or n.");
+    // Irreversible: only once / reject are listed, and the prompt and the error name exactly those letters.
+    expect(out).toContain("Choose 1-2 or y/n: ");
+    expect(out).toContain("Please answer with a number 1-2, y or n.");
+    expect(out).not.toContain("a or n");
     expect(out).toContain("Always is not offered for this call.");
-    // Irreversible: only once / reject are listed.
+    expect(out).not.toContain("for this session");
     expect(out).toContain("1) Allow once");
     expect(out).toContain("2) Reject");
     expect(out).not.toContain("Always allow");
     expect(mem.calls.forgetArgs).toHaveLength(1);
+  });
+
+  test("s: allow write for this session, asked once, nothing saved; a new session asks again", async () => {
+    const second = { id: "w2", name: "write", args: { path: "out2.txt", content: "two" } };
+    const h = makeHarness(sb, {
+      turns: [toolCallTurn([WRITE]), textReply("one"), toolCallTurn([second]), textReply("two")],
+      stdin: scriptedStdin(["first", "s", "second", "/exit"]),
+    });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    expect(h.out.text().match(/Permission needed/g)).toHaveLength(1);
+    expect(await Bun.file(outFile()).text()).toBe("hello");
+    expect(await Bun.file(join(sb.cwd, "out2.txt")).text()).toBe("two");
+    expect(await Bun.file(permissionsPath(sb.home, sb.cwd)).exists()).toBe(false);
+
+    const next = makeHarness(sb, {
+      turns: [toolCallTurn([second]), textReply("again")],
+      stdin: scriptedStdin(["third", "n", "/exit"]),
+    });
+    await runCli(["chat"], next.deps);
+    expect(next.out.text()).toContain("Permission needed (write)");
   });
 
   test("a memory tool that is not irreversible is allowed without asking", async () => {

@@ -269,12 +269,12 @@ describe("ingatan doctor()", () => {
   });
 
   test("failing doctor and handshake are reported", async () => {
-    const { runner } = fakeRunner(baseTable({ "ingatan doctor": { code: 1, stdout: "[FAIL] x: bad\n" } }));
+    const { runner } = fakeRunner(baseTable({ "ingatan doctor": { code: 1, stdout: "[FAIL] database x: bad\n" } }));
     const failing = async (): Promise<McpConnection> => {
       throw new Error("down");
     };
     const checks = await createIngatanProvider({}, { runner, connect: failing, cwd: "/p" }).doctor();
-    expect(checks.some((c) => c.name.includes("x") && c.status === "fail")).toBe(true);
+    expect(checks.some((c) => c.name.includes("database x") && c.status === "fail")).toBe(true);
     expect(checks.at(-1)).toEqual({ name: "memory server", status: "fail", detail: "down" });
   });
 });

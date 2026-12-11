@@ -93,7 +93,7 @@ describe("result mapping", () => {
       isError: true,
     });
   });
-  test("non-text content is summarised as text", () => {
+  test("images become image parts; other non-text content is summarised as text", () => {
     const r = mapCallResult({
       content: [
         { type: "image", data: "QUJDRA==", mimeType: "image/png" },
@@ -104,14 +104,16 @@ describe("result mapping", () => {
         { type: "future" },
       ],
     });
-    const text = (r.content[0] as { text: string }).text;
-    expect(text).toContain("[image: image/png");
+    expect(r.content[0]).toEqual({ type: "image", data: "QUJDRA==", mediaType: "image/png" });
+    const text = r.content
+      .filter((c) => c.type === "text")
+      .map((c) => (c.type === "text" ? c.text : ""))
+      .join("\n");
     expect(text).toContain("[audio: audio/wav");
     expect(text).toContain("[resource_link] doc file:///doc.md");
     expect(text).toContain("embedded");
     expect(text).toContain("binary content not shown");
     expect(text).toContain("[unsupported content: future]");
-    expect(text).not.toContain("QUJDRA"); // the data itself is never put in front of the model
   });
   test("structured content is the fallback; nothing at all gets a placeholder; junk does not throw", () => {
     expect((mapCallResult({ content: [], structuredContent: { a: 1 } }).content[0] as { text: string }).text).toBe('{"a":1}');
@@ -174,13 +176,16 @@ describe("connecting to a stdio server", () => {
     expect(echo.describe!({ text: "x".repeat(1000) }).summary.length).toBeLessThan(200);
   });
 
-  test("mixed content is summarised, not dumped", async () => {
+  test("mixed content: text stays text and the image becomes an image part", async () => {
     const { tools } = await connect([server("s")]);
     const res = await byName(tools, "mcp__s__mixed").execute("c", {});
-    const text = (res.content[0] as { text: string }).text;
+    const text = res.content
+      .filter((c) => c.type === "text")
+      .map((c) => (c.type === "text" ? c.text : ""))
+      .join("\n");
     expect(text).toContain("first");
-    expect(text).toContain("[image: image/png");
     expect(text).toContain("embedded text");
+    expect(res.content.some((c) => c.type === "image")).toBe(true);
     expect((await byName(tools, "mcp__s__empty").execute("c", {})).content[0]).toMatchObject({ type: "text" });
   });
 

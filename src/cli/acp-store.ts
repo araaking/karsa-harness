@@ -31,6 +31,18 @@ export async function findSessionFolder(home: string, cwd: string, sessionId: st
   return pick.ok ? join(root, pick.name) : undefined;
 }
 
+/** The folder of one stored session in ANY project, by exact id; `undefined` when there is none. */
+export async function findStoredSessionDirAnywhere(home: string, sessionId: string): Promise<string | undefined> {
+  if (sessionId === "last") return undefined;
+  const base = join(home, "sessions");
+  for (const rootName of await names(base)) {
+    const root = join(base, rootName);
+    const pick = pickSessionFolder(await names(root), sessionId);
+    if (pick.ok) return join(root, pick.name);
+  }
+  return undefined;
+}
+
 /** The conversation of a stored session as a person would see it; `undefined` when there is no such session. */
 export async function readStoredConversation(home: string, cwd: string, sessionId: string): Promise<ConversationItem[] | undefined> {
   const dir = await findSessionFolder(home, cwd, sessionId);
@@ -47,8 +59,13 @@ export function makeTitle(text: string): string | undefined {
 }
 
 /** The session's cwd (from the header) and title (the first user text) in the first lines of a log. */
-export function summarizeLogHead(text: string): { cwd?: string; title?: string } {
-  const out: { cwd?: string; title?: string } = {};
+export function summarizeLogHead(text: string): {
+  cwd?: string;
+  title?: string;
+  parentId?: string;
+  branchFromSeq?: number;
+} {
+  const out: { cwd?: string; title?: string; parentId?: string; branchFromSeq?: number } = {};
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.trim();
@@ -61,7 +78,11 @@ export function summarizeLogHead(text: string): { cwd?: string; title?: string }
     }
     if (typeof value !== "object" || value === null) continue;
     const v = value as Record<string, unknown>;
-    if (v.type === "session" && typeof v.cwd === "string") out.cwd = v.cwd;
+    if (v.type === "session" && typeof v.cwd === "string") {
+      out.cwd = v.cwd;
+      if (typeof v.parentId === "string" && v.parentId !== "") out.parentId = v.parentId;
+      if (typeof v.branchFromSeq === "number" && Number.isFinite(v.branchFromSeq)) out.branchFromSeq = v.branchFromSeq;
+    }
     else if (v.type === "user/message" && out.title === undefined) {
       const data = v.data as { text?: unknown } | undefined;
       if (typeof data?.text === "string") {
@@ -108,11 +129,23 @@ async function collect(root: string): Promise<Found[]> {
   return out;
 }
 
+/** One list line: id, time, folder, title, and branch origin when there is one. */
+export function formatListedSession(s: ListedSession): string {
+  const branch =
+    s.parentId !== undefined
+      ? `  [branch of ${s.parentId}${s.branchFromSeq !== undefined ? ` @${s.branchFromSeq}` : ""}]`
+      : "";
+  return `${s.sessionId}  ${s.updatedAt}  ${s.cwd}${s.title ? `  ${s.title}` : ""}${branch}`;
+}
+
 export interface ListedSession {
   sessionId: string;
   cwd: string;
   title?: string;
   updatedAt: string;
+  /** Present when the session was branched from another one. */
+  parentId?: string;
+  branchFromSeq?: number;
 }
 
 /**
@@ -134,7 +167,7 @@ export async function listStoredSessions(
   const page = found.slice(params.offset, params.offset + params.limit);
   const sessions: ListedSession[] = [];
   for (const f of page) {
-    let head: { cwd?: string; title?: string };
+    let head: ReturnType<typeof summarizeLogHead>;
     try {
       head = summarizeLogHead(await readHead(sessionLogPath(f.dir)));
     } catch {
@@ -147,6 +180,8 @@ export async function listStoredSessions(
       cwd,
       ...(head.title !== undefined ? { title: head.title } : {}),
       updatedAt: new Date(f.mtimeMs).toISOString(),
+      ...(head.parentId !== undefined ? { parentId: head.parentId } : {}),
+      ...(head.branchFromSeq !== undefined ? { branchFromSeq: head.branchFromSeq } : {}),
     });
   }
   return { sessions, hasMore: found.length > params.offset + params.limit };

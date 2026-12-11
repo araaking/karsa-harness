@@ -65,9 +65,9 @@ describe("review tools and gate", () => {
 
   test("the whitelist: read, skill tools, and memory tools that are not irreversible; never write, edit, bash or forget", async () => {
     const kit = kitFor(await memoryTools());
-    expect(names(reviewTools(kit, "combined"))).toEqual(["read", "skill_view", "skill_manage", "fake_note"]);
-    expect(names(reviewTools(kit, "memory"))).toEqual(["read", "skill_view", "skill_manage", "fake_note"]);
-    expect(names(reviewTools(kit, "skill"))).toEqual(["read", "skill_view", "skill_manage"]);
+    expect(names(reviewTools(kit, "combined"))).toEqual(["read", "skill_view", "skills_list", "skill_manage", "fake_note"]);
+    expect(names(reviewTools(kit, "memory"))).toEqual(["read", "skill_view", "skills_list", "skill_manage", "fake_note"]);
+    expect(names(reviewTools(kit, "skill"))).toEqual(["read", "skill_view", "skills_list", "skill_manage"]);
     for (const kind of ["memory", "skill", "combined"] as const) {
       const n = names(reviewTools(kit, kind));
       for (const banned of ["write", "edit", "bash", "fake_forget"]) expect(n).not.toContain(banned);
@@ -76,7 +76,7 @@ describe("review tools and gate", () => {
 
   test("with skills off there are no skill tools; with no memory tools there are no memory tools", async () => {
     expect(names(reviewTools(kitFor(await memoryTools(), false), "combined"))).toEqual(["read", "fake_note"]);
-    expect(names(reviewTools(kitFor([]), "combined"))).toEqual(["read", "skill_view", "skill_manage"]);
+    expect(names(reviewTools(kitFor([]), "combined"))).toEqual(["read", "skill_view", "skills_list", "skill_manage"]);
     expect(names(reviewTools(kitFor([], false), "combined"))).toEqual(["read"]);
   });
 
@@ -209,7 +209,7 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
     const lastUser = review.messages[2]!;
     expect(lastUser.role === "user" && lastUser.content[0]!.type === "text" && lastUser.content[0]!.text).toContain("long-term memory");
     // Only the whitelisted tools.
-    expect(review.tools.map((t) => t.name)).toEqual(["read", "skill_view", "skill_manage", "fake_note"]);
+    expect(review.tools.map((t) => t.name)).toEqual(["read", "skill_view", "skills_list", "skill_manage", "fake_note"]);
     // The memory write went through and the user saw one line on stderr.
     expect(mem.calls.noteArgs).toEqual([{ text: "user likes tests" }]);
     expect(h.err.text()).toContain("[review: fake_note]");
@@ -277,7 +277,7 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
     expect(await Bun.file(join(sb.cwd, ".agents")).exists()).toBe(false);
     // memory none: only a skill review.
     expect(JSON.stringify(h.llm.requests[1]!.messages)).toContain("skill library");
-    expect(h.llm.requests[1]!.tools.map((t) => t.name)).toEqual(["read", "skill_view", "skill_manage"]);
+    expect(h.llm.requests[1]!.tools.map((t) => t.name)).toEqual(["read", "skill_view", "skills_list", "skill_manage"]);
   });
 
   test("the exit review is skipped when there was no end_turn prompt, when on_exit is false, and when the reviewer is off", async () => {

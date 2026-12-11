@@ -1,6 +1,7 @@
-// MCP tool results -> `ToolResult`. Text content is kept as text; anything else is summarised as text.
+// MCP tool results -> `ToolResult`. Text stays text, images become real image content parts,
+// and anything else is summarised as text (audio and binary resources are never inlined).
 
-import type { ToolResult } from "../core";
+import type { Content, ToolResult } from "../core";
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -15,9 +16,8 @@ function partToText(part: unknown): string {
   switch (part.type) {
     case "text":
       return typeof part.text === "string" ? part.text : "";
-    case "image":
     case "audio":
-      return `[${part.type}: ${typeof part.mimeType === "string" ? part.mimeType : "unknown type"}, ${size(part.data)} not shown]`;
+      return `[audio: ${typeof part.mimeType === "string" ? part.mimeType : "unknown type"}, ${size(part.data)} not shown]`;
     case "resource_link":
       return `[resource_link] ${String(part.name ?? "")} ${String(part.uri ?? "")}`.trimEnd();
     case "resource": {
@@ -30,18 +30,32 @@ function partToText(part: unknown): string {
   }
 }
 
-/** The text a model sees for an MCP `callTool` response. `isError` is passed through. */
+/** The content a model sees for an MCP `callTool` response. `isError` is passed through. */
 export function mapCallResult(res: unknown): ToolResult {
   const r = isObject(res) ? res : {};
   const parts = Array.isArray(r.content) ? r.content : [];
-  let text = parts.map(partToText).join("\n");
-  if (text === "" && r.structuredContent !== undefined) {
-    try {
-      text = JSON.stringify(r.structuredContent);
-    } catch {
-      text = "";
+  const content: Content[] = [];
+  const pushText = (text: string): void => {
+    if (text === "") return;
+    const last = content[content.length - 1];
+    if (last?.type === "text") last.text += (last.text === "" ? "" : "\n") + text;
+    else content.push({ type: "text", text });
+  };
+  for (const part of parts) {
+    if (isObject(part) && part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string") {
+      content.push({ type: "image", data: part.data, mediaType: part.mimeType });
+    } else {
+      pushText(partToText(part));
     }
   }
-  if (text === "") text = "(the tool returned no content)";
-  return { content: [{ type: "text", text }], ...(r.isError === true ? { isError: true } : {}) };
+  if (content.length === 0 && r.structuredContent !== undefined) {
+    try {
+      const text = JSON.stringify(r.structuredContent);
+      if (text !== undefined) pushText(text);
+    } catch {
+      // fall through to the placeholder
+    }
+  }
+  if (content.length === 0) content.push({ type: "text", text: "(the tool returned no content)" });
+  return { content, ...(r.isError === true ? { isError: true } : {}) };
 }

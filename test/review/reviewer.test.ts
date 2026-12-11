@@ -399,4 +399,30 @@ describe("reviewer: the review at exit", () => {
     r.dispose();
     expect(await r.finish({ timeoutMs: 1000 })).toBe("none");
   });
+
+  test("every Nth skill review is a curator run (prompt, log and outcome kinds)", async () => {
+    const rig = makeRig({ memoryPossible: false, skillInterval: 1, curatorInterval: 3 });
+    createReviewer(rig.options);
+    for (let i = 0; i < 3; i++) {
+      await rig.source.prompt({ toolIterations: 1 });
+      rig.runs[i]!.agent.finish();
+      await flush();
+    }
+    expect(rig.runs.map((x) => x.request.kind)).toEqual(["skill", "skill", "curate"]);
+    expect(rig.runs[2]!.agent.prompts[0]).toContain("curating the user's skill library");
+    expect(rig.runs[2]!.agent.prompts[0]).toContain("delete the redundant one");
+    expect(rig.source.logs.map((l) => l.kind)).toEqual(["skill", "skill", "curate"]);
+    expect(rig.outcomes.map((o) => o.kind)).toEqual(["skill", "skill", "curate"]);
+  });
+
+  test("without a curator interval every skill review stays a skill review", async () => {
+    const rig = makeRig({ memoryPossible: false, skillInterval: 1 });
+    createReviewer(rig.options);
+    for (let i = 0; i < 3; i++) {
+      await rig.source.prompt({ toolIterations: 1 });
+      rig.runs[i]!.agent.finish();
+      await flush();
+    }
+    expect(rig.runs.map((x) => x.request.kind)).toEqual(["skill", "skill", "skill"]);
+  });
 });

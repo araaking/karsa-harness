@@ -1,4 +1,5 @@
 import type { Content, JsonSchema } from "../llm/types";
+import type { CompactionSettings } from "./compaction";
 
 export type { JsonSchema };
 
@@ -51,8 +52,16 @@ export interface AgentLimits {
   maxTurns?: number;
   /** Stop once the known cumulative cost reaches this. Not enforced while cost is unknown. */
   maxCostUsd?: number;
-  /** Model context window in tokens; enables the 85% guard. */
+  /** Model context window in tokens; enables the context guard and compaction. */
   contextWindow?: number;
+  /**
+   * Context compaction: at the threshold fraction of the window the older history is replaced
+   * by a summary instead of stopping. Partial settings merge over the defaults (enabled, 85%,
+   * keep 20). Set `enabled: false` for the old stop-at-the-limit behaviour.
+   */
+  compaction?: Partial<CompactionSettings>;
+  /** Run one turn's tool calls concurrently (asks still stay sequential). Default false. */
+  parallelTools?: boolean;
 }
 
 export interface PromptResult {

@@ -57,7 +57,7 @@ describe("e2e v0.2: skills", () => {
       expect(first).toContain("- release-notes: How this team writes release notes");
       expect(first).not.toContain("STEP 1");
       expect(reqs[0]!.body.messages[0]!.content).toContain("skill_view"); // the one line in the system prompt
-      expect(reqs[0]!.body.tools!.map((t) => t.function.name)).toEqual(["read", "write", "edit", "bash", "skill_view", "skill_manage"]);
+      expect(reqs[0]!.body.tools!.map((t) => t.function.name)).toEqual(["read", "write", "edit", "bash", "skill_view", "skills_list", "skill_manage", "subagent"]);
       // Then the body and the file arrive through skill_view, with no permission question.
       const body = reqs[1]!.body.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_sv_1")!.content!;
       expect(body).toContain("STEP 1: collect the merged PRs.");
@@ -83,7 +83,7 @@ describe("e2e v0.2: skills", () => {
       expect(r.code, r.stderr).toBe(0);
       const req = fx.fake.requests[0]!.body;
       expect(JSON.stringify(req.messages)).not.toContain("<skills>");
-      expect(req.tools!.map((t) => t.function.name)).toEqual(["read", "write", "edit", "bash"]);
+      expect(req.tools!.map((t) => t.function.name)).toEqual(["read", "write", "edit", "bash", "subagent"]);
     },
     TIMEOUT,
   );
@@ -156,7 +156,7 @@ describe("e2e v0.2: resume and trajectory export", () => {
       fx.writeConfig("none");
       const r = await run(fx, ["chat", "--resume", "nope"], "/exit\n");
       expect(r.code).toBe(1);
-      expect(r.stderr).toContain("There are no sessions for this folder yet.");
+      expect(r.stderr).toContain("found in any project folder.");
     },
     TIMEOUT,
   );
@@ -188,7 +188,7 @@ describe("e2e v0.2: background review", () => {
       expect(reqs).toHaveLength(4);
       // The review request: same system prompt, the digest, then the review prompt; only its own tools.
       expect(reqs[1]!.body.messages[0]!.content).toBe(reqs[0]!.body.messages[0]!.content);
-      expect(reqs[1]!.body.tools!.map((t) => t.function.name)).toEqual(["read", "skill_view", "skill_manage"]);
+      expect(reqs[1]!.body.tools!.map((t) => t.function.name)).toEqual(["read", "skill_view", "skills_list", "skill_manage"]);
       expect(reqs[1]!.body.messages.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
       expect(userContent(reqs[1]!.body.messages[3]!)).toContain("skill library");
       expect(fx.fake.remaining()).toBe(0);

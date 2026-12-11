@@ -4,10 +4,11 @@
 // covers tools + system) and the request has top-level automatic caching, so the growing
 // conversation is read from cache on every step of a tool loop.
 //
-// Thinking: this adapter never sends `thinking` (current models think by default when it is omitted).
-// Every response block other than text/tool_use (thinking, redacted_thinking, anything new) is
-// rebuilt from its start event and deltas and carried as an opaque content block, then replayed
-// unchanged in later requests. Dropping them can cause 400s in a tool loop.
+// Thinking: this adapter never requests `thinking` blocks (current models think by default when
+// it is omitted), but when the model sends them they stream as `thinking_delta` events and are
+// kept in the history as signed thinking blocks, replayed unchanged on later requests (dropping
+// a signed block can cause 400s in a tool loop). Unsigned thinking is dropped on the way out.
+// `redacted_thinking` and any future block types stay opaque and replay verbatim.
 
 import {
   defaultFetch,
@@ -90,7 +91,7 @@ export function toWireMessages(messages: Message[]): WireMessage[] {
       if (m.isError) block.is_error = true;
       push("user", [block]);
     } else if (m.role === "user") {
-      push("user", textBlocks(m.content));
+      push("user", userBlocks(m.content));
     } else {
       const blocks: WireBlock[] = [];
       for (const c of m.content) {
@@ -98,6 +99,13 @@ export function toWireMessages(messages: Message[]): WireMessage[] {
           if (c.text !== "") blocks.push({ type: "text", text: c.text });
         } else if (c.type === "tool_call") {
           blocks.push({ type: "tool_use", id: c.id, name: c.name, input: c.args ?? {} });
+        } else if (c.type === "thinking") {
+          // Only signed thinking may be replayed; the API rejects unsigned blocks.
+          if (c.signature !== undefined && c.signature !== "") {
+            blocks.push({ type: "thinking", thinking: c.text, signature: c.signature });
+          }
+        } else if (c.type === "image") {
+          // Images belong to user turns; an image in an assistant turn is dropped.
         } else if (c.provider === PROVIDER && isRecord(c.data) && typeof c.data.type === "string") {
           blocks.push(c.data as WireBlock);
         }
@@ -115,9 +123,14 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function textBlocks(content: Content[]): WireBlock[] {
+function userBlocks(content: Content[]): WireBlock[] {
   const blocks: WireBlock[] = [];
-  for (const c of content) if (c.type === "text" && c.text !== "") blocks.push({ type: "text", text: c.text });
+  for (const c of content) {
+    if (c.type === "text" && c.text !== "") blocks.push({ type: "text", text: c.text });
+    else if (c.type === "image") {
+      blocks.push({ type: "image", source: { type: "base64", media_type: c.mediaType, data: c.data } });
+    }
+  }
   return blocks;
 }
 
@@ -189,6 +202,7 @@ interface WireEvent {
 type Block =
   | { kind: "text"; text: string }
   | { kind: "tool"; id: string; name: string; args: string; ended: boolean }
+  | { kind: "thinking"; text: string; signature: string }
   | { kind: "opaque"; start: Record<string, unknown>; thinking: string; signature: string };
 
 export function createAnthropicClient(options: AnthropicOptions): LlmClient {
@@ -276,6 +290,14 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
                 const id = cb.id ?? `toolu_${index}`;
                 blocks.set(index, { kind: "tool", id, name: cb.name ?? "", args: "", ended: false });
                 yield { type: "tool_call_start", id, name: cb.name ?? "" };
+              } else if (cb?.type === "thinking") {
+                const block: Block = {
+                  kind: "thinking",
+                  text: typeof cb.thinking === "string" ? cb.thinking : "",
+                  signature: typeof cb.signature === "string" ? cb.signature : "",
+                };
+                blocks.set(index, block);
+                if (block.text !== "") yield { type: "thinking_delta", text: block.text };
               } else if (cb) {
                 const thinking = typeof cb.thinking === "string" ? cb.thinking : "";
                 const signature = typeof cb.signature === "string" ? cb.signature : "";
@@ -293,6 +315,13 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
               } else if (block.kind === "tool" && d.type === "input_json_delta" && d.partial_json) {
                 block.args += d.partial_json;
                 yield { type: "tool_call_delta", id: block.id, argsDelta: d.partial_json };
+              } else if (block.kind === "thinking") {
+                if (d.type === "thinking_delta" && typeof d.thinking === "string" && d.thinking !== "") {
+                  block.text += d.thinking;
+                  yield { type: "thinking_delta", text: d.thinking };
+                } else if (d.type === "signature_delta" && typeof d.signature === "string") {
+                  block.signature += d.signature;
+                }
               } else if (block.kind === "opaque") {
                 if (d.type === "thinking_delta" && typeof d.thinking === "string") block.thinking += d.thinking;
                 else if (d.type === "signature_delta" && typeof d.signature === "string") block.signature += d.signature;
@@ -304,6 +333,10 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
               if (block?.kind === "tool" && !block.ended) {
                 block.ended = true;
                 yield { type: "tool_call_end", id: block.id };
+              } else if (block?.kind === "thinking") {
+                yield block.signature !== ""
+                  ? { type: "thinking_end", signature: block.signature }
+                  : { type: "thinking_end" };
               }
               break;
             }
@@ -360,6 +393,13 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
             name: block.name,
             args: parsed.args,
             ...(parsed.argsError !== undefined ? { argsError: parsed.argsError } : {}),
+          });
+        } else if (block.kind === "thinking") {
+          if (block.text === "" && block.signature === "") continue;
+          content.push({
+            type: "thinking",
+            text: block.text,
+            ...(block.signature !== "" ? { signature: block.signature } : {}),
           });
         } else {
           const data: Record<string, unknown> = { ...block.start };

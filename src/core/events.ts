@@ -32,6 +32,8 @@ export type AgentEvent =
       result: ToolResult;
       isError: boolean;
       durationMs?: number;
-    };
+    }
+  /** The older history was replaced by a summary (automatic, or a manual `Agent.compactNow()`). */
+  | { type: "compaction"; droppedMessages: number; summary: string };
 
 export type AgentListener = (event: AgentEvent) => void | Promise<void>;

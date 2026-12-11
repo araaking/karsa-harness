@@ -1,4 +1,5 @@
-import type { AssistantMessage, LlmClient, Message, Usage } from "../llm/types";
+import type { AssistantMessage, Content, LlmClient, Message, Usage } from "../llm/types";
+import { resolveCompactionSettings, tryCompactMessages, type CompactionSettings } from "./compaction";
 import type { AgentEvent, AgentListener } from "./events";
 import type { ContextProvider, Hooks } from "./hooks";
 import { createAbortedPromise, runLoop, type LoopEnv, type LoopOutcome } from "./loop";
@@ -41,6 +42,13 @@ export interface AgentOptions {
   };
 }
 
+interface PromptInput {
+  /** The prompt's own text (snapshot/log `userText`); context blocks are added by the agent. */
+  text: string;
+  /** Rich content parts (text/images) when the prompt is not plain text. */
+  parts?: Content[];
+}
+
 function textOf(message: Message | undefined): string {
   if (!message) return "";
   return message.content.map((c) => (c.type === "text" ? c.text : "")).join("");
@@ -55,10 +63,22 @@ export class Agent {
   private readonly now: () => number;
   private controller: AbortController | undefined;
   private started = false;
+  private currentModel: string;
+  private currentTools: Tool[];
+  private currentContextWindow: number | undefined;
+  private parallelTools: boolean;
+  private readonly compactionSettings: CompactionSettings;
+  private steeringQueue: string[] = [];
+  private followUpQueue: { input: PromptInput; resolve: (r: PromptResult) => void; reject: (e: unknown) => void }[] = [];
 
   constructor(options: AgentOptions) {
     this.opts = options;
     this.now = options.now ?? Date.now;
+    this.currentModel = options.model;
+    this.currentTools = options.tools;
+    this.currentContextWindow = options.limits?.contextWindow;
+    this.parallelTools = options.limits?.parallelTools ?? false;
+    this.compactionSettings = resolveCompactionSettings(options.limits?.compaction);
     const resume = options.resume;
     this.log = new SessionLog({
       ...(options.sink ? { sink: options.sink } : {}),
@@ -115,18 +135,126 @@ export class Agent {
     this.controller?.abort();
   }
 
-  async prompt(text: string): Promise<PromptResult> {
+  /** The model the next call will use (see `setModel`). */
+  get model(): string {
+    return this.currentModel;
+  }
+
+  /** Switches the model for subsequent calls (the log header keeps the original). */
+  setModel(model: string, contextWindow?: number): void {
+    this.currentModel = model;
+    if (contextWindow !== undefined) this.currentContextWindow = contextWindow;
+  }
+
+  /** Copy of the tools the next prompt will offer the model (see `setTools`). */
+  get tools(): readonly Tool[] {
+    return this.currentTools.slice();
+  }
+
+  /** Replaces the tool list for subsequent prompts (mode switches use this). */
+  setTools(tools: readonly Tool[]): void {
+    this.currentTools = [...tools];
+  }
+
+  setParallelTools(enabled: boolean): void {
+    this.parallelTools = enabled;
+  }
+
+  /**
+   * Compacts the older history into a summary now (the chat `/compact` command), whatever the
+   * current window usage is. `false` when running, when compaction is disabled, or when there
+   * is nothing older to drop. The compaction is logged like an automatic one, so replay and
+   * resume reproduce it.
+   */
+  async compactNow(): Promise<boolean> {
+    if (this.controller) return false;
+    const settings = resolveCompactionSettings(this.compactionSettings.enabled ? this.compactionSettings : { enabled: false });
+    if (!settings.enabled) return false;
+    const result = tryCompactMessages(this.history, settings);
+    if (!result) return false;
+    this.history.splice(0, this.history.length, ...result.messages);
+    this.tracker.clearLastCall();
+    await this.append("compaction/run", {
+      summary: result.summary,
+      keepRecent: settings.keepRecent,
+      droppedMessages: result.droppedMessages,
+    });
+    await this.emit({ type: "compaction", droppedMessages: result.droppedMessages, summary: result.summary });
+    return true;
+  }
+
+  prompt(text: string): Promise<PromptResult> {
+    return this.promptInput({ text });
+  }
+
+  /**
+   * Like `prompt`, but the user message is built from rich content parts (text and images).
+   * The snapshot `userText` is the joined text parts; the log stores the parts so resume
+   * replays the same message.
+   */
+  promptContent(parts: Content[]): Promise<PromptResult> {
+    if (parts.length === 0) throw new Error("promptContent needs at least one content part.");
+    const text = parts
+      .filter((p): p is Extract<Content, { type: "text" }> => p.type === "text")
+      .map((p) => p.text)
+      .join("\n");
+    return this.promptInput({ text, parts });
+  }
+
+  private async promptInput(input: PromptInput): Promise<PromptResult> {
     if (this.controller) throw new Error("Agent is already running a prompt.");
     const controller = new AbortController();
     this.controller = controller;
     try {
-      return await this.run(text, controller);
+      const first = await this.run(input, controller);
+      // Queued follow-ups run as their own prompt cycles under the same controller, in order.
+      while (this.followUpQueue.length > 0) {
+        const next = this.followUpQueue.shift()!;
+        try {
+          next.resolve(await this.run(next.input, controller));
+        } catch (err) {
+          next.reject(err);
+        }
+      }
+      return first;
     } finally {
+      if (controller.signal.aborted) {
+        // A cancel drops queued steering and settles queued follow-ups as cancelled runs.
+        this.steeringQueue.length = 0;
+        for (const next of this.followUpQueue.splice(0)) next.resolve({ stopReason: "cancelled" });
+      }
       this.controller = undefined;
     }
   }
 
-  private async run(text: string, controller: AbortController): Promise<PromptResult> {
+  /**
+   * Queues a steering message: it enters the history after the current turn's tool results,
+   * before the next model call (and keeps a prompt alive past an otherwise-normal end).
+   * While idle it is consumed at the start of the next `prompt()`, after that prompt's own
+   * user message. An abort clears the queue.
+   */
+  steer(text: string): void {
+    this.steeringQueue.push(text);
+  }
+
+  /** How many steering texts are waiting to enter the history. */
+  get pendingSteering(): number {
+    return this.steeringQueue.length;
+  }
+
+  /**
+   * Queues a follow-up prompt. While a prompt is running, the follow-up starts as a fresh
+   * prompt cycle (its own `agent_start`/`agent_end` and `onTurnEnd`) right after the current
+   * one, and the returned promise resolves with ITS result. While idle it is `prompt(text)`.
+   */
+  followUp(text: string): Promise<PromptResult> {
+    if (!this.controller) return this.prompt(text);
+    return new Promise<PromptResult>((resolve, reject) => {
+      this.followUpQueue.push({ input: { text }, resolve, reject });
+    });
+  }
+
+  private async run(input: PromptInput, controller: AbortController): Promise<PromptResult> {
     const signal = controller.signal;
     const hooks = this.opts.hooks ?? {};
     const firstPrompt = !this.started;
@@ -158,28 +286,32 @@ export class Agent {
 
       const userMessage: Message = {
         role: "user",
-        content: [...contextBlocks, text].map((t) => ({ type: "text" as const, text: t })),
+        content: [
+          ...contextBlocks.map((t) => ({ type: "text" as const, text: t })),
+          ...(input.parts ?? [{ type: "text" as const, text: input.text }]),
+        ],
       };
       this.history.push(userMessage);
       await this.emit({ type: "message_start", message: userMessage });
       await this.emit({ type: "message_end", message: userMessage });
       await this.append("user/message", {
-        text,
+        text: input.text,
+        ...(input.parts !== undefined ? { parts: input.parts } : {}),
         ...(contextBlocks.length > 0 ? { contextBlocks } : {}),
       });
 
       const env: LoopEnv = {
         llm: this.opts.llm,
-        model: this.opts.model,
+        model: this.currentModel,
         system: this.opts.system,
         ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
-        tools: this.opts.tools,
+        tools: this.currentTools,
         limits: {
           maxTurns: this.opts.limits?.maxTurns ?? DEFAULT_MAX_TURNS,
           ...(this.opts.limits?.maxCostUsd !== undefined ? { maxCostUsd: this.opts.limits.maxCostUsd } : {}),
-          ...(this.opts.limits?.contextWindow !== undefined
-            ? { contextWindow: this.opts.limits.contextWindow }
-            : {}),
+          ...(this.currentContextWindow !== undefined ? { contextWindow: this.currentContextWindow } : {}),
+          compaction: this.compactionSettings,
+          parallelTools: this.parallelTools,
         },
         hooks,
         messages: this.history,
@@ -191,6 +323,8 @@ export class Agent {
         emit: (event) => this.emit(event),
         log: (type, data) => this.append(type, data),
         internalError: (err) => this.internalError(err),
+        takeSteering: () => this.steeringQueue.splice(0),
+        hasSteering: () => this.steeringQueue.length > 0,
       };
       outcome = await runLoop(env);
     } catch (err) {
@@ -216,7 +350,7 @@ export class Agent {
       try {
         await hooks.onTurnEnd({
           sessionId: this.opts.sessionId,
-          userText: text,
+          userText: input.text,
           assistantText: textOf(finalAssistant),
           messages: this.history.slice(),
           stopReason: result.stopReason,

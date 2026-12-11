@@ -1,6 +1,6 @@
 # Karsa Harness: Rencana v0.1, v0.2 dan v0.3
 
-Status: v0.1 sudah dibangun (M0-M7), v0.2 juga (M8-M11) dan v0.3 juga (M12-M15, adapter ACP), 2026-12-09. Rincian v0.2 ada di bagian "v0.2: rincian", rincian v0.3 di "v0.3: rincian". Bagian "Status pelaksanaan" di bawah memuat apa yang selesai dan apa yang BELUM terbukti.
+Status: v0.1 sudah dibangun (M0-M7), v0.2 juga (M8-M11), v0.3 juga (M12-M15, adapter ACP), 2026-12-09; dan **v0.4 juga (2026-12-11)**: semua sisa scope lama dikerjakan dalam satu batch atas perintah owner (termasuk keputusan yang tadinya dikunci tidak diambil — lihat "v0.4: rincian"). Rincian v0.2 ada di bagian "v0.2: rincian", rincian v0.3 di "v0.3: rincian", rincian v0.4 di "v0.4: rincian". Bagian "Status pelaksanaan" di bawah memuat apa yang selesai dan apa yang BELUM terbukti.
 
 ## Status pelaksanaan
 
@@ -22,6 +22,11 @@ Status: v0.1 sudah dibangun (M0-M7), v0.2 juga (M8-M11) dan v0.3 juga (M12-M15, 
 | M13 Klien MCP generik | selesai (server MCP palsu) | `src/mcp/`: `connectMcpServers`, penamaan `mcp__<server>__<tool>`, pemetaan hasil, anotasi `destructiveHint`/`readOnlyHint` |
 | M14 Front-end `karsa acp` | selesai (klien uji dan model palsu) | `src/cli/acp.ts`, `src/cli/acp-store.ts`, `openSession` (`cwd`, `extraTools`, `gateObserver`), `new`/`load`/`resume`/`list`/`close`/`prompt`/`cancel` |
 | M15 Akseptasi e2e dan dokumentasi | selesai (model palsu, belum klien sungguhan) | `test/e2e/acp.e2e.test.ts`, `test/e2e/acp-client.ts`, `startKarsa` di `karsa-process.ts`, skenario ACP di `memory.e2e.test.ts`, README, AGENTS.md |
+| v0.4 Semua sisa scope (tanpa milestone terpisah) | selesai (model palsu; verifikasi eksternal ditunda ke tahap akhir) | Kompaksi konteks + redaksi trajectory + model review terpisah + provider memori generik (`mcp`) + sesi (`sessions`, branch, resume global) + skills lengkap (delete, import URL, kondisional, `skills_list`, kurator) + thinking + gambar + tool paralel & steering/follow-up + pemindai shell + mode Minimal/Standard/Parallel + sub-agent + ACP lengkap (fs/terminal, set_mode/model/config, delete, additionalDirectories, systemPrompt, plan, thought chunk) + MCP http/sse + Web UI (`karsa serve`) + bot Telegram (`karsa telegram`); perinciannya di "v0.4: rincian" |
+
+### Uji dengan provider sungguhan (2026-12-10)
+
+Pemilik memakai Karsa sungguhan untuk pertama kali: Nebius Token Factory, model `deepseek-ai/DeepSeek-V4.1-Flash-1017` lewat `openai-compat`. Yang terbukti jalan: teks, streaming, pemanggilan tool `write`/`read`/`bash`, pertanyaan izin, caching dan tampilan biaya. Yang ditemukan dan diperbaiki setelahnya: (1) `karsa setup --memory ingatan` gagal pada pemeriksaan `capture` milik `ingatan doctor` yang tidak menyangkut Karsa (kini hanya peringatan, lihat langkah 4 alur setup); (2) tidak ada cara menyetujui rangkaian perintah bash berantai selain ~10 kali jawab (kini ada grant sesi, lihat Izin); (3) baris `error (6.2s): .` untuk bash yang exit non-nol (kini `error (6.2s): exit 128`); (4) pesan bantuan prompt izin tidak cocok dengan pesan salahnya. Yang BELUM diverifikasi dengan provider sungguhan: review di latar belakang dengan model nyata, dan klien ACP sungguhan. Setelah perbaikan: 1266 test lulus di 69 file, typecheck bersih.
 
 Jumlah test v0.1: 788 test lulus di 45 file, 0 gagal (`bun test`), typecheck bersih (`bun run typecheck`). Setiap test memakai folder sementara; tidak ada test yang menyentuh `~/.karsa` atau `~/.ingatan`.
 
@@ -30,10 +35,10 @@ Yang dibuktikan e2e (di Windows 11 dengan Git Bash): loop tool dengan tool nyata
 Tambahan setelah review M7: batas waktu permintaan model (`llm.connect_timeout_s`, `llm.idle_timeout_s`) ditambahkan di kedua adapter, dengan unit test timer palsu, test config, dan satu skenario e2e (server palsu yang diam, `karsa run` keluar dengan kode 1 dalam sekitar 7 detik, bukan menggantung).
 
 Yang BELUM diverifikasi:
-- **Panggilan ke provider sungguhan.** Tidak ada API key di mesin pengembangan; semua akseptasi memakai server palsu. Adapter hanya teruji pada fixture rekaman dan server palsu. Jalankan `scripts/smoke-llm.ts` dengan key sungguhan sebelum mengandalkan sebuah provider.
+- **Adapter Anthropic terhadap API sungguhan.** Jalur `openai-compat` sudah terbukti sungguhan sebagian (Nebius Token Factory, 2026-12-10, lihat di atas); Anthropic hanya teruji pada fixture rekaman dan server palsu. Jalankan `scripts/smoke-llm.ts` dengan key sungguhan sebelum mengandalkan provider itu. (Verifikasi sungguhan semua jalur ditunda ke tahap akhir v0.4 atas keputusan owner.)
 - **Ctrl+C dan warna di terminal sungguhan.** Tes memakai interupsi yang disuntikkan dan output non-TTY.
 - **Platform POSIX** (Linux, macOS). Hanya Windows 11 dengan Git Bash yang dicoba.
-- **Jalur perekaman percakapan yang didukung.** `ingatan` yang terpasang tidak punya `episode capture`, jadi hanya jalur "lewati dengan satu peringatan" yang pernah jalan. Capture yang berhasil belum pernah dijalankan terhadap `ingatan` sungguhan yang punya perintahnya (kodenya hanya teruji lewat runner palsu dan jalur gagal-sebagai-nilai).
+- **Jalur perekaman percakapan yang didukung** — SUDAH terbukti jalan di mesin ini: build `ingatan` 0.2.0 yang terpasang sekarang punya `episode capture`, dan skenario e2e memori mencetak capture yang berhasil (ingatannya `[e2e memory] this ingatan HAS episode capture`). Jalur "lewati dengan satu peringatan" tetap ada untuk build tanpa perintah itu dan teruji lewat runner palsu.
 - **Jalur pemasangan `ingatan` yang sebenarnya** (`uv tool install` dan `uv tool upgrade` lewat `karsa setup`). Semua tes memakai `ingatan` yang sudah terpasang.
 
 **Status v0.2 (M8-M11).** Jumlah test sesudah v0.2: 1024 test lulus di 59 file, 0 gagal (`bun test`), typecheck bersih (`bun run typecheck`); 236 test baru di atas 788 milik v0.1 (test v0.1 yang diubah: ekspektasi daftar tool di `test/cli/run.test.ts`, header `system` di `test/core/session-log.test.ts`, objek config penuh di `test/config/config.test.ts`, dan config bawaan helper test yang mematikan review; yang diperluas: `test/prompt/system.test.ts`, `test/architecture.test.ts`, `test/memory/ingatan.integration.test.ts`). Semua test v0.2 memakai folder sementara (`KARSA_HOME`/`INGATAN_HOME` sementara; helper `test/e2e/karsa-process.ts` tetap satu-satunya jalan menjalankan CLI sebagai subproses, kini dengan `stdin` opsional dan perintah `trajectory` yang diizinkan).
@@ -71,6 +76,28 @@ Yang BELUM diverifikasi di v0.3:
 - **Klien yang menutup stdin lalu menunggu** terhadap review keluar yang memakan sampai `review.exit_timeout_s` (60 detik): perilaku mengikuti spesifikasi tugas, tetapi klien yang membunuh proses lebih cepat akan memotong review.
 - **Platform POSIX.**
 
+**Status v0.4 (semua sisa scope).** Jumlah test sesudah v0.4: **1368 test lulus di 83 file, 0 gagal** (`bun test`), typecheck bersih; 102 test baru di atas 1266 (file baru: `test/core/compaction.test.ts`, `test/core/thinking.test.ts`, `test/core/parallel-steering.test.ts`, `test/config/v04.test.ts`, `test/memory/generic-mcp.test.ts` (+ fixture server MCP tulisan tangan), `test/cli/sessions.test.ts`, `test/cli/modes-subagent.test.ts`, `test/cli/images.test.ts`, `test/cli/acp-delegation.test.ts`, `test/cli/web.test.ts`, `test/cli/telegram.test.ts`, `test/skills/conditional.test.ts`, `test/permissions/shell-scan.test.ts`, `test/mcp/remote.test.ts`; yang diperluas: trajectory (redaksi), gate (delete skill), reviewer (kurator), adapter LLM + equivalence (thinking), ACP protocol/server + cli (kapabilitas, set_*, delete, load extras), e2e v0.2/v0.3 (daftar tool, pesan resume, bentuk respons load)). Perubahan v0.3.1 yang sebelumnya hanya di working tree (grant sesi, doctor kritis, label error bash) ikut masuk commit v0.4 yang sama. Semua test tetap memakai folder sementara.
+
+Yang dibuktikan di v0.4 (semuanya dengan model/server palsu, seperti sebelumnya):
+- Kompaksi: riwayat lama diganti ringkasan deterministik saat melewati ambang jendela (dan lewat `Agent.compactNow()`/`/compact`); replay menghasilkan riwayat yang sama persis (`toEqual`); tanpa yang bisa dikecilkan, guard lama tetap berhenti.
+- Redaksi: ekspor trajectory menyamarkan kunci/token/kata sandi secara default (`--no-redact` untuk melewatkannya); log tidak berubah.
+- Review: model/provider review terpisah terbaca dari config; setiap review skill ke-`curator_interval` menjadi run kurator (konsolidasi perpustakaan skill, termasuk delete) dengan log `kind: "curate"`.
+- Provider memori generik `mcp`: server MCP stdio apa pun menjadi provider memori (tool, anotasi, context tool opsional), teruji lawan server tulisan tangan.
+- Sesi: `karsa sessions` (list semua proyek, `--resume`, `--branch [--at seq]`), `chat --list`/`--branch`, `/sessions` dan `/compact` di chat, resume lintas folder (sesi berjalan di folder asalnya sendiri), header `parentId`/`branchFromSeq`.
+- Skills: kondisi `platforms:`/`tools:` di frontmatter menyembunyikan skill yang tidak berlaku (tanpa menshadow skill lain), `skills_list`, `skill_manage delete` (hanya root pengguna; gate tidak pernah menawarkan always/sesi/`--allow-all` untuk delete), `skill_manage import_url` (satu berkas SKILL.md lewat http/https).
+- Thinking & gambar: delta reasoning/thinking mengalir sebagai event dan blok riwayat (Anthropic bertanda tangan, diputar ulang hanya bila bertanda tangan; OpenAI-compat tidak pernah dikirim balik); ditampilkan hanya lewat `[ui] show_thinking`/`--show-thinking` (terminal) atau config option `thinking` (ACP `agent_thought_chunk`). Gambar bisa masuk lewat prompt ACP, hasil tool MCP, dan `image:<path>` di chat; kedua adapter mengirimkannya.
+- Paralel & steering: dengan `parallelTools`/mode parallel, gate tetap berurutan satu-satu lalu panggilan yang disetujui berjalan bersamaan (hasil tetap urutan panggilan); `Agent.steer()` menyisipkan pesan di antara turn dan `Agent.followUp()` mengantrekan prompt siklus baru (API core; permukaan chat/ACP untuk steer belum ada).
+- Pemindai shell: temuan `block` (pipe ke interpreter, redirect ke berkas rahasia) ditolak sebelum semua allow; temuan `warn` membuat pertanyaan izin tidak menawarkan always/sesi dan menandai ringkasannya.
+- Mode & sub-agent: `minimal` hanya menawarkan tool read-only; `parallel` = standard + eksekusi bersamaan; `karsa chat/run --mode` dan config `[mode]`. Tool `subagent` mendelegasikan satu tugas ke agen anak terbatas (tanpa tool subagent untuk dirinya, memakai gate yang sama, awalnya tanpa log sendiri); jalannya dilaporkan sebagai plan ACP bila klien hadir.
+- ACP lengkap: `authenticate` no-op; `session/set_mode|set_model|set_config_option` (mode/model/thinking) dengan notifikasi `current_mode_update`/`current_model_update` dan field `modes`/`models`/`configOptions` di respons new/load/resume; `session/delete` (tutup + hapus log); `additionalDirectories` (read tanpa bertanya ikut berlaku, tercatat di blok `<environment>`); `systemPrompt` (menimpa prompt statis, guidance memori tetap ditambahkan); delegasi fs (`fs/read_text_file`/`write_text_file`) dan terminal (`terminal/create|output|wait_for_exit|kill|release`) menggantikan tool read/write/bash lokal bila klien mengiklankannya; `plan_update` dari subagent; `compaction_update` saat kompaksi; `agent_thought_chunk` bila thinking dihidupkan.
+- MCP remote: server streamable HTTP dan SSE kini terhubung (header statis diteruskan), teruji lawan server HTTP tulisan tangan di loopback.
+- Web UI: `karsa serve` — daftar sesi, chat dengan event streaming SSE, jembatan izin dua arah, token opsional, mode sesi (`minimal` dll.) berlaku.
+- Telegram: `karsa telegram` — long polling, allowlist chat id, izin dijawab dari chat, perintah `/new` `/sessions` `/resume` `/compact` `/cancel` `/help`, review latar belakang seperti chat, pesan panjang dipecah 4096 karakter.
+
+Yang BELUM diverifikasi di v0.4 (sama kategorinya seperti v0.1–v0.3, ditunda ke tahap verifikasi akhir atas keputusan owner): klien ACP sungguhan (Zed/troupe) termasuk bentuk persis field modes/models/configOptions terhadap skema resminya; model sungguhan untuk review/subagent/thinking/gambar; server MCP resmi (npx/uv) dan server http/sse sungguhan; `karsa serve`/`telegram` terhadap browser/Telegram sungguhan; POSIX; TTY sungguhan; jalur `uv tool install` sungguhan. Bentuk pesan ACP untuk method baru mengikuti konvensi yang sudah dipakai di M12–M15 dan diperiksa oleh test tulisan tangan, bukan validator skema.
+
+Verifikasi akhir yang sempat dijalankan di mesin ini (2026-12-11): smoke LLM sungguhan ke Nebius Token Factory (model yang sama dengan uji owner 2026-12-10) **lulus** — tool call streaming benar lewat adapter openai-compat; nama npm `karsa` bebas (registry menjawab 404); `ingatan` asli terbukti lewat skenario e2e memori. Tidak bisa di mesin ini: Zed/troupe tidak terpasang, tidak ada API key Anthropic/Telegram di env, dan POSIX tidak bisa dicoba di Windows — itu sisanya, explicit.
+
 Pengukuran: skenario memori e2e (dua proses `karsa` berurutan, masing-masing menjalankan server `ingatan` Python, dari `remember` sampai `recall`) memakan sekitar 18 detik di mesin ini, jadi start Python di Windows bukan masalah besar untuk v0.1.
 
 ## Ringkasan (bahasa gampang)
@@ -85,7 +112,7 @@ v0.1 bisa:
 - Mengingat lintas sesi dan lintas harness lewat `ingatan` (bawaan; bisa dimatikan).
 - Memakai model dari dua jalur: API kompatibel OpenAI (OpenRouter, DeepSeek, Ollama, dan lain-lain) atau Anthropic.
 
-v0.1 belum bisa: mode Minimal/Standard/Parallel, sub-agent, Web UI, bot Telegram, pemadatan konteks, melanjutkan sesi lama, klien MCP umum untuk server sembarang, skills, menampilkan thinking model, gambar. (v0.2 menambah melanjutkan sesi, skills, review background dan ekspor trajectory; v0.3 menambah `karsa acp` (adapter ACP untuk Zed/troupe) dan, hanya lewat ACP, klien MCP untuk server stdio yang diberikan klien; sisanya tetap belum.)
+v0.1 dulu belum bisa: mode Minimal/Standard/Parallel, sub-agent, Web UI, bot Telegram, pemadatan konteks, melanjutkan sesi lama, klien MCP umum untuk server sembarang, skills, menampilkan thinking model, gambar. **Semuanya sudah dikerjakan di v0.2–v0.4** (v0.2: resume, skills, review, trajectory; v0.3: `karsa acp` + MCP stdio dari klien; v0.4: sisanya semua, lihat "v0.4: rincian"). Yang masih belum: registry skill untuk menelusuri/memasang banyak skill (import URL hanya satu berkas SKILL.md), permukaan UI untuk steering dari chat/ACP (API core-nya ada), session tree di dalam satu berkas log (branching v0.4 membuat sesi berkas baru), dan pembuktian terhadap klien/model/server/Platform sungguhan (lihat status v0.4).
 
 Pembeda: memori bawaan (ingatan, bisa dimatikan atau diganti) yang dibagi dengan harness lain; bebas memilih model; kecil dan mudah dipahami; jalan di Windows asli; core siap dipasangi UI.
 
@@ -113,12 +140,13 @@ Sudah diputuskan; jangan dibuka lagi.
 | API key | Hanya env var; config menyimpan NAMA env var, bukan nilainya | ingatan (`api_key_env`) |
 | Lisensi | Apache-2.0, dengan file `NOTICE` | sama dengan ingatan (satu ekosistem) |
 | v0.3 | Dimulai dengan adapter ACP, karena UI troupe adalah klien ACP | Agent Client Protocol v1 |
+| v0.4 | Semua sisa scope dikerjakan atas perintah owner (2026-12-11), termasuk membatalkan daftar "Sengaja tidak diambil" di bawah; verifikasi eksternal ditunda ke tahap akhir | keputusan owner |
 
-Sengaja tidak diambil di v0.1:
-- Pemindai shell opencode (ribuan baris). Gantinya: aturan operator shell sederhana (lihat Izin).
-- Eksekusi tool paralel dan antrean steering/follow-up pi-mono.
-- Session tree pi-mono (percabangan `parentId`).
-- Pemadatan konteks otomatis. Gantinya: berhenti dengan pesan jelas di sekitar 85% window.
+Sengaja tidak diambil di v0.1 (semuanya diambil lagi di v0.4, lihat "v0.4: rincian"):
+- Pemindai shell opencode (ribuan baris). Gantinya: aturan operator shell sederhana (lihat Izin). Di v0.4 menjadi `src/permissions/shell-scan.ts` yang ringkas.
+- Eksekusi tool paralel dan antrean steering/follow-up pi-mono. Di v0.4: opt-in per mode/config; steer/follow-up sebagai API core.
+- Session tree pi-mono (percabangan `parentId`). Di v0.4: branching sebagai sesi berkas baru dengan header `parentId`/`branchFromSeq` (bukan tree di dalam satu log).
+- Pemadatan konteks otomatis. Gantinya: berhenti dengan pesan jelas di sekitar 85% window. Di v0.4: kompaksi ringkasan; berhenti hanya bila tidak ada yang bisa dikecilkan (atau kompaksi dimatikan).
 
 Kita meniru pola, bukan menyalin kode; bila ada potongan kode referensi (MIT / Apache-2.0) yang disalin, catatan hak ciptanya wajib dipertahankan dan dicatat di `NOTICE`.
 
@@ -137,7 +165,7 @@ src/
   llm/          types, anthropic, openai-compat, sse, pricing
   tools/        read, write, edit, bash, shell resolver, truncate
   permissions/  rules, policy, store, gate (pembuat Hooks.beforeToolCall)
-  memory/       types (MemoryProvider), index (registry: ingatan, none), none,
+  memory/       types (MemoryProvider), index (registry: ingatan, mcp, none), none, mcp-provider (generik),
     ingatan/    mcp client, cli runner, brief (provider <ingatan-context>), episode, version check
   config/       paths, load
   prompt/       teks system prompt statis, provider <environment>, provider <project_instructions>
@@ -145,7 +173,8 @@ src/
   review/       nudge (penghitung), digest, prompts, reviewer (single-flight, batal, keluar)
   acp/          (v0.3) jsonrpc, params, content, tool-meta, updates (penerjemah event), permission, replay, server ACP
   mcp/          (v0.3) klien MCP stdio generik: client, names, result
-  cli/          main, setup, doctor, chat, run, trajectory, acp, acp-store, render, ask, session, session-store, review, notices
+  cli/          main, setup, doctor, chat, run, trajectory, acp, acp-store, render, ask, session, session-store, review, notices,
+                sessions, web (serve), telegram, subagent
 ```
 
 `core/` juga memuat `replay.ts` (log -> `Message[]`, perbaikan log terpotong, `conversationItems` untuk tampilan percakapan) dan `trajectory.ts` (tampilan ShareGPT/messages di atas hasil replay).
@@ -306,7 +335,7 @@ Skema parameter memakai TypeBox (seperti pi); tool MCP meneruskan JSON Schema da
 
 Bagian ini menjelaskan provider `ingatan`, yaitu provider memori bawaan; semua kode-nya ada di `src/memory/ingatan/`. Provider lain di v0.1 hanya `none`.
 
-Kontrak ingatan 0.2.0 (terverifikasi pada sumbernya, salin persis). **Catatan penting:** build `ingatan 0.2.0` yang benar-benar terpasang (lewat `uv tool install`) lebih tua daripada sumbernya dengan nomor versi yang sama: tidak punya `episode capture` dan tidak punya `brief --json`. Nomor versi karena itu tidak bisa dipakai untuk menebak kemampuan. Karsa mendeteksi kapabilitas: identitas di-probe dengan `ingatan brief --budget 200` dan baris pertama `# Ingatan brief: <business> / <agent>` di-parse; kemampuan `episode capture` dicek dengan `ingatan episode capture --help`, dan bila tidak ada, perekaman dilewati dengan SATU peringatan per proses (`karsa doctor` menandainya `warn`, bukan FAIL). Butir di bawah yang menyebut `brief --json` dan `episode capture` adalah kontrak sumber, bukan build terpasang:
+Kontrak ingatan 0.2.0 (terverifikasi pada sumbernya, salin persis). **Catatan penting:** build `ingatan 0.2.0` yang benar-benar terpasang (lewat `uv tool install`) lebih tua daripada sumbernya dengan nomor versi yang sama: tidak punya `episode capture` dan tidak punya `brief --json` (pada 2026-12-10 build 0.2.0 yang terpasang di mesin pemilik SUDAH punya `episode capture`; `ingatan episode capture --help` mencetak baris usage dan exit 0, jadi deteksi kapabilitas tetap benar). Nomor versi karena itu tidak bisa dipakai untuk menebak kemampuan. Karsa mendeteksi kapabilitas: identitas di-probe dengan `ingatan brief --budget 200` dan baris pertama `# Ingatan brief: <business> / <agent>` di-parse; kemampuan `episode capture` dicek dengan `ingatan episode capture --help`, dan bila tidak ada, perekaman dilewati dengan SATU peringatan per proses (`karsa doctor` menandainya `warn`, bukan FAIL). Butir di bawah yang menyebut `brief --json` dan `episode capture` adalah kontrak sumber, bukan build terpasang:
 - Paket Python >=3.10, console script `ingatan`. `ingatan --version` mencetak `ingatan 0.2.0`. Paket PyPI `ingatan` milik owner; perintah instalnya `uv tool install ingatan` (upgrade: `uv tool upgrade ingatan`).
 - `ingatan serve`: MCP lewat stdio, nama server `ingatan`. 8 tool default, semua mengembalikan teks biasa: `brief`, `recall`, `remember`, `supersede`, `retract`, `confirm`, `forget`, `history`. Tool opsional hanya muncul jika diaktifkan di config ingatan (`rate`, `consolidate`, `consolidate_done`, `capture_episode`); mode read-only hanya menyisakan `brief`, `recall`, `history`. Karsa mengambil nama dan skema tool dari `tools/list` saat runtime, tidak pernah menyalin manual.
 - Resolusi identitas: env `INGATAN_BUSINESS` / `INGATAN_AGENT` > `.ingatan.toml` terdekat ke atas dari cwd > `<INGATAN_HOME atau ~/.ingatan>/config.toml`. Business atau agent yang hilang adalah error keras. Karena itu cwd proses anak harus cwd proyek user.
@@ -330,7 +359,7 @@ Alur `karsa setup`:
 1. Cari `ingatan` dan versinya (`MIN_INGATAN = 0.2.0`). Jika tidak ada, tanya sekali dengan default Ya ("Karsa memakai ingatan untuk memori. Pasang sekarang?"), lalu jalankan `uv tool install ingatan`; dengan `--yes` tidak bertanya. Jika uv tidak ada, cetak petunjuk dan exit 1. Jika versi di bawah `MIN_INGATAN`, tanya dulu, lalu `uv tool upgrade ingatan`.
 2. Probe identitas: `ingatan brief --budget 200` dengan env `INGATAN_AGENT=karsa` (tanpa `--json`, yang tidak ada di build terpasang); baris pertama keluaran di-parse. Tampilkan business yang ter-resolve dan minta user mengonfirmasi. Jika user menolak, lanjut ke langkah 3 dan buat `.ingatan.toml` tingkat proyek di cwd.
 3. Jika tidak ter-resolve (atau ditolak): minta nama business, peringatkan efek samping `.ingatan.toml`, lalu tanya "nama agent bawaan folder ini" dengan default `karsa`. Jelaskan ke user: nilai ini hanya dipakai harness LAIN yang tidak mengunci `INGATAN_AGENT` (Karsa selalu mengunci miliknya sendiri). Lalu jalankan `ingatan setup --client none --business <b> --agent <a> --no-semantic`. Pencarian semantik ditawarkan sebagai opt-in eksplisit karena unduhannya.
-4. Jalankan `ingatan doctor`, parse baris-barisnya, gagal bila exit 1.
+4. Jalankan `ingatan doctor`, parse baris-barisnya (baris berindentasi di bawah sebuah pemeriksaan adalah lanjutannya dan ditempelkan ke `detail`-nya, bukan dianggap pemeriksaan baru). HANYA pemeriksaan yang benar-benar dipakai Karsa yang menghentikan setup bila FAIL: `python`, `fts5`, `config`, `database ...` apa pun, dan `data folder` (satu daftar, `CRITICAL_DOCTOR_CHECKS` di `src/memory/ingatan/doctor.ts`, dengan komentar alasannya). FAIL pada pemeriksaan lain (`capture`, `embeddings`, `tokens`, `trigram`, `fts secure-delete`, dan pemeriksaan baru di masa depan) hanya menjadi peringatan: setup mencetak barisnya lengkap dengan detail sebagai `[warn]`, menjelaskan bahwa Karsa tidak memerlukannya, dan lanjut. Alasan: `capture` ingatan mengurus hook harness LAIN (mis. Stop hook Claude Code); Karsa merekam episode sendiri lewat `ingatan episode capture`. Exit code non-nol yang tidak bisa dijelaskan oleh pemeriksaan mana pun (atau keluaran yang tak ter-parse) tetap menghentikan setup. Gerbang keras yang sebenarnya adalah langkah 5.
 5. Smoke test MCP: spawn `ingatan serve`, `initialize` + `tools/list`, wajib ada `recall` dan `remember`.
 6. Pilih provider, model, dan NAMA env var penyimpan API key; verifikasi env var itu terisi.
 7. Tulis `~/.karsa/config.toml`.
@@ -354,11 +383,14 @@ Isolasi test: test dan dev run WAJIB mengarahkan `INGATAN_HOME` ke folder sement
 | Perintah | Fungsi |
 |---|---|
 | `karsa setup` | Alur 7 langkah di atas |
-| `karsa doctor` | Satu baris per pemeriksaan, `[pass|warn|FAIL|skip] nama: detail`; exit 1 bila ada FAIL (warn tidak menggagalkan). Versi Bun; config ter-parse; env var API key ada (dilewati bila `api_key_env` kosong); shell ter-resolve (Git Bash di Windows); pemeriksaan memori dari `doctor()` provider aktif (untuk `ingatan`: ditemukan + versi, hasil `ingatan doctor`, dukungan `episode capture`, handshake MCP; dilewati bila `none`) |
+| `karsa doctor` | Satu baris per pemeriksaan, `[pass|warn|FAIL|skip] nama: detail`; exit 1 bila ada FAIL (warn tidak menggagalkan). Versi Bun; config ter-parse; env var API key ada (dilewati bila `api_key_env` kosong); shell ter-resolve (Git Bash di Windows); pemeriksaan memori dari `doctor()` provider aktif (untuk `ingatan`: ditemukan + versi, hasil `ingatan doctor` (pemisahan yang sama dengan setup: FAIL pada pemeriksaan kritis tetap `FAIL`, FAIL pada pemeriksaan lain dilaporkan `warn`), dukungan `episode capture`, handshake MCP; dilewati bila `none`) |
 | `karsa chat [--resume <id atau last>]` | Interaktif: `node:readline` biasa, teks di-stream, tanpa library TUI. Ctrl+C pertama membatalkan turn berjalan (stop reason `cancelled`); Ctrl+C saat idle keluar. `--resume` melanjutkan sesi cwd ini di log yang sama (v0.2). Review background berjalan di sini (lihat M10) dan sekali lagi saat keluar; Ctrl+C melewatinya |
 | `karsa run -p "<prompt>"` | Non-interaktif; teks akhir asisten ke stdout pada mode non-JSON; exit code 0 pada `end_turn`, selain itu 1; `--json` mencetak stream `AgentEvent` mentah sebagai JSON lines (front-end kedua ini bukti bahwa core headless); `--allow <tool-atau-prefix>` (boleh berulang) dan `--allow-all`. Tidak pernah memulai review background |
-| `karsa trajectory export <sesi> [--format sharegpt\|messages] [--out <file>]` | v0.2: tampilan log sesi sebagai data latih/arsip; tidak mengubah log (lihat M11) |
-| `karsa acp [--model <id>]` | v0.3: Karsa sebagai agen ACP v1 lewat stdio (JSON-RPC 2.0, satu pesan per baris); stdout HANYA pesan ACP, semua peringatan ke stderr; izin ditanyakan ke klien; keluar 0 saat stdin berakhir (lihat "v0.3: rincian") |
+| `karsa trajectory export <sesi> [--format sharegpt\|messages] [--out <file>] [--no-redact]` | v0.2: tampilan log sesi sebagai data latih/arsip; tidak mengubah log (lihat M11). Rahasia disamarkan secara default sejak v0.4 |
+| `karsa sessions [--cwd <path>] [--limit <n>] [--resume <ref>\|--branch <ref> [--at <seq>]]` | v0.4: daftar sesi semua proyek; melanjutkan atau mencabangkan satu sesi lalu membuka chat |
+| `karsa serve [--host <addr>] [--port <n>] [--token <t>]` | v0.4: Web UI di `node:http` (loopback secara default), event lewat SSE, izin dijawab dari browser |
+| `karsa telegram` | v0.4: bot Telegram (long polling) dengan allowlist `[telegram]`; izin dijawab dari chat |
+| `karsa acp [--model <id>]` | v0.3: Karsa sebagai agen ACP v1 lewat stdio (JSON-RPC 2.0, satu pesan per baris); stdout HANYA pesan ACP, semua peringatan ke stderr; izin ditanyakan ke klien; keluar 0 saat stdin berakhir (lihat "v0.3: rincian"; dilengkapi di v0.4) |
 
 Status line sesudah tiap prompt, ditulis ke stderr: jumlah panggilan model (bukan nomor turn), konteks terpakai / window dengan persen, token masuk/keluar/cache, biaya (atau "cost unknown"), waktu, dan label memori. Contoh: `[2 model calls | context 1,234 / 100,000 (1%) | tokens in 900 / out 120, cached 0 | cost unknown | 3.2s | ingatan: acme / karsa]`.
 
@@ -384,6 +416,7 @@ context_window = 200000
 [limits]
 max_turns = 50
 max_cost_usd = 5.0
+# parallel_tools = false     # v0.4: jalankan panggilan tool satu turn bersamaan (mode parallel menyalakannya)
 
 [bash]
 shell = "<path>"             # opsional
@@ -412,6 +445,29 @@ skill_interval = 10          # 0 mematikan review skill
 max_iterations = 8
 on_exit = true
 exit_timeout_s = 60
+# model = "<id>"             # v0.4: model review terpisah (provider/base_url/api_key_env/context_window juga bisa)
+# curator_interval = 5       # v0.4: setiap review skill ke-5 menjadi kurator
+
+[compaction]                 # v0.4; absen = bawaan di bawah
+enabled = true
+threshold_fraction = 0.85
+keep_recent = 20
+
+[mode]                       # v0.4
+default = "standard"         # minimal | standard | parallel
+
+[ui]                         # v0.4
+show_thinking = false
+
+[subagent]                   # v0.4; absen = enabled, model utama, max_turns 10
+enabled = true
+# model = "<id>"
+max_turns = 10
+
+[telegram]                   # v0.4; hanya untuk `karsa telegram`
+token_env = "TELEGRAM_BOT_TOKEN"
+allowed_chat_ids = []        # kosong = semua ditolak
+# cwd = "<path>"
 
 [pricing."<model-id>"]       # USD per juta token
 input = 0.0
@@ -427,9 +483,10 @@ Angka hanya contoh bentuk, bukan nilai bawaan.
 Ini penjaga kenyamanan, bukan sandbox.
 
 Aturan dasar (model opencode: wildcard, default ask, mode tanpa pengawas menolak otomatis):
-- Aksi: `allow | ask | deny`, default `ask`. Jawaban: `allow_once | allow_always | reject_once`.
-- Urutan prioritas, kecocokan pertama menang: (1) deny keras; (2) aturan deny eksplisit dari config; (3) aturan allow eksplisit dari config dan flag `--allow`; (4) aturan "always" tersimpan untuk proyek ini; (5) allow bawaan: `read` di dalam cwd, daftar bash read-only, tool memori yang tidak `irreversible`; (6) selain itu ask. Di dalam aturan config, entri yang lebih akhir menimpa yang lebih awal.
-- `allow_always` menyimpan: untuk bash, prefiks perintah yang sadar dua kata (mis. `git status`); untuk `write`/`edit`, "tool ini di dalam cwd, untuk proyek ini". Bila perintah bash mengandung operator shell, opsi `allow_always` tidak ditawarkan sama sekali (hanya once / reject).
+- Aksi: `allow | ask | deny`, default `ask`. Jawaban (kosakata ACP): `allow_once | allow_always | reject_once`.
+- Urutan prioritas, kecocokan pertama menang: (1) deny keras; (2) aturan deny eksplisit dari config; (3) aturan allow eksplisit dari config dan flag `--allow`; (4) aturan "always" tersimpan untuk proyek ini; (5) **grant sesi** ("izinkan tool ini untuk sisa sesi", lihat di bawah); (6) allow bawaan: `read` di dalam cwd, daftar bash read-only, tool memori yang tidak `irreversible`; (7) selain itu ask. Di dalam aturan config, entri yang lebih akhir menimpa yang lebih awal.
+- **Grant sesi** (v0.3.1): opsi ketiga "izinkan TOOL ini untuk sisa sesi ini", mis. `Allow all bash commands for this session` / `Allow write for this session`. Hanya di memori untuk satu sesi Karsa (satu `Agent`/gate; tidak pernah ditulis ke `permissions.json`; sesi atau gate baru mulai kosong). Per nama tool. Ditawarkan untuk setiap pertanyaan gate di mode interaktif, TERMASUK perintah bash dengan operator shell, KECUALI tool `irreversible` (tidak pernah), pertanyaan yang diputuskan aturan config `ask` (grant tidak akan menimpanya), dan panggilan yang menyentuh file rahasia. Urutan: grant sesi tidak pernah menimpa deny keras (1) maupun aturan deny config (2), dan baru dicek setelah allow config/`--allow` (3) dan aturan "always" (4); ia mendahului allow bawaan (6). Panggilan yang menyentuh file rahasia tetap bertanya walau ada grant: `read`/`write`/`edit` pada path berpola rahasia, dan bash yang menyebut kata berpola rahasia di bagian mana pun perintahnya (pemindaian kasar, boleh berlebihan). Model data: tetap kosakata ACP; opsi memakai `kind: "allow_always"` dengan `id: "allow_session"` dan nama yang menyebut cakupannya; gate bertindak atas id. Di `karsa acp` opsi yang sama ditawarkan (satu sesi ACP = satu sesi Karsa). Prompt terminal: pilihan bernomor plus huruf `y` sekali, `a` selalu (hanya bila ditawarkan), `s` sesi, `n` tolak; bantuan dan pesan salah menyebut persis huruf yang ditawarkan. `karsa chat --allow-all` tetap cara melewati semua pertanyaan selama satu sesi.
+- `allow_always` menyimpan: untuk bash, prefiks perintah yang sadar dua kata (mis. `git status`); untuk `write`/`edit`, "tool ini di dalam cwd, untuk proyek ini". Bila perintah bash mengandung operator shell, opsi `allow_always` (simpan aturan) tidak ditawarkan (hanya once / sesi / reject).
 - Perintah bash yang mengandung operator shell (`;`, `|`, `&`, `>`, `<`, `$(`, backtick, newline) tidak pernah cocok dengan prefiks allow, jadi selalu bertanya.
 - Allow bawaan untuk daftar kecil read-only: `ls`, `pwd`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `which`, `git status`, `git diff`, `git log`, `git show`. Hanya jika tidak ada argumen yang berupa path absolut (termasuk `C:` dan drive-relatif), diawali `~`, mengandung `..`, mengembang variabel (`$`, `%`, `[`, `{`), memakai flag yang bisa menjalankan program (`--pre`, `--output`, `--ext-diff`, ...), atau menyebut file rahasia; selain itu bertanya.
 - **File rahasia:** nama file berpola `.env`, `.env.*` (kecuali `.example`, `.sample`, `.template`, `.dist`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.secret`, `id_rsa`/`id_dsa`/`id_ecdsa`/`id_ed25519*`, `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, `credentials*`, `secrets.*` tidak pernah memakai allow bawaan, baik untuk `read` maupun untuk bash read-only: selalu bertanya. Ini penjaga, bukan jaminan: pembacaan rekursif atau glob (`grep -r x .`, `cat *`) masih bisa mencapainya.
@@ -526,7 +583,7 @@ v0.2: Self-Improvement & Trajectory. **Sudah dibangun (M8-M11); rincian dan kepu
 - Scope: refleksi pasca-sesi / review background; nudge berkala; skills dengan progressive disclosure (`SKILL.md`: indeks di prompt hanya nama + deskripsi, tool `skill_view(name, file_path?)` memuat isi sesuai kebutuhan; hermes-agent `agent/prompt_builder.py`, `tools/skills_tool.py`); dan `karsa trajectory export` sebagai tampilan di atas log sesi. Nudge berupa penghitung (memori per turn user, skills per iterasi tool, interval default 10) yang memicu review background di AKHIR turn: snapshot 24 pesan terakhir, whitelist tool, batas iterasi, single-flight, dibatalkan saat turn baru (`agent/background_review.py`, `agent/turn_finalizer.py`).
 - Seam v0.1: `Hooks.onTurnEnd(snapshot)`, `ContextProvider`, dan log sesi JSONL.
 - Selesai bila: skill muncul di prompt hanya sebagai nama + deskripsi dan isinya dimuat lewat `skill_view`; review background jalan di akhir turn, tidak dobel, dan dibatalkan saat turn baru; `karsa trajectory export` menghasilkan trajectory dari satu `session.jsonl` tanpa mengubah log.
-- Kandidat lain v0.2: resume sesi (SUDAH, M8), kompaksi konteks (belum), provider memori lain, misalnya provider generik untuk server memori MCP apa pun (belum).
+- Kandidat lain v0.2: resume sesi (SUDAH, M8), kompaksi konteks (SUDAH, v0.4), provider memori lain, misalnya provider generik untuk server memori MCP apa pun (SUDAH, provider `mcp` di v0.4).
 
 v0.3: adapter ACP lebih dulu. **Sudah dibangun (M12-M15); rincian dan keputusan di "v0.3: rincian", status dan yang belum terbukti di "Status pelaksanaan".** Penyimpangan dari rencana awal di bawah: `@agentclientprotocol/sdk` tidak terpasang, jadi lapisan JSON-RPC ditulis sendiri; `agent_thought_chunk` dan `plan` tidak dikirim (Karsa tidak menampilkan thinking dan tidak punya rencana terstruktur); klien MCP untuk server yang diberikan klien ditambahkan karena ACP mewajibkannya; `session/resume`, `session/list` dan `session/close` ikut (dipakai troupe). Teks di bawah adalah rencana awal.
 - Scope: ACP v1, JSON-RPC 2.0 lewat stdio newline-delimited: `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`; `session/update` (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `usage_update`); `session/request_permission` (opsi `allow_once | allow_always | reject_once`, hasil `selected{optionId} | cancelled`). SDK `@agentclientprotocol/sdk` (cek saat implementasi). Troupe (README-nya mencantumkan "Custom ACP Agents") atau Zed lalu bisa memakai Karsa tanpa UI sendiri. Web UI sendiri hanya bila masih diperlukan setelah Karsa bisa dipakai dari klien ACP.
@@ -684,6 +741,31 @@ Tujuan: bukti dengan proses nyata.
 File: `test/e2e/acp.e2e.test.ts` (`karsa acp` sebagai subproses lewat `test/e2e/karsa-process.ts` melawan server OpenAI palsu: satu turn penuh dengan izin `write`, setiap baris stdout adalah JSON-RPC valid, EOF stdin keluar 0 tanpa proses anak tersisa), `README.md`, `AGENTS.md`, dokumen ini.
 Yang BELUM terbukti: lihat "Status pelaksanaan" (belum dicoba dengan troupe/Zed sungguhan, belum dengan model sungguhan).
 
+## v0.4: rincian
+
+Semua sisa scope lama dikerjakan dalam satu batch atas perintah owner (2026-12-11): "semua tanpa kecuali" (termasuk keputusan yang tadinya dikunci), commit sekali di akhir, verifikasi eksternal (provider/klien/server sungguhan, POSIX) ditunda ke tahap akhir. Fondasi dulu, lalu ACP, lalu UI. Aturan import v0.1–v0.3 tidak berubah: semua kode baru tinggal di tier yang ada (`core/compaction.ts`, `permissions/shell-scan.ts`, `skills/skills-list.ts`, `memory/mcp-provider.ts`, `cli/{sessions,web,telegram,subagent}.ts`); test arsitektur tidak perlu aturan baru.
+
+Keputusan yang diambil saat membangun (supaya reviewer bisa membantahnya):
+
+- **Kompaksi** (`core/compaction.ts`): saat panggilan terakhir mencapai `threshold_fraction` (default 0,85) dari jendela, bagian lama milik riwayat diganti satu pesan user `<compaction>…` berisi digest deterministik (pola digest review: baris `USER:`/`ASSISTANT[tools:]`/`TOOL RESULT:` terpotong per peran, total 6.000 karakter, baris terbaru dipertahankan); ekor `keep_recent` pesan dipertahankan utuh, dan potongan tidak pernah jatuh di antara hasil tool dan panggilan pembuatnya. Tanpa panggilan model: cepat, murah, dan replayable persis dari entri log `compaction/run {summary, keepRecent, droppedMessages}`. Hanya dilakukan bila hasilnya benar-benar lebih kecil; selain itu guard lama berhenti. `Agent.compactNow()` untuk `/compact` di chat. Konfigurasi `[compaction]`; absen = bawaan.
+- **Redaksi trajectory** (`core/trajectory.ts`): `redactSecrets` menyamarkan blok PEM, kredensial di URL, bearer/basic, bentuk kunci umum (`sk-…`, `AKIA…`, `ghp_…`, `xox?-…`, `AIza…`, `hf_…`, JWT), assignment `key = nilai` yang namanya tampak rahasia, dan `ENV_KEY=nilai`. Default menyala di kedua format ekspor; `--no-redact` melewatkannya. Log tidak disentuh.
+- **Model review terpisah**: `[review] model/provider/base_url/api_key_env/context_window`; tanpa override, review memakai klien+model utama yang sama (cache prompt tetap berbagi).
+- **Kurator**: `ReviewKind` ditambah `curate`; setiap review skill ke-`curator_interval` (default runtime 5) menjadi run kurator (prompt konsolidasi di `review/prompts.ts`, tool skill saja — tanpa tool memori) yang boleh menggabung/mem-patch/menghapus skill pengguna. Log `review/run.kind = "curate"`.
+- **Provider memori generik** (`memory/mcp-provider.ts`, nama registry `mcp`): server MCP stdio apa pun dari config `[memory.mcp]` (command/args/env/context_tool/tool_prefix); tool diekspos `memory__<tool>` (anonim `destructiveHint` → irreversible, `readOnlyHint` → readOnly), `context_tool` opsional dipanggil sekali menjadi blok `<memory-context>`, tidak ada capture turn. `setup`/`doctor` melakukan handshake sungguhan; command dari setup interaktif tetap harus ditulis ke config (setup tidak menulis settings provider — sama seperti provider lain, settings datang dari config yang ada).
+- **Sesi**: `findSessionDirAnywhere`/`loadSessionForChat` (id dicari di folder cwd dulu, lalu semua proyek; `last` = folder global terbaru; path tetap didukung) dipakai `chat --resume` dan `sessions --resume`; sesi yang dilanjutkan dari folder lain berjalan di `cwd` header-nya sendiri. Branching = sesi berkas baru: header salinan dengan `parentId` + `branchFromSeq`, entri disalin sampai `--at <seq>`; parent tidak disentuh. Perintah `karsa sessions`, flag `chat --list/--branch/--at`, dan REPL `/sessions`.
+- **Skills lengkap**: kondisi frontmatter `platforms:` (alias windows/win32, macos/darwin, linux) dan `tools:` (semua harus ada di sesi) menyaring discovery tanpa menshadow skill berikutnya; `skills_list` (read-only, allow bawaan); `skill_manage delete` hanya root pengguna (folder proyek ditolak; symlink hanya link-nya yang dihapus) dan gate secara khusus tidak pernah menawarkan always/sesi/`--allow-all` untuk delete (allow eksplisit per tool/config tetap bisa); `skill_manage import_url` mengambil satu `SKILL.md` lewat http/https (nama dari frontmatter, batas 512 KB, mengikuti redirect) lalu membuat skill seperti `create`.
+- **Thinking**: `StreamEvent` ditambah `thinking_delta`/`thinking_end`; blok riwayat baru `{type:"thinking", text, signature?}`. Anthropic: delta mengalir, blok bertanda tangan disimpan dan diputar ulang; tanpa tanda tangan dibuang saat dikirim. OpenAI-compat: `reasoning_content`/`reasoning` mengalir dan disimpan, tidak pernah dikirim balik. Ditampilkan hanya bila diminta: `[ui] show_thinking`, flag `--show-thinking` (chat/run, digambar redup ke stream info), atau config option ACP `thinking` (`agent_thought_chunk`). Mereduksi: trajectory tetap membuang blok thinking; snapshot memori tetap hanya teks jawaban.
+- **Gambar**: `Content` ditambah `{type:"image", data, mediaType}`. OpenAI-compat mengirim `image_url` data-URL (form string polos dipertahankan bila tanpa gambar); Anthropic mengirim blok `image` base64. Masuk lewat (a) blok prompt ACP `image` (`promptCapabilities.image: true`; audio tetap ditolak), (b) hasil tool MCP `image`, (c) baris chat `image:<path> [caption]` atau path gambar polos (png/jpg/gif/webp). Replay menyimpan `parts` di entri `user/message` (field opsional, versi log tetap 1).
+- **Tool paralel**: `AgentLimits.parallelTools` (config `[limits] parallel_tools`, atau mode `parallel`). Gate tetap ditanya satu-satu berurutan (tidak ada pertanyaan izin yang tumpang tindih); panggilan yang disetujui lalu berjalan bersamaan. Hasil `turn_end` tetap urutan panggilan; pesan `tool` di riwayat mengikuti urutan selesai (sah untuk kedua API karena ber-id). Default mati agar perilaku lama tidak berubah tanpa pilihan.
+- **Steering/follow-up (core)**: `Agent.steer(text)` mengantrekan pesan user yang masuk setelah hasil tool turn berjalan dan sebelum panggilan model berikutnya (termasuk melewati `end_turn` yang seharusnya mengakhiri prompt); `Agent.followUp(text)` mengantrekan prompt siklus baru sesudah prompt berjalan selesai (promise-nya menyelesaikan dengan hasil follow-up itu); keduanya dibersihkan saat abort. Belum ada permukaan chat/ACP untuk mengirim steer (chat memakai readline sinkron) — API-nya yang teruji.
+- **Pemindai shell** (`permissions/shell-scan.ts`): temuan `block` — pipe ke interpreter (`curl … | sh`), redirect ke berkas berpola rahasia — ditolak sebagai deny tepat sesudah hard deny, mengalahkan config allow/`--allow-all`/saved/sesi. Temuan `warn` — substitusi perintah, redirect keluar folder, `find -exec/-delete`, `xargs`, sudo, dump env, `eval`, `chmod/chown -R` luas, `rm/mv/cp` keluar folder, unduhan ke berkas — membuat gate tidak menawarkan always/sesi dan menandai ringkasan pertanyaan `[shell scan: <aturan>]`. `block` sengaja mengalahkan allow eksplisit config: itu keputusan v0.4 yang paling jauh dari urutan lama.
+- **Mode**: `minimal` = hanya tool `readOnly`; `standard` = seperti sebelumnya; `parallel` = standard + `parallelTools`. Sumber: flag `--mode` (chat/run), `[mode] default`, atau ACP `session/set_mode` (berlaku live lewat `Agent.setTools`/`setParallelTools`).
+- **Sub-agent** (`cli/subagent.ts`, wiring di `cli/session.ts`): tool `subagent {prompt}` menjalankan `Agent` anak dengan prompt dari model, tool yang sama kecuali `subagent` itu sendiri (satu tingkat saja), gate yang sama (termasuk observer ACP), `maxTurns` dari `[subagent]` (default 10), model terpisah opsional (`[subagent] model`), log di sink memori (tidak menulis sesi sendiri), dan abort induk merambat. Hasilnya teks akhir anak + kaki `[subagent: N model calls, $x]`. Di ACP, jalannya dilaporkan sebagai `plan_update` (`in_progress` → `completed`/`failed`).
+- **ACP dilengkapi**: `authenticate` → `{}`; respons `session/new|load|resume` kini membawa `modes` (availableModes + currentModeId), `models` (availableModels dari model config + kunci `[pricing]`) dan `configOptions` (`mode`, `model`, `thinking`); `session/set_mode`/`set_model` mengirim `current_mode_update`/`current_model_update`; `session/set_config_option` menerapkan salah satu dari ketiganya dan menjawab `configOptions` terbaru; `session/delete` menutup sesi yang terbuka lalu menghapus folder lognya (host `delete` untuk yang tak terbuka, tak dikenal → -32002, tanpa dukungan host → -32601). `additionalDirectories` diteruskan ke gate (read tanpa bertanya) dan ke blok `<environment>`; sesi yang sudah terbuka memakai ulang folder lamanya. `systemPrompt` menggantikan prompt statis (guidance memori tetap ditambahkan). Delegasi klien: bila `initialize` mengiklankan `fs.readTextFile`/`writeTextFile`, tool `read`/`write` lokal diganti wrapper yang memanggil `fs/read_text_file`/`fs/write_text_file` (argumen tetap divalidasi; pemindahan offset/limit dan truncasi tetap di sisi Karsa); bila `terminal: true`, tool `bash` berjalan lewat `terminal/create|wait_for_exit|output|kill|release` dengan timeout dari config bash. `plan_update` hanya bersumber dari subagent (model yang mengeluarkan "rencana" sendiri belum ada di Karsa). `compaction_update` dikirim saat kompaksi otomatis/manual terjadi selama prompt ACP. Kapabilitas yang diiklankan: gambar di prompt, MCP http/sse, `sessionCapabilities.delete`.
+- **MCP remote** (`src/mcp/client.ts`): `McpRemoteServer {transport: "http"|"sse", url, headers}`; streamable HTTP lewat `StreamableHTTPClientTransport`, SSE lewat `SSEClientTransport` (keduanya dari entri utama `@modelcontextprotocol/client` v2.5), header statis diteruskan pada semua request (SSE: lewat fetch pembungkus karena transport stream-nya tidak punya opsi header). Penamaan, anotasi, timeout, dan stop sama seperti stdio.
+- **Web UI** (`cli/web.ts`, `karsa serve`): satu server `node:http`, satu halaman HTML/JS sebaris (tanpa dependensi baru), API JSON + SSE per sesi. Izin: pertanyaan dikirim sebagai event `permission`, jawaban lewat `POST .../permission`. Token opsional (`--token`/`KARSA_WEB_TOKEN`, header `x-karsa-token` atau query `?token=` untuk EventSource). Bind default `127.0.0.1` — bukan untuk diekspos ke jaringan tanpa token dan reverse proxy Anda sendiri.
+- **Telegram** (`cli/telegram.ts`, `karsa telegram`): getUpdates long-polling; sesi per chat; izin dijawab dari chat berikutnya (angka atau y/a/s/n) dan tidak pernah masuk antrean pesan biasa; `/cancel` langsung meng-abort; allowlist kosong menolak semua (dengan balasan berisi chat id-nya agar mudah diatur); review latar belakang berjalan dan notifikasinya menjadi pesan. Token hanya dari env var yang dinamai config.
+
 ## Risiko dan pertanyaan terbuka
 
 Pertanyaan untuk owner:
@@ -699,7 +781,7 @@ Risiko:
 - Server model yang menerima koneksi lalu diam: sebelumnya `karsa run` bisa menggantung selamanya (ditemukan lewat proses yang tertinggal dari uji manual). Sekarang kedua adapter punya batas waktu: `llm.connect_timeout_s` (bawaan 180 detik sampai header respons tiba, per percobaan; timeout dihitung error jaringan sehingga ikut retry) dan `llm.idle_timeout_s` (bawaan 300 detik jeda terpanjang antar potongan respons; lewat batas = satu event error, tidak di-retry). `0` mematikan. Batas ini baru teruji dengan timer palsu dan satu e2e melawan server yang diam; nilai bawaannya belum dicoba terhadap provider sungguhan.
 - Build `ingatan` terpasang lebih tua daripada sumbernya dengan nomor versi sama; kemampuan harus dideteksi, tidak bisa disimpulkan dari versi.
 - Aturan allow berbasis prefiks bisa dikelabui; ini bukan sandbox.
-- Tidak ada kompaksi: sesi panjang berhenti di sekitar 85% window.
+- Kompaksi (v0.4) menggantikan riwayat lama dengan ringkasan deterministik — ia bisa menghilangkan detail yang ternyata masih dibutuhkan; matikan dengan `[compaction] enabled = false` untuk kembali berhenti di 85% window. Ringkasannya dibuat tanpa panggilan model (cepat dan bisa direproduksi saat replay), jadi kualitasnya lebih kasar dari ringkasan model.
 - Skill adalah instruksi yang akan diikuti model di sesi berikutnya. Apa pun yang dibaca model selama percakapan (file, keluaran perintah, halaman web yang diambil lewat bash) bisa mengarahkan isi skill/memori yang ditulis review, jadi skill baru diperlakukan seperti kode orang lain: tinjau `~/.karsa/skills` setelah notifikasi `[review: skill_manage ...]`. Skill proyek di `.agents/skills` ikut repositori seperti AGENTS.md: hanya bekerja di repositori yang dipercaya.
 - Log sesi di `~/.karsa/sessions` berisi isi file dan keluaran perintah dalam teks biasa; nilai env var dan API key tidak boleh pernah ditulis ke log.
 - Perilaku reasoning tiap vendor berbeda.
@@ -707,7 +789,7 @@ Risiko:
 - ACP: yang diberikan klien lewat `cwd` dipercaya sebagai folder kerja sesi; model bisa membaca di dalamnya tanpa pertanyaan (aturan izin yang sama dengan `chat`).
 - ACP: review keluar saat stdin berakhir (sampai `review.exit_timeout_s`, bawaan 60 detik) menahan proses keluar; klien yang tidak sabar dan membunuh proses memotongnya. Matikan dengan `[review] enabled = false` atau `on_exit = false`.
 - ACP: spesifikasi dan skema ACP bergerak (skema v1 yang dipakai sudah memuat hal baru seperti `messageId`, subagent, notice dan kompaksi); Karsa hanya mengiklankan dan mengirim bagian stabil yang dibutuhkannya dan tidak pernah mengirim update yang tidak diiklankan klien.
-- Ketersediaan nama `karsa` di registry npm belum dicek; cek sebelum publish pertama. Bila sudah terpakai, pakai nama ber-scope dan pertahankan nama perintah `karsa`.
+- Ketersediaan nama `karsa` di registry npm: dicek 2026-12-11, registry menjawab 404 (nama tampak bebas). Tetap cek sekali lagi tepat sebelum publish pertama; bila sudah terpakai, pakai nama ber-scope dan pertahankan nama perintah `karsa`.
 - Cek saat implementasi: nama paket klien MCP, parser TOML, harga model, detail API provider.
 
 Usulan hulu untuk ingatan (tidak memblokir v0.1):

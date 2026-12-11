@@ -1,7 +1,7 @@
 import type { AskPermission, GateDecision, PermissionOutcome, PermissionRequest, ToolCallInfo } from "../../src/core";
 import { createGate, createMemoryRuleStore, type Rule, type RuleStore } from "../../src/permissions";
 
-export const KNOWN = new Set(["bash", "read", "write", "edit", "forget", "note", "danger"]);
+export const KNOWN = new Set(["bash", "read", "write", "edit", "forget", "note", "danger", "skill_manage"]);
 
 export interface GateSetup {
   cwd?: string;

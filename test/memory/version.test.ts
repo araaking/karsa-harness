@@ -34,7 +34,7 @@ describe("doctor parsing", () => {
   test("parses statuses, names and details, ignoring other lines", () => {
     expect(parseDoctorOutput(out)).toEqual([
       { name: "python", status: "pass", detail: "Python 3.14.3" },
-      { name: "config", status: "pass", detail: "business b, agent karsa" },
+      { name: "config", status: "pass", detail: expect.stringContaining("business b, agent karsa") }, // + its continuation line
       { name: "database b", status: "fail", detail: "missing" },
       { name: "embeddings", status: "skip", detail: "none (FTS5 only)" },
     ]);

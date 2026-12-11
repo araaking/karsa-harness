@@ -348,3 +348,11 @@ function hardDenyReason(command: string, depth: number): string | null {
 export function hardDeny(command: string): string | null {
   return hardDenyReason(command, 0);
 }
+
+/**
+ * Does any word of this command (compound or not) look like a secret file? Deliberately crude: it splits on
+ * whitespace, shell operators, quotes and `=`, and may over-report. Used so a session grant never covers it.
+ */
+export function mentionsSecretPath(command: string): boolean {
+  return command.split(/[\s;&|<>()'"`=]+/).some((w) => w !== "" && isSecretPath(w));
+}

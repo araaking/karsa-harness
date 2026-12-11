@@ -1,6 +1,6 @@
 // Turns the AgentEvent stream into text for a terminal. Pure apart from the streams it is given.
 
-import { contextTokens, type AgentEvent, type StopReason } from "../core";
+import { contextTokens, type AgentEvent, type StopReason, type ToolResult } from "../core";
 import type { Usage } from "../llm";
 import type { OutStream } from "./deps";
 
@@ -20,6 +20,8 @@ export interface RenderOptions {
   maxCostUsd?: number;
   /** Shown at the end of the status line, for example "<provider>: acme / karsa". */
   memoryLabel?: string;
+  /** Stream the model's thinking (dimmed, on the info stream) as it arrives. Default false. */
+  showThinking?: boolean;
   now: () => number;
 }
 
@@ -30,6 +32,23 @@ export interface Renderer {
 }
 
 const fmt = (n: number): string => n.toLocaleString("en-US");
+
+/**
+ * Why a bash call failed, in a few words: the exit code, a timeout or an interruption. Uses the tool's
+ * `details`, else the `[exit RC, Ns]` status line it appends. `undefined` when the result has neither
+ * (a call that never ran, e.g. bad arguments), so the caller shows the first output line instead.
+ */
+function bashFailure(result: ToolResult): string | undefined {
+  const text = textOfResult(result.content);
+  const details = typeof result.details === "object" && result.details !== null ? (result.details as Record<string, unknown>) : {};
+  const killed = /\[killed after (\d+)s timeout\]\s*$/.exec(text);
+  if (details.timedOut === true || killed) return killed ? `timed out after ${killed[1]}s` : "timed out";
+  if (/\[interrupted\]\s*$/.test(text)) return "interrupted";
+  if (typeof details.exitCode === "number") return `exit ${details.exitCode}`;
+  const m = /\[exit (\d+|\?), [\d.]+s\]\s*$/.exec(text);
+  if (m) return m[1] === "?" ? "exited without a status" : `exit ${m[1]}`;
+  return undefined;
+}
 
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -77,6 +96,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
   const dim = (s: string) => (opts.color ? `\x1b[2m${s}\x1b[0m` : s);
   const red = (s: string) => (opts.color ? `\x1b[31m${s}\x1b[0m` : s);
   let textOpen = false;
+  let thinkingOpen = false;
   let startedAt = opts.now();
   let calls = 0;
   let usage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -85,6 +105,10 @@ export function createRenderer(opts: RenderOptions): Renderer {
 
   const line = (s: string) => void opts.info.write(`${s}\n`);
   const breakLine = () => {
+    if (thinkingOpen) {
+      opts.info.write("\n");
+      thinkingOpen = false;
+    }
     if (textOpen) {
       (opts.text ?? opts.info).write("\n");
       textOpen = false;
@@ -124,9 +148,16 @@ export function createRenderer(opts: RenderOptions): Renderer {
         if (event.delta.type === "text_delta" && opts.text) {
           opts.text.write(event.delta.text);
           textOpen = !event.delta.text.endsWith("\n");
+        } else if (event.delta.type === "thinking_delta" && opts.showThinking && event.delta.text !== "") {
+          opts.info.write(dim(event.delta.text));
+          thinkingOpen = !event.delta.text.endsWith("\n");
         }
         break;
       case "message_end": {
+        if (thinkingOpen) {
+          opts.info.write("\n");
+          thinkingOpen = false;
+        }
         const m = event.message;
         if (m.role === "assistant" && m.usage) {
           usage = {
@@ -141,6 +172,11 @@ export function createRenderer(opts: RenderOptions): Renderer {
         }
         break;
       }
+      case "compaction": {
+        breakLine();
+        line(dim(`Compacted the earlier conversation (dropped ${event.droppedMessages} messages).`));
+        break;
+      }
       case "tool_execution_start": {
         breakLine();
         const summary = opts.describe(event.toolName, event.args);
@@ -153,7 +189,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
           line(dim(`  ok${duration}`));
           break;
         }
-        const text = firstLine(textOfResult(event.result.content));
+        const text = (event.toolName === "bash" ? bashFailure(event.result) : undefined) ?? firstLine(textOfResult(event.result.content));
         const denied = /^Permission denied:\s*/.exec(text);
         if (denied) {
           const reason = text.slice(denied[0].length).split(/\.\s+Do not retry/)[0] ?? "";

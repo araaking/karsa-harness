@@ -25,7 +25,26 @@ export {
   type ReplayParse,
   type ReplayResult,
 } from "./replay";
-export { toMessagesDocument, toShareGpt, type ShareGptEntry, type ShareGptTurn } from "./trajectory";
+export {
+  redactSecrets,
+  REDACTED,
+  toMessagesDocument,
+  toShareGpt,
+  type ShareGptEntry,
+  type ShareGptTurn,
+  type TrajectoryOptions,
+} from "./trajectory";
+export {
+  applyCompaction,
+  buildCompactionSummary,
+  compactionSplitIndex,
+  compactionText,
+  DEFAULT_COMPACTION_SETTINGS,
+  resolveCompactionSettings,
+  tryCompactMessages,
+  type CompactionResult,
+  type CompactionSettings,
+} from "./compaction";
 export {
   createFileSink,
   createMemorySink,

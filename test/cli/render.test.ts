@@ -85,6 +85,38 @@ describe("renderer", () => {
     expect(info.text()).toBe("> read\n  error (3ms): ENOENT: no such file\n");
   });
 
+  describe("bash failures", () => {
+    const bashErr = (text: string, details?: unknown, durationMs = 6200) =>
+      toolEnd({ toolName: "bash", isError: true, durationMs, result: { content: [{ type: "text", text }], ...(details !== undefined ? { details } : {}) } });
+    const render = (ev: AgentEvent): string => {
+      const { r, info } = setup();
+      r.listener(ev);
+      return info.text();
+    };
+
+    test("shows the exit code from details, not the first output line", () => {
+      const out = render(bashErr(".\nsrc\n[exit 128, 6.2s]", { exitCode: 128, durationS: 6.2, timedOut: false }));
+      expect(out).toBe("  error (6.2s): exit 128\n");
+    });
+
+    test("falls back to the [exit RC, Ns] suffix when there are no details", () => {
+      expect(render(bashErr(".\n[exit 2, 6.2s]"))).toBe("  error (6.2s): exit 2\n");
+    });
+
+    test("a timeout and an interruption are named", () => {
+      expect(render(bashErr("partial\n[killed after 30s timeout]", { exitCode: null, timedOut: true }, 30000))).toBe("  error (30.0s): timed out after 30s\n");
+      expect(render(bashErr("partial\n[interrupted]", { exitCode: null, timedOut: false }, 1000))).toBe("  error (1.0s): interrupted\n");
+    });
+
+    test("a bash result without any status keeps the first-line summary", () => {
+      expect(render(bashErr("Invalid arguments: command is required"))).toBe("  error (6.2s): Invalid arguments: command is required\n");
+    });
+
+    test("other tools keep the first-line summary even if the text looks like a bash status", () => {
+      expect(render(toolEnd({ toolName: "read", isError: true, durationMs: 3, result: { content: [{ type: "text", text: "boom\n[exit 1, 1.0s]" }] } }))).toBe("  error (3ms): boom\n");
+    });
+  });
+
   test("permission denials say 'denied' with the reason", () => {
     const { r, info } = setup();
     r.listener(

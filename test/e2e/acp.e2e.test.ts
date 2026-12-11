@@ -69,7 +69,7 @@ describe("e2e v0.3: karsa acp", () => {
 
       const q = client.messages.find((m) => m.method === "session/request_permission")!;
       expect(q.params.toolCall).toMatchObject({ toolCallId: "call_w1", kind: "edit" });
-      expect(q.params.options.map((o: any) => o.optionId)).toEqual(["allow_once", "allow_always", "reject_once"]);
+      expect(q.params.options.map((o: any) => o.optionId)).toEqual(["allow_once", "allow_always", "allow_session", "reject_once"]);
       const statuses = client.updates().filter((u) => u.toolCallId === "call_w1").map((u) => u.status ?? "-");
       expect(statuses).toEqual(["pending", "-", "in_progress", "completed"]);
       expect(client.updates().map((u) => u.sessionUpdate)).toContain("agent_message_chunk");
@@ -260,7 +260,7 @@ describe("e2e v0.3: karsa acp", () => {
       const listed = await b.client.call("session/list", { cwd: fx.proj });
       expect(listed.sessions.map((s: any) => s.sessionId)).toEqual([sessionId]);
       expect(listed.sessions[0].title).toBe("remember the word kenari");
-      expect(await b.client.call("session/load", { sessionId, cwd: fx.proj, mcpServers: [] })).toEqual({});
+      expect((await b.client.call("session/load", { sessionId, cwd: fx.proj, mcpServers: [] })).modes.currentModeId).toBe("standard");
       expect(b.client.updates(sessionId).map((u) => u.sessionUpdate)).toEqual(["user_message_chunk", "agent_message_chunk", "usage_update"]);
       expect(b.client.updates(sessionId)[0].content.text).toBe("remember the word kenari");
       await b.client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "what was the word?" }] });

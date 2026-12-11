@@ -6,6 +6,9 @@ import { chatCommand, CHAT_HELP } from "./chat";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { doctorCommand, DOCTOR_HELP } from "./doctor";
 import { runCommand, RUN_HELP } from "./run";
+import { sessionsCommand, SESSIONS_HELP } from "./sessions";
+import { serveCommand, SERVE_HELP } from "./web";
+import { telegramCommand, TELEGRAM_HELP } from "./telegram";
 import { setupCommand, SETUP_HELP } from "./setup";
 import { trajectoryCommand, TRAJECTORY_HELP } from "./trajectory";
 
@@ -19,9 +22,12 @@ Commands:
   setup       Choose the memory provider and model, and write the config
   doctor      Check that everything is in place
   chat        Chat with the agent in this folder (karsa chat --resume last continues the last one)
+  sessions    List earlier sessions, resume one, or branch one (karsa sessions --resume last)
   run         Run one prompt without asking questions (karsa run -p "...")
   trajectory  Export a session as training data (karsa trajectory export <session>)
   acp         Run as an Agent Client Protocol agent for an editor or UI (Zed, troupe)
+  serve       Start the web UI (karsa serve --port 8787)
+  telegram    Run the Telegram bot (needs [telegram] in the config)
 
 Options:
   -h, --help       Show help (also: karsa <command> --help)
@@ -37,9 +43,12 @@ const COMMANDS: Record<string, { run: Command; help: string }> = {
   setup: { run: setupCommand, help: SETUP_HELP },
   doctor: { run: doctorCommand, help: DOCTOR_HELP },
   chat: { run: chatCommand, help: CHAT_HELP },
+  sessions: { run: sessionsCommand, help: SESSIONS_HELP },
   run: { run: runCommand, help: RUN_HELP },
   trajectory: { run: trajectoryCommand, help: TRAJECTORY_HELP },
   acp: { run: acpCommand, help: ACP_HELP },
+  serve: { run: serveCommand, help: SERVE_HELP },
+  telegram: { run: telegramCommand, help: TELEGRAM_HELP },
 };
 
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {

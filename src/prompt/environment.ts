@@ -4,6 +4,8 @@ import type { ContextProvider } from "../core/hooks";
 
 export interface EnvironmentOptions {
   cwd: string;
+  /** Extra folders the session may read in (ACP `additionalDirectories`). */
+  additionalDirs?: string[];
   /** Shell description, e.g. a resolved bash path. Shown as "unknown" when absent. */
   shell?: string;
   /** Clock, injectable for tests. */
@@ -57,6 +59,9 @@ export function createEnvironmentProvider(options: EnvironmentOptions): ContextP
         `shell: ${options.shell ?? "unknown"}`,
         `date: ${formatDate(now)}`,
       ];
+      if (options.additionalDirs !== undefined && options.additionalDirs.length > 0) {
+        lines.push(`additional_dirs: ${options.additionalDirs.join(", ")}`);
+      }
       if (gitRoot !== undefined) lines.push(`git_root: ${gitRoot}`);
       return [`<environment>\n${lines.join("\n")}\n</environment>`];
     },

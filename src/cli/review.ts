@@ -2,7 +2,7 @@
 // it runs under, its own log, and the one-line notice when it saved something.
 
 import { readdir } from "node:fs/promises";
-import { reviewLogPath, reviewsDir, type Config } from "../config";
+import { DEFAULT_CURATOR_INTERVAL, reviewLogPath, reviewsDir, type Config } from "../config";
 import { Agent, createFileSink, type Hooks, type Tool } from "../core";
 import type { LlmClient, Usage } from "../llm";
 import { createGate, createMemoryRuleStore, type GateOptions } from "../permissions";
@@ -50,7 +50,7 @@ export interface ReviewKit {
  * the review covers memory.
  */
 export function reviewTools(kit: ReviewKit, kind: ReviewKind): Tool[] {
-  const memory = kind === "skill" ? [] : kit.memoryTools.filter((t) => !t.irreversible);
+  const memory = kind === "skill" || kind === "curate" ? [] : kit.memoryTools.filter((t) => !t.irreversible);
   return [kit.readTool, ...kit.skillTools, ...memory];
 }
 
@@ -175,6 +175,7 @@ export async function startReviewer(opts: StartReviewerOptions): Promise<Reviewe
     skillPossible: kit.skillTools.length > 0,
     memoryInterval: config.memoryInterval,
     skillInterval: config.skillInterval,
+    curatorInterval: config.curatorInterval ?? DEFAULT_CURATOR_INTERVAL,
     startIndex: await lastReviewIndex(kit.dir),
     labelSave: (name, args) => saveLabel(kit.memoryTools, name, args),
     saveKind: (name) => {

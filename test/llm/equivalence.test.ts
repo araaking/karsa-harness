@@ -6,11 +6,26 @@ import { collect, fakeFetch, fakeSleep, fixtureResponse } from "./helpers";
 // The same content, in each provider's wire format, must give the same StreamEvent sequence.
 import type { StreamEvent } from "../../src/llm/types";
 
-/** Opaque provider blocks (thinking) are provider specific by design: compare everything else. */
+/**
+ * Provider-specific bits differ by design: opaque blocks, Anthropic's thinking signature and its
+ * `thinking_end` event. Normalize those away and compare everything else.
+ */
 function strip(events: StreamEvent[]): StreamEvent[] {
-  return events.map((e) =>
-    e.type === "done" ? { ...e, message: { ...e.message, content: e.message.content.filter((c) => c.type !== "opaque") } } : e,
-  );
+  return events
+    .filter((e) => e.type !== "thinking_end")
+    .map((e) =>
+      e.type === "done"
+        ? {
+            ...e,
+            message: {
+              ...e.message,
+              content: e.message.content
+                .filter((c) => c.type !== "opaque")
+                .map((c) => (c.type === "thinking" ? { type: "thinking" as const, text: c.text } : c)),
+            },
+          }
+        : e,
+    );
 }
 
 const PAIRS: Array<[string, string, string]> = [
@@ -19,7 +34,7 @@ const PAIRS: Array<[string, string, string]> = [
   ["two tool calls", "openai-tool-two.sse", "anthropic-tool-two.sse"],
   ["output limit", "openai-length.sse", "anthropic-max-tokens.sse"],
   ["invalid tool arguments", "openai-bad-args.sse", "anthropic-bad-args.sse"],
-  ["reasoning / thinking ignored", "openai-reasoning.sse", "anthropic-thinking.sse"],
+  ["reasoning / thinking streamed", "openai-reasoning.sse", "anthropic-thinking.sse"],
 ];
 
 describe("both adapters produce equivalent event sequences", () => {

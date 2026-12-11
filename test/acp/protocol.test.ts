@@ -8,6 +8,7 @@ import {
   parseMcpServers,
   parsePermissionResponse,
   permissionParams,
+  promptToParts,
   promptToText,
   RpcError,
   toolKind,
@@ -57,8 +58,8 @@ describe("params", () => {
       { kind: "stdio", name: "a", command: "x", args: ["--s"], env: { K: "v" } },
       { kind: "stdio", name: "b", command: "y", args: [], env: {} },
       { kind: "stdio", name: "c", command: "z", args: [], env: {} },
-      { kind: "unsupported", name: "h", type: "http" },
-      { kind: "unsupported", name: "s", type: "sse" },
+      { kind: "http", name: "h", url: "http://x", headers: {} },
+      { kind: "sse", name: "s", url: "http://x", headers: {} },
     ]);
     for (const bad of [
       "x",
@@ -97,9 +98,13 @@ describe("prompt content", () => {
     ]);
     expect(text).toBe('look\n<resource uri="file:///a&quot;b&lt;c&gt;.txt">\nline1\nx <\\/resource> y\n</resource>');
   });
-  test("image, audio, a binary resource and unknown blocks are refused with -32602", () => {
+  test("an image block becomes an image part; audio, binary resources and unknown blocks are refused", () => {
+    expect(promptToParts([{ type: "text", text: "look" }, { type: "image", data: "AAAA", mimeType: "image/png" }])).toEqual([
+      { type: "text", text: "look" },
+      { type: "image", data: "AAAA", mediaType: "image/png" },
+    ]);
+    expect(promptToText([{ type: "image", data: "AAAA", mimeType: "image/png" }])).toBe("[image]");
     for (const block of [
-      { type: "image", data: "AAAA", mimeType: "image/png" },
       { type: "audio", data: "AAAA", mimeType: "audio/wav" },
       { type: "resource", resource: { uri: "file:///x.bin", blob: "AAAA" } },
       { type: "video" },
@@ -374,6 +379,19 @@ describe("permission mapping", () => {
         { optionId: "reject_once", name: "Reject", kind: "reject_once" },
       ],
     });
+  });
+
+  test("the session-scoped option keeps kind allow_always (ACP vocabulary), its own id and a scope in its name", () => {
+    const req = request();
+    req.options.splice(2, 0, { id: "allow_session", name: "Allow all bash commands for this session", kind: "allow_always" });
+    const params = permissionParams("s1", req, { toolCallId: "c1", title: "t", kind: "execute" }) as { options: { optionId: string; name: string; kind: string }[] };
+    expect(params.options[2]).toEqual({ optionId: "allow_session", name: "Allow all bash commands for this session", kind: "allow_always" });
+    expect(parsePermissionResponse({ outcome: { outcome: "selected", optionId: "allow_session" } }, req)).toEqual({
+      outcome: "selected",
+      optionId: "allow_session",
+    });
+    // Not offered -> not accepted.
+    expect(parsePermissionResponse({ outcome: { outcome: "selected", optionId: "allow_session" } }, request())).toEqual({ outcome: "cancelled" });
   });
 
   test("a selected option of ours is passed on; everything else is cancelled", () => {

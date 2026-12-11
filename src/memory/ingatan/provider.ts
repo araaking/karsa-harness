@@ -3,7 +3,7 @@ import type { TurnSnapshot } from "../../core/hooks";
 import type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "../types";
 import { createBriefContextProvider, fetchBrief, parseBriefIdentity } from "./brief";
 import { runCli, type CliRunner } from "./cli-runner";
-import { parseDoctorOutput } from "./doctor";
+import { judgeDoctor, parseDoctorOutput } from "./doctor";
 import { captureEpisode } from "./episode";
 import { connectMcp, type McpConnection, type McpConnectOptions } from "./mcp";
 import { MIN_VERSION, isVersionSupported, parseVersion } from "./version";
@@ -83,6 +83,12 @@ function summarizeArgs(args: unknown): string {
     s = String(args);
   }
   return s.length > 200 ? `${s.slice(0, 200)}...` : s;
+}
+
+/** `[status] name: detail`; continuation lines of the detail are indented under it. */
+function formatDoctorLine(c: Check): string {
+  const [first = "", ...rest] = c.detail.split("\n");
+  return [`[${c.status}] ${c.name}${first ? `: ${first}` : ""}`, ...rest.map((l) => `       ${l}`)].join("\n");
 }
 
 function errorMessage(e: unknown): string {
@@ -234,10 +240,15 @@ export function createIngatanProvider(
     }
 
     // 4. doctor
+    // Only the checks Karsa depends on can block setup (see CRITICAL_DOCTOR_CHECKS); any other FAIL is a warning.
     const doc = await runDoctorCli(opts.cwd);
-    for (const c of doc.checks) io.info(`[${c.status}] ${c.name}${c.detail ? `: ${c.detail}` : ""}`);
-    if (doc.code !== 0 || doc.checks.some((c) => c.status === "fail")) {
-      throw new Error(`ingatan doctor reported problems (exit ${doc.code}).${doc.checks.length === 0 ? ` ${doc.raw}` : ""}`);
+    const verdict = judgeDoctor(doc.checks, doc.code, doc.raw);
+    for (const c of verdict.checks) io.info(formatDoctorLine(c));
+    if (verdict.blocking) throw new Error(verdict.blocking);
+    if (verdict.ignored.length > 0) {
+      io.info(
+        `ingatan doctor reported FAIL for: ${verdict.ignored.join(", ")}. Karsa does not depend on ${verdict.ignored.length === 1 ? "this check" : "these checks"} (it records episodes itself and does not use other tools' hooks), so setup continues. Fix it only if you use ingatan from other tools.`,
+      );
     }
 
     if (!(await episodeSupported(opts.cwd))) io.info(`[warn] episode capture: ${EPISODE_UNSUPPORTED_WARNING}`);
@@ -275,8 +286,10 @@ export function createIngatanProvider(
 
     const doc = await runDoctorCli(cwd);
     if (doc.checks.length > 0) {
-      for (const c of doc.checks) checks.push({ name: `ingatan doctor: ${c.name}`, status: c.status, detail: c.detail });
-      if (doc.code !== 0 && !doc.checks.some((c) => c.status === "fail")) {
+      // Same split as setup: only checks Karsa depends on are `fail`; the rest of ingatan's FAILs are `warn`.
+      const verdict = judgeDoctor(doc.checks, doc.code, doc.raw);
+      for (const c of verdict.checks) checks.push({ name: `ingatan doctor: ${c.name}`, status: c.status, detail: c.detail });
+      if (doc.code !== 0 && verdict.ignored.length === 0 && !verdict.checks.some((c) => c.status === "fail")) {
         checks.push({ name: "ingatan doctor", status: "fail", detail: `exit code ${doc.code}` });
       }
     } else {

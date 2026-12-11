@@ -275,9 +275,9 @@ describe("skill_manage: input checks", () => {
     expect((await run(null)).isError).toBe(true);
   });
 
-  test("there is no delete action in the schema", () => {
+  test("the schema lists every action, including delete and import_url", () => {
     const action = (manage.parameters as { properties: { action: { enum: string[] } } }).properties.action.enum;
-    expect(action).toEqual(["create", "patch", "write_file"]);
+    expect(action).toEqual(["create", "patch", "write_file", "delete", "import_url"]);
   });
 
   test("the user folder is created on demand", async () => {

@@ -1,12 +1,15 @@
 import { createIngatanProvider } from "./ingatan/provider";
+import { createGenericMcpMemoryProvider } from "./mcp-provider";
 import { createNoneProvider, createNoneSession } from "./none";
 import type { MemoryProvider, MemorySession, StartContext } from "./types";
 
 export type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "./types";
 export { createNoneProvider, createNoneSession } from "./none";
+export { createGenericMcpMemoryProvider, splitCommandLine } from "./mcp-provider";
 
 const factories: Record<string, (settings: Record<string, unknown>) => MemoryProvider> = {
   ingatan: (settings) => createIngatanProvider(settings),
+  mcp: (settings) => createGenericMcpMemoryProvider(settings),
   none: () => createNoneProvider(),
 };
 

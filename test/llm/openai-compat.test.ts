@@ -106,13 +106,32 @@ describe("openai-compat: streaming", () => {
     expect((call as { argsError?: string }).argsError).toContain("Invalid JSON");
   });
 
-  test("reasoning deltas are ignored and never reach the output", async () => {
+  test("reasoning deltas stream as thinking and land in the history, never in the answer", async () => {
     const events = await collect(client([fx("openai-reasoning.sse")]).client);
     expect(events.filter((e) => e.type === "text_delta").map((e) => (e as { text: string }).text).join("")).toBe("Hello, wörld!");
     expect(events.some((e) => e.type === "error")).toBe(false);
-    expect(JSON.stringify(events)).not.toContain("greets me");
+    expect(events.filter((e) => e.type === "thinking_delta").map((e) => (e as { text: string }).text).join("")).toBe(
+      "The user greets me. I should answer politely.",
+    );
     const done = events.at(-1) as Extract<StreamEvent, { type: "done" }>;
-    expect(done.message.content).toEqual([{ type: "text", text: "Hello, wörld!" }]);
+    expect(done.message.content).toEqual([
+      { type: "thinking", text: "The user greets me. I should answer politely." },
+      { type: "text", text: "Hello, wörld!" },
+    ]);
+  });
+
+  test("thinking blocks are never sent back to the server", async () => {
+    const { toWireMessages } = await import("../../src/llm/openai-compat");
+    const wire = toWireMessages("sys", [
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", text: "SECRET-THOUGHT" },
+          { type: "text", text: "answer" },
+        ],
+      },
+    ]);
+    expect(JSON.stringify(wire)).not.toContain("SECRET-THOUGHT");
   });
 
   test("tiny byte chunks (splits inside UTF-8) give the same events", async () => {

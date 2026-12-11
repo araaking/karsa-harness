@@ -26,6 +26,46 @@ export interface Skill {
   /** Path of its SKILL.md. */
   file: string;
   scope: SkillScope;
+  /** Frontmatter `platforms:` condition (absent = every platform). */
+  platforms?: string[];
+  /** Frontmatter `tools:` condition: tools that must exist for the skill to apply. */
+  tools?: string[];
+}
+
+export interface DiscoverOptions {
+  /** Current platform id (`process.platform` by default). */
+  platform?: string;
+  /** Tools available in this session; a skill with `tools:` applies only if all are present. */
+  availableTools?: ReadonlySet<string>;
+}
+
+const PLATFORM_ALIASES: Record<string, string[]> = {
+  win32: ["win32", "windows", "win"],
+  darwin: ["darwin", "macos", "osx", "mac"],
+  linux: ["linux"],
+};
+
+/** True when the skill's `platforms:`/`tools:` conditions (if any) hold for this session. */
+export function skillApplies(skill: Pick<Skill, "platforms" | "tools">, opts: DiscoverOptions = {}): boolean {
+  if (skill.platforms !== undefined && skill.platforms.length > 0) {
+    const platform = opts.platform ?? process.platform;
+    const accepted = PLATFORM_ALIASES[platform] ?? [platform];
+    if (!skill.platforms.some((p) => accepted.includes(p.toLowerCase()))) return false;
+  }
+  if (skill.tools !== undefined && skill.tools.length > 0 && opts.availableTools !== undefined) {
+    if (!skill.tools.every((t) => opts.availableTools!.has(t))) return false;
+  }
+  return true;
+}
+
+function listValue(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const inner = raw.trim().replace(/^\[/, "").replace(/\]$/, "");
+  const items = inner
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+  return items.length > 0 ? items : undefined;
 }
 
 export function isValidSkillName(name: string): boolean {
@@ -78,7 +118,21 @@ export async function loadSkill(root: SkillRoot, name: string): Promise<LoadResu
   }
   const check = checkSkillText(text, name);
   if (!check.ok) return { kind: "invalid", error: `${file}: ${check.error}` };
-  return { kind: "skill", skill: { name, description: check.description, dir, file, scope: root.scope } };
+  const fm = parseFrontmatter(text);
+  const platforms = fm ? listValue(fm.meta.platforms) : undefined;
+  const tools = fm ? listValue(fm.meta.tools) : undefined;
+  return {
+    kind: "skill",
+    skill: {
+      name,
+      description: check.description,
+      dir,
+      file,
+      scope: root.scope,
+      ...(platforms ? { platforms } : {}),
+      ...(tools ? { tools } : {}),
+    },
+  };
 }
 
 async function folderNames(dir: string): Promise<string[]> {
@@ -107,6 +161,7 @@ async function folderNames(dir: string): Promise<string[]> {
 export async function discoverSkills(
   roots: readonly SkillRoot[],
   onWarning: (message: string) => void,
+  opts: DiscoverOptions = {},
 ): Promise<Skill[]> {
   const found = new Map<string, Skill>();
   for (const root of roots) {
@@ -124,7 +179,9 @@ export async function discoverSkills(
         continue;
       }
       const loaded = await loadSkill(root, folder);
-      if (loaded.kind === "skill") found.set(folder, loaded.skill);
+      // A skill whose conditions do not hold here is simply absent (it does not shadow a
+      // lower-precedence skill of the same name either).
+      if (loaded.kind === "skill" && skillApplies(loaded.skill, opts)) found.set(folder, loaded.skill);
       else if (loaded.kind === "invalid") onWarning(`Skipped skill "${folder}": ${loaded.error}`);
     }
   }
@@ -136,10 +193,11 @@ export async function findSkill(
   roots: readonly SkillRoot[],
   name: string,
   onWarning: (message: string) => void,
+  opts: DiscoverOptions = {},
 ): Promise<Skill | undefined> {
   for (const root of roots) {
     const loaded = await loadSkill(root, name);
-    if (loaded.kind === "skill") return loaded.skill;
+    if (loaded.kind === "skill" && skillApplies(loaded.skill, opts)) return loaded.skill;
     if (loaded.kind === "invalid") onWarning(`Skipped skill "${name}": ${loaded.error}`);
   }
   return undefined;

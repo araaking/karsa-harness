@@ -69,9 +69,9 @@ describe("acp: initialize", () => {
       protocolVersion: 1,
       agentCapabilities: {
         loadSession: true,
-        promptCapabilities: { image: false, audio: false, embeddedContext: true },
-        mcpCapabilities: { http: false, sse: false },
-        sessionCapabilities: { list: {}, resume: {}, close: {} },
+        promptCapabilities: { image: true, audio: false, embeddedContext: true },
+        mcpCapabilities: { http: true, sse: true },
+        sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {} },
       },
       agentInfo: { name: "karsa", title: "Karsa", version: expect.any(String) },
       authMethods: [],
@@ -92,10 +92,14 @@ describe("acp: initialize", () => {
     expect((await peer.request("initialize", { protocolVersion: 1 })).error).toBeUndefined();
   });
 
-  test("methods we do not implement are -32601", async () => {
+  test("authenticate succeeds; client-side methods and unknowns are -32601; set_* without a session are -32602", async () => {
     const { peer } = await start();
-    for (const method of ["authenticate", "session/set_mode", "session/set_model", "session/set_config_option", "fs/read_text_file", "nope"]) {
+    expect(await peer.call("authenticate", {})).toEqual({});
+    for (const method of ["fs/read_text_file", "terminal/create", "nope"]) {
       expect((await peer.request(method, {})).error!.code).toBe(-32601);
+    }
+    for (const method of ["session/set_mode", "session/set_model", "session/set_config_option", "session/delete"]) {
+      expect((await peer.request(method, {})).error!.code).toBe(-32602);
     }
   });
 
@@ -151,6 +155,7 @@ describe("acp: a prompt with a permission question", () => {
     expect(q.params.options.map((o: any) => [o.optionId, o.kind])).toEqual([
       ["allow_once", "allow_once"],
       ["allow_always", "allow_always"],
+      ["allow_session", "allow_always"],
       ["reject_once", "reject_once"],
     ]);
 
@@ -280,7 +285,6 @@ describe("acp: stop reasons and errors", () => {
     expect((await peer.request("session/new", { cwd: join(sb.cwd, "..", "..", "x", "..", "project", "..", "home", "config.toml"), mcpServers: [] })).error!.code).toBe(-32602); // a file is not a folder
     const { sessionId } = await sessionNew(peer);
     for (const params of [
-      { sessionId, prompt: [{ type: "image", data: "AAAA", mimeType: "image/png" }] },
       { sessionId, prompt: [{ type: "audio", data: "AAAA", mimeType: "audio/wav" }] },
       { sessionId, prompt: [{ type: "resource", resource: { uri: "file:///x", blob: "AAAA" } }] },
       { sessionId, prompt: "hello" },
@@ -308,7 +312,7 @@ describe("acp: stop reasons and errors", () => {
       ],
     });
     expect(res.result.stopReason).toBe("end_turn");
-    const sent = (h.llm.requests[0]!.messages.at(-1) as any).content.at(-1).text as string;
+    const sent = (h.llm.requests[0]!.messages.at(-1) as any).content.map((c: any) => c.text ?? "").join("\n") as string;
     expect(sent).toContain("look at these");
     expect(sent).toContain("[resource_link] design.md file:///p/design.md");
     expect(sent).toContain('<resource uri="file:///p/a.ts">');
@@ -409,12 +413,33 @@ describe("acp: MCP servers from the client", () => {
     const q = peer.incoming.filter((m) => m.method === "session/request_permission");
     expect(q).toHaveLength(1); // asked once: MCP tools are not allowed by default...
     expect(q[0]!.params.toolCall.kind).toBe("other");
-    expect(q[0]!.params.options.map((o: any) => o.optionId)).toEqual(["allow_once", "allow_always", "reject_once"]);
+    expect(q[0]!.params.options.map((o: any) => o.optionId)).toEqual(["allow_once", "allow_always", "allow_session", "reject_once"]);
     const done = peer.updates().find((u) => u.toolCallId === "m1" && u.status === "completed");
     expect(JSON.stringify(done)).toContain("echo: hi");
     await prompt(peer, sessionId, "again please");
     expect(peer.incoming.filter((m) => m.method === "session/request_permission")).toHaveLength(1); // ...and remembered
     expect(JSON.stringify(peer.updates().find((u) => u.toolCallId === "m2" && u.status === "completed"))).toContain("echo: again");
+  });
+
+  test("allow_session: the tool is not asked again in that ACP session, but a new session asks", async () => {
+    const { peer } = await start({
+      turns: [
+        toolCallTurn([{ id: "m1", name: "mcp__fake__echo", args: { text: "a" } }]), textReply("1"),
+        toolCallTurn([{ id: "m2", name: "mcp__fake__echo", args: { text: "b" } }]), textReply("2"),
+        toolCallTurn([{ id: "m3", name: "mcp__fake__echo", args: { text: "c" } }]), textReply("3"),
+      ],
+    });
+    peer.handlers["session/request_permission"] = pick("allow_session");
+    const s1 = await sessionNew(peer, mcp());
+    await prompt(peer, s1.sessionId, "one");
+    await prompt(peer, s1.sessionId, "two");
+    const asked = () => peer.incoming.filter((m) => m.method === "session/request_permission");
+    expect(asked()).toHaveLength(1);
+    expect(asked()[0]!.params.options.find((o: any) => o.optionId === "allow_session")).toMatchObject({ kind: "allow_always", name: "Allow mcp__fake__echo for this session" });
+    expect(JSON.stringify(peer.updates().find((u) => u.toolCallId === "m2" && u.status === "completed"))).toContain("echo: b");
+    const s2 = await sessionNew(peer, mcp());
+    await prompt(peer, s2.sessionId, "three");
+    expect(asked()).toHaveLength(2);
   });
 
   test("a tool annotated destructive is irreversible: allow_always is never offered", async () => {
@@ -507,7 +532,7 @@ describe("acp: sessions: load, resume, list, close", () => {
 
     const { peer, h } = await start({ turns: [textReply("Again.")] });
     const res = await peer.request("session/load", { sessionId: id, cwd: sb.cwd, mcpServers: [] });
-    expect(res.result).toEqual({});
+    expect(res.result.modes.currentModeId).toBe("standard");
     const updates = peer.updates(id);
     expect(updates.map((u) => u.sessionUpdate)).toEqual(["user_message_chunk", "tool_call", "agent_message_chunk", "usage_update"]);
     expect(updates[0]).toEqual({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "please create made.txt" } });
@@ -537,7 +562,7 @@ describe("acp: sessions: load, resume, list, close", () => {
     const id = await firstRun();
     const { peer, h } = await start({ turns: [textReply("Resumed.")] });
     const res = await peer.request("session/resume", { sessionId: id, cwd: sb.cwd, mcpServers: [] });
-    expect(res.result).toEqual({});
+    expect(res.result.modes.currentModeId).toBe("standard");
     expect(peer.updates()).toEqual([]);
     expect((await prompt(peer, id, "continue")).result).toEqual({ stopReason: "end_turn" });
     expect(h.llm.requests[0]!.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
@@ -549,7 +574,7 @@ describe("acp: sessions: load, resume, list, close", () => {
     const sess = readdirSync(join(sb.home, "sessions", dirs[0]!))[0]!;
     appendFileSync(join(sb.home, "sessions", dirs[0]!, sess, "session.jsonl"), '{"type":"assistant/message","seq":99,"da');
     const { peer } = await start({ turns: [textReply("ok")] });
-    expect((await peer.request("session/load", { sessionId: id, cwd: sb.cwd, mcpServers: [] })).result).toEqual({});
+    expect((await peer.request("session/load", { sessionId: id, cwd: sb.cwd, mcpServers: [] })).result.modes.currentModeId).toBe("standard");
     expect(peer.updates(id).length).toBeGreaterThan(0);
     expect((await prompt(peer, id)).result).toEqual({ stopReason: "end_turn" });
   });
@@ -573,7 +598,7 @@ describe("acp: sessions: load, resume, list, close", () => {
     await prompt(peer, sessionId, "hello");
     const before = peer.updates().length;
     const res = await peer.request("session/load", { sessionId, cwd: sb.cwd, mcpServers: [] });
-    expect(res.result).toEqual({});
+    expect(res.result.modes.currentModeId).toBe("standard");
     const replayed = peer.updates().slice(before).filter((u) => u.sessionUpdate !== "usage_update");
     expect(replayed.map((u) => u.sessionUpdate)).toEqual(["user_message_chunk", "agent_message_chunk"]);
     expect(h.llm.calls).toBe(1); // no second session was opened

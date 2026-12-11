@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Type } from "@sinclair/typebox";
 import type { Tool, ToolDescription, ToolResult } from "../core";
@@ -11,6 +11,7 @@ import {
   type Skill,
   type SkillRoot,
 } from "./discover";
+import { parseFrontmatter } from "./frontmatter";
 import { isFile, isSymlink, readHead, resolveInSkill } from "./files";
 import { errnoCode, errorMessage, errorResult, looksBinary, textResult, validate } from "./util";
 
@@ -20,27 +21,33 @@ export interface SkillManageOptions {
   /** The ONLY folder this tool writes to. */
   userRoot: string;
   onWarning: (message: string) => void;
+  /** Fetch override for `import_url` (tests). Default global `fetch`. */
+  fetch?: typeof fetch;
 }
+
+/** Longest response `import_url` will read, in characters. */
+export const MAX_IMPORT_CHARS = 512 * 1024;
 
 /** Longest SKILL.md the tool accepts, in characters. */
 export const MAX_SKILL_CONTENT_CHARS = 100_000;
 /** Longest supporting file the tool writes, in bytes. */
 export const MAX_SUPPORT_FILE_BYTES = 256 * 1024;
 
-const ACTIONS = ["create", "patch", "write_file"] as const;
+const ACTIONS = ["create", "patch", "write_file", "delete", "import_url"] as const;
 
 const schema = Type.Object({
   // `enum` is for the model; the value is checked against ACTIONS in execute (TypeBox does not check it).
   action: Type.String({
     enum: [...ACTIONS],
     description:
-      "create: a new skill (content = the whole SKILL.md). patch: replace old_text with new_text in SKILL.md or in file_path. write_file: create or overwrite a supporting file (file_path, content).",
+      "create: a new skill (content = the whole SKILL.md). patch: replace old_text with new_text in SKILL.md or in file_path. write_file: create or overwrite a supporting file (file_path, content). delete: remove a skill of the user's own folder (never a project skill). import_url: fetch a SKILL.md from url (http/https) and create it as a skill; the name comes from its frontmatter.",
   }),
-  name: Type.String({ minLength: 1, description: "Skill name: lowercase letters, digits and hyphens, at most 64." }),
+  name: Type.String({ description: "Skill name: lowercase letters, digits and hyphens, at most 64. For import_url the name is taken from the fetched frontmatter; a given name must match it." }),
   content: Type.Optional(Type.String({ description: "create: the whole SKILL.md (frontmatter with name and description, then the body). write_file: the file's content." })),
   old_text: Type.Optional(Type.String({ description: "patch: exact text to replace; must occur exactly once." })),
   new_text: Type.Optional(Type.String({ description: "patch: the replacement text." })),
   file_path: Type.Optional(Type.String({ description: "patch: a file in the skill folder instead of SKILL.md. write_file: where to write, for example references/notes.md (never SKILL.md)." })),
+  url: Type.Optional(Type.String({ minLength: 1, description: "import_url: the http(s) URL of a SKILL.md file." })),
 });
 
 function countMatches(haystack: string, needle: string): number {
@@ -197,12 +204,77 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     });
   }
 
+  async function removeSkill(name: string): Promise<ToolResult> {
+    const effective = await findSkill(options.roots, name, options.onWarning);
+    if (!effective) return errorResult(`Skill "${name}" not found.`);
+    if (effective.scope === "project") {
+      return errorResult(
+        `Skill "${name}" comes from the project (${effective.dir}) and Karsa never deletes project skills. Remove that folder by hand if you really mean it.`,
+      );
+    }
+    const dir = join(userRoot.dir, name);
+    try {
+      const st = await lstat(dir);
+      // A symlinked skill folder: remove only the link itself, never what it points at.
+      if (st.isSymbolicLink()) await unlink(dir);
+      else await rm(dir, { recursive: true, force: true });
+    } catch (e) {
+      if (errnoCode(e) === "ENOENT") return errorResult(`Skill "${name}" not found.`);
+      return errorResult(`Cannot delete the skill: ${errorMessage(e)}`);
+    }
+    return textResult(`Deleted skill "${name}" (${dir}).`, { action: "delete", name, path: dir });
+  }
+
+  async function importUrl(url: string | undefined, expectedName: string, signal?: AbortSignal): Promise<ToolResult> {
+    if (url === undefined || url.trim() === "") return errorResult('action "import_url" needs url.');
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return errorResult(`"${url}" is not a valid URL.`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return errorResult(`Only http(s) URLs can be imported (got ${parsed.protocol}).`);
+    }
+    const doFetch = options.fetch ?? globalThis.fetch;
+    let response: Response;
+    try {
+      response = await doFetch(parsed, { signal, redirect: "follow" });
+    } catch (e) {
+      return errorResult(`Cannot fetch ${url}: ${errorMessage(e)}`);
+    }
+    if (!response.ok) return errorResult(`Fetching ${url} failed with HTTP ${response.status}.`);
+    const declared = Number(response.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > MAX_IMPORT_CHARS) {
+      return errorResult(`The file at ${url} is ${declared} bytes; the import limit is ${MAX_IMPORT_CHARS}.`);
+    }
+    let content: string;
+    try {
+      content = await response.text();
+    } catch (e) {
+      return errorResult(`Cannot read ${url}: ${errorMessage(e)}`);
+    }
+    if (content.length > MAX_IMPORT_CHARS) return errorResult(`The file at ${url} is too large to import (limit ${MAX_IMPORT_CHARS} characters).`);
+    const fm = parseFrontmatter(content);
+    const name = fm?.meta.name;
+    if (name === undefined || !isValidSkillName(name)) {
+      return errorResult(`The file at ${url} is not a SKILL.md (missing or invalid frontmatter name). Nothing was imported.`);
+    }
+    if (expectedName.trim() !== "" && expectedName !== name) {
+      return errorResult(`The skill at ${url} is named "${name}", not "${expectedName}". Nothing was imported.`);
+    }
+    const created = await create(name, content);
+    if (created.isError) return created;
+    return textResult(`Imported skill "${name}" from ${url}.`, { action: "import_url", name, url });
+  }
+
   return {
     name: "skill_manage",
     description:
       "Create or improve a skill (reusable instructions) in the user's own skills folder. Actions: create (name, content = the whole SKILL.md with name and description in the frontmatter), " +
-      "patch (name, old_text, new_text, optional file_path; old_text must match exactly once), write_file (name, file_path such as references/notes.md, content). " +
-      "Skills of the project folder are read-only. There is no delete.",
+      "patch (name, old_text, new_text, optional file_path; old_text must match exactly once), write_file (name, file_path such as references/notes.md, content), " +
+      "delete (name; only skills of the user's own folder, never project skills), import_url (url of a SKILL.md; the skill name comes from its frontmatter). " +
+      "Skills of the project folder are read-only for every action.",
     parameters: schema,
     describe(params): ToolDescription {
       const p = (typeof params === "object" && params !== null ? params : {}) as {
@@ -216,22 +288,25 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
       const resource = file ? `${name}/${file}` : name;
       return { action: "skill_manage", resource, summary: `Skill ${action}: ${resource}` };
     },
-    async execute(_id, params): Promise<ToolResult> {
+    async execute(_id, params, signal): Promise<ToolResult> {
       const v = validate("skill_manage", schema, params);
       if (!v.ok) return errorResult(v.error);
       const a = v.value;
       if (!(ACTIONS as readonly string[]).includes(a.action)) {
-        return errorResult(`Unknown action "${a.action}". Use create, patch or write_file.`);
-      }
-      if (!isValidSkillName(a.name)) {
-        return errorResult(`"${a.name}" is not a valid skill name (lowercase letters, digits and hyphens, at most 64, starting with a letter or digit).`);
+        return errorResult(`Unknown action "${a.action}". Use create, patch, write_file, delete or import_url.`);
       }
       try {
+        if (a.action === "import_url") return await importUrl(a.url, a.name, signal);
+        if (!isValidSkillName(a.name)) {
+          return errorResult(`"${a.name}" is not a valid skill name (lowercase letters, digits and hyphens, at most 64, starting with a letter or digit).`);
+        }
         switch (a.action) {
           case "create":
             return await create(a.name, a.content);
           case "patch":
             return await patch(a.name, a.file_path, a.old_text, a.new_text);
+          case "delete":
+            return await removeSkill(a.name);
           default:
             return await writeSupportFile(a.name, a.file_path, a.content);
         }

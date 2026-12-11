@@ -1,0 +1,431 @@
+// `karsa serve`: a small web UI over node:http. Sessions are real Karsa sessions; agent
+// events stream to the browser over Server-Sent Events, and permission questions are pushed
+// the same way and answered with a POST. Binds loopback by default; an optional token
+// (flag or KARSA_WEB_TOKEN) guards the API.
+
+import { stat } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { homedir } from "node:os";
+import { parseArgs } from "node:util";
+import { resolveHome } from "../config";
+import type { AgentEvent, PermissionOutcome, PermissionRequest } from "../core";
+import { CliError, errorMessage, type CliDeps } from "./deps";
+import { explainStop } from "./render";
+import { listStoredSessions } from "./acp-store";
+import type { Reviewer } from "../review";
+import { startReviewer } from "./review";
+import { loadCliConfig, openSession, type LoadedConfig, type Session } from "./session";
+import { loadSessionForChat } from "./session-store";
+
+export const SERVE_HELP = `Usage: karsa serve [options]
+
+Starts a small web UI for Karsa (sessions, chat, permission questions in the browser).
+
+Options:
+      --host <addr>   Address to bind (default 127.0.0.1; the UI has no login besides --token)
+      --port <n>      Port to bind (default 8787; 0 picks a free one)
+      --token <t>     Require this token as the x-karsa-token header for API calls
+                      (default: the KARSA_WEB_TOKEN environment variable, if set)
+  -h, --help          Show this help
+
+Ctrl+C stops the server and closes its sessions.
+`;
+
+const SERVE_OPTIONS = {
+  host: { type: "string" },
+  port: { type: "string" },
+  token: { type: "string" },
+  help: { type: "boolean", short: "h" },
+} as const;
+
+interface PendingAsk {
+  resolve(outcome: PermissionOutcome): void;
+  options: PermissionRequest["options"];
+}
+
+interface WebSession {
+  id: string;
+  session: Session;
+  reviewer: Reviewer | undefined;
+  subscribers: Set<ServerResponse>;
+  pending: Map<string, PendingAsk>;
+  busy: boolean;
+}
+
+export interface WebServer {
+  listen(): Promise<{ host: string; port: number }>;
+  close(): Promise<void>;
+}
+
+const PAGE = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Karsa</title>
+<style>
+body{font:14px system-ui,sans-serif;margin:0;display:flex;height:100vh}
+#side{width:280px;border-right:1px solid #ccc;padding:8px;overflow:auto}
+#main{flex:1;display:flex;flex-direction:column}
+#log{flex:1;overflow:auto;padding:10px;white-space:pre-wrap}
+#bar{display:flex;gap:6px;padding:8px;border-top:1px solid #ccc}
+button{cursor:pointer} .ev{color:#666} .err{color:#b00}
+#perm{display:none;padding:8px;border-top:1px solid #c90;background:#fff8e6}
+</style></head><body>
+<div id="side"><h3>Sessions</h3><div id="list"></div>
+<button id="newbtn">New session in server folder</button></div>
+<div id="main"><div id="log"></div>
+<div id="perm"></div>
+<form id="bar"><input id="text" size="60" placeholder="Message the agent…">
+<button id="cancel" type="button">Cancel</button><button type="submit">Send</button></form></div>
+<script>
+let current=null, es=null, token=new URLSearchParams(location.search).get("token")||"";
+const $=id=>document.getElementById(id);
+async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{"content-type":"application/json",...(token?{"x-karsa-token":token}:{})}});if(!r.ok)throw new Error(await r.text());return r.json();}
+function line(s,cls){const d=document.createElement("div");if(cls)d.className=cls;d.textContent=s;$("log").appendChild(d);$("log").scrollTop=1e9;}
+async function refresh(){const d=await api("/api/sessions");$("list").innerHTML="";for(const s of d.sessions){const b=document.createElement("button");b.textContent=s.sessionId+" "+(s.title||"");b.onclick=()=>open(s);$("list").appendChild(b);}}
+async function open(s){current=s.sessionId;if(es)es.close();es=new EventSource("/api/sessions/"+current+"/events"+(token?"?token="+encodeURIComponent(token):""));
+es.addEventListener("agent",e=>{const ev=JSON.parse(e.data);onEvent(ev);});
+es.addEventListener("permission",e=>showPerm(JSON.parse(e.data)));
+es.addEventListener("notice",e=>line(e.data,"ev"));}
+function onEvent(ev){if(ev.type==="message_update"&&ev.delta&&ev.delta.type==="text_delta"){$("log").appendChild(document.createTextNode(ev.delta.text));$("log").scrollTop=1e9;}
+else if(ev.type==="tool_execution_start")line("> "+ev.toolName,"ev");
+else if(ev.type==="tool_execution_end")line(ev.isError?"  error":"  ok","ev");
+else if(ev.type==="agent_end")line(ev.stopReason==="end_turn"?"":"["+ev.stopReason+"]","err");}
+function showPerm(req){const p=$("perm");p.style.display="block";p.textContent="Permission needed: "+req.summary+" ";
+for(const o of req.options){const b=document.createElement("button");b.textContent=o.name;b.onclick=async()=>{p.style.display="none";await api("/api/sessions/"+current+"/permission",{method:"POST",body:JSON.stringify({id:req.id,optionId:o.id})});};p.appendChild(b);}}
+$("newbtn").onclick=async()=>{const d=await api("/api/sessions",{method:"POST",body:"{}"});await refresh();open({sessionId:d.sessionId});};
+$("cancel").onclick=async()=>{if(current)await api("/api/sessions/"+current+"/cancel",{method:"POST",body:"{}"});};
+$("bar").onsubmit=async e=>{e.preventDefault();if(!current){line("open a session first","err");return;}const t=$("text").value;$("text").value="";line("\\n> "+t);try{const r=await api("/api/sessions/"+current+"/prompt",{method:"POST",body:JSON.stringify({text:t})});if(r.stopReason!=="end_turn")line("stopped: "+r.stopReason,"err");}catch(err){line(String(err),"err");}};
+refresh().catch(e=>line(String(e),"err"));
+</script></body></html>`;
+
+function json(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > 1_000_000) throw new CliError("request body too large", 413);
+    chunks.push(c as Buffer);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (text === "") return {};
+  const v: unknown = JSON.parse(text);
+  if (typeof v !== "object" || v === null || Array.isArray(v)) throw new CliError("request body must be a JSON object", 400);
+  return v as Record<string, unknown>;
+}
+
+export interface CreateWebServerOptions {
+  deps: CliDeps;
+  loaded: LoadedConfig;
+  token?: string;
+  /** Bind address. Default 127.0.0.1. */
+  host?: string;
+  /** Bind port (0 = ephemeral). Default 8787. */
+  port?: number;
+  onWarning?: (m: string) => void;
+}
+
+export function createWebServer(opts: CreateWebServerOptions): WebServer {
+  const { deps, loaded } = opts;
+  const home = loaded.home;
+  const sessions = new Map<string, WebSession>();
+  const warn = opts.onWarning ?? ((m: string) => void deps.stderr.write(`warning: ${m}\n`));
+
+  function broadcast(ws: WebSession, event: string, data: unknown): void {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of [...ws.subscribers]) {
+      try {
+        res.write(frame);
+      } catch {
+        ws.subscribers.delete(res);
+      }
+    }
+  }
+
+  async function openWebSession(body: { cwd?: unknown; resumeId?: unknown }): Promise<WebSession> {
+    const resumeId = typeof body.resumeId === "string" && body.resumeId !== "" ? body.resumeId : undefined;
+    let resume;
+    let cwd = deps.cwd;
+    if (resumeId !== undefined) {
+      resume = await loadSessionForChat(home, deps.cwd, resumeId);
+      cwd = resume.replay.header.cwd || deps.cwd;
+    } else if (typeof body.cwd === "string" && body.cwd !== "") {
+      cwd = body.cwd;
+    }
+    if (cwd !== deps.cwd || resume !== undefined) {
+      let isDir = false;
+      try {
+        isDir = (await stat(cwd)).isDirectory();
+      } catch {
+        isDir = false;
+      }
+      if (!isDir) throw new CliError(`cwd is not an existing folder: ${cwd}`, 400);
+    }
+
+    const ws: WebSession = {
+      id: "",
+      session: undefined as unknown as Session,
+      reviewer: undefined,
+      subscribers: new Set(),
+      pending: new Map(),
+      busy: false,
+    };
+    const ask = async (req: PermissionRequest, signal: AbortSignal): Promise<PermissionOutcome> => {
+      const id = req.id;
+      const promise = new Promise<PermissionOutcome>((resolve) => {
+        ws.pending.set(id, { resolve, options: req.options });
+        const onAbort = () => {
+          if (ws.pending.delete(id)) resolve({ outcome: "cancelled" });
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      broadcast(ws, "permission", req);
+      return promise;
+    };
+
+    const session = await openSession({
+      mode: "interactive",
+      deps,
+      loaded,
+      allow: [],
+      allowAll: false,
+      ask,
+      onWarning: warn,
+      ...(resume !== undefined ? { resume, cwd } : { cwd }),
+    });
+    ws.session = session;
+    ws.id = session.sessionId;
+    session.agent.subscribe((event: AgentEvent) => {
+      broadcast(ws, "agent", event);
+    });
+    ws.reviewer = await startReviewer({
+      agent: session.agent,
+      kit: session.reviewKit,
+      config: loaded.config.review,
+      notice: (line) => broadcast(ws, "notice", line),
+    }).catch((e) => {
+      warn(`the background review could not start: ${errorMessage(e)}`);
+      return undefined;
+    });
+    sessions.set(ws.id, ws);
+    return ws;
+  }
+
+  async function closeWebSession(ws: WebSession): Promise<void> {
+    sessions.delete(ws.id);
+    for (const res of ws.subscribers) res.end();
+    ws.subscribers.clear();
+    for (const pending of ws.pending.values()) pending.resolve({ outcome: "cancelled" });
+    ws.pending.clear();
+    try {
+      const review = loaded.config.review;
+      if (ws.reviewer && review.onExit && review.exitTimeoutS > 0) {
+        await ws.reviewer.finish({ timeoutMs: review.exitTimeoutS * 1000 });
+      }
+    } catch (e) {
+      warn(`the session review failed: ${errorMessage(e)}`);
+    } finally {
+      ws.reviewer?.dispose();
+      await ws.session.stop();
+    }
+  }
+
+  function authorized(req: IncomingMessage, url: URL): boolean {
+    if (opts.token === undefined || opts.token === "") return true;
+    const header = req.headers["x-karsa-token"];
+    const query = url.searchParams.get("token");
+    return header === opts.token || query === opts.token;
+  }
+
+  const server: Server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (req.method === "GET" && url.pathname === "/") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(PAGE);
+        return;
+      }
+      if (!url.pathname.startsWith("/api/")) {
+        json(res, 404, { error: "not found" });
+        return;
+      }
+      if (!authorized(req, url)) {
+        json(res, 401, { error: "unauthorized" });
+        return;
+      }
+      const parts = url.pathname.split("/").filter((p) => p !== "");
+      // /api/health, /api/sessions, /api/sessions/:id[/prompt|cancel|permission|events]
+      if (parts[1] === "health") {
+        json(res, 200, { ok: true });
+        return;
+      }
+      if (parts[1] !== "sessions" || parts.length < 2) {
+        json(res, 404, { error: "not found" });
+        return;
+      }
+      if (parts.length === 2) {
+        if (req.method === "GET") {
+          const page = await listStoredSessions(home, { offset: 0, limit: 100 });
+          json(res, 200, { sessions: page.sessions });
+          return;
+        }
+        if (req.method === "POST") {
+          const body = await readJson(req);
+          const ws = await openWebSession(body);
+          json(res, 200, { sessionId: ws.id, modes: ws.session.mode, model: ws.session.model });
+          return;
+        }
+        json(res, 405, { error: "method not allowed" });
+        return;
+      }
+      const id = decodeURIComponent(parts[2]!);
+      const ws = sessions.get(id);
+      if (ws === undefined) {
+        json(res, 404, { error: `no such web session: ${id}` });
+        return;
+      }
+      const sub = parts[3];
+      if (sub === undefined && req.method === "GET") {
+        json(res, 200, { sessionId: ws.id, mode: ws.session.mode, model: ws.session.model, busy: ws.busy });
+        return;
+      }
+      if (sub === undefined && req.method === "DELETE") {
+        await closeWebSession(ws);
+        json(res, 200, { ok: true });
+        return;
+      }
+      if (sub === "events" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+        res.write(": connected\n\n");
+        ws.subscribers.add(res);
+        const ping = setInterval(() => {
+          try {
+            res.write(": ping\n\n");
+          } catch {
+            // closed below
+          }
+        }, 15_000);
+        req.on("close", () => {
+          clearInterval(ping);
+          ws.subscribers.delete(res);
+        });
+        return;
+      }
+      if (sub === "prompt" && req.method === "POST") {
+        const body = await readJson(req);
+        const text = typeof body.text === "string" ? body.text : "";
+        if (text.trim() === "") {
+          json(res, 400, { error: "text is required" });
+          return;
+        }
+        if (ws.busy) {
+          json(res, 409, { error: "session is busy" });
+          return;
+        }
+        ws.busy = true;
+        try {
+          const result = await ws.session.agent.prompt(text);
+          const explanation = explainStop(result.stopReason, {
+            ...(result.detail !== undefined ? { detail: result.detail } : {}),
+            ...(result.error !== undefined ? { error: result.error } : {}),
+            maxTurns: loaded.config.limits.maxTurns,
+            ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
+          });
+          json(res, 200, { stopReason: result.stopReason, ...(explanation ? { explanation } : {}) });
+        } finally {
+          ws.busy = false;
+        }
+        return;
+      }
+      if (sub === "cancel" && req.method === "POST") {
+        ws.session.agent.abort();
+        json(res, 200, { ok: true });
+        return;
+      }
+      if (sub === "permission" && req.method === "POST") {
+        const body = await readJson(req);
+        const askId = typeof body.id === "string" ? body.id : "";
+        const optionId = typeof body.optionId === "string" ? body.optionId : "";
+        const pending = ws.pending.get(askId);
+        if (pending === undefined) {
+          json(res, 404, { error: `no pending permission request: ${askId}` });
+          return;
+        }
+        if (!pending.options.some((o) => o.id === optionId)) {
+          json(res, 400, { error: `unknown optionId: ${optionId}` });
+          return;
+        }
+        ws.pending.delete(askId);
+        pending.resolve({ outcome: "selected", optionId });
+        json(res, 200, { ok: true });
+        return;
+      }
+      json(res, 404, { error: "not found" });
+    } catch (e) {
+      const status = e instanceof CliError ? (e.exitCode >= 400 ? e.exitCode : 400) : 500;
+      if (status >= 500) warn(errorMessage(e));
+      json(res, status, { error: errorMessage(e) });
+    }
+  });
+
+  return {
+    async listen() {
+      return await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(opts.port ?? 8787, opts.host ?? "127.0.0.1", () => {
+          const addr = server.address();
+          if (addr === null || typeof addr === "string") {
+            reject(new Error("the web server has no address"));
+            return;
+          }
+          resolve({ host: addr.address, port: addr.port });
+        });
+      });
+    },
+    async close() {
+      for (const ws of [...sessions.values()]) await closeWebSession(ws);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+export async function serveCommand(args: string[], deps: CliDeps): Promise<number> {
+  const { values } = parseArgs({ args, options: SERVE_OPTIONS, allowPositionals: false, strict: true });
+  if (values.help) {
+    deps.stdout.write(SERVE_HELP);
+    return 0;
+  }
+  const port = values.port !== undefined ? Number(values.port) : 8787;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new CliError(`--port must be a whole number between 0 and 65535 (got "${values.port}").`, 2);
+  }
+  const loaded = await loadCliConfig(deps);
+  const token = values.token ?? (deps.env.KARSA_WEB_TOKEN || undefined);
+  const host = values.host ?? "127.0.0.1";
+  const web = createWebServer({
+    deps,
+    loaded,
+    token,
+    host,
+    port,
+    onWarning: (m) => void deps.stderr.write(`warning: ${m}\n`),
+  });
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const off = deps.interrupts?.(() => finish());
+  try {
+    const { port: actual } = await web.listen().catch((e: unknown) => {
+      throw new CliError(`could not start the web server: ${errorMessage(e)}`);
+    });
+    deps.stdout.write(`Karsa web UI at http://${host}:${actual}/ (Ctrl+C to stop)\n`);
+    await done;
+    return 130;
+  } finally {
+    off?.();
+    await web.close();
+  }
+}

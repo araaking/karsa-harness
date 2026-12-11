@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { AskPermission, GateDecision, Hooks, PermissionRequest, ToolCallInfo } from "../core/hooks";
-import { actionAndResource, evaluate, savedRuleFor, type PolicyContext } from "./policy";
+import { actionAndResource, evaluate, savedRuleFor, sessionGrantApplies, type PolicyContext } from "./policy";
 import type { Rule } from "./rules";
+import { scanBash } from "./shell-scan";
 import type { RuleStore, SavedRule } from "./store";
 
 export interface GateOptions {
   cwd: string;
+  /** Extra folders a `read` may use without asking. */
+  additionalCwds?: readonly string[];
   mode: "interactive" | "unattended";
   ask?: AskPermission;
   /** Explicit config rules, in config order. */
@@ -32,13 +35,20 @@ function alwaysName(rule: SavedRule): string {
   }
 }
 
+function sessionName(tool: string): string {
+  return tool === "bash" ? "Allow all bash commands for this session" : `Allow ${tool} for this session`;
+}
+
 const UNATTENDED_REASON = "needs approval, and nobody is present to give it";
 
 export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
   const platform = options.platform ?? process.platform;
+  // Session grants live and die with this gate (one Karsa session); never persisted.
+  const sessionGrants = new Set<string>();
 
   const context = (): PolicyContext => ({
     cwd: options.cwd,
+    ...(options.additionalCwds !== undefined ? { additionalCwds: options.additionalCwds } : {}),
     platform,
     rules: options.rules,
     allow: options.allow,
@@ -47,6 +57,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     irreversibleTools: options.irreversibleTools,
     defaultAllowTools: options.defaultAllowTools,
     knownTools: options.knownTools,
+    sessionGrants,
   });
 
   return async (call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision> => {
@@ -60,15 +71,24 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     }
 
     const toSave = savedRuleFor(call, ctx);
+    const grantable = !(verdict.kind === "ask" && verdict.byRule) && sessionGrantApplies(call, ctx);
     const { action, resource } = actionAndResource(call);
+    const baseSummary = call.describe?.summary ?? (resource ? `${action}: ${resource}` : call.name);
+    const scanNote =
+      action === "bash"
+        ? scanBash(resource)
+            .filter((f) => f.severity === "warn")
+            .map((f) => f.rule)
+        : [];
     const request: PermissionRequest = {
       id: randomUUID(),
       toolCallId: call.id,
       tool: call.name,
-      summary: call.describe?.summary ?? (resource ? `${action}: ${resource}` : call.name),
+      summary: scanNote.length > 0 ? `${baseSummary} [shell scan: ${scanNote.join(", ")}]` : baseSummary,
       options: [
         { id: "allow_once", name: "Allow once", kind: "allow_once" },
         ...(toSave ? [{ id: "allow_always", name: alwaysName(toSave), kind: "allow_always" as const }] : []),
+        ...(grantable ? [{ id: "allow_session", name: sessionName(call.name), kind: "allow_always" as const }] : []),
         { id: "reject_once", name: "Reject", kind: "reject_once" },
       ],
     };
@@ -80,6 +100,10 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     }
     if (chosen.kind === "reject_once") {
       return { decision: "deny", source: "user", reason: "the user rejected this call" };
+    }
+    if (chosen.id === "allow_session") {
+      if (grantable) sessionGrants.add(call.name);
+      return { decision: "allow", source: "user" };
     }
     if (chosen.kind === "allow_always" && toSave) {
       try {

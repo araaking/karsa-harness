@@ -7,7 +7,7 @@ import { addUsage, emptyUsage } from "../core";
 import type { Message, Usage } from "../llm/types";
 import { digestHistory, DIGEST_TAIL } from "./digest";
 import { Nudges, type ReviewKind } from "./nudge";
-import { buildReviewPrompt } from "./prompts";
+import { buildCuratorPrompt, buildReviewPrompt } from "./prompts";
 
 /** The main agent, as far as the reviewer needs it. `Agent` satisfies it. */
 export interface ReviewSource {
@@ -61,6 +61,11 @@ export interface ReviewerOptions {
   skillPossible: boolean;
   memoryInterval: number;
   skillInterval: number;
+  /**
+   * Every Nth skill review is a curator run instead (consolidate/merge/prune the library).
+   * 0 or absent turns the curator off; existing callers keep their old behaviour.
+   */
+  curatorInterval?: number;
   /** Label of a successful tool call that saved something (for example "skill_manage create foo"); `undefined` for a read. */
   labelSave(toolName: string, args: unknown): string | undefined;
   /** Whether a tool of the MAIN agent saves to memory or to a skill, so its nudge counter starts over. */
@@ -130,6 +135,8 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
   let current: Current | undefined;
   let index = options.startIndex ?? 0;
   let toolIterations = 0;
+  /** Skill-ish reviews that finished (skill, combined, curate); drives the curator cadence. */
+  let skillRuns = 0;
   /** `end_turn` prompts since the last review that was not cancelled. */
   let sinceReview = 0;
   let disposed = false;
@@ -143,7 +150,13 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     }
   };
 
-  async function execute(kind: ReviewKind, history: Message[], cur: Current, consumed: number): Promise<void> {
+  async function execute(
+    kind: ReviewKind,
+    nudgeKind: ReviewKind,
+    history: Message[],
+    cur: Current,
+    consumed: number,
+  ): Promise<void> {
     const toolCalls: string[] = [];
     const saved: string[] = [];
     let result: PromptResult;
@@ -172,7 +185,9 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
         result = { stopReason: "cancelled" };
       } else {
         try {
-          result = await run.agent.prompt(buildReviewPrompt(kind, run.toolNames));
+          result = await run.agent.prompt(
+            kind === "curate" ? buildCuratorPrompt(run.toolNames) : buildReviewPrompt(kind, run.toolNames),
+          );
         } catch (e) {
           result = { stopReason: "error", error: messageOf(e) };
         } finally {
@@ -188,8 +203,10 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
 
     if (cur.cancelled || result.stopReason === "cancelled") {
       // Nothing was concluded: the work is still due.
-      nudges.rearm(kind);
+      nudges.rearm(nudgeKind);
       sinceReview += consumed;
+    } else if (kind === "skill" || kind === "combined" || kind === "curate") {
+      skillRuns++;
     }
     totals.runs++;
     if (usage) totals.usage = addUsage(totals.usage, usage);
@@ -229,10 +246,14 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     nudges.consume(kind);
     const consumed = sinceReview;
     sinceReview = 0;
+    // Every Nth skill review becomes a curator run over the whole library.
+    const curatorInterval = options.curatorInterval ?? 0;
+    const runKind: ReviewKind =
+      kind === "skill" && curatorInterval > 0 && (skillRuns + 1) % curatorInterval === 0 ? "curate" : kind;
     const history = digestHistory(options.source.messages, options.tail ?? DIGEST_TAIL);
-    const cur: Current = { kind, run: undefined, done: Promise.resolve(), cancelled: false };
+    const cur: Current = { kind: runKind, run: undefined, done: Promise.resolve(), cancelled: false };
     current = cur;
-    cur.done = execute(kind, history, cur, consumed).finally(() => {
+    cur.done = execute(runKind, kind, history, cur, consumed).finally(() => {
       if (current === cur) current = undefined;
     });
     return cur;

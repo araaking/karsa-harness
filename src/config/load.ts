@@ -44,9 +44,43 @@ export interface PriceEntry {
   cacheWrite?: number;
 }
 
+export const MODES = ["minimal", "standard", "parallel"] as const;
+export type SessionModeName = (typeof MODES)[number];
+
+export interface CompactionConfig {
+  enabled: boolean;
+  thresholdFraction: number;
+  keepRecent: number;
+}
+
+export interface ModeConfig {
+  default: SessionModeName;
+}
+
+export interface UiConfig {
+  /** Stream the model's thinking/reasoning to the terminal (and ACP thought chunks). */
+  showThinking: boolean;
+}
+
+export interface SubagentConfig {
+  enabled: boolean;
+  /** Model override for sub-agents; absent uses the main model. */
+  model?: string;
+  maxTurns: number;
+}
+
+export interface TelegramConfig {
+  /** Name of the env var holding the bot token. */
+  tokenEnv?: string;
+  /** Chat ids allowed to talk to the bot; empty denies everyone. */
+  allowedChatIds: number[];
+  /** Working directory of Telegram sessions. */
+  cwd?: string;
+}
+
 export interface Config {
   llm: LlmConfig;
-  limits: { maxTurns: number; maxCostUsd?: number };
+  limits: { maxTurns: number; maxCostUsd?: number; parallelTools?: boolean };
   bash: { shell?: string; timeoutS: number; maxTimeoutS: number; envPassthrough: string[] };
   memory: {
     provider: string;
@@ -57,6 +91,16 @@ export interface Config {
   pricing: Record<string, PriceEntry>;
   skills: SkillsConfig;
   review: ReviewConfig;
+  /** Absent unless a `[compaction]` table is present; runtime defaults apply. */
+  compaction?: CompactionConfig;
+  /** Absent unless a `[mode]` table is present; the runtime default is `standard`. */
+  mode?: ModeConfig;
+  /** Absent unless a `[ui]` table is present; thinking stays hidden by default. */
+  ui?: UiConfig;
+  /** Absent unless a `[subagent]` table is present; runtime defaults apply. */
+  subagent?: SubagentConfig;
+  /** Absent unless a `[telegram]` table is present (used by `karsa telegram`). */
+  telegram?: TelegramConfig;
 }
 
 export interface SkillsConfig {
@@ -77,9 +121,24 @@ export interface ReviewConfig {
   onExit: boolean;
   /** Seconds `chat` waits for that review (and for one already running) before giving up. */
   exitTimeoutS: number;
+  /** Model override for review agents; absent uses the main model. */
+  model?: string;
+  provider?: LlmProviderName;
+  baseUrl?: string;
+  /** Name of the env var holding the review provider's API key. */
+  apiKeyEnv?: string;
+  contextWindow?: number;
+  /** Skill reviews between curator (consolidation) runs; absent uses the runtime default. */
+  curatorInterval?: number;
 }
 
 export const DEFAULT_SKILLS: SkillsConfig = { enabled: true };
+export const DEFAULT_COMPACTION: CompactionConfig = { enabled: true, thresholdFraction: 0.85, keepRecent: 20 };
+export const DEFAULT_MODE: ModeConfig = { default: "standard" };
+export const DEFAULT_UI: UiConfig = { showThinking: false };
+export const DEFAULT_SUBAGENT: SubagentConfig = { enabled: true, maxTurns: 10 };
+/** Skill reviews between curator runs when `[review] curator_interval` is absent. */
+export const DEFAULT_CURATOR_INTERVAL = 5;
 export const DEFAULT_REVIEW: ReviewConfig = {
   enabled: true,
   memoryInterval: 10,
@@ -270,11 +329,16 @@ function parseLlm(root: Table): LlmConfig {
 
 function parseLimits(root: Table): Config["limits"] {
   const t = section(root, "limits");
-  rejectUnknown(t, "limits", ["max_turns", "max_cost_usd"]);
+  rejectUnknown(t, "limits", ["max_turns", "max_cost_usd", "parallel_tools"]);
   const maxTurns = optNumber(t, "limits", "max_turns", { integer: true, min: 1 }) ?? DEFAULT_MAX_TURNS;
   const maxCostUsd = optNumber(t, "limits", "max_cost_usd", { min: 0 });
   if (maxCostUsd !== undefined && maxCostUsd <= 0) fail("limits.max_cost_usd", "must be greater than 0.");
-  return { maxTurns, ...(maxCostUsd !== undefined ? { maxCostUsd } : {}) };
+  const parallelTools = optBool(t, "limits", "parallel_tools");
+  return {
+    maxTurns,
+    ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
+    ...(parallelTools !== undefined ? { parallelTools } : {}),
+  };
 }
 
 function parseBash(root: Table): Config["bash"] {
@@ -373,15 +437,119 @@ function parseReview(root: Table): ReviewConfig {
     "max_iterations",
     "on_exit",
     "exit_timeout_s",
+    "model",
+    "provider",
+    "base_url",
+    "api_key_env",
+    "context_window",
+    "curator_interval",
   ]);
   const d = DEFAULT_REVIEW;
-  return {
+  const out: ReviewConfig = {
     enabled: optBool(t, "review", "enabled") ?? d.enabled,
     memoryInterval: optNumber(t, "review", "memory_interval", { integer: true, min: 0 }) ?? d.memoryInterval,
     skillInterval: optNumber(t, "review", "skill_interval", { integer: true, min: 0 }) ?? d.skillInterval,
     maxIterations: optNumber(t, "review", "max_iterations", { integer: true, min: 1 }) ?? d.maxIterations,
     onExit: optBool(t, "review", "on_exit") ?? d.onExit,
     exitTimeoutS: optNumber(t, "review", "exit_timeout_s", { min: 0 }) ?? d.exitTimeoutS,
+  };
+  const model = optString(t, "review", "model");
+  if (model !== undefined) {
+    if (model.trim() === "") fail("review.model", "must not be empty.");
+    out.model = model;
+  }
+  const provider = optEnum(t, "review", "provider", LLM_PROVIDERS);
+  if (provider !== undefined) out.provider = provider;
+  const baseUrl = optString(t, "review", "base_url");
+  if (baseUrl !== undefined) {
+    let url: URL | undefined;
+    try {
+      url = new URL(baseUrl);
+    } catch {
+      url = undefined;
+    }
+    if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) {
+      fail("review.base_url", "must be an http:// or https:// URL.");
+    }
+    out.baseUrl = baseUrl;
+  }
+  const apiKeyEnv = optString(t, "review", "api_key_env");
+  if (apiKeyEnv !== undefined) {
+    if (apiKeyEnv !== "" && !isEnvVarName(apiKeyEnv)) {
+      fail("review.api_key_env", "must be the NAME of an environment variable, not the key itself.");
+    }
+    out.apiKeyEnv = apiKeyEnv;
+  }
+  const contextWindow = optNumber(t, "review", "context_window", { integer: true, min: 1 });
+  if (contextWindow !== undefined) out.contextWindow = contextWindow;
+  const curatorInterval = optNumber(t, "review", "curator_interval", { integer: true, min: 0 });
+  if (curatorInterval !== undefined) out.curatorInterval = curatorInterval;
+  return out;
+}
+
+function parseCompaction(root: Table): CompactionConfig | undefined {
+  if (root.compaction === undefined) return undefined;
+  const t = section(root, "compaction");
+  rejectUnknown(t, "compaction", ["enabled", "threshold_fraction", "keep_recent"]);
+  const threshold = optNumber(t, "compaction", "threshold_fraction", { min: 0 });
+  if (threshold !== undefined && (threshold <= 0 || threshold > 1)) {
+    fail("compaction.threshold_fraction", "must be greater than 0 and at most 1.");
+  }
+  return {
+    enabled: optBool(t, "compaction", "enabled") ?? DEFAULT_COMPACTION.enabled,
+    thresholdFraction: threshold ?? DEFAULT_COMPACTION.thresholdFraction,
+    keepRecent: optNumber(t, "compaction", "keep_recent", { integer: true, min: 1 }) ?? DEFAULT_COMPACTION.keepRecent,
+  };
+}
+
+function parseMode(root: Table): ModeConfig | undefined {
+  if (root.mode === undefined) return undefined;
+  const t = section(root, "mode");
+  rejectUnknown(t, "mode", ["default"]);
+  return { default: optEnum(t, "mode", "default", MODES) ?? DEFAULT_MODE.default };
+}
+
+function parseUi(root: Table): UiConfig | undefined {
+  if (root.ui === undefined) return undefined;
+  const t = section(root, "ui");
+  rejectUnknown(t, "ui", ["show_thinking"]);
+  return { showThinking: optBool(t, "ui", "show_thinking") ?? DEFAULT_UI.showThinking };
+}
+
+function parseSubagent(root: Table): SubagentConfig | undefined {
+  if (root.subagent === undefined) return undefined;
+  const t = section(root, "subagent");
+  rejectUnknown(t, "subagent", ["enabled", "model", "max_turns"]);
+  const model = optString(t, "subagent", "model");
+  if (model !== undefined && model.trim() === "") fail("subagent.model", "must not be empty.");
+  return {
+    enabled: optBool(t, "subagent", "enabled") ?? DEFAULT_SUBAGENT.enabled,
+    ...(model !== undefined ? { model } : {}),
+    maxTurns: optNumber(t, "subagent", "max_turns", { integer: true, min: 1 }) ?? DEFAULT_SUBAGENT.maxTurns,
+  };
+}
+
+function parseTelegram(root: Table): TelegramConfig | undefined {
+  if (root.telegram === undefined) return undefined;
+  const t = section(root, "telegram");
+  rejectUnknown(t, "telegram", ["token_env", "allowed_chat_ids", "cwd"]);
+  const tokenEnv = optString(t, "telegram", "token_env");
+  if (tokenEnv !== undefined && tokenEnv !== "" && !isEnvVarName(tokenEnv)) {
+    fail("telegram.token_env", "must be the NAME of an environment variable, not the token itself.");
+  }
+  const rawIds = t.allowed_chat_ids;
+  let allowedChatIds: number[] = [];
+  if (rawIds !== undefined) {
+    if (!Array.isArray(rawIds) || rawIds.some((x) => typeof x !== "number" || !Number.isInteger(x))) {
+      fail("telegram.allowed_chat_ids", "must be an array of integers (chat ids).");
+    }
+    allowedChatIds = [...(rawIds as number[])];
+  }
+  const cwd = optString(t, "telegram", "cwd");
+  return {
+    allowedChatIds,
+    ...(tokenEnv !== undefined ? { tokenEnv } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
   };
 }
 
@@ -393,7 +561,26 @@ export function parseConfig(text: string, options: ParseOptions): Config {
   } catch (e) {
     throw new ConfigError(`Config is not valid TOML: ${e instanceof Error ? (e.message.split("\n")[0] ?? "") : String(e)}`);
   }
-  rejectUnknown(root, "(top level)", ["llm", "limits", "bash", "memory", "permissions", "pricing", "skills", "review"]);
+  rejectUnknown(root, "(top level)", [
+    "llm",
+    "limits",
+    "bash",
+    "memory",
+    "permissions",
+    "pricing",
+    "skills",
+    "review",
+    "compaction",
+    "mode",
+    "ui",
+    "subagent",
+    "telegram",
+  ]);
+  const compaction = parseCompaction(root);
+  const mode = parseMode(root);
+  const ui = parseUi(root);
+  const subagent = parseSubagent(root);
+  const telegram = parseTelegram(root);
   return {
     llm: parseLlm(root),
     limits: parseLimits(root),
@@ -403,6 +590,11 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     pricing: parsePricing(root),
     skills: parseSkills(root),
     review: parseReview(root),
+    ...(compaction ? { compaction } : {}),
+    ...(mode ? { mode } : {}),
+    ...(ui ? { ui } : {}),
+    ...(subagent ? { subagent } : {}),
+    ...(telegram ? { telegram } : {}),
   };
 }
 
@@ -441,6 +633,7 @@ export function toToml(config: Config): Table {
 
   const limits: Table = { max_turns: config.limits.maxTurns };
   if (config.limits.maxCostUsd !== undefined) limits.max_cost_usd = config.limits.maxCostUsd;
+  if (config.limits.parallelTools !== undefined) limits.parallel_tools = config.limits.parallelTools;
 
   const bash: Table = {};
   if (config.bash.shell !== undefined) bash.shell = config.bash.shell;
@@ -474,7 +667,48 @@ export function toToml(config: Config): Table {
   if (r.maxIterations !== d.maxIterations) review.max_iterations = r.maxIterations;
   if (r.onExit !== d.onExit) review.on_exit = r.onExit;
   if (r.exitTimeoutS !== d.exitTimeoutS) review.exit_timeout_s = r.exitTimeoutS;
+  if (r.model !== undefined) review.model = r.model;
+  if (r.provider !== undefined) review.provider = r.provider;
+  if (r.baseUrl !== undefined) review.base_url = r.baseUrl;
+  if (r.apiKeyEnv !== undefined) review.api_key_env = r.apiKeyEnv;
+  if (r.contextWindow !== undefined) review.context_window = r.contextWindow;
+  if (r.curatorInterval !== undefined) review.curator_interval = r.curatorInterval;
   if (Object.keys(review).length > 0) out.review = review;
+  // Optional sections: written (possibly empty) whenever the object is present, so a config
+  // that carries one round-trips; absent stays absent.
+  if (config.compaction !== undefined) {
+    const c = config.compaction;
+    const t: Table = {};
+    if (c.enabled !== DEFAULT_COMPACTION.enabled) t.enabled = c.enabled;
+    if (c.thresholdFraction !== DEFAULT_COMPACTION.thresholdFraction) t.threshold_fraction = c.thresholdFraction;
+    if (c.keepRecent !== DEFAULT_COMPACTION.keepRecent) t.keep_recent = c.keepRecent;
+    out.compaction = t;
+  }
+  if (config.mode !== undefined) {
+    const t: Table = {};
+    if (config.mode.default !== DEFAULT_MODE.default) t.default = config.mode.default;
+    out.mode = t;
+  }
+  if (config.ui !== undefined) {
+    const t: Table = {};
+    if (config.ui.showThinking !== DEFAULT_UI.showThinking) t.show_thinking = config.ui.showThinking;
+    out.ui = t;
+  }
+  if (config.subagent !== undefined) {
+    const s = config.subagent;
+    const t: Table = {};
+    if (s.enabled !== DEFAULT_SUBAGENT.enabled) t.enabled = s.enabled;
+    if (s.model !== undefined) t.model = s.model;
+    if (s.maxTurns !== DEFAULT_SUBAGENT.maxTurns) t.max_turns = s.maxTurns;
+    out.subagent = t;
+  }
+  if (config.telegram !== undefined) {
+    const t: Table = {};
+    if (config.telegram.tokenEnv !== undefined) t.token_env = config.telegram.tokenEnv;
+    if (config.telegram.allowedChatIds.length > 0) t.allowed_chat_ids = config.telegram.allowedChatIds;
+    if (config.telegram.cwd !== undefined) t.cwd = config.telegram.cwd;
+    out.telegram = t;
+  }
   return out;
 }
 

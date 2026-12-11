@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { replaySession, toMessagesDocument, toShareGpt, type SessionEntry } from "../../src/core";
+import {
+  redactSecrets,
+  replaySession,
+  toMessagesDocument,
+  toShareGpt,
+  type SessionEntry,
+} from "../../src/core";
 import { makeAgent, textTool } from "../support/agent-helpers";
 import { textReply, toolCallTurn } from "../support/fake-llm";
 
@@ -78,6 +84,45 @@ describe("toShareGpt", () => {
   test("is deterministic: the same replay gives the same bytes", async () => {
     const replay = await replayed([textReply("a")]);
     expect(JSON.stringify(toShareGpt(replay))).toBe(JSON.stringify(toShareGpt(replay)));
+  });
+});
+
+describe("redactSecrets", () => {
+  test("masks known key shapes, assignments, URLs and PEM blocks; keeps the prose", () => {
+    const text = [
+      "deployed with sk-prod-1234567890abcdef and AKIAIOSFODNN7EXAMPLE",
+      "token: ghp_abcdefghijklmnopqrstuvwxyz0123",
+      "password=hunter2 api_key = \"xyz-9\"",
+      "see https://user:s3cret@example.test/x and Authorization: Bearer abc.def.ghi",
+      "MY_SECRET_TOKEN=zzz9 OTHER=keep",
+      "-----BEGIN PRIVATE KEY-----\nMIIxyz\n-----END PRIVATE KEY-----",
+      "normal prose about tokens and keys stays readable",
+    ].join("\n");
+    const out = redactSecrets(text);
+    expect(out).not.toContain("sk-prod-1234567890abcdef");
+    expect(out).not.toContain("AKIAIOSFODNN7EXAMPLE");
+    expect(out).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123");
+    expect(out).not.toContain("hunter2");
+    expect(out).not.toContain("xyz-9\"");
+    expect(out).not.toContain("s3cret@");
+    expect(out).not.toContain("abc.def.ghi");
+    expect(out).not.toContain("MY_SECRET_TOKEN=zzz9");
+    expect(out).not.toContain("MIIxyz");
+    expect(out).toContain("OTHER=keep");
+    expect(out).toContain("normal prose about tokens and keys stays readable");
+    expect(out).toContain("[REDACTED]");
+  });
+
+  test("exports redact by default and keep everything with redact: false", async () => {
+    const replay = await replayed([textReply("the key is sk-prod-1234567890abcdef ok")]);
+    const redacted = JSON.stringify(toShareGpt(replay));
+    expect(redacted).not.toContain("sk-prod-1234567890abcdef");
+    const raw = JSON.stringify(toShareGpt(replay, { redact: false }));
+    expect(raw).toContain("sk-prod-1234567890abcdef");
+    const doc = toMessagesDocument(replay);
+    expect(JSON.stringify(doc)).not.toContain("sk-prod-1234567890abcdef");
+    const rawDoc = toMessagesDocument(replay, { redact: false });
+    expect(JSON.stringify(rawDoc)).toContain("sk-prod-1234567890abcdef");
   });
 });
 

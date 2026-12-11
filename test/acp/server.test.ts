@@ -45,6 +45,7 @@ class FakeHost implements SessionHost {
   closeLog: string[] = [];
   closeDelayMs = 0;
   stored = new Map<string, ConversationItem[]>();
+  delete?: (sessionId: string) => Promise<void>;
   listCalls: { cwd?: string; offset: number; limit: number }[] = [];
   all: SessionSummary[] = [];
   private n = 0;
@@ -156,11 +157,33 @@ describe("server: sessions", () => {
       _meta: { anything: 1 },
       unknownField: true,
     });
-    expect(res).toEqual({ sessionId: "s1" });
+    expect(res).toEqual({
+      sessionId: "s1",
+      modes: {
+        availableModes: [
+          { id: "minimal", name: "Minimal (read-only)" },
+          { id: "standard", name: "Standard" },
+          { id: "parallel", name: "Parallel" },
+        ],
+        currentModeId: "standard",
+      },
+      configOptions: [
+        {
+          id: "thinking",
+          name: "Show thinking",
+          type: "enum",
+          currentValue: "off",
+          options: [
+            { value: "off", name: "Off" },
+            { value: "on", name: "On" },
+          ],
+        },
+      ],
+    });
     expect(b.host.sessions[0]!.params.cwd).toBe(CWD);
     expect(b.host.sessions[0]!.params.mcpServers).toEqual([
       { kind: "stdio", name: "a", command: "x", args: [], env: {} },
-      { kind: "unsupported", name: "b", type: "sse" },
+      { kind: "sse", name: "b", url: "http://x", headers: {} },
     ]);
     b.peer.end();
     await b.done;
@@ -186,10 +209,12 @@ describe("server: sessions", () => {
       { kind: "assistant_text", text: "hello" },
     ]);
     const b = await ready({}, host);
-    expect(await b.peer.call("session/load", { sessionId: "old", cwd: CWD, mcpServers: [] })).toEqual({});
+    const loaded = await b.peer.call("session/load", { sessionId: "old", cwd: CWD, mcpServers: [] });
+    expect(loaded.modes.currentModeId).toBe("standard");
     expect(b.peer.updates("old").map((u) => u.sessionUpdate)).toEqual(["user_message_chunk", "agent_message_chunk"]);
     host.stored.set("older", [{ kind: "user", text: "x" }]);
-    expect(await b.peer.call("session/resume", { sessionId: "older", cwd: CWD, mcpServers: [] })).toEqual({});
+    const resumed = await b.peer.call("session/resume", { sessionId: "older", cwd: CWD, mcpServers: [] });
+    expect(resumed.modes.currentModeId).toBe("standard");
     expect(b.peer.updates("older")).toEqual([]);
     b.peer.end();
     await b.done;
@@ -200,7 +225,8 @@ describe("server: sessions", () => {
     host.stored.set("old", [{ kind: "user", text: "hi" }]);
     const b = await ready({}, host);
     await b.peer.call("session/resume", { sessionId: "old", cwd: CWD, mcpServers: [] });
-    expect(await b.peer.call("session/resume", { sessionId: "old", cwd: CWD, mcpServers: [] })).toEqual({});
+    const again = await b.peer.call("session/resume", { sessionId: "old", cwd: CWD, mcpServers: [] });
+    expect(again.modes.currentModeId).toBe("standard");
     expect(host.sessions).toHaveLength(1);
     expect((await b.peer.request("session/resume", { sessionId: "old", cwd: `${CWD}2`, mcpServers: [] })).error!.code).toBe(-32602);
 
@@ -229,7 +255,7 @@ describe("server: sessions", () => {
     const first = b.peer.request("session/resume", { sessionId: "old", cwd: CWD, mcpServers: [] });
     const second = await b.peer.request("session/resume", { sessionId: "old", cwd: CWD, mcpServers: [] });
     expect(second.error!.code).toBe(-32600);
-    expect((await first).result).toEqual({});
+    expect((await first).result.modes.currentModeId).toBe("standard");
     expect(host.sessions).toHaveLength(1);
     b.peer.end();
     await b.done;
@@ -414,5 +440,97 @@ describe("server: closing", () => {
     await b.done;
     expect(agent.aborted).toBe(1);
     expect(b.peer.messages.some((m) => m.result?.stopReason === "cancelled")).toBe(true);
+  });
+});
+
+describe("server: mode, model, config options, delete, authenticate", () => {
+  async function withCapableSession() {
+    const b = await ready();
+    const { sessionId } = await b.peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    const session = b.host.sessions[0]!.session;
+    const calls: string[] = [];
+    session.mode = "standard";
+    session.model = "model-a";
+    session.availableModels = [{ modelId: "model-a" }, { modelId: "model-b", name: "Model B" }];
+    session.setMode = (m) => {
+      calls.push(`mode:${m}`);
+      session.mode = m;
+    };
+    session.setModel = (m) => {
+      calls.push(`model:${m}`);
+      session.model = m;
+    };
+    session.setShowThinking = (on) => {
+      calls.push(`thinking:${on ? "on" : "off"}`);
+    };
+    return { b, sessionId, calls };
+  }
+
+  test("authenticate is a no-op success (no auth methods advertised)", async () => {
+    const b = await ready();
+    expect(await b.peer.call("authenticate", {})).toEqual({});
+    b.peer.end();
+    await b.done;
+  });
+
+  test("session/set_mode applies and notifies current_mode_update; unknown modes are -32602", async () => {
+    const { b, sessionId, calls } = await withCapableSession();
+    expect(await b.peer.call("session/set_mode", { sessionId, modeId: "parallel" })).toEqual({});
+    expect(calls).toEqual(["mode:parallel"]);
+    expect(b.peer.updates(sessionId).at(-1)).toMatchObject({ sessionUpdate: "current_mode_update", currentModeId: "parallel" });
+    expect((await b.peer.request("session/set_mode", { sessionId, modeId: "turbo" })).error!.code).toBe(-32602);
+    expect((await b.peer.request("session/set_mode", { modeId: "minimal" })).error!.code).toBe(-32602);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("session/set_model applies and notifies; an unavailable model is -32602", async () => {
+    const { b, sessionId, calls } = await withCapableSession();
+    expect(await b.peer.call("session/set_model", { sessionId, modelId: "model-b" })).toEqual({});
+    expect(calls).toEqual(["model:model-b"]);
+    expect(b.peer.updates(sessionId).at(-1)).toMatchObject({ sessionUpdate: "current_model_update", currentModelId: "model-b" });
+    expect((await b.peer.request("session/set_model", { sessionId, modelId: "nope" })).error!.code).toBe(-32602);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("set_config_option routes mode/model/thinking and answers the updated options", async () => {
+    const { b, sessionId, calls } = await withCapableSession();
+    const res = await b.peer.call("session/set_config_option", { sessionId, configId: "thinking", value: "on" });
+    expect(calls).toEqual(["thinking:on"]);
+    const thinking = res.configOptions.find((o: { id: string }) => o.id === "thinking");
+    expect(thinking.currentValue).toBe("on");
+    const byMode = await b.peer.call("session/set_config_option", { sessionId, configId: "mode", value: "minimal" });
+    expect(calls).toContain("mode:minimal");
+    expect(byMode.configOptions.find((o: { id: string }) => o.id === "mode").currentValue).toBe("minimal");
+    expect((await b.peer.request("session/set_config_option", { sessionId, configId: "nope", value: "x" })).error!.code).toBe(-32602);
+    expect((await b.peer.request("session/set_config_option", { sessionId, configId: "thinking", value: "yes" })).error!.code).toBe(-32602);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("session/delete closes the session and calls the host delete; unknown ids go to the host", async () => {
+    const { b, sessionId } = await withCapableSession();
+    const deleted: string[] = [];
+    b.host.delete = async (id) => {
+      deleted.push(id);
+    };
+    expect(await b.peer.call("session/delete", { sessionId })).toEqual({});
+    expect(deleted).toEqual([sessionId]);
+    expect(b.host.closeLog).toContain(`start:${sessionId}`);
+    expect((await b.peer.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "x" }] })).error!.code).toBe(-32002);
+    // Not open: the host decides (here: accepts anything).
+    expect(await b.peer.call("session/delete", { sessionId: "ghost" })).toEqual({});
+    expect(deleted).toEqual([sessionId, "ghost"]);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("delete without host support is -32601", async () => {
+    const b = await ready();
+    const { sessionId } = await b.peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    expect((await b.peer.request("session/delete", { sessionId })).error!.code).toBe(-32601);
+    b.peer.end();
+    await b.done;
   });
 });

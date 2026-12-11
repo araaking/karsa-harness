@@ -53,7 +53,7 @@ describe("skills in the session", () => {
     await runCli(["run", "-p", "x"], h.deps);
     const req = h.llm.requests[0]!;
     expect(req.system).toContain("skill_view");
-    expect(req.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "skill_view", "skill_manage"]);
+    expect(req.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "skill_view", "skills_list", "skill_manage", "subagent"]);
     // No skills on disk: no block.
     expect(firstUserText(h)).not.toContain("<skills>");
   });
@@ -65,7 +65,7 @@ describe("skills in the session", () => {
     await runCli(["run", "-p", "x"], h.deps);
     const req = h.llm.requests[0]!;
     expect(req.system).not.toContain("skill");
-    expect(req.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash"]);
+    expect(req.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "subagent"]);
     expect(firstUserText(h)).not.toContain("<skills>");
   });
 

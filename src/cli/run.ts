@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import type { AgentEvent, PromptResult } from "../core";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { createRenderer } from "./render";
-import { loadCliConfig, openSession } from "./session";
+import { loadCliConfig, openSession, parseSessionMode } from "./session";
 
 export const RUN_HELP = `Usage: karsa run -p "<prompt>" [options]
 
@@ -17,6 +17,8 @@ Options:
       --allow <x>       Allow a tool by name, or a bash command by prefix (repeatable)
       --allow-all       Allow every tool call except those marked irreversible
       --model <id>      Use this model instead of the one in the config
+      --mode <m>        minimal (read-only tools only), standard, or parallel (concurrent tools)
+      --show-thinking   Show the model's thinking on stderr (see also [ui] show_thinking)
   -h, --help            Show this help
 
 Output: without --json the final answer goes to stdout; progress and warnings go to stderr.
@@ -29,6 +31,8 @@ export const RUN_OPTIONS = {
   allow: { type: "string", multiple: true },
   "allow-all": { type: "boolean" },
   model: { type: "string" },
+  mode: { type: "string" },
+  "show-thinking": { type: "boolean" },
   help: { type: "boolean", short: "h" },
 } as const;
 
@@ -67,6 +71,7 @@ export async function runCommand(args: string[], deps: CliDeps): Promise<number>
     allow: values.allow ?? [],
     allowAll: values["allow-all"] === true,
     ...(values.model !== undefined ? { model: values.model } : {}),
+    ...(parseSessionMode(values.mode) !== undefined ? { sessionMode: parseSessionMode(values.mode) } : {}),
     onWarning: warn,
   });
 
@@ -80,6 +85,7 @@ export async function runCommand(args: string[], deps: CliDeps): Promise<number>
     maxTurns: loaded.config.limits.maxTurns,
     ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
     ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
+    showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,
     now: deps.now,
   });
   agent.subscribe(renderer.listener);

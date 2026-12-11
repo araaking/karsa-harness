@@ -71,4 +71,13 @@ export class UsageTracker {
   get calls(): number {
     return this.count;
   }
+
+  /**
+   * Forgets the last call's usage (the cumulative totals stay). Used after a compaction: the
+   * pre-compaction token count no longer describes what the window now holds, and the next
+   * model call will report the new size.
+   */
+  clearLastCall(): void {
+    this.last = undefined;
+  }
 }

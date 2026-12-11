@@ -1,4 +1,4 @@
-// Internal LLM format: one shape for every adapter. Images are out of scope for v0.1.
+// Internal LLM format: one shape for every adapter.
 // This file imports nothing from the project (llm must not import core).
 
 export interface Usage {
@@ -12,6 +12,16 @@ export interface Usage {
 export type JsonSchema = Record<string, unknown>;
 
 export type TextContent = { type: "text"; text: string };
+
+/**
+ * The model's reasoning, kept in the history (and the log) but never shown as an answer.
+ * `signature` is Anthropic's signed-thinking signature: adapters that require it replay the
+ * block only when it is present, and drop unsigned thinking instead of failing the request.
+ */
+export type ThinkingContent = { type: "thinking"; text: string; signature?: string };
+
+/** A base64 image. OpenAI-compatible servers get a `data:` URL; Anthropic gets a base64 source. */
+export type ImageContent = { type: "image"; data: string; mediaType: string };
 
 /**
  * A tool call requested by the model. An adapter that cannot parse the argument JSON
@@ -33,7 +43,7 @@ export type ToolCallContent = {
  */
 export type OpaqueContent = { type: "opaque"; provider: string; data: unknown };
 
-export type Content = TextContent | ToolCallContent | OpaqueContent;
+export type Content = TextContent | ThinkingContent | ImageContent | ToolCallContent | OpaqueContent;
 
 /** Why the MODEL stopped one response. The agent-level outcome is `StopReason` in core. */
 export type LlmStopReason = "end_turn" | "tool_use" | "max_tokens" | "refusal";
@@ -68,6 +78,9 @@ export type Message = UserMessage | AssistantMessage | ToolMessage;
 
 export type StreamEvent =
   | { type: "text_delta"; text: string }
+  | { type: "thinking_delta"; text: string }
+  /** A thinking block ended; `signature` carries Anthropic's signature when the provider sent one. */
+  | { type: "thinking_end"; signature?: string }
   | { type: "tool_call_start"; id: string; name: string }
   | { type: "tool_call_delta"; id: string; argsDelta: string }
   | { type: "tool_call_end"; id: string }

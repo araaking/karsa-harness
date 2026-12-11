@@ -16,6 +16,12 @@ export interface SessionUpdate {
 
 export type SendUpdate = (update: SessionUpdate) => void | Promise<void>;
 
+export interface PlanEntry {
+  content: string;
+  status: "pending" | "in_progress" | "completed" | "failed";
+  priority?: "high" | "medium" | "low";
+}
+
 export interface ToolCallSnapshot {
   toolCallId: string;
   title: string;
@@ -33,6 +39,8 @@ export interface TranslatorOptions {
   /** Usage of the last model call and the cumulative cost, read when a model call ends. */
   usage(): { lastCall: Usage | undefined; cost: number | undefined };
   send: SendUpdate;
+  /** Forward thinking deltas as `agent_thought_chunk` updates. Default false. */
+  showThinking?: boolean;
 }
 
 interface CallState extends ToolCallSnapshot {
@@ -70,6 +78,10 @@ export class TurnTranslator {
           if (event.delta.text !== "") {
             await this.send({ sessionUpdate: "agent_message_chunk", content: textBlock(event.delta.text) });
           }
+        } else if (event.delta.type === "thinking_delta") {
+          if (this.opts.showThinking === true && event.delta.text !== "") {
+            await this.send({ sessionUpdate: "agent_thought_chunk", content: textBlock(event.delta.text) });
+          }
         } else if (event.delta.type === "tool_call_start") {
           await this.announce(event.delta.id, event.delta.name);
         }
@@ -83,6 +95,9 @@ export class TurnTranslator {
         break;
       case "tool_execution_end":
         await this.complete(event.toolCallId, event.toolName, event.result, event.isError);
+        break;
+      case "compaction":
+        await this.send({ sessionUpdate: "compaction_update", status: "completed" });
         break;
       case "turn_end":
       case "agent_end":
@@ -137,6 +152,29 @@ export class TurnTranslator {
         content: toolContent(UNFINISHED_CALL_TEXT),
       });
     }
+  }
+
+  /** Whether thinking deltas are being forwarded right now. */
+  get showThinkingOn(): boolean {
+    return this.opts.showThinking === true;
+  }
+
+  /** Turns thought forwarding on/off live (the `thinking` config option). */
+  setShowThinking(enabled: boolean): void {
+    this.opts.showThinking = enabled;
+  }
+
+  /** A `plan_update`: the agent's current plan entries (sent by the subagent runner today). */
+  async planUpdate(entries: readonly PlanEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    await this.send({
+      sessionUpdate: "plan_update",
+      entries: entries.map((e) => ({
+        content: e.content,
+        status: e.status,
+        ...(e.priority !== undefined ? { priority: e.priority } : {}),
+      })),
+    });
   }
 
   /** `usage_update` for the last model call; nothing when the context window is unknown. */
