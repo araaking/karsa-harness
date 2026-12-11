@@ -147,8 +147,12 @@ describe("karsa setup --yes", () => {
 
 describe("karsa setup (interactive)", () => {
   test("asks for everything that was not given, using the registry's memory names", async () => {
-    // memory, LLM provider, model, key variable (empty answer = the default).
-    const h = makeHarness(sb, { stdin: scriptedStdin(["none", "anthropic", "claude-sonnet-5-5", ""]) });
+    // memory, provider preset (empty = the anthropic default), model id typed as the fallback
+    // because ANTHROPIC_API_KEY is unset here, so no model list can be fetched.
+    const h = makeHarness(sb, {
+      stdin: scriptedStdin(["none", "", "claude-sonnet-5-5"]),
+      env: { ANTHROPIC_API_KEY: undefined },
+    });
     const code = await runCli(["setup"], h.deps);
     expect(code).toBe(0);
     const shown = h.out.text();
@@ -160,8 +164,9 @@ describe("karsa setup (interactive)", () => {
   });
 
   test("an openai-compat answer set, with an invalid key variable re-asked", async () => {
+    // The custom preset (row 7) keeps the typed-everything flow.
     const h = makeHarness(sb, {
-      stdin: scriptedStdin(["none", "", "my-model", "http://localhost:1234/v1", "not a name!", KEY_NAME]),
+      stdin: scriptedStdin(["none", "7", "", "my-model", "http://localhost:1234/v1", "not a name!", KEY_NAME]),
     });
     expect(await runCli(["setup"], h.deps)).toBe(0);
     expect(h.out.text()).toContain("NAME of an environment variable");
@@ -181,7 +186,7 @@ describe("karsa setup (interactive)", () => {
     };
     const h = makeHarness(sb, {
       memory: mem,
-      stdin: scriptedStdin(["", "n", "acme", "openai-compat", "m", "http://localhost:1/v1", ""]),
+      stdin: scriptedStdin(["", "n", "acme", "5", "m"]),
     });
     expect(await runCli(["setup"], h.deps)).toBe(0);
     expect(h.out.text()).toContain("fake memory says hello");
@@ -193,17 +198,75 @@ describe("karsa setup (interactive)", () => {
   test("an existing config asks before it is replaced: no keeps it, yes replaces it", async () => {
     const original = `[llm]\nprovider = "anthropic"\nmodel = "old"\napi_key_env = "K"\n[memory]\nprovider = "none"\n`;
     await Bun.write(cfgFile(), original);
-    // memory, provider, model, key = take the defaults from the existing config; then the confirmation.
-    const no = makeHarness(sb, { stdin: scriptedStdin(["", "", "", "", "n"]) });
+    // memory, preset, model = take the defaults from the existing config; then the confirmation.
+    const no = makeHarness(sb, { stdin: scriptedStdin(["", "", "", "n"]) });
     expect(await runCli(["setup"], no.deps)).toBe(0);
     expect(no.out.text()).toContain("Replace it?");
     expect(no.out.text()).toContain("Config left unchanged");
     expect(await Bun.file(cfgFile()).text()).toBe(original);
 
-    const yes = makeHarness(sb, { stdin: scriptedStdin(["", "", "newer", "", "y"]) });
+    const yes = makeHarness(sb, { stdin: scriptedStdin(["", "", "newer", "y"]) });
     expect(await runCli(["setup"], yes.deps)).toBe(0);
     const config = await loadConfig(configPath(sb.home), OPTS);
     expect(config.llm).toMatchObject({ provider: "anthropic", model: "newer", apiKeyEnv: "K" });
+  });
+
+  test("a preset fills provider, base URL and key variable; the model is picked from the provider's list", async () => {
+    const queries: { provider: string; baseUrl?: string; apiKey: string }[] = [];
+    const h = makeHarness(sb, {
+      stdin: scriptedStdin(["none", "2", "2"]),
+      env: { OPENROUTER_API_KEY: "sk-or-test" },
+      listModels: async (q) => {
+        queries.push(q);
+        return ["nousresearch/hermes-3", "openai/gpt-x"];
+      },
+    });
+    expect(await runCli(["setup"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("Provider preset?");
+    expect(h.out.text()).toContain("openrouter — OpenRouter, incl. Hermes models");
+    expect(h.out.text()).toContain("nousresearch/hermes-3");
+    expect(queries).toEqual([{ provider: "openai-compat", baseUrl: "https://openrouter.ai/api/v1", apiKey: "sk-or-test" }]);
+    const config = await loadConfig(configPath(sb.home), OPTS);
+    expect(config.llm).toEqual({
+      provider: "openai-compat",
+      model: "openai/gpt-x",
+      baseUrl: "https://openrouter.ai/api/v1",
+      apiKeyEnv: "OPENROUTER_API_KEY",
+    });
+  });
+
+  test("a local preset needs no key, and an empty answer picks the first listed model", async () => {
+    const h = makeHarness(sb, {
+      stdin: scriptedStdin(["none", "5", ""]),
+      listModels: async () => ["llama3.2", "qwen3"],
+    });
+    expect(await runCli(["setup"], h.deps)).toBe(0);
+    const config = await loadConfig(configPath(sb.home), OPTS);
+    expect(config.llm).toEqual({ provider: "openai-compat", model: "llama3.2", baseUrl: "http://localhost:11434/v1", apiKeyEnv: "" });
+  });
+
+  test("when the model list cannot be fetched, typing the id is the fallback", async () => {
+    const h = makeHarness(sb, {
+      stdin: scriptedStdin(["none", "1", "claude-typed"]),
+      env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+      listModels: async () => {
+        throw new Error("boom");
+      },
+    });
+    expect(await runCli(["setup"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("Could not list models (boom)");
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.model).toBe("claude-typed");
+  });
+
+  test("the picker's custom row falls back to typing the model id", async () => {
+    const h = makeHarness(sb, {
+      stdin: scriptedStdin(["none", "1", "3", "typed-anyway"]),
+      env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+      listModels: async () => ["a-model", "b-model"],
+    });
+    expect(await runCli(["setup"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("custom (type the model id yourself)");
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.model).toBe("typed-anyway");
   });
 
   test("end of input falls back to the defaults, then fails cleanly for the model", async () => {

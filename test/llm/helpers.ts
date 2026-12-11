@@ -75,7 +75,7 @@ export interface RecordedCall {
 export function fakeFetch(...steps: Step[]): { fetch: FetchFn; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
   const fetch: FetchFn = async (url: string, init: FetchInit) => {
-    calls.push({ url, headers: init.headers, body: JSON.parse(init.body), signal: init.signal });
+    calls.push({ url, headers: init.headers, body: JSON.parse(init.body ?? "{}"), signal: init.signal });
     const step = steps[Math.min(calls.length - 1, steps.length - 1)]!;
     if (step instanceof Error) throw step;
     return step();

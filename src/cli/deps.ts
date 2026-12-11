@@ -1,9 +1,16 @@
 // Everything the CLI needs from the outside world, so `runCli` can be driven without a terminal.
 
 import { homedir } from "node:os";
-import type { LlmConfig } from "../config";
+import type { LlmConfig, LlmProviderName } from "../config";
 import type { LlmClient } from "../llm";
 import type { MemoryProvider } from "../memory";
+
+/** One model-listing request from `karsa setup`. */
+export interface ListModelsQuery {
+  provider: LlmProviderName;
+  baseUrl?: string;
+  apiKey: string;
+}
 
 /** Anything we can write text to. `isTTY` decides whether colour is used. */
 export interface OutStream {
@@ -36,6 +43,8 @@ export interface CliDeps {
   createLlmClient?: (llm: LlmConfig, apiKey: string) => LlmClient;
   /** Test seam: build the memory provider. Default is the registry in `src/memory`. */
   createMemoryProvider?: (name: string, settings: Record<string, unknown>) => MemoryProvider;
+  /** Test seam: list the models a provider offers during setup. Default queries the provider's models endpoint. */
+  listModels?: (query: ListModelsQuery) => Promise<string[]>;
   /** Subscribe to Ctrl+C style interrupts (SIGINT). Returns an unsubscribe function. */
   interrupts?: (handler: () => void) => () => void;
 }

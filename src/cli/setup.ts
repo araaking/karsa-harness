@@ -22,6 +22,7 @@ import {
   type LlmConfig,
   type LlmProviderName,
 } from "../config";
+import { listModelIds } from "../llm";
 import { createMemoryProvider, defaultMemoryProviderName, memoryProviderNames, type MemoryProvider } from "../memory";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { createPrompter } from "./io";
@@ -29,7 +30,10 @@ import { createPrompter } from "./io";
 export const SETUP_HELP = `Usage: karsa setup [options]
 
 Chooses the memory provider, asks which model to use, and writes config.toml.
-Anything you pass as a flag is not asked. Use --yes to accept defaults and never ask.
+Interactively you pick a provider preset and then a model from the list the provider
+returns; typing is only a fallback (the custom preset, or a provider whose model list
+cannot be fetched). Anything you pass as a flag is not asked. Use --yes to accept
+defaults and never ask.
 
 Options:
       --memory <name>     Memory provider (default: ${defaultMemoryProviderName}; choices: ${memoryProviderNames.join(", ")}).
@@ -76,6 +80,39 @@ interface Flags {
   model?: string;
   baseUrl?: string;
   keyEnv?: string;
+}
+
+/**
+ * Provider presets for interactive setup: picking one fills in the provider, base URL and
+ * the conventional API-key variable name, so nothing has to be typed. The endpoint and
+ * variable pairs mirror the provider registry in hermes-agent (`hermes_cli/auth.py`).
+ */
+interface ProviderPreset {
+  name: string;
+  provider: LlmProviderName;
+  baseUrl?: string;
+  apiKeyEnv: string;
+  hint: string;
+}
+
+const PRESETS: readonly ProviderPreset[] = [
+  { name: "anthropic", provider: "anthropic", apiKeyEnv: "ANTHROPIC_API_KEY", hint: "Anthropic (Claude)" },
+  { name: "openrouter", provider: "openai-compat", baseUrl: "https://openrouter.ai/api/v1", apiKeyEnv: "OPENROUTER_API_KEY", hint: "OpenRouter, incl. Hermes models" },
+  { name: "openai", provider: "openai-compat", baseUrl: "https://api.openai.com/v1", apiKeyEnv: "OPENAI_API_KEY", hint: "OpenAI API" },
+  { name: "deepseek", provider: "openai-compat", baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY", hint: "DeepSeek" },
+  { name: "ollama", provider: "openai-compat", baseUrl: "http://localhost:11434/v1", apiKeyEnv: "", hint: "Ollama on this machine (no key)" },
+  { name: "lmstudio", provider: "openai-compat", baseUrl: "http://127.0.0.1:1234/v1", apiKeyEnv: "", hint: "LM Studio on this machine (no key)" },
+];
+
+const CUSTOM_PRESET_LABEL = "custom (type provider, base URL, and model yourself)";
+
+function presetLabel(p: ProviderPreset): string {
+  return `${p.name} — ${p.hint}`;
+}
+
+function matchPreset(provider: LlmProviderName | undefined, baseUrl: string | undefined): ProviderPreset | undefined {
+  if (provider === undefined) return undefined;
+  return PRESETS.find((p) => p.provider === provider && (p.baseUrl === undefined || p.baseUrl === baseUrl));
 }
 
 function isProvider(v: string): v is LlmProviderName {
@@ -166,7 +203,7 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     }
 
     // 2. LLM.
-    const llm = await resolveLlm(flags, existing, yes, prompter);
+    const llm = await resolveLlm(flags, existing, yes, prompter, deps);
     if (llm.apiKeyEnv !== "" && (deps.env[llm.apiKeyEnv] ?? "") === "") {
       warn(`The environment variable ${llm.apiKeyEnv} is not set in this shell. Set it before you run karsa chat or karsa run.`);
     }
@@ -213,31 +250,27 @@ async function chooseMemory(
   return prompter.choose("Memory provider?", memoryProviderNames, memoryProviderNames.includes(fallback) ? fallback : defaultMemoryProviderName);
 }
 
-async function resolveLlm(
-  flags: Flags,
-  existing: Config | undefined,
-  yes: boolean,
-  prompter: ReturnType<typeof createPrompter>,
-): Promise<LlmAnswers> {
+type Prompter = ReturnType<typeof createPrompter>;
+
+/** The typed-everything flow: the "custom" preset, for providers setup does not know. */
+async function resolveLlmManual(flags: Flags, existing: Config | undefined, prompter: Prompter): Promise<LlmAnswers> {
   const old = existing?.llm;
   const providerDefault: LlmProviderName = old?.provider ?? "openai-compat";
-  let provider: LlmProviderName;
-  if (flags.provider !== undefined && isProvider(flags.provider)) provider = flags.provider;
-  else if (yes) provider = providerDefault;
-  else provider = (await prompter.choose("LLM provider?", LLM_PROVIDERS, providerDefault)) as LlmProviderName;
+  const provider = (
+    flags.provider !== undefined && isProvider(flags.provider)
+      ? flags.provider
+      : await prompter.choose("LLM provider?", LLM_PROVIDERS, providerDefault)
+  ) as LlmProviderName;
   const sameProvider = old?.provider === provider;
 
   let model = flags.model;
-  if (model === undefined) {
-    const def = sameProvider ? old?.model : undefined;
-    model = yes ? def : await prompter.input("Model id?", def);
-  }
+  if (model === undefined) model = await prompter.input("Model id?", sameProvider ? old?.model : undefined);
   if (model === undefined || model.trim() === "") throw new CliError("A model id is required (--model <id>).");
 
   let baseUrl: string | undefined;
   if (provider === "openai-compat") {
     const def = sameProvider ? old?.baseUrl : undefined;
-    baseUrl = flags.baseUrl ?? (yes ? def : await prompter.input("API base URL (for example https://api.openai.com/v1)?", def));
+    baseUrl = flags.baseUrl ?? (await prompter.input("API base URL (for example https://api.openai.com/v1)?", def));
     if (baseUrl === undefined || baseUrl.trim() === "") throw new CliError("A base URL is required for openai-compat (--base-url <url>).");
   } else if (flags.baseUrl !== undefined && flags.baseUrl.trim() !== "") {
     baseUrl = flags.baseUrl;
@@ -249,8 +282,6 @@ async function resolveLlm(
   let apiKeyEnv: string;
   if (flags.keyEnv !== undefined) {
     apiKeyEnv = flags.keyEnv;
-  } else if (yes) {
-    apiKeyEnv = keyDefault ?? "";
   } else {
     const hint =
       provider === "openai-compat"
@@ -263,6 +294,110 @@ async function resolveLlm(
     }
   }
   if (provider === "anthropic" && apiKeyEnv === "") throw new CliError("The anthropic provider needs --key-env <NAME>.");
+  return { provider, model: model.trim(), ...(baseUrl !== undefined ? { baseUrl: baseUrl.trim() } : {}), apiKeyEnv };
+}
+
+/** Numbered preset picker; the preset matching the existing config is the default. `null` means custom. */
+async function pickPreset(prompter: Prompter, existing: Config | undefined): Promise<ProviderPreset | null> {
+  const labels = [...PRESETS.map(presetLabel), CUSTOM_PRESET_LABEL];
+  const old = existing?.llm;
+  const matched = old ? matchPreset(old.provider, old.baseUrl) : undefined;
+  const def = matched ? presetLabel(matched) : presetLabel(PRESETS[0]!);
+  const picked = await prompter.pick("Provider preset?", labels, def);
+  return PRESETS.find((p) => presetLabel(p) === picked) ?? null;
+}
+
+/**
+ * Picks a model from the provider's own list. The current model (when re-running setup)
+ * goes first, matching hermes-agent's picker; the last row types the id instead. When the
+ * list cannot be fetched, typing the id is the fallback.
+ */
+async function pickModelFromProvider(
+  deps: CliDeps,
+  prompter: Prompter,
+  provider: LlmProviderName,
+  baseUrl: string | undefined,
+  apiKeyEnv: string,
+  defModel: string | undefined,
+): Promise<string> {
+  const apiKey = apiKeyEnv === "" ? "" : (deps.env[apiKeyEnv] ?? "");
+  if (apiKeyEnv !== "" && apiKey === "") {
+    prompter.info(`The environment variable ${apiKeyEnv} is not set, so the model list cannot be fetched.`);
+  } else {
+    try {
+      const ids = deps.listModels
+        ? await deps.listModels({ provider, baseUrl, apiKey })
+        : await listModelIds(provider, baseUrl, apiKey);
+      if (ids.length > 0) {
+        const ordered = defModel !== undefined && ids.includes(defModel) ? [defModel, ...ids.filter((id) => id !== defModel)] : ids;
+        const customLabel = "custom (type the model id yourself)";
+        const picked = await prompter.pick("Model?", [...ordered, customLabel], ordered[0]!);
+        if (picked !== customLabel) return picked;
+      } else {
+        prompter.info("The provider returned no models.");
+      }
+    } catch (e) {
+      prompter.info(`Could not list models (${errorMessage(e)}).`);
+    }
+  }
+  return prompter.input("Model id?", defModel);
+}
+
+async function resolveLlm(
+  flags: Flags,
+  existing: Config | undefined,
+  yes: boolean,
+  prompter: Prompter,
+  deps: CliDeps,
+): Promise<LlmAnswers> {
+  const old = existing?.llm;
+  // Interactive setup without a provider flag starts from a preset (or the custom flow).
+  let preset: ProviderPreset | undefined;
+  if (!yes && flags.provider === undefined) {
+    preset = (await pickPreset(prompter, existing)) ?? undefined;
+    if (preset === undefined) return resolveLlmManual(flags, existing, prompter);
+  } else {
+    preset = matchPreset(
+      (flags.provider as LlmProviderName | undefined) ?? old?.provider ?? "openai-compat",
+      flags.baseUrl ?? old?.baseUrl,
+    );
+  }
+  const provider = (flags.provider as LlmProviderName | undefined) ?? preset?.provider ?? old?.provider ?? "openai-compat";
+  const sameProvider = old?.provider === provider;
+
+  let baseUrl = flags.baseUrl ?? preset?.baseUrl ?? (sameProvider ? old?.baseUrl : undefined);
+  if (provider === "openai-compat") {
+    if (baseUrl === undefined && !yes) {
+      baseUrl = await prompter.input("API base URL (for example https://api.openai.com/v1)?", sameProvider ? old?.baseUrl : undefined);
+    }
+    if (baseUrl === undefined || baseUrl.trim() === "") throw new CliError("A base URL is required for openai-compat (--base-url <url>).");
+  }
+
+  let apiKeyEnv = flags.keyEnv ?? (sameProvider ? old?.apiKeyEnv : undefined) ?? preset?.apiKeyEnv;
+  if (apiKeyEnv === undefined) {
+    if (yes) {
+      apiKeyEnv = provider === "anthropic" ? "ANTHROPIC_API_KEY" : "";
+    } else {
+      const hint =
+        provider === "openai-compat"
+          ? "Name of the environment variable that holds the API key (empty for a local server without a key)?"
+          : "Name of the environment variable that holds the API key?";
+      const keyDefault = sameProvider ? old?.apiKeyEnv : provider === "anthropic" ? "ANTHROPIC_API_KEY" : undefined;
+      for (;;) {
+        apiKeyEnv = await prompter.input(hint, keyDefault);
+        if (apiKeyEnv === "" || isEnvVarName(apiKeyEnv)) break;
+        prompter.info(KEY_ENV_ERROR);
+      }
+    }
+  }
+  if (provider === "anthropic" && apiKeyEnv === "") throw new CliError("The anthropic provider needs --key-env <NAME>.");
+
+  let model = flags.model;
+  if (model === undefined && !yes) {
+    model = await pickModelFromProvider(deps, prompter, provider, baseUrl, apiKeyEnv, sameProvider ? old?.model : undefined);
+  }
+  if (model === undefined) model = sameProvider ? old?.model : undefined;
+  if (model === undefined || model.trim() === "") throw new CliError("A model id is required (--model <id>).");
   return { provider, model: model.trim(), ...(baseUrl !== undefined ? { baseUrl: baseUrl.trim() } : {}), apiKeyEnv };
 }
 

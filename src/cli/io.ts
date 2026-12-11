@@ -113,6 +113,11 @@ export interface Prompter extends SetupIO {
   input(question: string, def?: string): Promise<string>;
   /** Asks until the answer is one of `choices` (case-insensitive); end of input gives the default. */
   choose(question: string, choices: readonly string[], def: string): Promise<string>;
+  /**
+   * Numbered picker: prints `choices` as a numbered list and accepts a number, an exact
+   * choice (case-insensitive), or empty/end of input for `def` (which must be one of them).
+   */
+  pick(question: string, choices: readonly string[], def: string): Promise<string>;
   close(): void;
 }
 
@@ -161,6 +166,28 @@ export function createPrompter(stdin: InStream, stdout: OutStream): Prompter {
         const hit = choices.find((c) => c.toLowerCase() === t);
         if (hit !== undefined) return hit;
         say(`Please choose one of: ${choices.join(", ")}.`);
+      }
+    },
+    async pick(question, choices, def) {
+      say(question);
+      const width = String(choices.length).length;
+      choices.forEach((choice, i) => say(`  ${`${i + 1}`.padStart(width)}. ${choice}`));
+      const prompt = `Choice [1-${choices.length}] (default: ${def}): `;
+      for (;;) {
+        const answer = await read(prompt);
+        if (answer === undefined) {
+          stdout.write("\n");
+          return def;
+        }
+        const t = answer.trim();
+        if (t === "") return def;
+        if (/^\d+$/.test(t)) {
+          const n = Number(t);
+          if (n >= 1 && n <= choices.length) return choices[n - 1]!;
+        }
+        const hit = choices.find((c) => c.toLowerCase() === t.toLowerCase());
+        if (hit !== undefined) return hit;
+        say(`Please enter a number between 1 and ${choices.length}.`);
       }
     },
     close() {

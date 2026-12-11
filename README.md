@@ -50,7 +50,7 @@ The examples below use `karsa`.
 ## Quick start
 
 ```
-karsa setup                 # asks for memory provider, model provider, model id, and the NAME of the key variable
+karsa setup                 # asks for the memory provider and a provider preset, then picks the model from the provider's list
 export MY_API_KEY=...       # or: $env:MY_API_KEY = "..." in PowerShell. Use the name you gave to setup.
 karsa doctor                # checks Bun, config, key variable, shell and memory
 karsa chat                  # interactive session in the current folder
@@ -58,6 +58,8 @@ karsa run -p "list the TODO comments in src"    # one prompt, no questions
 ```
 
 `karsa setup` never stores your key. It stores the **name** of the environment variable that holds it.
+
+Interactively, setup starts with provider presets (Anthropic, OpenRouter, OpenAI, DeepSeek, local Ollama/LM Studio, or custom). A preset fills in the base URL and the conventional key variable name; setup then fetches the provider's model list (`GET …/models`) and you pick a model by number. Typing a model id is only the fallback, for the custom preset or when the list cannot be fetched.
 
 Useful flags: `--allow <tool-or-command-prefix>` (repeatable), `--allow-all`, `--model <id>`, for `chat` also `--resume <id|last>`, and for `run` also `--json`. Run `karsa <command> --help` for the full list.
 

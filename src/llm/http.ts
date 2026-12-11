@@ -6,7 +6,8 @@ import type { Content } from "./types";
 export interface FetchInit {
   method: string;
   headers: Record<string, string>;
-  body: string;
+  /** Absent on GET requests. */
+  body?: string;
   signal: AbortSignal;
 }
 
