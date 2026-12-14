@@ -609,4 +609,44 @@ describe("skill deletes ask every time", () => {
     expect(await classify({ store }, manageCall("patch"))).toBe("allow");
     expect(await classify({ store }, manageCall("delete"))).toBe("ask");
   });
+
+  test("symlinked folder escape and config rule matching search tools are caught by resolved target", async () => {
+    const { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "karsa-gate-sym-")));
+    try {
+      const work = join(root, "work");
+      const outside = join(root, "outside");
+      mkdirSync(work);
+      mkdirSync(outside);
+      writeFileSync(join(outside, ".env"), "SECRET=1\n");
+      symlinkSync(outside, join(work, "link"), "junction");
+
+      // Even with a session grant for `read`, a symlinked target resolving to a secret path still asks.
+      const { ask, requests } = answering(select("allow_session"));
+      const { gate } = makeGate({ mode: "interactive", cwd: work, ask, platform: process.platform });
+      await gate(fileCall("read", join(outside, "normal.txt")), signal);
+      expect(requests).toHaveLength(1);
+      await gate(fileCall("read", join(work, "link", ".env")), signal);
+      expect(requests).toHaveLength(2);
+
+      // Outside-cwd read via symlink inside cwd is not silently allowed in default mode.
+      const escaped = await classify({ cwd: work, platform: process.platform }, fileCall("read", join(work, "link", "note.txt")));
+      expect(escaped).toBe("ask");
+
+      // Config rule matching toolName fallback ("grep" + resource) applies to grep.
+      const ruleHit = await classify(
+        {
+          cwd: work,
+          platform: process.platform,
+          rules: [{ action: "grep", resource: `${join(work, "src")}*`, effect: "deny" }],
+        },
+        { id: "g1", name: "grep", args: { path: join(work, "src") }, describe: { action: "read", resource: join(work, "src"), summary: "grep" } },
+      );
+      expect(ruleHit).toBe("deny");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

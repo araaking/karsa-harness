@@ -37,7 +37,7 @@ describe("karsa run --mode", () => {
   test("minimal offers only read-only tools to the model", async () => {
     const h = makeHarness(sb, { turns: [textReply("ok")] });
     expect(await runCli(["run", "-p", "x", "--mode", "minimal"], h.deps)).toBe(0);
-    expect(names(h.llm.requests[0]!.tools)).toEqual(["read", "skill_view", "skills_list"]);
+    expect(names(h.llm.requests[0]!.tools)).toEqual(["read", "grep", "glob", "ls", "todo", "skill_view", "skills_list"]);
   });
 
   test("an unknown mode is a usage error", async () => {

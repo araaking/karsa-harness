@@ -11,10 +11,10 @@ import type {
   Usage,
 } from "../llm/types";
 import {
-  estimateMessagesChars,
+  executeCompaction,
   resolveCompactionSettings,
-  tryCompactMessages,
   type CompactionSettings,
+  type CompactionSummaryResult,
 } from "./compaction";
 import type { AgentEvent } from "./events";
 import type { GateDecision, Hooks } from "./hooks";
@@ -59,6 +59,12 @@ export interface LoopEnv {
   takeSteering?: () => string[];
   /** Whether a steering text is queued (so an `end_turn` can still continue the prompt). */
   hasSteering?: () => boolean;
+  /** Loop-guard state (consecutive identical calls); created by `runLoop`, lives one prompt. */
+  repeatGuard?: { key: string; streak: number };
+  /** Ephemeral per-turn status line for the model; set by `runLoop` before each model call. */
+  statusLine?: string;
+  /** Optional LLM summarizer for structured compaction (injected by the wiring layer). */
+  compactWith?: (prompt: string, signal: AbortSignal) => Promise<CompactionSummaryResult | undefined>;
 }
 
 export interface LoopOutcome {
@@ -90,15 +96,125 @@ function toolCallsOf(message: AssistantMessage): ToolCallContent[] {
   return message.content.filter((c): c is ToolCallContent => c.type === "tool_call");
 }
 
+/** Tools whose repetition is bookkeeping, not a loop: never counted, and they do not break a chain. */
+const REPEAT_EXEMPT = new Set(["todo"]);
+
+/** Identical consecutive calls get an advisory reminder in the result at these streaks (never a block). */
+const REPEAT_REMIND_AT = 3;
+const REPEAT_STRONG_AT = 8;
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "undefined";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const obj = value as Record<string, unknown>;
+  return `{${Object.keys(obj)
+    .sort()
+    .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`)
+    .join(",")}}`;
+}
+
+/** Counts one prepared call; returns its consecutive-identical streak (0 for exempt tools). */
+function countRepeat(env: LoopEnv, call: ToolCallContent): number {
+  if (REPEAT_EXEMPT.has(call.name) || !env.repeatGuard) return 0;
+  const key = `${call.name}\n${stableStringify(call.args)}`;
+  if (env.repeatGuard.key === key) env.repeatGuard.streak++;
+  else {
+    env.repeatGuard.key = key;
+    env.repeatGuard.streak = 1;
+  }
+  return env.repeatGuard.streak;
+}
+
+function withRepeatReminder(result: ToolResult, call: ToolCallContent, repeat: number): ToolResult {
+  if (repeat < REPEAT_REMIND_AT) return result;
+  const text =
+    repeat >= REPEAT_STRONG_AT
+      ? `\n[loop-guard: you have now called ${call.name} with identical arguments ${repeat} times in a row. This looks like a loop: stop repeating it, change your approach based on the error, or tell the user what is blocking you.]`
+      : `\n[loop-guard: ${call.name} has been called with identical arguments ${repeat} times in a row. If nothing changed since the last call, a different approach will work better.]`;
+  return { ...result, content: [...result.content, { type: "text", text }] };
+}
+
+/**
+ * One line of budget facts for the model (turn, context use, cost, elapsed), or undefined when
+ * there is nothing honest to report yet. Ephemeral by design: it decorates the outgoing copy of
+ * the last message only, so history, the log, and replay never see it.
+ */
+function makeStatusLine(env: LoopEnv, modelCalls: number, startedAt: number): string | undefined {
+  const last = env.usage.lastCall;
+  if (!last) return undefined;
+  const parts: string[] = [`turn ${modelCalls}/${env.limits.maxTurns}`];
+  const used = contextTokens(last);
+  if (env.limits.contextWindow !== undefined) {
+    const pct = Math.round((used / env.limits.contextWindow) * 100);
+    parts.push(`context ${pct}% used (${used}/${env.limits.contextWindow} tokens)`);
+  } else {
+    parts.push(`context ~${used} tokens on the last call`);
+  }
+  if (env.usage.cost !== undefined) parts.push(`cost so far $${env.usage.cost.toFixed(4)}`);
+  const elapsed = Math.max(0, Math.round((env.now() - startedAt) / 1000));
+  parts.push(`elapsed ${elapsed}s`);
+  return `[karsa status: ${parts.join(", ")}]`;
+}
+
+function withStatusLine(messages: Message[], status: string | undefined): Message[] {
+  if (status === undefined || messages.length === 0) return messages;
+  const copy = messages.slice();
+  const last = copy[copy.length - 1]!;
+  copy[copy.length - 1] = { ...last, content: [...last.content, { type: "text", text: `\n${status}` }] } as Message;
+  return copy;
+}
+
+const PROPERTY_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
+
+function minifySchema(value: unknown, isPropertyMap: boolean): unknown {
+  if (Array.isArray(value)) return value.map((item) => minifySchema(item, false));
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (isPropertyMap) {
+        // Property/definition names (e.g. `properties.description`) are schema content, never docs.
+        out[k] = minifySchema(v, false);
+      } else {
+        if (k === "description" && typeof v === "string") continue;
+        out[k] = minifySchema(v, PROPERTY_MAPS.has(k));
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * The parameter schema as sent to the model: identical structure (types, required, enums) with
+ * every nested `description` metadata field removed. Field descriptions are re-sent on every
+ * model call; the tool's own top-level description and any property literally named
+ * `"description"` are preserved.
+ */
+export function minifyToolParameters(parameters: unknown): unknown {
+  return minifySchema(parameters, false);
+}
+
+/** Rough per-call token cost of a tool list as sent on the wire (~4 chars/token), after minification. */
+export function estimateToolSpecsTokens(tools: readonly Tool[]): number {
+  const specs = tools.map((t) => ({
+    name: t.name,
+    description: t.description,
+    parameters: minifyToolParameters(t.parameters),
+  }));
+  return Math.round(JSON.stringify(specs).length / 4);
+}
+
 /** Runs model calls and tool calls until the model stops or a guard/abort/error ends the prompt. */
 export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
   const specs: ToolSpec[] = env.tools.map((t) => ({
     name: t.name,
     description: t.description,
-    parameters: t.parameters,
+    parameters: minifyToolParameters(t.parameters) as ToolSpec["parameters"],
   }));
   let modelCalls = 0;
   let compactedSinceLastCall = false;
+  const promptStartedAt = env.now();
+  env.repeatGuard ??= { key: "", streak: 0 };
   for (;;) {
     if (env.signal.aborted) return { stopReason: "cancelled" };
     // Steering texts queued while idle or during the previous turn enter the history here:
@@ -125,6 +241,7 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
       return guard;
     }
     modelCalls++;
+    env.statusLine = makeStatusLine(env, modelCalls, promptStartedAt);
 
     await env.emit({ type: "turn_start" });
     const turn = await runTurn(env, specs);
@@ -170,22 +287,30 @@ function checkGuards(env: LoopEnv, modelCalls: number): LoopOutcome | undefined 
 async function tryCompact(env: LoopEnv): Promise<boolean> {
   const settings = resolveCompactionSettings(env.limits.compaction);
   if (!settings.enabled) return false;
-  const result = tryCompactMessages(env.messages, settings);
-  if (!result) return false;
-  // Fit check: bypassing the guard is only honest when the compacted history plausibly fits the
-  // window. If even the kept tail alone is too big, stop cleanly with the guard's message instead
-  // of spending a model call that the provider will reject with a context-length error.
-  if (env.limits.contextWindow !== undefined && estimateMessagesChars(result.messages) / 4 >= env.limits.contextWindow) {
-    return false;
-  }
-  env.messages.splice(0, env.messages.length, ...result.messages);
+  const outcome = await executeCompaction({
+    messages: env.messages,
+    settings,
+    ...(env.limits.contextWindow !== undefined ? { contextWindow: env.limits.contextWindow } : {}),
+    model: env.model,
+    signal: env.signal,
+    ...(env.compactWith ? { compactWith: env.compactWith } : {}),
+    ...(env.costOf ? { costOf: env.costOf } : {}),
+    recordUsage: (u, c) => env.usage.record(u, c),
+    internalError: (e) => env.internalError(e),
+    requireFit: true,
+  });
+  if (!outcome) return false;
+  env.messages.splice(0, env.messages.length, ...outcome.messages);
   env.usage.clearLastCall();
   await env.log("compaction/run", {
-    summary: result.summary,
+    summary: outcome.summary,
     keepRecent: settings.keepRecent,
-    droppedMessages: result.droppedMessages,
+    droppedMessages: outcome.droppedMessages,
+    via: outcome.via,
+    ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
+    ...(outcome.cost !== undefined ? { cost: outcome.cost } : {}),
   });
-  await env.emit({ type: "compaction", droppedMessages: result.droppedMessages, summary: result.summary });
+  await env.emit({ type: "compaction", droppedMessages: outcome.droppedMessages, summary: outcome.summary });
   return true;
 }
 
@@ -354,7 +479,7 @@ async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<ModelResult
         {
           model: env.model,
           system: env.system,
-          messages: env.messages.slice(),
+          messages: withStatusLine(env.messages.slice(), env.statusLine),
           tools: specs,
           ...(env.maxTokens !== undefined ? { maxTokens: env.maxTokens } : {}),
         },
@@ -380,7 +505,7 @@ async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<ModelResult
         env.messages.push(message);
         let cost: number | undefined;
         try {
-          cost = env.costOf?.(env.model, ev.usage);
+          cost = env.costOf?.(ev.model ?? env.model, ev.usage);
         } catch (err) {
           env.internalError(err);
         }
@@ -467,7 +592,9 @@ async function processCall(
   return result;
 }
 
-type PreparedCall = { ready: true; tool: Tool } | { ready: false; result: ToolResult };
+type PreparedCall =
+  | { ready: true; tool: Tool; repeat: number }
+  | { ready: false; result: ToolResult; repeat: number };
 
 /**
  * Validates one call and asks the permission gate. Split from execution so the parallel path
@@ -477,10 +604,11 @@ type PreparedCall = { ready: true; tool: Tool } | { ready: false; result: ToolRe
 async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<PreparedCall> {
   const interrupted = () => textResult(INTERRUPTED_TEXT, true);
   const tool = env.tools.find((t) => t.name === call.name);
-  if (!tool) return { ready: false, result: textResult(`Unknown tool: ${call.name}`, true) };
+  if (!tool) return { ready: false, repeat: 0, result: textResult(`Unknown tool: ${call.name}`, true) };
   if (call.argsError !== undefined) {
     return {
       ready: false,
+      repeat: 0,
       result: textResult(
         `Invalid arguments for ${call.name}: the arguments were not valid JSON (${call.argsError}). Call the tool again with valid JSON.`,
         true,
@@ -490,9 +618,11 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
   if (!isPlainObject(call.args)) {
     return {
       ready: false,
+      repeat: 0,
       result: textResult(`Invalid arguments for ${call.name}: the arguments must be a JSON object.`, true),
     };
   }
+  const repeat = countRepeat(env, call);
 
   // Permission gate.
   let decision: GateDecision;
@@ -509,7 +639,7 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
     try {
       const info = { id: call.id, name: call.name, args: call.args, ...(describe ? { describe } : {}) };
       const raced = await Promise.race([gate(info, env.signal), env.aborted]);
-      if (raced === ABORTED) return { ready: false, result: interrupted() };
+      if (raced === ABORTED) return { ready: false, repeat, result: interrupted() };
       decision = raced;
     } catch (err) {
       env.internalError(err);
@@ -532,14 +662,15 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
   if (decision.decision === "deny") {
     return {
       ready: false,
+      repeat,
       result: textResult(
         `Permission denied: ${decision.reason ?? "no reason given"}. Do not retry the same call; choose a different approach or ask the user.`,
         true,
       ),
     };
   }
-  if (env.signal.aborted) return { ready: false, result: interrupted() };
-  return { ready: true, tool };
+  if (env.signal.aborted) return { ready: false, repeat, result: interrupted() };
+  return { ready: true, tool, repeat };
 }
 
 /** Runs one approved tool call. Never throws. */
@@ -574,11 +705,25 @@ async function executePrepared(env: LoopEnv, call: ToolCallContent, tool: Tool):
   return value as unknown as ToolResult;
 }
 
+/** Applies the optional `afterToolCall` hook (successful results only); never throws. */
+async function applyAfterToolCall(env: LoopEnv, call: ToolCallContent, result: ToolResult): Promise<ToolResult> {
+  const hook = env.hooks.afterToolCall;
+  if (!hook || result.isError === true || env.signal.aborted) return result;
+  try {
+    const raced = await Promise.race([hook({ id: call.id, name: call.name, args: call.args }, result, env.signal), env.aborted]);
+    return raced === ABORTED ? result : raced;
+  } catch (err) {
+    env.internalError(err);
+    return result;
+  }
+}
+
 /** Validates, gates and runs one tool call (the sequential path). Never throws. */
 async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolResult> {
   const prepared = await prepareCall(env, call);
-  if (!prepared.ready) return prepared.result;
-  return executePrepared(env, call, prepared.tool);
+  if (!prepared.ready) return withRepeatReminder(prepared.result, call, prepared.repeat);
+  const executed = await executePrepared(env, call, prepared.tool);
+  return withRepeatReminder(await applyAfterToolCall(env, call, executed), call, prepared.repeat);
 }
 
 /**
@@ -589,7 +734,7 @@ async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolRe
  */
 async function processCallsParallel(env: LoopEnv, calls: ToolCallContent[]): Promise<ToolResult[]> {
   const results: ToolResult[] = new Array(calls.length) as ToolResult[];
-  const pending: { index: number; call: ToolCallContent; tool: Tool }[] = [];
+  const pending: { index: number; call: ToolCallContent; tool: Tool; repeat: number }[] = [];
   for (let i = 0; i < calls.length; i++) {
     const call = calls[i]!;
     if (env.signal.aborted) {
@@ -598,14 +743,17 @@ async function processCallsParallel(env: LoopEnv, calls: ToolCallContent[]): Pro
     }
     const prepared = await prepareCall(env, call);
     if (!prepared.ready) {
-      results[i] = await processCall(env, call, async () => prepared.result);
+      results[i] = await processCall(env, call, async () => withRepeatReminder(prepared.result, call, prepared.repeat));
     } else {
-      pending.push({ index: i, call, tool: prepared.tool });
+      pending.push({ index: i, call, tool: prepared.tool, repeat: prepared.repeat });
     }
   }
   await Promise.all(
     pending.map(async (p) => {
-      results[p.index] = await processCall(env, p.call, () => executePrepared(env, p.call, p.tool));
+      results[p.index] = await processCall(env, p.call, async () => {
+        const executed = await executePrepared(env, p.call, p.tool);
+        return withRepeatReminder(await applyAfterToolCall(env, p.call, executed), p.call, p.repeat);
+      });
     }),
   );
   return results;

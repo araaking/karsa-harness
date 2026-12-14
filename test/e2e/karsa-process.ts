@@ -73,7 +73,7 @@ export function assertSafeSpawn(args: string[], env: Record<string, string>, opt
 
   if (opts.memory === "none") {
     const command = args[0];
-    if (command !== "run" && command !== "chat" && command !== "doctor" && command !== "setup" && command !== "trajectory" && command !== "acp") {
+    if (command !== "run" && command !== "chat" && command !== "doctor" && command !== "setup" && command !== "trajectory" && command !== "acp" && command !== "trust") {
       throw new Error(`SAFETY: the e2e helper only runs run, chat, doctor, setup, trajectory or acp (got "${command}")`);
     }
     // Even when memory is off, never leave the real ingatan home reachable.
@@ -103,13 +103,15 @@ export function assertSafeSpawn(args: string[], env: Record<string, string>, opt
 export function buildEnv(opts: KarsaRunOptions): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
-  removeNames(env, ["INGATAN_BUSINESS", "INGATAN_AGENT", "INGATAN_HOME", "KARSA_HOME", "NO_COLOR"]);
+  removeNames(env, ["INGATAN_BUSINESS", "INGATAN_AGENT", "INGATAN_HOME", "KARSA_HOME", "NO_COLOR", "KARSA_TRUST_PROJECT"]);
   for (const k of Object.keys(opts.env ?? {})) {
     if (/^(KARSA_HOME|INGATAN_)/i.test(k)) throw new Error(`SAFETY: pass ${k} through the dedicated options, not env`);
   }
   Object.assign(env, opts.env ?? {});
   env.KARSA_HOME = opts.karsaHome;
   env.NO_COLOR = "1";
+  // E2E fixture projects are the test author's own folders: trust them unless a test opts out.
+  env.KARSA_TRUST_PROJECT = opts.env?.KARSA_TRUST_PROJECT ?? "1";
   env.INGATAN_HOME = opts.memory === "none" ? join(opts.karsaHome, "unused-ingatan-home") : opts.memory.sandbox.env.INGATAN_HOME!;
   return env;
 }

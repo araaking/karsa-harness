@@ -1,4 +1,5 @@
 export {
+  checkpointsDir,
   configPath,
   encodeCwd,
   formatTimestamp,
@@ -11,11 +12,15 @@ export {
   reviewsDir,
   sessionDir,
   sessionLogPath,
+  modelRegistryCachePath,
+  trustPath,
   sessionOutputsDir,
   sessionsRoot,
   skillsDir,
+  skillsBackupsDir,
   type SessionPick,
 } from "./paths";
+export { isFolderTrusted, loadTrustedFolders, setFolderTrusted, trustKey, trustStoreExists } from "./trust";
 export {
   ConfigError,
   ConfigNotFoundError,
@@ -43,6 +48,7 @@ export {
   type Config,
   type ConfigRule,
   type LlmConfig,
+  type LlmFallbackConfig,
   type LlmProviderName,
   type ModeConfig,
   type ParseOptions,
@@ -53,4 +59,5 @@ export {
   type SubagentConfig,
   type TelegramConfig,
   type UiConfig,
+  type VerifyConfig,
 } from "./load";

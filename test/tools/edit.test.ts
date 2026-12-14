@@ -97,8 +97,110 @@ describe("edit", () => {
     }
   });
 
+  test("fuzzy fallback: indent-only miss matches uniquely and is reported", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "if (x) {\n    doThing();\n}\n");
+    const r = await createEditTool({ cwd: tmp.dir }).execute("1", {
+      path: "f.txt",
+      oldText: "\tdoThing();",
+      newText: "\tdoOther();",
+    });
+    expect(r.isError).toBeUndefined();
+    expect(r.details).toMatchObject({ fuzzy: "indent" });
+    expect(await read("f.txt")).toBe("if (x) {\n    doOther();\n}\n");
+  });
+
+  test("fuzzy fallback refuses an ambiguous indent-insensitive match", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "  same();\n    same();\n");
+    const r = await createEditTool({ cwd: tmp.dir }).execute("1", { path: "f.txt", oldText: "\tsame();", newText: "\tdiff();" });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("indent-insensitive search found 2");
+    expect(await read("f.txt")).toBe("  same();\n    same();\n");
+  });
+
+  test("multi-edit applies several replacements matched against the original", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "alpha\nbeta\ngamma\n");
+    const r = await createEditTool({ cwd: tmp.dir }).execute("1", {
+      path: "f.txt",
+      edits: [
+        { oldText: "alpha", newText: "ALPHA" },
+        { oldText: "gamma", newText: "GAMMA\nextra" },
+      ],
+    });
+    expect(r.isError).toBeUndefined();
+    expect(await read("f.txt")).toBe("ALPHA\nbeta\nGAMMA\nextra\n");
+    expect(r.details).toMatchObject({ editsApplied: 2 });
+    expect((r.details as { diffs?: unknown[] }).diffs).toHaveLength(2);
+  });
+
+  test("multi-edit is all-or-nothing when one edit fails", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "alpha\nbeta\n");
+    const r = await createEditTool({ cwd: tmp.dir }).execute("1", {
+      path: "f.txt",
+      edits: [
+        { oldText: "alpha", newText: "ALPHA" },
+        { oldText: "missing", newText: "x" },
+      ],
+    });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("Edit 2");
+    expect(await read("f.txt")).toBe("alpha\nbeta\n");
+  });
+
+  test("multi-edit refuses overlapping ranges", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "abcdef\n");
+    const r = await createEditTool({ cwd: tmp.dir }).execute("1", {
+      path: "f.txt",
+      edits: [
+        { oldText: "abc", newText: "x" },
+        { oldText: "cd", newText: "y" },
+      ],
+    });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("overlap");
+    expect(await read("f.txt")).toBe("abcdef\n");
+  });
+
   test("describe", () => {
     const d = createEditTool({ cwd: tmp.dir }).describe!({ path: "e.txt", oldText: "a", newText: "b" });
     expect(d).toEqual({ action: "edit", resource: join(tmp.dir, "e.txt"), summary: `Edit ${join(tmp.dir, "e.txt")}` });
+  });
+
+  test("line-1 BOM edit keeps BOM once and strips any duplicated BOM", async () => {
+    await writeFile(join(tmp.dir, "bom.txt"), "\uFEFFfirst\nsecond\n");
+    const r = await createEditTool({ cwd: tmp.dir }).execute("1", {
+      path: "bom.txt",
+      oldText: "first",
+      newText: "\uFEFFFIRST",
+    });
+    expect(r.isError).toBeUndefined();
+    expect(await read("bom.txt")).toBe("\uFEFFFIRST\nsecond\n");
+  });
+
+  test("fuzzy fallback handles leading blank line parity, over-indent, and reports real diff", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "fn() {\n    keep();\n}\n");
+    const r = await createEditTool({ cwd: tmp.dir }).execute("1", {
+      path: "f.txt",
+      oldText: "\n\tkeep();",
+      newText: "\n\t  next();",
+    });
+    expect(r.isError).toBeUndefined();
+    expect(await read("f.txt")).toBe("fn() {\n      next();\n}\n");
+    expect(r.details).toMatchObject({
+      fuzzy: "indent",
+      diff: { oldText: "    keep();", newText: "      next();" },
+    });
+  });
+
+  test("mixed line-ending multi-edit keeps untouched CRLF lines intact", async () => {
+    await writeFile(join(tmp.dir, "mix.txt"), "top\r\nmid\nlast\r\n");
+    const r = await createEditTool({ cwd: tmp.dir }).execute("1", {
+      path: "mix.txt",
+      edits: [
+        { oldText: "top", newText: "TOP" },
+        { oldText: "last", newText: "LAST" },
+      ],
+    });
+    expect(r.isError).toBeUndefined();
+    expect(await read("mix.txt")).toBe("TOP\r\nmid\nLAST\r\n");
   });
 });

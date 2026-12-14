@@ -20,7 +20,11 @@ describe("first prompt: session start and context blocks", () => {
       { type: "text", text: "hello" },
     ]);
     const secondUser = h.llm.requests[1]?.messages[2];
-    expect(secondUser).toEqual({ role: "user", content: [{ type: "text", text: "again" }] });
+    expect(secondUser?.role).toBe("user");
+    // The outgoing copy carries the ephemeral per-turn status line (never stored in history).
+    const secondTexts = (secondUser?.content ?? []).map((c) => (c.type === "text" ? c.text : ""));
+    expect(secondTexts[0]).toBe("again");
+    expect(secondTexts.join("\n")).toContain("[karsa status: turn 1/50");
   });
 
   test("onSessionStart is called once, before the context providers", async () => {

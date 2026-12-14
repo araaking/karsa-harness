@@ -230,8 +230,8 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
     const runs = main.filter((e: { type: string }) => e.type === "review/run");
     expect(runs).toHaveLength(1);
     expect(runs[0].data).toMatchObject({ kind: "memory", reason: "end_turn", toolCalls: ["fake_note"], saved: ["fake_note"], logPath: join(dir, "reviews", "1.jsonl") });
-    // No second review at exit: nothing new happened since.
-    expect(await readdir(join(dir, "reviews"))).toEqual(["1.jsonl"]);
+    // No second review at exit: nothing new happened since. (The .lock is the file sink's writer guard.)
+    expect((await readdir(join(dir, "reviews"))).filter((f) => f.endsWith(".jsonl"))).toEqual(["1.jsonl"]);
   });
 
   test("the review never sees tools it does not have: a call to write is an unknown tool, not a permission prompt", async () => {

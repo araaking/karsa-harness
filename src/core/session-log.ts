@@ -1,5 +1,5 @@
-import { appendFile, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { link, mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import type { Content, Message, Usage } from "../llm/types";
 import type { StopReason } from "./types";
 
@@ -43,7 +43,14 @@ export interface EntryDataMap {
    * A context compaction: everything replayed before this entry was replaced by `summary`,
    * keeping the newest `keepRecent` messages (see `applyCompaction` in compaction.ts).
    */
-  "compaction/run": { summary: string; keepRecent: number; droppedMessages: number };
+  "compaction/run": {
+    summary: string;
+    keepRecent: number;
+    droppedMessages: number;
+    via?: "llm" | "deterministic";
+    usage?: Usage;
+    cost?: number;
+  };
 }
 
 /** Outcome of one background review run. */
@@ -84,14 +91,161 @@ export function createMemorySink(): MemorySink {
   };
 }
 
-/** Appends one JSON object per line. The path is always supplied by the caller. */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as { code?: unknown } | null)?.code === "EPERM";
+  }
+}
+
+let lockTmpCounter = 0;
+
+/**
+ * Single-writer guard: `<path>.lock` holds the owner's pid. Uses temp-file + hardlink so the pid
+ * is present atomically from creation (with an `open("wx")` fallback if hardlinks are unsupported).
+ * A live other-process owner refuses; a dead (or our own) lock is broken and replaced.
+ */
+async function acquireWriterLock(path: string): Promise<void> {
+  const lockPath = `${path}.lock`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const tmpPath = `${lockPath}.${process.pid}.${++lockTmpCounter}.tmp`;
+    let linked = false;
+    try {
+      await writeFile(tmpPath, `${process.pid}\n`, "utf8");
+      try {
+        await link(tmpPath, lockPath);
+        linked = true;
+      } catch (e) {
+        const code = (e as { code?: unknown } | null)?.code;
+        if (code === "EEXIST") {
+          // Handle below as existing lock.
+        } else if (code === "EPERM" || code === "EXDEV" || code === "ENOSYS" || code === "EACCES") {
+          const fh = await open(lockPath, "wx");
+          try {
+            await fh.writeFile(`${process.pid}\n`, "utf8");
+          } finally {
+            await fh.close();
+          }
+          linked = true;
+        } else {
+          throw e;
+        }
+      }
+    } finally {
+      await unlink(tmpPath).catch(() => {});
+    }
+    if (linked) return;
+
+    let raw = "";
+    try {
+      raw = await readFile(lockPath, "utf8");
+    } catch {
+      continue; // lock vanished between link and read; retry
+    }
+    let pid = Number.parseInt(raw.trim(), 10) || undefined;
+    if (pid === undefined) {
+      // If another process just created the lock via fallback open("wx") before writing its pid,
+      // wait briefly before assuming it is corrupt/abandoned.
+      const st = await stat(lockPath).catch(() => undefined);
+      if (st && Date.now() - st.mtimeMs < 1000) {
+        await new Promise<void>((r) => setTimeout(r, 30));
+        raw = await readFile(lockPath, "utf8").catch(() => "");
+        pid = Number.parseInt(raw.trim(), 10) || undefined;
+      }
+    }
+    if (pid !== undefined && pid !== process.pid && pidAlive(pid)) {
+      throw new Error(
+        `the session log ${path} is already open by process ${pid}; refusing a second writer`,
+      );
+    }
+    await unlink(lockPath).catch(() => {});
+  }
+  throw new Error(`could not take the writer lock for ${path}`);
+}
+
+/**
+ * Repairs a torn tail left by a crash mid-write: a last line that does not parse as JSON is
+ * truncated away; a complete last line that merely lacks its newline is kept (the caller writes
+ * the newline before the next entry). Returns whether a separating newline is due.
+ */
+async function repairTornTail(path: string): Promise<boolean> {
+  let fh;
+  try {
+    fh = await open(path, "r+");
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code === "ENOENT") return false;
+    throw e;
+  }
+  try {
+    const { size } = await fh.stat();
+    if (size === 0) return false;
+    const tailBytes = Math.min(size, 1024 * 1024);
+    const buf = Buffer.alloc(tailBytes);
+    await fh.read(buf, 0, tailBytes, size - tailBytes);
+    const lastNl = buf.lastIndexOf(0x0a);
+    if (lastNl === buf.length - 1) return false; // ends with a newline: clean
+    if (lastNl === -1 && size > tailBytes) return true; // one huge line: leave it, just separate
+    const tailBuf = buf.subarray(lastNl + 1);
+    const tail = tailBuf.toString("utf8");
+    if (tail.trim() === "") return false;
+    try {
+      JSON.parse(tail);
+      return true; // complete entry, missing only its newline
+    } catch {
+      // Truncate exact raw byte count, never UTF-8 re-encoded byteLength (U+FFFD inflates bytes).
+      await fh.truncate(size - tailBuf.length);
+      return false;
+    }
+  } finally {
+    await fh.close();
+  }
+}
+
+const fileQueues = new Map<string, Promise<void>>();
+
+/**
+ * Appends one JSON object per line, fsynced per entry, serialized within the process (even across
+ * multiple sinks targeting the same path), guarded against a second writer process, and repaired
+ * (torn tail truncated) on first open. The path is always supplied by the caller.
+ */
 export function createFileSink(path: string): SessionSink {
-  let ready: Promise<unknown> | undefined;
+  const queueKey = resolve(path);
+  let ready = false;
+  let needsNewline = false;
+  const ensureReady = async (): Promise<void> => {
+    if (ready) return;
+    await mkdir(dirname(path), { recursive: true });
+    await acquireWriterLock(path);
+    needsNewline = await repairTornTail(path);
+    ready = true;
+  };
   return {
-    async append(entry) {
-      ready ??= mkdir(dirname(path), { recursive: true });
-      await ready;
-      await appendFile(path, JSON.stringify(entry) + "\n", "utf8");
+    append(entry) {
+      const line = JSON.stringify(entry) + "\n";
+      const prev = fileQueues.get(queueKey) ?? Promise.resolve();
+      const task = prev.then(async () => {
+        await ensureReady();
+        const fh = await open(path, "a");
+        try {
+          if (needsNewline) {
+            await fh.write("\n");
+            needsNewline = false;
+          }
+          await fh.write(line);
+          await fh.sync();
+        } finally {
+          await fh.close();
+        }
+      });
+      // Keep the chain alive for later appends even when this one failed, and prune when idle.
+      const next = task.catch(() => {});
+      fileQueues.set(queueKey, next);
+      void next.finally(() => {
+        if (fileQueues.get(queueKey) === next) fileQueues.delete(queueKey);
+      });
+      return task;
     },
   };
 }

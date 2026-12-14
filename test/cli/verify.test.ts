@@ -1,0 +1,134 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { parseConfig, stringifyConfig } from "../../src/config";
+import { createVerifyHook, formatVerifyBlock, runVerifyCommand } from "../../src/cli/verify";
+import { textReply, toolCallTurn } from "../support/fake-llm";
+import { makeAgent, textOfMessage, textTool } from "../support/agent-helpers";
+import { makeTmp } from "../tools/helpers";
+
+let tmp: Awaited<ReturnType<typeof makeTmp>>;
+beforeEach(async () => {
+  tmp = await makeTmp();
+});
+afterEach(async () => {
+  await tmp.cleanup();
+});
+
+describe("runVerifyCommand (real shell)", () => {
+  test("runs a command and captures output + exit code", async () => {
+    const ok = await runVerifyCommand("echo verify-works", tmp.dir);
+    expect(ok.exitCode).toBe(0);
+    expect(ok.output).toContain("verify-works");
+    const bad = await runVerifyCommand("echo oops; exit 3", tmp.dir);
+    expect(bad.exitCode).toBe(3);
+    expect(bad.output).toContain("oops");
+  }, 30_000);
+
+  test("times out instead of hanging", async () => {
+    const run = await runVerifyCommand("sleep 10", tmp.dir, { timeoutS: 1 });
+    expect(run.timedOut).toBe(true);
+  }, 30_000);
+
+  test("formatVerifyBlock caps long output", () => {
+    const block = formatVerifyBlock("bun test", {
+      exitCode: 1,
+      output: "x".repeat(50_000),
+      timedOut: false,
+      durationMs: 1500,
+    });
+    expect(block).toContain("[verify] bun test -> exit 1 (2s)");
+    expect(block.length).toBeLessThan(10_000);
+  });
+});
+
+describe("createVerifyHook through the agent loop", () => {
+  test("appends the verify block after write only", async () => {
+    const hook = createVerifyHook({
+      command: "bun run typecheck",
+      cwd: tmp.dir,
+      run: async () => ({ exitCode: 2, output: "src/a.ts(1,1): error TS0000", timedOut: false, durationMs: 10 }),
+    });
+    const { agent } = makeAgent(
+      [
+        toolCallTurn([{ id: "c1", name: "write", args: { path: "a.ts" } }]),
+        toolCallTurn([{ id: "c2", name: "read", args: {} }]),
+        textReply("done"),
+      ],
+      {
+        tools: [textTool("write", () => "wrote"), textTool("read", () => "read it")],
+        hooks: { afterToolCall: hook },
+      },
+    );
+    await agent.prompt("go");
+    const tools = agent.messages.filter((m) => m.role === "tool").map((m) => textOfMessage(m));
+    expect(tools[0]).toContain("wrote");
+    expect(tools[0]).toContain("[verify] bun run typecheck -> exit 2");
+    expect(tools[0]).toContain("error TS0000");
+    expect(tools[1]).toBe("read it");
+  });
+
+  test("a throwing hook leaves the result untouched and is reported", async () => {
+    const { agent, errors } = makeAgent(
+      [toolCallTurn([{ id: "c1", name: "write", args: {} }]), textReply("done")],
+      {
+        tools: [textTool("write", () => "wrote")],
+        hooks: {
+          afterToolCall: async () => {
+            throw new Error("hook boom");
+          },
+        },
+      },
+    );
+    await agent.prompt("go");
+    const tool = agent.messages.find((m) => m.role === "tool")!;
+    expect(textOfMessage(tool)).toBe("wrote");
+    expect(errors).toHaveLength(1);
+  });
+
+  test("runVerifyCommand honours AbortSignal and createVerifyHook serializes concurrent edits", async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+    const aborted = await runVerifyCommand("sleep 10", tmp.dir, { timeoutS: 30, signal: ac.signal });
+    expect(aborted.exitCode).not.toBe(0);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const hook = createVerifyHook({
+      command: "echo check",
+      cwd: tmp.dir,
+      run: async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        inFlight--;
+        return { exitCode: 0, output: "ok", timedOut: false, durationMs: 25 };
+      },
+    });
+    const baseCall = { id: "c", name: "edit", args: {}, describe: { action: "edit", resource: "a", summary: "e" } };
+    const res = { content: [{ type: "text" as const, text: "edited" }] };
+    await Promise.all([
+      hook(baseCall, res),
+      hook({ ...baseCall, id: "c2" }, res),
+    ]);
+    expect(maxInFlight).toBe(1);
+  }, 30_000);
+});
+
+describe("[verify] config", () => {
+  const OPTS = { defaultMemoryProvider: "default-mem" };
+  const base = `
+[llm]
+provider = "openai-compat"
+model = "m"
+base_url = "http://localhost:8080/v1"
+api_key_env = ""
+`;
+  test("parses and round-trips", () => {
+    const c = parseConfig(`${base}\n[verify]\ncommand = "bun run typecheck"\ntimeout_s = 30\n`, OPTS);
+    expect(c.verify).toEqual({ command: "bun run typecheck", timeoutS: 30 });
+    expect(parseConfig(stringifyConfig(c), OPTS).verify).toEqual(c.verify);
+  });
+  test("absent section stays absent; empty command rejected", () => {
+    expect(parseConfig(base, OPTS).verify).toBeUndefined();
+    expect(() => parseConfig(`${base}\n[verify]\ncommand = ""\n`, OPTS)).toThrow("verify.command");
+  });
+});

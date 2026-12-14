@@ -1,11 +1,14 @@
-// `karsa sessions`: list earlier sessions (any project), resume one, or branch one into a new
-// session that continues from a copy of its log prefix.
+// `karsa sessions`: list earlier sessions (any project), search session logs, resume one, or
+// branch one into a new session that continues from a copy of its log prefix.
 
 import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
-import { resolveHome } from "../config";
+import { parseSessionFolder, resolveHome, sessionLogPath, sessionsRoot } from "../config";
 import { formatListedSession, listStoredSessions } from "./acp-store";
 import { chatCommand } from "./chat";
 import { CliError, type CliDeps } from "./deps";
@@ -23,6 +26,7 @@ Options:
       --branch <ref>  Start a new session from a copy of that session's log, then chat in the
                       branch; the original is untouched
       --at <seq>      With --branch: copy entries up to this seq instead of the whole log
+      --search <text> Search session contents for words; ranked by hit count, with a snippet
       --model <id>    (with --resume/--branch) model for the chat
       --mode <m>      (with --resume/--branch) minimal, standard or parallel
       --allow <x>     (with --resume/--branch) allow a tool or bash prefix, repeatable
@@ -36,12 +40,233 @@ const SESSIONS_OPTIONS = {
   resume: { type: "string" },
   branch: { type: "string" },
   at: { type: "string" },
+  search: { type: "string" },
   model: { type: "string" },
   mode: { type: "string" },
   allow: { type: "string", multiple: true },
   "allow-all": { type: "boolean" },
   help: { type: "boolean", short: "h" },
 } as const;
+
+const MAX_SEARCH_LOG_BYTES = 50 * 1024 * 1024;
+const MAX_LINE_BYTES = 4 * 1024 * 1024;
+
+export interface SessionSearchHit {
+  sessionId: string;
+  cwd: string;
+  updatedAt: string;
+  score: number;
+  snippet: string;
+}
+
+/** Strips ANSI CSI/OSC sequences and control chars before printing untrusted log snippets to stdout. */
+function stripControlChars(s: string): string {
+  return s
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, " ")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, " ")
+    .replace(/[\x00-\x1f\x7f]/g, " ");
+}
+
+/** Texts worth searching in one log entry (user words, assistant text, tool results). */
+function entryTexts(entry: { type: string; data: unknown }): string[] {
+  const d = entry.data;
+  if (typeof d !== "object" || d === null) return [];
+  const rec = d as Record<string, unknown>;
+  const texts: string[] = [];
+  const pushContent = (content: unknown): void => {
+    if (!Array.isArray(content)) return;
+    for (const c of content) {
+      if (typeof c === "object" && c !== null && (c as { type?: unknown }).type === "text") {
+        const t = (c as { text?: unknown }).text;
+        if (typeof t === "string") texts.push(t);
+      }
+    }
+  };
+  if (entry.type === "user/message" && typeof rec.text === "string") texts.push(rec.text);
+  if (entry.type === "assistant/message") pushContent((rec.message as { content?: unknown } | undefined)?.content);
+  if (entry.type === "tool/result") pushContent(rec.content);
+  return texts;
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  if (needle === "") return 0;
+  let count = 0;
+  let from = 0;
+  for (;;) {
+    const i = haystack.indexOf(needle, from);
+    if (i === -1) return count;
+    count++;
+    from = i + needle.length;
+  }
+}
+
+function makeSnippet(texts: string[], terms: string[]): string {
+  let best = "";
+  let bestScore = 0;
+  for (const t of texts) {
+    const lower = t.toLowerCase();
+    let distinct = 0;
+    let count = 0;
+    for (const term of terms) {
+      const n = countOccurrences(lower, term);
+      if (n > 0) {
+        distinct++;
+        count += n;
+      }
+    }
+    const score = distinct * 1000 + count;
+    if (score > bestScore) {
+      bestScore = score;
+      best = t;
+    }
+  }
+  const flat = stripControlChars(best).replace(/\s+/g, " ").trim();
+  const lower = flat.toLowerCase();
+  let at = -1;
+  for (const term of terms) {
+    const i = lower.indexOf(term);
+    if (i !== -1 && (at === -1 || i < at)) at = i;
+  }
+  if (at === -1) return flat.slice(0, 160);
+  const start = Math.max(0, at - 70);
+  const end = Math.min(flat.length, at + 90);
+  return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
+}
+
+async function scanLogForTerms(
+  logPath: string,
+  terms: string[],
+): Promise<{ sessionId: string; cwd: string; score: number; distinctHits: number; snippet: string } | undefined> {
+  const rl = createInterface({
+    input: createReadStream(logPath, { encoding: "utf8" }),
+    crlfDelay: Infinity,
+  });
+  let sessionId: string | undefined;
+  let cwd: string | undefined;
+  let totalHits = 0;
+  const matchedTerms = new Set<string>();
+  let bestText = "";
+  let bestLineScore = 0;
+
+  try {
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (line === "") continue;
+      if (sessionId !== undefined) {
+        // Quick skip before JSON.parse for lines that cannot carry searchable text or are giant blobs.
+        if (
+          !line.includes('"user/message"') &&
+          !line.includes('"assistant/message"') &&
+          !line.includes('"tool/result"')
+        ) {
+          continue;
+        }
+        if (line.length > MAX_LINE_BYTES) continue;
+      }
+      let obj: unknown;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue; // tolerate corrupt individual lines instead of dropping the whole session
+      }
+      if (typeof obj !== "object" || obj === null) continue;
+      const rec = obj as Record<string, unknown>;
+      if (rec.type === "session" && typeof rec.id === "string" && typeof rec.cwd === "string") {
+        sessionId = rec.id;
+        cwd = rec.cwd;
+        continue;
+      }
+      if (typeof rec.type !== "string") continue;
+      const texts = entryTexts({ type: rec.type, data: rec.data });
+      for (const t of texts) {
+        const lower = t.toLowerCase();
+        let lineDistinct = 0;
+        let lineCount = 0;
+        for (const term of terms) {
+          const n = countOccurrences(lower, term);
+          if (n > 0) {
+            matchedTerms.add(term);
+            totalHits += n;
+            lineDistinct++;
+            lineCount += n;
+          }
+        }
+        const lineScore = lineDistinct * 1000 + lineCount;
+        if (lineScore > bestLineScore) {
+          bestLineScore = lineScore;
+          bestText = t;
+        }
+      }
+    }
+  } finally {
+    rl.close();
+  }
+
+  if (sessionId === undefined || cwd === undefined || totalHits === 0) return undefined;
+  return {
+    sessionId,
+    cwd,
+    score: totalHits,
+    distinctHits: matchedTerms.size,
+    snippet: makeSnippet([bestText], terms),
+  };
+}
+
+/**
+ * Streaming full-text search across stored session logs: deduplicated query words are scored by
+ * distinct term coverage first and total hit count second over user/assistant/tool texts.
+ */
+export async function searchStoredSessions(
+  home: string,
+  query: string,
+  opts: { cwd?: string; limit?: number; maxScan?: number } = {},
+): Promise<SessionSearchHit[]> {
+  const terms = [...new Set(query.toLowerCase().split(/\s+/).filter((t) => t !== ""))];
+  if (terms.length === 0) return [];
+  const roots =
+    opts.cwd !== undefined
+      ? [sessionsRoot(home, opts.cwd)]
+      : await readdir(join(home, "sessions"))
+          .catch(() => [])
+          .then((names) => names.map((n) => join(home, "sessions", n)));
+  const found: { dir: string; id: string; mtimeMs: number; size: number }[] = [];
+  for (const root of roots) {
+    for (const name of await readdir(root).catch(() => [])) {
+      const parsed = parseSessionFolder(name);
+      if (!parsed) continue;
+      const dir = join(root, name);
+      try {
+        const info = await stat(sessionLogPath(dir));
+        if (info.size <= MAX_SEARCH_LOG_BYTES) {
+          found.push({ dir, id: parsed.id, mtimeMs: info.mtimeMs, size: info.size });
+        }
+      } catch {
+        // not a session folder
+      }
+    }
+  }
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const hits: (SessionSearchHit & { distinctHits: number })[] = [];
+  for (const f of found.slice(0, opts.maxScan ?? 200)) {
+    const res = await scanLogForTerms(sessionLogPath(f.dir), terms).catch(() => undefined);
+    if (!res) continue;
+    hits.push({
+      sessionId: res.sessionId,
+      cwd: res.cwd,
+      updatedAt: new Date(f.mtimeMs).toISOString(),
+      score: res.score,
+      distinctHits: res.distinctHits,
+      snippet: res.snippet,
+    });
+  }
+  hits.sort(
+    (a, b) =>
+      b.distinctHits - a.distinctHits ||
+      b.score - a.score ||
+      (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0),
+  );
+  return hits.slice(0, opts.limit ?? 20).map(({ distinctHits: _d, ...rest }) => rest);
+}
 
 export async function sessionsCommand(args: string[], deps: CliDeps): Promise<number> {
   const { values } = parseArgs({ args, options: SESSIONS_OPTIONS, allowPositionals: false, strict: true });
@@ -58,8 +283,14 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
   for (const a of values.allow ?? []) forward.push("--allow", a);
   if (values["allow-all"] === true) forward.push("--allow-all");
 
+  if (values.search !== undefined && (values.resume !== undefined || values.branch !== undefined)) {
+    throw new CliError("--search cannot be combined with --resume or --branch.", 2);
+  }
   if (values.resume !== undefined && values.branch !== undefined) {
     throw new CliError("Give either --resume or --branch, not both.", 2);
+  }
+  if (values.resume === undefined && values.branch === undefined && forward.length > 0) {
+    throw new CliError("--model, --mode, --allow and --allow-all only apply together with --resume or --branch.", 2);
   }
   if (values.resume !== undefined) {
     return chatCommand(["--resume", values.resume, ...forward], deps);
@@ -87,6 +318,16 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
     limit = Math.min(n, 500);
   }
   const dir = values.cwd !== undefined ? (isAbsolute(values.cwd) ? values.cwd : resolve(deps.cwd, values.cwd)) : undefined;
+  if (values.search !== undefined) {
+    if (values.search.trim() === "") throw new CliError("--search needs a non-empty query.", 2);
+    const hits = await searchStoredSessions(home, values.search, { ...(dir !== undefined ? { cwd: dir } : {}), limit });
+    if (hits.length === 0) out(`No sessions match "${values.search}".`);
+    for (const h of hits) {
+      out(`${h.sessionId}  ${h.updatedAt}  ${h.cwd}  (${h.score} hit${h.score === 1 ? "" : "s"})`);
+      out(`  ${h.snippet}`);
+    }
+    return 0;
+  }
   const page = await listStoredSessions(home, { ...(dir !== undefined ? { cwd: dir } : {}), offset: 0, limit });
   if (page.sessions.length === 0) {
     out(dir !== undefined ? `No sessions for ${dir} yet.` : "No sessions yet.");

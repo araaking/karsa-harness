@@ -1,4 +1,5 @@
 import path from "node:path";
+import { realExistingSync } from "../core";
 import { commandVariants, isCompound } from "./bash-analysis";
 
 /** An explicit rule from config. `resource` supports `*` wildcards. */
@@ -34,12 +35,23 @@ export function normalizePath(target: string, cwd: string, platform: Platform): 
   return platform === "win32" ? resolved.replace(/\\/g, "/").toLowerCase() : resolved;
 }
 
-/** After resolving both, is `target` equal to `cwd` or beneath it? Empty targets are never inside. */
+/** Resolves symlinks on the host platform so symlinked paths inside `cwd` cannot escape containment. */
+export function resolveRealTarget(target: string, cwd: string, platform: Platform): string | undefined {
+  const p = pathApi(platform);
+  const full = p.resolve(cwd, target);
+  if (platform !== process.platform) return full;
+  return realExistingSync(full);
+}
+
+/** After resolving both (following symlinks on the host OS), is `target` equal to `cwd` or beneath it? Empty targets are never inside. */
 export function isInsideCwd(target: string, cwd: string, platform: Platform): boolean {
   if (target.trim() === "") return false;
   const p = pathApi(platform);
-  const base = p.resolve(cwd);
-  const full = p.resolve(base, target);
+  const rawBase = p.resolve(cwd);
+  const rawFull = p.resolve(rawBase, target);
+  const base = platform === process.platform ? realExistingSync(rawBase) : rawBase;
+  const full = platform === process.platform ? realExistingSync(rawFull) : rawFull;
+  if (base === undefined || full === undefined) return false;
   const fold = (s: string): string => (platform === "win32" ? s.toLowerCase() : s);
   const rel = p.relative(fold(base), fold(full));
   if (rel === "") return true;
@@ -51,18 +63,47 @@ function foldPattern(pattern: string, platform: Platform): string {
   return platform === "win32" ? pattern.replace(/\\/g, "/").toLowerCase() : pattern;
 }
 
+function realizeAllowPattern(pattern: string, platform: Platform): string {
+  if (platform !== process.platform) return foldPattern(pattern, platform);
+  const star = pattern.indexOf("*");
+  const prefix = star === -1 ? pattern : pattern.slice(0, star);
+  const sepIdx = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
+  if (sepIdx <= 0) return foldPattern(pattern, platform);
+  const dirPart = prefix.slice(0, sepIdx);
+  const rest = pattern.slice(sepIdx);
+  const realDir = realExistingSync(dirPart);
+  return foldPattern(realDir !== undefined ? `${realDir}${rest}` : pattern, platform);
+}
+
+function actionMatches(ruleAction: string, action: string, toolName?: string): boolean {
+  if (globMatch(ruleAction, action)) return true;
+  return toolName !== undefined && toolName !== action && globMatch(ruleAction, toolName);
+}
+
 export interface MatchContext {
   cwd: string;
   platform: Platform;
 }
 
 /** Broad matching, used for deny and ask rules: compound commands are checked per segment too. */
-export function ruleMatchesBroad(rule: Rule, action: string, resource: string, ctx: MatchContext): boolean {
-  if (!globMatch(rule.action, action)) return false;
+export function ruleMatchesBroad(
+  rule: Rule,
+  action: string,
+  resource: string,
+  ctx: MatchContext,
+  toolName?: string,
+): boolean {
+  if (!actionMatches(rule.action, action, toolName)) return false;
   if (rule.resource === "*") return true;
   if (action === "bash") return commandVariants(resource).some((v) => globMatch(rule.resource, v));
   if (PATH_ACTIONS.has(action) && resource !== "") {
-    return globMatch(foldPattern(rule.resource, ctx.platform), normalizePath(resource, ctx.cwd, ctx.platform));
+    const pat = foldPattern(rule.resource, ctx.platform);
+    if (globMatch(pat, normalizePath(resource, ctx.cwd, ctx.platform))) return true;
+    const real = resolveRealTarget(resource, ctx.cwd, ctx.platform);
+    if (real !== undefined && globMatch(realizeAllowPattern(rule.resource, ctx.platform), normalizePath(real, ctx.cwd, ctx.platform))) {
+      return true;
+    }
+    return false;
   }
   return globMatch(rule.resource, resource);
 }
@@ -71,15 +112,23 @@ export function ruleMatchesBroad(rule: Rule, action: string, resource: string, c
  * Strict matching, used for allow rules. A compound bash command only matches a rule whose resource
  * is exactly `*`; everything else must match the whole command string.
  */
-export function ruleMatchesAllow(rule: Rule, action: string, resource: string, ctx: MatchContext): boolean {
-  if (!globMatch(rule.action, action)) return false;
+export function ruleMatchesAllow(
+  rule: Rule,
+  action: string,
+  resource: string,
+  ctx: MatchContext,
+  toolName?: string,
+): boolean {
+  if (!actionMatches(rule.action, action, toolName)) return false;
   if (rule.resource === "*") return true;
   if (action === "bash") {
     if (isCompound(resource)) return false;
     return globMatch(rule.resource, resource.trim());
   }
   if (PATH_ACTIONS.has(action) && resource !== "") {
-    return globMatch(foldPattern(rule.resource, ctx.platform), normalizePath(resource, ctx.cwd, ctx.platform));
+    const real = resolveRealTarget(resource, ctx.cwd, ctx.platform);
+    if (real === undefined) return false;
+    return globMatch(realizeAllowPattern(rule.resource, ctx.platform), normalizePath(real, ctx.cwd, ctx.platform));
   }
   return globMatch(rule.resource, resource);
 }
@@ -100,16 +149,19 @@ export function resolveConfigRules(
   resource: string,
   ctx: MatchContext,
   exactAction?: string,
+  toolName?: string,
 ): ConfigVerdict | undefined {
   for (const rule of rules) {
-    if (rule.effect === "deny" && ruleMatchesBroad(rule, action, resource, ctx)) return { effect: "deny", rule };
+    if (rule.effect === "deny" && ruleMatchesBroad(rule, action, resource, ctx, toolName)) return { effect: "deny", rule };
   }
   for (let i = rules.length - 1; i >= 0; i--) {
     const rule = rules[i] as Rule;
-    if (rule.effect === "ask" && ruleMatchesBroad(rule, action, resource, ctx)) return { effect: "ask", rule };
+    if (rule.effect === "ask" && ruleMatchesBroad(rule, action, resource, ctx, toolName)) return { effect: "ask", rule };
     if (rule.effect === "allow") {
       if (exactAction !== undefined && rule.action !== exactAction) continue;
-      if (ruleMatchesAllow(rule, action, resource, ctx)) return { effect: "allow", rule };
+      if (ruleMatchesAllow(rule, action, resource, ctx, exactAction !== undefined ? undefined : toolName)) {
+        return { effect: "allow", rule };
+      }
     }
   }
   return undefined;

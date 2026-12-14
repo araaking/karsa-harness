@@ -1,7 +1,7 @@
 // Finding skills on disk. A skill is a folder `<root>/<name>/SKILL.md`.
 
-import { readFile, readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative } from "node:path";
 import { parseFrontmatter } from "./frontmatter";
 import { errnoCode, errorMessage } from "./util";
 
@@ -121,6 +121,15 @@ export async function loadSkill(root: SkillRoot, name: string): Promise<LoadResu
   try {
     const s = await stat(file);
     if (!s.isFile()) return { kind: "absent" };
+    if (root.scope === "project") {
+      // Never let a symlinked project skill read files outside `.agents/skills` into the prompt.
+      const realRoot = await realpath(root.dir);
+      const realFile = await realpath(file);
+      const rel = relative(realRoot, realFile);
+      if (rel.startsWith("..") || isAbsolute(rel)) {
+        return { kind: "invalid", error: `${file} resolves outside the project skills folder.` };
+      }
+    }
     if (s.size > MAX_SKILL_FILE_BYTES) {
       return { kind: "invalid", error: `${file} is larger than ${MAX_SKILL_FILE_BYTES} bytes.` };
     }

@@ -25,8 +25,9 @@ import {
 import { connectMcpServers, type McpServerInput } from "../mcp";
 import { resolveHome, type SessionModeName } from "../config";
 import { conversationItems, type Tool } from "../core";
-import { contextWindowOf } from "../llm";
 import { truncateMiddle } from "../tools";
+import { capDiffText, looksBinary } from "../tools/util";
+import { deleteCheckpoints } from "./checkpoints";
 import { startReviewer } from "./review";
 import { EXIT_REVIEW_NOTICE } from "./chat";
 import { errorMessage, type CliDeps, type InStream } from "./deps";
@@ -36,7 +37,7 @@ import {
   listStoredSessions,
   readStoredConversation,
 } from "./acp-store";
-import { loadCliConfig, openSession, resolveApiKey, shellBaseEnv, type LoadedConfig } from "./session";
+import { loadCliConfig, openSession, resolveApiKey, secretEnvNames, shellBaseEnv, type LoadedConfig } from "./session";
 import { loadSessionForResume } from "./session-store";
 
 export const ACP_HELP = `Usage: karsa acp [options]
@@ -134,9 +135,16 @@ export async function acpCommand(args: string[], deps: CliDeps): Promise<number>
     stderr(`error: ${startupError}\n`);
   }
   const home = loaded?.home ?? resolveHome(deps.env, deps.homedir ?? homedir());
-  const apiKeyName = loaded?.config.llm.apiKeyEnv ?? "";
-  const apiKey = apiKeyName !== "" ? deps.env[apiKeyName] : undefined;
-  const redact = (text: string): string => (apiKey ? text.split(apiKey).join("***") : text);
+  const secretValues = loaded
+    ? secretEnvNames(loaded.config)
+        .map((name) => deps.env[name])
+        .filter((v): v is string => v !== undefined && v !== "")
+    : [];
+  const redact = (text: string): string => {
+    let out = text;
+    for (const secret of secretValues) out = out.split(secret).join("***");
+    return out;
+  };
 
   const skipExitReview = new AbortController();
   const input = createLineSource(deps.stdin);
@@ -282,12 +290,43 @@ function clientWriteTool(fs: ClientFs, cwd: string): Tool {
       const content = typeof p.content === "string" ? p.content : undefined;
       if (path === "" || content === undefined) return errResult("write needs a path and content.");
       const abs = absOf(path);
+      let prevState: "absent" | "known" | "unknown" = "unknown";
+      let previousText: string | undefined;
+      if (fs.canRead) {
+        try {
+          const prev = await fs.readTextFile(abs, signal);
+          const buf = Buffer.from(prev, "utf8");
+          if (buf.length <= 256 * 1024 && !looksBinary(buf)) {
+            previousText = prev;
+            prevState = "known";
+          }
+        } catch (e) {
+          const msg = errorMessage(e).toLowerCase();
+          if (msg.includes("not found") || msg.includes("enoent") || msg.includes("no such")) {
+            prevState = "absent";
+          }
+        }
+      }
       try {
         await fs.writeTextFile(abs, content, signal);
       } catch (e) {
         return errResult(`Cannot write ${abs}: ${errorMessage(e)}`);
       }
-      return okResult(`Wrote ${abs} (${Buffer.byteLength(content, "utf8")} bytes).`, { path: abs });
+      const newCapped = capDiffText(content);
+      const oldCapped = previousText !== undefined ? capDiffText(previousText) : undefined;
+      const diff =
+        prevState === "absent" || oldCapped !== undefined
+          ? {
+              path: abs,
+              ...(oldCapped ? { oldText: oldCapped.text } : {}),
+              newText: newCapped.text,
+              truncated: newCapped.truncated || (oldCapped?.truncated ?? false),
+            }
+          : undefined;
+      return okResult(`Wrote ${abs} (${Buffer.byteLength(content, "utf8")} bytes).`, {
+        path: abs,
+        ...(diff ? { diff } : {}),
+      });
     },
   };
 }
@@ -409,7 +448,7 @@ function createHost(ctx: HostContext): SessionHost {
     await requireFolder(params.cwd);
     const mcp = await connectMcpServers(mcpServerInputs(params.mcpServers, warn), {
       cwd: params.cwd,
-      env: shellBaseEnv(deps.env, loaded.config.llm.apiKeyEnv),
+      env: shellBaseEnv(deps.env, secretEnvNames(loaded.config)),
       onWarning: warn,
       clientVersion: pkg.version,
     });
@@ -435,6 +474,7 @@ function createHost(ctx: HostContext): SessionHost {
         extraTools: mcp.tools,
         gateObserver: params.onGateDecision,
         ...(toolOverrides.length > 0 ? { toolOverrides } : {}),
+        ...(params.clientFs?.canWrite ? { clientDelegatedFs: true } : {}),
         ...(params.additionalDirectories !== undefined
           ? { additionalCwds: params.additionalDirectories }
           : {}),
@@ -479,7 +519,7 @@ function createHost(ctx: HostContext): SessionHost {
       ],
       setMode: (mode) => session.setMode(mode as SessionModeName),
       setModel: (modelId) => {
-        session.agent.setModel(modelId, contextWindowOf(modelId, loaded.config.llm.contextWindow));
+        session.agent.setModel(modelId, session.windowOf(modelId));
       },
       setShowThinking: () => {
         // The ACP server owns the translator flag; nothing session-side to flip.
@@ -487,6 +527,7 @@ function createHost(ctx: HostContext): SessionHost {
       deleteStored: async () => {
         // This session's OWN folder — never an id lookup that could match another project's log.
         await rm(session.dir, { recursive: true, force: true });
+        deleteCheckpoints(home, session.sessionId);
       },
       close() {
         closed ??= (async () => {
@@ -532,6 +573,7 @@ function createHost(ctx: HostContext): SessionHost {
       const dir = await findStoredSessionDirAnywhere(home, sessionId);
       if (dir === undefined) throw sessionNotFound(sessionId);
       await rm(dir, { recursive: true, force: true });
+      deleteCheckpoints(home, sessionId);
     },
   };
 }

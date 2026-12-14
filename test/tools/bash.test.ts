@@ -244,9 +244,9 @@ describe("bash progress and errors", () => {
 });
 
 describe("createTools", () => {
-  test("returns read, write, edit, bash with schemas and describe", () => {
+  test("returns read, write, edit, bash, grep, glob, ls, todo with schemas and describe", () => {
     const tools = createTools({ cwd: tmp.dir, outputsDir });
-    expect(tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash"]);
+    expect(tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "grep", "glob", "ls", "todo"]);
     for (const t of tools) {
       expect(typeof t.description).toBe("string");
       expect((t.parameters as { type?: string }).type).toBe("object");

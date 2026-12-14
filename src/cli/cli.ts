@@ -11,6 +11,8 @@ import { serveCommand, SERVE_HELP } from "./web";
 import { telegramCommand, TELEGRAM_HELP } from "./telegram";
 import { setupCommand, SETUP_HELP } from "./setup";
 import { trajectoryCommand, TRAJECTORY_HELP } from "./trajectory";
+import { trustCommand, TRUST_HELP } from "./trust";
+import { skillsCommand, SKILLS_HELP } from "./skills";
 
 export const VERSION: string = pkg.version;
 
@@ -28,6 +30,8 @@ Commands:
   acp         Run as an Agent Client Protocol agent for an editor or UI (Zed, troupe)
   serve       Start the web UI (karsa serve --port 8787)
   telegram    Run the Telegram bot (needs [telegram] in the config)
+  trust       Trust this folder's AGENTS.md and project skills (karsa trust [--revoke] [folder])
+  skills      List skill snapshots or undo the last curator run (karsa skills undo)
 
 Options:
   -h, --help       Show help (also: karsa <command> --help)
@@ -49,6 +53,8 @@ const COMMANDS: Record<string, { run: Command; help: string }> = {
   acp: { run: acpCommand, help: ACP_HELP },
   serve: { run: serveCommand, help: SERVE_HELP },
   telegram: { run: telegramCommand, help: TELEGRAM_HELP },
+  trust: { run: trustCommand, help: TRUST_HELP },
+  skills: { run: skillsCommand, help: SKILLS_HELP },
 };
 
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {

@@ -130,6 +130,8 @@ export function makeHarness(sb: Sandbox, o: HarnessOptions = {}): Harness {
       ...process.env,
       KARSA_HOME: sb.home,
       [KEY_NAME]: KEY_VALUE,
+      // Fixture projects are the test author's own folders: trusted unless a test opts out.
+      KARSA_TRUST_PROJECT: "1",
       ...o.env,
     },
     cwd: sb.cwd,

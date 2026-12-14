@@ -43,6 +43,17 @@ export function looksBinary(buf: Uint8Array): boolean {
   return false;
 }
 
+/** Cap for diff payloads shown to UIs (ACP diff content); the file itself is never capped. */
+export const MAX_DIFF_CHARS = 8000;
+
+export function capDiffText(text: string): { text: string; truncated: boolean } {
+  if (text.length <= MAX_DIFF_CHARS) return { text, truncated: false };
+  let end = MAX_DIFF_CHARS;
+  // Never split a UTF-16 surrogate pair at the boundary.
+  if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end--;
+  return { text: text.slice(0, end) + "\n[diff truncated]", truncated: true };
+}
+
 export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }

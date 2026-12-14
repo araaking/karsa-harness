@@ -550,7 +550,9 @@ describe("acp: sessions: load, resume, list, close", () => {
     expect(sent.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
     expect((sent[0] as any).content[0].text).toContain("<environment>"); // the first message keeps its context
     expect((sent[0] as any).content.at(-1).text).toBe("please create made.txt");
-    expect((sent[4] as any).content).toEqual([{ type: "text", text: "and now?" }]); // not injected again
+    // The context blocks are not injected again; only the ephemeral per-turn status line rides along.
+    expect((sent[4] as any).content[0]).toEqual({ type: "text", text: "and now?" });
+    expect((sent[4] as any).content.at(-1).text).toContain("[karsa status:");
     // the same log grew: same folder, same id
     const after = readFileSync(logOf(), "utf8");
     expect(after.length).toBeGreaterThan(sizeBefore);
@@ -786,5 +788,27 @@ describe("acp: command line", () => {
     } finally {
       await sb2.cleanup();
     }
+  });
+
+  test("clientCapabilities.plan = false uses sticky plan updates, and fallback API keys are redacted from errors", async () => {
+    const secret = "sk-fallback-secret-999";
+    const { peer, h } = await start({
+      turns: [
+        toolCallTurn([{ id: "td1", name: "todo", args: { entries: [{ content: "Task A", status: "in_progress" }] } }]),
+        errorTurn(`401 Unauthorized using ${secret}`),
+      ],
+      config: {
+        llmExtra: `\n[[llm.fallback]]\nprovider = "openai-compat"\nmodel = "backup-m"\nbase_url = "http://localhost:1/v1"\napi_key_env = "FB_KEY"\n`,
+      },
+      env: { FB_KEY: secret },
+      clientCapabilities: { plan: false },
+    });
+    const { sessionId } = await sessionNew(peer);
+    await peer.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] }).catch(() => {});
+    const rawUpdates = JSON.stringify(peer.messages);
+    expect(rawUpdates).toContain('"sessionUpdate":"plan"');
+    expect(rawUpdates).not.toContain('"sessionUpdate":"plan_update"');
+    expect(rawUpdates).not.toContain(secret);
+    expect(h.err.text()).not.toContain(secret);
   });
 });

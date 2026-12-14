@@ -10,7 +10,8 @@ export type {
   ToolCallInfo,
   TurnSnapshot,
 } from "./hooks";
-export { CONTEXT_LIMIT_FRACTION, INTERRUPTED_TEXT } from "./loop";
+export { CONTEXT_LIMIT_FRACTION, estimateToolSpecsTokens, INTERRUPTED_TEXT, minifyToolParameters } from "./loop";
+export { isSecretPath, realExistingSync } from "./paths";
 export {
   conversationItems,
   parseSessionLog,
@@ -37,13 +38,21 @@ export {
 export {
   applyCompaction,
   buildCompactionSummary,
+  buildStructuredCompactionPrompt,
+  collectFileOps,
   compactionSplitIndex,
   compactionText,
+  COMPACTION_SUMMARY_TEMPLATE,
   DEFAULT_COMPACTION_SETTINGS,
+  formatFileOps,
+  pruneMessagesForSummary,
   resolveCompactionSettings,
   tryCompactMessages,
+  withFileOps,
   type CompactionResult,
   type CompactionSettings,
+  type CompactionSummaryResult,
+  type FileOps,
 } from "./compaction";
 export {
   createFileSink,

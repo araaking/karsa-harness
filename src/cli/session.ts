@@ -1,11 +1,13 @@
 // Shared wiring for `chat` and `run`: config -> LLM -> session folder -> memory -> tools -> gate -> agent.
 
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import {
   configPath,
   DEFAULT_MODE,
   DEFAULT_SUBAGENT,
+  isFolderTrusted,
   loadConfig,
   MODES,
   permissionsPath,
@@ -15,6 +17,7 @@ import {
   sessionLogPath,
   sessionOutputsDir,
   skillsDir,
+  skillsBackupsDir,
   type Config,
   type SessionModeName,
   type SubagentConfig,
@@ -30,7 +33,15 @@ import {
   type Tool,
   type ToolCallInfo,
 } from "../core";
-import { contextWindowOf, costOf, type LlmClient } from "../llm";
+import {
+  contextWindowOf,
+  costOf,
+  createFallbackLlmClient,
+  registryContextWindow,
+  registryPriceOverrides,
+  type FallbackEntry,
+  type LlmClient,
+} from "../llm";
 import {
   createMemoryProvider,
   defaultMemoryProviderName,
@@ -39,12 +50,27 @@ import {
   type MemorySession,
 } from "../memory";
 import { createFileRuleStore, createGate } from "../permissions";
-import { buildSystemPrompt, createEnvironmentProvider, createProjectInstructionsProvider } from "../prompt";
-import { createSkills, SKILLS_LIST_TOOL, SKILL_VIEW_TOOL, type Skills } from "../skills";
-import { createTools, resolveShell } from "../tools";
+import {
+  buildSystemPrompt,
+  createEnvironmentProvider,
+  createProjectInstructionsProvider,
+  findGitRoot,
+  findProjectInstructions,
+} from "../prompt";
+import { createSkills, SKILL_MANAGE_TOOL, SKILLS_LIST_TOOL, SKILL_VIEW_TOOL, type Skills } from "../skills";
+import { createTodoTool, createTools, resolveShell } from "../tools";
 import { CliError, errorMessage, type CliDeps } from "./deps";
-import { buildLlmClient, priceOverrides } from "./llm";
+import { buildLlmClient, mergePriceOverrides, priceOverrides } from "./llm";
+import { loadModelRegistry } from "./registry";
+import { createVerifyHook } from "./verify";
 import { createSubagentTool, SUBAGENT_TOOL, type RunSubagent } from "./subagent";
+import {
+  createCheckpointStore,
+  listCheckpoints as listCheckpointRefs,
+  restoreCheckpoint,
+  takeCheckpoint,
+  undoTarget,
+} from "./checkpoints";
 import type { ReviewKit } from "./review";
 import type { StoredSession } from "./session-store";
 
@@ -77,16 +103,82 @@ export function makeMemoryProvider(deps: CliDeps, config: Config): MemoryProvide
 }
 
 /**
- * The environment the model's shell starts from: `env` without the variable that holds the API
- * key, whatever it is called (the KEY/SECRET/TOKEN name filter in the bash tool is only a second
- * net, and `bash.env_passthrough` cannot bring this one back). Names compare without regard to
- * case, as on Windows.
+ * Environment variable names carrying configured API keys or tokens (primary LLM, fallbacks,
+ * review model, and Telegram bot). Used to strip all configured secrets from shell/verify/MCP
+ * child processes and to redact their values from error strings.
  */
-export function shellBaseEnv(env: CliDeps["env"], apiKeyEnv: string): Record<string, string | undefined> {
+export function secretEnvNames(config: Config): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (name: string | undefined) => {
+    if (!name) return;
+    const key = name.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(name);
+  };
+  add(config.llm.apiKeyEnv);
+  for (const fb of config.llm.fallbacks ?? []) add(fb.apiKeyEnv);
+  add(config.review.apiKeyEnv);
+  add(config.telegram?.tokenEnv);
+  return out;
+}
+
+/**
+ * Derives an LLM config for a fallback, subagent, or review variant without leaking the primary
+ * provider's `base_url` across providers or the primary model's `context_window` onto another model.
+ */
+export function buildVariantLlmConfig(
+  primary: Config["llm"],
+  over: {
+    provider?: Config["llm"]["provider"];
+    model?: string;
+    baseUrl?: string;
+    apiKeyEnv?: string;
+    contextWindow?: number;
+  },
+): Config["llm"] {
+  const provider = over.provider ?? primary.provider;
+  const sameProvider = provider === primary.provider;
+  const model = over.model ?? primary.model;
+  const sameModel = sameProvider && model === primary.model;
+  const baseUrl = over.baseUrl !== undefined ? over.baseUrl : sameProvider ? primary.baseUrl : undefined;
+  const contextWindow =
+    over.contextWindow !== undefined ? over.contextWindow : sameModel ? primary.contextWindow : undefined;
+  const out: Config["llm"] = {
+    ...primary,
+    provider,
+    model,
+    ...(over.apiKeyEnv !== undefined ? { apiKeyEnv: over.apiKeyEnv } : {}),
+  };
+  if (baseUrl !== undefined) out.baseUrl = baseUrl;
+  else delete out.baseUrl;
+  if (contextWindow !== undefined) out.contextWindow = contextWindow;
+  else delete out.contextWindow;
+  return out;
+}
+
+/**
+ * The environment the model's shell starts from: `env` without the variable(s) that hold API
+ * keys/tokens or `KARSA_TRUST_PROJECT` (the KEY/SECRET/TOKEN name filter in the bash tool is only
+ * a second net, and `bash.env_passthrough` cannot bring these back). Names compare without regard
+ * to case, as on Windows.
+ */
+export function shellBaseEnv(
+  env: CliDeps["env"],
+  apiKeyEnv: string | Iterable<string>,
+): Record<string, string | undefined> {
+  const hidden = new Set<string>(["karsa_trust_project"]);
+  if (typeof apiKeyEnv === "string") {
+    if (apiKeyEnv !== "") hidden.add(apiKeyEnv.toLowerCase());
+  } else {
+    for (const name of apiKeyEnv) {
+      if (name !== "") hidden.add(name.toLowerCase());
+    }
+  }
   const out: Record<string, string | undefined> = {};
-  const hidden = apiKeyEnv.toLowerCase();
   for (const [name, value] of Object.entries(env)) {
-    if (hidden !== "" && name.toLowerCase() === hidden) continue;
+    if (hidden.has(name.toLowerCase())) continue;
     out[name] = value;
   }
   return out;
@@ -139,9 +231,16 @@ export interface SessionOptions {
   /** Replaces the static system prompt (ACP unstable `systemPrompt`); memory guidance is appended. */
   systemPrompt?: string;
   /** Live plan updates for the client (ACP `plan_update`), currently from the subagent runner. */
-  onPlan?: (entries: { content: string; status: "pending" | "in_progress" | "completed" | "failed"; priority?: "high" | "medium" | "low" }[]) => void | Promise<void>;
+  onPlan?: (
+    entries: { content: string; status: "pending" | "in_progress" | "completed"; priority?: "high" | "medium" | "low" }[],
+    planId?: string,
+  ) => void | Promise<void>;
   /** Tools replacing the built-in ones of the same name (ACP client-fs / client-terminal delegation). */
   toolOverrides?: Tool[];
+  /** Take shadow-git workspace checkpoints at each prompt start (true for interactive `chat`). */
+  checkpoints?: boolean;
+  /** True when the ACP client overrides read/write tools (disables local `[verify]` shell checks). */
+  clientDelegatedFs?: boolean;
 }
 
 /** Validates a `--mode` flag value; `undefined` stays undefined (config default applies). */
@@ -170,6 +269,8 @@ export interface Session {
   setMode(mode: SessionModeName): void;
   config: Config;
   contextWindow: number | undefined;
+  /** Effective context window for `modelId` (explicit config for primary model -> models.dev -> built-in). */
+  windowOf: (modelId: string) => number | undefined;
   memory: MemorySession;
   tools: Tool[];
   /** Skills, or `undefined` when `[skills] enabled = false`. */
@@ -184,6 +285,10 @@ export interface Session {
   describe: (toolName: string, args: unknown) => string | undefined;
   /** Stops the memory session. Safe to call more than once; never throws. */
   stop: () => Promise<void>;
+  /** Workspace checkpoints taken at each prompt start (shadow git), newest first. */
+  listCheckpoints: () => Promise<{ ref: string; label: string }[]>;
+  /** Restores the workspace to before the last prompt; throws with a clear message when impossible. */
+  undo: () => Promise<{ ref: string; label: string; safetyRef?: string; removedUntracked: number }>;
 }
 
 export async function openSession(opts: SessionOptions): Promise<Session> {
@@ -191,8 +296,35 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   const { config, home } = loaded;
   const cwd = opts.cwd ?? deps.cwd;
 
+  const hiddenEnv = secretEnvNames(config);
   const apiKey = resolveApiKey(config, deps.env);
-  const llm: LlmClient = (deps.createLlmClient ?? buildLlmClient)(config.llm, apiKey);
+  const buildClient = deps.createLlmClient ?? buildLlmClient;
+  const primaryClient: LlmClient = buildClient(config.llm, apiKey);
+  let llm: LlmClient = primaryClient;
+  if (config.llm.fallbacks !== undefined && config.llm.fallbacks.length > 0) {
+    const chain: FallbackEntry[] = [{ client: primaryClient }];
+    for (const fb of config.llm.fallbacks) {
+      const keyEnv = fb.apiKeyEnv ?? config.llm.apiKeyEnv;
+      const key = keyEnv === "" ? "" : (deps.env[keyEnv] ?? "");
+      if (keyEnv !== "" && key === "") {
+        onWarning(`fallback ${fb.provider}/${fb.model} skipped: environment variable ${keyEnv} is not set`);
+        continue;
+      }
+      chain.push({
+        client: buildClient(
+          buildVariantLlmConfig(config.llm, {
+            provider: fb.provider,
+            model: fb.model,
+            apiKeyEnv: keyEnv,
+            ...(fb.baseUrl !== undefined ? { baseUrl: fb.baseUrl } : {}),
+          }),
+          key,
+        ),
+        model: fb.model,
+      });
+    }
+    if (chain.length > 1) llm = createFallbackLlmClient(chain);
+  }
   const model = opts.model ?? config.llm.model;
   const subagentCfg: SubagentConfig = config.subagent ?? { ...DEFAULT_SUBAGENT };
   let currentMode: SessionModeName = opts.sessionMode ?? config.mode?.default ?? DEFAULT_MODE.default;
@@ -215,7 +347,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         maxTimeoutS: config.bash.maxTimeoutS,
         envPassthrough: config.bash.envPassthrough,
       },
-      baseEnv: shellBaseEnv(deps.env, config.llm.apiKeyEnv),
+      baseEnv: shellBaseEnv(deps.env, hiddenEnv),
+      ...(resume ? { resumeMessages: resume.replay.messages } : {}),
     });
     const overridesByName = new Map((opts.toolOverrides ?? []).map((t) => [t.name, t]));
     const base = createdBase.map((t) => overridesByName.get(t.name) ?? t);
@@ -232,6 +365,27 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         )
       : undefined;
     const skillWarned = new Set<string>();
+    // Folder trust: a project's own AGENTS.md and .agents/skills are instructions, so they are
+    // loaded only from trusted folders (or with KARSA_TRUST_PROJECT=1 for this run). The user's
+    // own skills and their global instructions are never gated.
+    const trustRoot = findGitRoot(cwd) ?? cwd;
+    const quotedTrustRoot = /\s/.test(trustRoot) ? `"${trustRoot}"` : trustRoot;
+    const projectTrusted =
+      deps.env.KARSA_TRUST_PROJECT === "1" || isFolderTrusted(home, trustRoot, deps.platform);
+    if (!projectTrusted) {
+      let hasProjectSkills = false;
+      try {
+        hasProjectSkills = statSync(projectSkillsDir(cwd)).isDirectory();
+      } catch {
+        hasProjectSkills = false;
+      }
+      if (findProjectInstructions(cwd) !== undefined || hasProjectSkills) {
+        onWarning(
+          `Project instructions/skills in ${trustRoot} are not loaded because this folder is not trusted. ` +
+            `Run \`karsa trust ${quotedTrustRoot}\` to trust it, or set KARSA_TRUST_PROJECT=1 for this run.`,
+        );
+      }
+    }
     // Skills are (re)built per MODE: their `tools:` conditions must be judged against the tools
     // the mode actually offers (a `tools: [bash]` skill must not appear in a minimal session).
     const makeSkills = (forMode: SessionModeName) => {
@@ -241,14 +395,14 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         forMode,
       );
       return createSkills({
-        projectRoot: projectSkillsDir(cwd),
+        ...(projectTrusted ? { projectRoot: projectSkillsDir(cwd) } : {}),
         userRoot: skillsDir(home),
         ...(deps.platform ? { platform: deps.platform } : {}),
         availableTools: new Set([
           ...offered.map((t) => t.name),
           SKILL_VIEW_TOOL,
           SKILLS_LIST_TOOL,
-          "skill_manage",
+          ...(forMode === "minimal" ? [] : [SKILL_MANAGE_TOOL]),
         ]),
         // Every skill call looks at the folders again; say each problem once.
         onWarning: (m) => {
@@ -259,14 +413,15 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       });
     };
     let skills = makeSkills(currentMode);
-    const tools = [
+    let sessionTools = [
       ...base,
       ...memory.tools,
       ...(skills?.tools ?? []),
       ...(opts.extraTools ?? []),
       ...(subagentTool ? [subagentTool] : []),
     ];
-    childToolsRef.tools = tools.filter((t) => t.name !== SUBAGENT_TOOL);
+    const tools = sessionTools;
+    childToolsRef.tools = sessionTools.filter((t) => t.name !== SUBAGENT_TOOL);
 
     const baseGate = createGate({
       cwd,
@@ -281,6 +436,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       defaultAllowTools: new Set([
         ...memory.tools.filter((t) => !t.irreversible).map((t) => t.name),
         ...(skills ? [SKILL_VIEW_TOOL, SKILLS_LIST_TOOL] : []),
+        // In-memory planning state only; it touches no file.
+        "todo",
       ]),
       knownTools: new Set(tools.map((t) => t.name)),
       ...(deps.platform ? { platform: deps.platform as NodeJS.Platform } : {}),
@@ -314,20 +471,35 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         now: () => new Date(deps.now()),
         ...(deps.platform ? { platform: deps.platform } : {}),
       }),
-      createProjectInstructionsProvider({ cwd }),
+      createProjectInstructionsProvider({ cwd, trusted: projectTrusted }),
     ];
     if (memory.contextProvider) contextProviders.push(memory.contextProvider);
     if (skills) contextProviders.push(skills.contextProvider);
+    let activeProviders = [...contextProviders];
 
-    const overrides = priceOverrides(config.pricing);
-    const contextWindow = contextWindowOf(model, config.llm.contextWindow);
+    const agentRef: { agent?: Agent } = {};
+
+    // models.dev registry sits between the built-in tables and explicit config: config
+    // `[pricing]`/`context_window` still win field-by-field. Cache-only unless wired fetcher.
+    const registry = await loadModelRegistry(home, deps.fetchModelsDev, deps.now);
+    const windowOf = (m: string): number | undefined => {
+      const configured = m === config.llm.model ? config.llm.contextWindow : undefined;
+      return (
+        (configured !== undefined && Number.isFinite(configured) && configured > 0 ? configured : undefined) ??
+        registryContextWindow(registry, m) ??
+        contextWindowOf(m)
+      );
+    };
+    const overrides = mergePriceOverrides(registryPriceOverrides(registry), priceOverrides(config.pricing));
+    const contextWindow = windowOf(model);
     if (contextWindow === undefined) {
       onWarning(
         `The context window of model "${model}" is unknown, so the context-limit guard is off. Set llm.context_window in the config.`,
       );
     }
     const session = memory;
-    const priced = (usage: Parameters<typeof costOf>[1]) => costOf(model, usage, overrides);
+    const priced = (usage: Parameters<typeof costOf>[1]) =>
+      costOf(agentRef.agent?.model ?? model, usage, overrides);
 
     const system =
       opts.systemPrompt !== undefined && opts.systemPrompt.trim() !== ""
@@ -336,16 +508,83 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
           : opts.systemPrompt
         : buildSystemPrompt({ memoryGuidance: memory.guidance, skills: skills !== undefined });
 
-    const agentRef: { agent?: Agent } = {};
+    // Structured compaction summarizer on the main model (opt out with [compaction] llm = false).
+    // Any failure returns undefined and core falls back to the deterministic summary.
+    const compactWith =
+      config.compaction?.llmSummary === false
+        ? undefined
+        : async (prompt: string, signal: AbortSignal) => {
+            const ac = new AbortController();
+            const onAbort = () => ac.abort();
+            if (signal.aborted) ac.abort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+            const timer = setTimeout(() => ac.abort(), 120_000);
+            try {
+              let text = "";
+              let usage: Parameters<typeof costOf>[1] | undefined;
+              for await (const ev of llm.stream(
+                {
+                  model: agentRef.agent?.model ?? model,
+                  system: "You summarize conversations for context compaction. Output only the structured summary.",
+                  messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+                  tools: [],
+                },
+                ac.signal,
+              )) {
+                if (ev.type === "text_delta") text += ev.text;
+                else if (ev.type === "done") {
+                  usage = ev.usage;
+                  if (text === "") {
+                    text = ev.message.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+                  }
+                } else if (ev.type === "error") {
+                  return undefined;
+                }
+              }
+              const summary = text.trim();
+              return summary === "" ? undefined : { summary, ...(usage !== undefined ? { usage } : {}) };
+            } catch {
+              return undefined;
+            } finally {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", onAbort);
+            }
+          };
+
+    let verifyHook: Hooks["afterToolCall"] | undefined;
+    if (config.verify?.command !== undefined) {
+      if (!projectTrusted) {
+        onWarning(
+          `Verification command in ${trustRoot} is disabled because this folder is not trusted. ` +
+            `Run \`karsa trust ${quotedTrustRoot}\` to trust it, or set KARSA_TRUST_PROJECT=1 for this run.`,
+        );
+      } else if (opts.clientDelegatedFs) {
+        onWarning(
+          `Verification command "${config.verify.command}" is skipped because file operations are delegated to the ACP client.`,
+        );
+      } else {
+        verifyHook = createVerifyHook({
+          command: config.verify.command,
+          cwd,
+          ...(config.bash.shell !== undefined ? { shellPath: config.bash.shell } : {}),
+          baseEnv: shellBaseEnv(deps.env, hiddenEnv),
+          envPassthrough: config.bash.envPassthrough,
+          ...(config.verify.timeoutS !== undefined ? { timeoutS: config.verify.timeoutS } : {}),
+          ...(deps.platform ? { platform: deps.platform } : {}),
+          onWarning,
+        });
+      }
+    }
+
     runSubagentImpl = async (promptText, signal) => {
       // The parent's CURRENT model (it may have been switched live via ACP set_model), unless
       // the config pins a subagent model of its own.
       const childModel = subagentCfg.model ?? agentRef.agent?.model ?? model;
       const childLlm =
         subagentCfg.model !== undefined
-          ? (deps.createLlmClient ?? buildLlmClient)({ ...config.llm, model: childModel }, apiKey)
+          ? (deps.createLlmClient ?? buildLlmClient)(buildVariantLlmConfig(config.llm, { model: childModel }), apiKey)
           : llm;
-      const childWindow = contextWindowOf(childModel, config.llm.contextWindow);
+      const childWindow = windowOf(childModel);
       // The child shares the session's remaining cost budget instead of spending a fresh one
       // per delegation (its spend is also absorbed into the parent's totals when it returns).
       const maxCost = config.limits.maxCostUsd;
@@ -353,11 +592,16 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       const childMaxCost =
         maxCost === undefined ? undefined : parentCost === undefined ? maxCost : Math.max(0, maxCost - parentCost);
       let calls = 0;
+      const childTools = filterToolsForMode(
+        childToolsRef.tools.map((t) => (t.name === "todo" ? createTodoTool() : t)),
+        currentMode,
+      );
       const child = new Agent({
         llm: childLlm,
         model: childModel,
         system,
-        tools: filterToolsForMode(childToolsRef.tools, currentMode),
+        ...(compactWith ? { compactWith } : {}),
+        tools: childTools,
         sessionId: `${sessionId}-sub`,
         cwd,
         limits: {
@@ -370,6 +614,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
           beforeToolCall:
             gateRef ??
             (async () => ({ decision: "deny" as const, source: "unattended" as const, reason: "no permission gate" })),
+          ...(verifyHook ? { afterToolCall: verifyHook } : {}),
         },
         sink: createMemorySink(),
         costOf: (m, usage) => costOf(m, usage, overrides),
@@ -387,9 +632,12 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       const emitPlan = async (status: "in_progress" | "completed" | "failed"): Promise<void> => {
         if (opts.onPlan === undefined) return;
         const flat = promptText.replace(/\s+/g, " ").trim();
-        const label = `Subagent: ${flat.length > 80 ? `${flat.slice(0, 77)}...` : flat}`;
+        const label = `${status === "failed" ? "[failed] " : ""}Subagent: ${
+          flat.length > 80 ? `${flat.slice(0, 77)}...` : flat
+        }`;
+        const mappedStatus = status === "failed" ? ("completed" as const) : status;
         try {
-          await opts.onPlan([{ content: label, status, priority: "medium" }]);
+          await opts.onPlan([{ content: label, status: mappedStatus, priority: "medium" }], "karsa-plan");
         } catch (e) {
           onWarning(`plan update failed: ${errorMessage(e)}`);
         }
@@ -411,10 +659,33 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       }
     };
 
+    // Shadow-git checkpoints at every prompt start when enabled (`chat`). `KARSA_NO_CHECKPOINTS=1`
+    // opts out. The first failure (usually: git missing) warns once; the session runs on regardless.
+    const checkpointStore =
+      opts.checkpoints === true && deps.env.KARSA_NO_CHECKPOINTS !== "1"
+        ? createCheckpointStore(home, sessionId, cwd)
+        : undefined;
+    let promptCount = 0;
+    let checkpointWarned = false;
+    const onPromptStart = checkpointStore
+      ? async (): Promise<void> => {
+          promptCount++;
+          try {
+            await takeCheckpoint(checkpointStore, `prompt ${promptCount}`);
+          } catch (e) {
+            if (!checkpointWarned) {
+              checkpointWarned = true;
+              onWarning(`workspace checkpoints are unavailable: ${errorMessage(e)}`);
+            }
+          }
+        }
+      : undefined;
+
     const agent = new Agent({
       llm,
       model,
       system,
+      ...(compactWith ? { compactWith } : {}),
       tools: filterToolsForMode(tools, currentMode),
       sessionId,
       cwd,
@@ -431,6 +702,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       },
       hooks: {
         beforeToolCall: gate,
+        ...(onPromptStart ? { onPromptStart } : {}),
+        ...(verifyHook ? { afterToolCall: verifyHook } : {}),
         onTurnEnd: (snapshot) => session.onTurnEnd(snapshot),
       },
       contextProviders,
@@ -472,13 +745,6 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     let reviewModel = model;
     let reviewContextWindow = contextWindow;
     if (hasReviewOverride) {
-      const reviewLlmConfig: Config["llm"] = {
-        ...config.llm,
-        ...(reviewCfg.provider !== undefined ? { provider: reviewCfg.provider } : {}),
-        ...(reviewCfg.model !== undefined ? { model: reviewCfg.model } : {}),
-        ...(reviewCfg.baseUrl !== undefined ? { baseUrl: reviewCfg.baseUrl } : {}),
-        ...(reviewCfg.apiKeyEnv !== undefined ? { apiKeyEnv: reviewCfg.apiKeyEnv } : {}),
-      };
       let reviewKey = apiKey;
       let reviewFellBack = false;
       let endpointDiffers =
@@ -496,22 +762,25 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
             `The environment variable ${reviewCfg.apiKeyEnv} (review.api_key_env) is not set; reviews use the main model instead of a separate one.`,
           );
           reviewFellBack = true;
-          reviewLlmConfig.provider = config.llm.provider;
-          reviewLlmConfig.model = config.llm.model;
-          reviewLlmConfig.baseUrl = config.llm.baseUrl;
-          reviewLlmConfig.apiKeyEnv = config.llm.apiKeyEnv;
         } else if (reviewCfg.apiKeyEnv !== "") {
           onWarning(
             `The environment variable ${reviewCfg.apiKeyEnv} (review.api_key_env) is not set; reviews use the main provider's key.`,
           );
         }
       }
-      reviewLlm = (deps.createLlmClient ?? buildLlmClient)(reviewLlmConfig, reviewKey);
-      reviewModel = reviewFellBack ? model : (reviewCfg.model ?? model);
-      reviewContextWindow = reviewFellBack
-        ? contextWindow
-        : (reviewCfg.contextWindow ??
-          (reviewCfg.model !== undefined ? contextWindowOf(reviewModel, config.llm.contextWindow) : contextWindow));
+      if (!reviewFellBack) {
+        const reviewLlmConfig = buildVariantLlmConfig(config.llm, {
+          ...(reviewCfg.provider !== undefined ? { provider: reviewCfg.provider } : {}),
+          ...(reviewCfg.model !== undefined ? { model: reviewCfg.model } : {}),
+          ...(reviewCfg.baseUrl !== undefined ? { baseUrl: reviewCfg.baseUrl } : {}),
+          ...(reviewCfg.apiKeyEnv !== undefined ? { apiKeyEnv: reviewCfg.apiKeyEnv } : {}),
+          ...(reviewCfg.contextWindow !== undefined ? { contextWindow: reviewCfg.contextWindow } : {}),
+        });
+        reviewLlm = (deps.createLlmClient ?? buildLlmClient)(reviewLlmConfig, reviewKey);
+        reviewModel = reviewCfg.model ?? model;
+        reviewContextWindow =
+          reviewCfg.contextWindow ?? (reviewCfg.model !== undefined ? windowOf(reviewModel) : contextWindow);
+      }
     }
     const reviewKit: ReviewKit = {
       llm: reviewLlm,
@@ -520,6 +789,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       cwd,
       dir,
       sessionId,
+      skillsDir: skillsDir(home),
+      skillsBackupsDir: skillsBackupsDir(home),
       readTool,
       skillTools: skills?.tools ?? [],
       memoryTools: memory.tools,
@@ -553,22 +824,25 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
           const fresh = makeSkills(next);
           if (fresh) {
             const freshByName = new Map(fresh.tools.map((t) => [t.name, t]));
-            const swapped = tools.map((t) => freshByName.get(t.name) ?? t);
-            agent.setTools(filterToolsForMode(swapped, next));
-            agent.setContextProviders(
-              contextProviders.map((p) => (p === skills!.contextProvider ? fresh.contextProvider : p)),
-            );
+            sessionTools = sessionTools.map((t) => freshByName.get(t.name) ?? t);
+            childToolsRef.tools = sessionTools.filter((t) => t.name !== SUBAGENT_TOOL);
+            agent.setTools(filterToolsForMode(sessionTools, next));
+            activeProviders = activeProviders.map((p) => (p === skills!.contextProvider ? fresh.contextProvider : p));
+            agent.setContextProviders(activeProviders);
             reviewKit.skillTools = fresh.tools;
             skills = fresh;
             return;
           }
         }
-        agent.setTools(filterToolsForMode(tools, next));
+        agent.setTools(filterToolsForMode(sessionTools, next));
       },
       config,
       contextWindow,
+      windowOf,
       memory,
-      tools,
+      get tools() {
+        return sessionTools;
+      },
       get skills() {
         return skills;
       },
@@ -592,6 +866,28 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         } catch (e) {
           onWarning(`memory stop failed: ${errorMessage(e)}`);
         }
+      },
+      async listCheckpoints() {
+        if (!checkpointStore) return [];
+        return listCheckpointRefs(checkpointStore);
+      },
+      async undo() {
+        if (!checkpointStore) {
+          throw new Error(
+            deps.env.KARSA_NO_CHECKPOINTS === "1"
+              ? "workspace checkpoints are disabled (KARSA_NO_CHECKPOINTS=1)"
+              : "workspace checkpoints are not enabled for this session",
+          );
+        }
+        const target = await undoTarget(checkpointStore);
+        if (!target) throw new Error("no checkpoints yet for this session");
+        const r = await restoreCheckpoint(checkpointStore, target);
+        return {
+          ref: target.ref,
+          label: target.label,
+          ...(r.safetyRef !== undefined ? { safetyRef: r.safetyRef } : {}),
+          removedUntracked: r.removedUntracked,
+        };
       },
     };
   } catch (e) {

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { realExistingSync } from "../core";
 import type { ContextProvider } from "../core/hooks";
 import { findGitRoot } from "./environment";
 
@@ -14,18 +15,31 @@ function isFile(path: string): boolean {
   }
 }
 
+function isInsideRoot(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
 /** Nearest AGENTS.md from cwd upward, stopping at the git root; cwd only when there is no git root. */
 export function findProjectInstructions(cwd: string): string | undefined {
+  const realCwd = realExistingSync(cwd);
+  if (realCwd === undefined) return undefined;
   const start = resolve(cwd);
-  const root = findGitRoot(start);
+  const root = findGitRoot(realCwd);
+  const boundary = root ?? realCwd;
+  const check = (candidate: string): boolean => {
+    if (!isFile(candidate)) return false;
+    const realFile = realExistingSync(candidate);
+    return realFile !== undefined && isInsideRoot(boundary, realFile);
+  };
   if (root === undefined) {
     const candidate = join(start, FILE_NAME);
-    return isFile(candidate) ? candidate : undefined;
+    return check(candidate) ? candidate : undefined;
   }
-  let dir = start;
+  let dir = realCwd;
   for (;;) {
     const candidate = join(dir, FILE_NAME);
-    if (isFile(candidate)) return candidate;
+    if (check(candidate)) return candidate;
     if (dir === root) return undefined;
     const parent = dirname(dir);
     if (parent === dir) return undefined;
@@ -33,9 +47,17 @@ export function findProjectInstructions(cwd: string): string | undefined {
   }
 }
 
-export function createProjectInstructionsProvider({ cwd }: { cwd: string }): ContextProvider {
+export function createProjectInstructionsProvider({
+  cwd,
+  trusted = false,
+}: {
+  cwd: string;
+  /** Must be `true` for a project's AGENTS.md to load (fail-closed by default). */
+  trusted?: boolean;
+}): ContextProvider {
   return {
     async blocks() {
+      if (!trusted) return [];
       const path = findProjectInstructions(cwd);
       if (path === undefined) return [];
       let text: string;

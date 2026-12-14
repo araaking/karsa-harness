@@ -28,6 +28,16 @@ export interface LlmConfig {
   connectTimeoutS?: number;
   /** Longest gap in seconds between two chunks of the response. Default 300 (applied by the adapters); 0 disables. */
   idleTimeoutS?: number;
+  /** Ordered fallbacks (`[[llm.fallback]]`): tried when the primary fails before answering. */
+  fallbacks?: LlmFallbackConfig[];
+}
+
+export interface LlmFallbackConfig {
+  provider: LlmProviderName;
+  model: string;
+  baseUrl?: string;
+  /** Defaults to the primary's `api_key_env` when absent. */
+  apiKeyEnv?: string;
 }
 
 export interface ConfigRule {
@@ -51,6 +61,8 @@ export interface CompactionConfig {
   enabled: boolean;
   thresholdFraction: number;
   keepRecent: number;
+  /** Structured LLM summarization when compaction triggers. Default true; false = deterministic only. */
+  llmSummary?: boolean;
 }
 
 export interface ModeConfig {
@@ -106,6 +118,15 @@ export interface Config {
   subagent?: SubagentConfig;
   /** Absent unless a `[telegram]` table is present (used by `karsa telegram`). */
   telegram?: TelegramConfig;
+  /** Absent unless a `[verify]` table with a command is present: post-edit verify reflect-loop. */
+  verify?: VerifyConfig;
+}
+
+export interface VerifyConfig {
+  /** Shell command run after each successful write/edit; its output is appended to the tool result. */
+  command?: string;
+  /** Seconds before the verify command is killed. Default 120. */
+  timeoutS?: number;
 }
 
 export interface SkillsConfig {
@@ -138,7 +159,7 @@ export interface ReviewConfig {
 }
 
 export const DEFAULT_SKILLS: SkillsConfig = { enabled: true };
-export const DEFAULT_COMPACTION: CompactionConfig = { enabled: true, thresholdFraction: 0.85, keepRecent: 20 };
+export const DEFAULT_COMPACTION: CompactionConfig = { enabled: true, thresholdFraction: 0.85, keepRecent: 20, llmSummary: true };
 export const DEFAULT_MODE: ModeConfig = { default: "standard" };
 export const DEFAULT_UI: UiConfig = { showThinking: false };
 export const DEFAULT_SUBAGENT: SubagentConfig = { enabled: true, maxTurns: 10 };
@@ -274,6 +295,7 @@ function parseLlm(root: Table): LlmConfig {
     "anthropic_version",
     "connect_timeout_s",
     "idle_timeout_s",
+    "fallback",
   ]);
   const provider = optEnum(t, "llm", "provider", LLM_PROVIDERS);
   if (provider === undefined) fail("llm.provider", `is required (one of: ${LLM_PROVIDERS.join(", ")}).`);
@@ -329,6 +351,54 @@ function parseLlm(root: Table): LlmConfig {
   if (connectTimeoutS !== undefined) out.connectTimeoutS = connectTimeoutS;
   const idleTimeoutS = optNumber(t, "llm", "idle_timeout_s", { min: 0 });
   if (idleTimeoutS !== undefined) out.idleTimeoutS = idleTimeoutS;
+
+  // [[llm.fallback]] entries: same validation as the primary, minus the tuning knobs.
+  const rawFallbacks = t.fallback;
+  if (rawFallbacks !== undefined) {
+    if (!Array.isArray(rawFallbacks)) fail("llm.fallback", "must be an array of tables ([[llm.fallback]]).");
+    const fallbacks: LlmFallbackConfig[] = [];
+    for (const [i, entry] of (rawFallbacks as unknown[]).entries()) {
+      const sec = `llm.fallback.${i}`;
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) fail(sec, "must be a table.");
+      const ft = entry as Table;
+      rejectUnknown(ft, sec, ["provider", "model", "base_url", "api_key_env"]);
+      const fProvider = optEnum(ft, sec, "provider", LLM_PROVIDERS);
+      if (fProvider === undefined) fail(`${sec}.provider`, `is required (one of: ${LLM_PROVIDERS.join(", ")}).`);
+      const fModel = reqString(ft, sec, "model");
+      let fBase = optString(ft, sec, "base_url");
+      if (fBase !== undefined && fBase.trim() === "") fBase = undefined;
+      if (fProvider === "openai-compat" && fBase === undefined) fail(`${sec}.base_url`, 'is required when provider is "openai-compat".');
+      if (fBase !== undefined) {
+        let url: URL | undefined;
+        try {
+          url = new URL(fBase);
+        } catch {
+          url = undefined;
+        }
+        if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) fail(`${sec}.base_url`, "must be an http:// or https:// URL.");
+      }
+      const fKey = optString(ft, sec, "api_key_env");
+      if (fKey !== undefined && fKey !== "" && !isEnvVarName(fKey)) {
+        fail(`${sec}.api_key_env`, "must be the NAME of an environment variable, not the key itself.");
+      }
+      if (fProvider === "anthropic" && (fKey === undefined || fKey === "")) {
+        fail(`${sec}.api_key_env`, 'is required when provider is "anthropic".');
+      }
+      if (fKey === undefined && (fProvider !== provider || (fBase !== undefined && fBase !== baseUrl))) {
+        fail(
+          `${sec}.api_key_env`,
+          "is required when a fallback targets a different provider or base_url (set \"\" for no key).",
+        );
+      }
+      fallbacks.push({
+        provider: fProvider,
+        model: fModel,
+        ...(fBase !== undefined ? { baseUrl: fBase } : {}),
+        ...(fKey !== undefined ? { apiKeyEnv: fKey } : {}),
+      });
+    }
+    if (fallbacks.length > 0) out.fallbacks = fallbacks;
+  }
   return out;
 }
 
@@ -500,16 +570,19 @@ function parseReview(root: Table, mainProvider: string): ReviewConfig {
 function parseCompaction(root: Table): CompactionConfig | undefined {
   if (root.compaction === undefined) return undefined;
   const t = section(root, "compaction");
-  rejectUnknown(t, "compaction", ["enabled", "threshold_fraction", "keep_recent"]);
+  rejectUnknown(t, "compaction", ["enabled", "threshold_fraction", "keep_recent", "llm"]);
   const threshold = optNumber(t, "compaction", "threshold_fraction", { min: 0 });
   if (threshold !== undefined && (threshold <= 0 || threshold > 1)) {
     fail("compaction.threshold_fraction", "must be greater than 0 and at most 1.");
   }
-  return {
+  const out: CompactionConfig = {
     enabled: optBool(t, "compaction", "enabled") ?? DEFAULT_COMPACTION.enabled,
     thresholdFraction: threshold ?? DEFAULT_COMPACTION.thresholdFraction,
     keepRecent: optNumber(t, "compaction", "keep_recent", { integer: true, min: 1 }) ?? DEFAULT_COMPACTION.keepRecent,
   };
+  const llm = optBool(t, "compaction", "llm");
+  if (llm !== undefined) out.llmSummary = llm;
+  return out;
 }
 
 function parseMode(root: Table): ModeConfig | undefined {
@@ -570,6 +643,20 @@ function parseTelegram(root: Table): TelegramConfig | undefined {
   };
 }
 
+function parseVerify(root: Table): VerifyConfig | undefined {
+  if (root.verify === undefined) return undefined;
+  const t = section(root, "verify");
+  rejectUnknown(t, "verify", ["command", "timeout_s"]);
+  const command = optString(t, "verify", "command");
+  if (command !== undefined && command.trim() === "") fail("verify.command", "must not be empty (omit the table to disable).");
+  const timeoutS = optNumber(t, "verify", "timeout_s", { min: 0 });
+  if (timeoutS !== undefined && timeoutS <= 0) fail("verify.timeout_s", "must be greater than 0.");
+  return {
+    ...(command !== undefined ? { command } : {}),
+    ...(timeoutS !== undefined ? { timeoutS } : {}),
+  };
+}
+
 /** Parses and validates config text; applies defaults. Throws `ConfigError` naming the offending key. */
 export function parseConfig(text: string, options: ParseOptions): Config {
   let root: Table;
@@ -592,12 +679,14 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     "ui",
     "subagent",
     "telegram",
+    "verify",
   ]);
   const compaction = parseCompaction(root);
   const mode = parseMode(root);
   const ui = parseUi(root);
   const subagent = parseSubagent(root);
   const telegram = parseTelegram(root);
+  const verify = parseVerify(root);
   const llm = parseLlm(root);
   return {
     llm,
@@ -613,6 +702,7 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     ...(ui ? { ui } : {}),
     ...(subagent ? { subagent } : {}),
     ...(telegram ? { telegram } : {}),
+    ...(verify ? { verify } : {}),
   };
 }
 
@@ -648,6 +738,14 @@ export function toToml(config: Config): Table {
   if (llm.anthropicVersion !== undefined) llmTable.anthropic_version = llm.anthropicVersion;
   if (llm.connectTimeoutS !== undefined) llmTable.connect_timeout_s = llm.connectTimeoutS;
   if (llm.idleTimeoutS !== undefined) llmTable.idle_timeout_s = llm.idleTimeoutS;
+  if (llm.fallbacks !== undefined && llm.fallbacks.length > 0) {
+    llmTable.fallback = llm.fallbacks.map((f) => {
+      const entry: Table = { provider: f.provider, model: f.model };
+      if (f.baseUrl !== undefined) entry.base_url = f.baseUrl;
+      if (f.apiKeyEnv !== undefined) entry.api_key_env = f.apiKeyEnv;
+      return entry;
+    });
+  }
 
   const limits: Table = { max_turns: config.limits.maxTurns };
   if (config.limits.maxCostUsd !== undefined) limits.max_cost_usd = config.limits.maxCostUsd;
@@ -700,6 +798,7 @@ export function toToml(config: Config): Table {
     if (c.enabled !== DEFAULT_COMPACTION.enabled) t.enabled = c.enabled;
     if (c.thresholdFraction !== DEFAULT_COMPACTION.thresholdFraction) t.threshold_fraction = c.thresholdFraction;
     if (c.keepRecent !== DEFAULT_COMPACTION.keepRecent) t.keep_recent = c.keepRecent;
+    if (c.llmSummary === false) t.llm = false;
     out.compaction = t;
   }
   if (config.mode !== undefined) {
@@ -729,6 +828,12 @@ export function toToml(config: Config): Table {
     }
     if (config.telegram.cwd !== undefined) t.cwd = config.telegram.cwd;
     out.telegram = t;
+  }
+  if (config.verify !== undefined) {
+    const t: Table = {};
+    if (config.verify.command !== undefined) t.command = config.verify.command;
+    if (config.verify.timeoutS !== undefined) t.timeout_s = config.verify.timeoutS;
+    out.verify = t;
   }
   return out;
 }

@@ -43,6 +43,8 @@ In the chat:
   /help                 List the commands
   /sessions             List this folder's sessions
   /compact              Compact the earlier conversation into a summary, freeing the window
+  /checkpoints          List workspace checkpoints (taken automatically at each prompt)
+  /undo                 Restore the workspace to before the last prompt
   image:<path>          Send an image file (png, jpg, gif, webp) to the model, optionally
                         followed by a caption: image:shot.png what changed here?
   /exit, /quit          Leave
@@ -56,6 +58,8 @@ export const CHAT_COMMANDS_HELP = `Commands:
   /help        Show this list
   /sessions    List this folder's sessions (resume one with: karsa chat --resume <id>)
   /compact     Compact the earlier conversation into a summary, freeing the context window
+  /checkpoints List workspace checkpoints (automatic at each prompt)
+  /undo        Restore the workspace files to before the last prompt
   /exit        Leave the chat (also /quit, or Ctrl+C at the prompt)
 Ctrl+C while the model is working stops that turn.
 Anything else you type is sent to the model.`;
@@ -156,6 +160,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
       // A session resumed from another folder runs in its own folder (tools, memory, rules).
       ...(resume?.replay.header.cwd ? { cwd: resume.replay.header.cwd } : {}),
       ...(resume ? { resume } : {}),
+      checkpoints: true,
     });
   } catch (e) {
     reader.close();
@@ -233,8 +238,27 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         );
         continue;
       }
+      if (text === "/undo") {
+        try {
+          const r = await session.undo();
+          out(
+            `Undid to checkpoint "${r.label}" (${r.ref.slice(0, 8)}); removed ${r.removedUntracked} untracked file(s).` +
+              (r.safetyRef ? ` A safety checkpoint of the undone state was kept (${r.safetyRef.slice(0, 8)}).` : ""),
+          );
+        } catch (e) {
+          out(`Undo failed: ${errorMessage(e)}`);
+        }
+        continue;
+      }
+      if (text === "/checkpoints") {
+        const list = await session.listCheckpoints();
+        if (list.length === 0) out("No checkpoints yet for this session.");
+        list.forEach((c, i) => out(`${i + 1}. ${c.ref.slice(0, 8)}  ${c.label}`));
+        continue;
+      }
       if (text === "/sessions") {
-        const page = await listStoredSessions(loaded.home, { cwd: deps.cwd, offset: 0, limit: 50 });
+        const sessionCwd = resume?.replay.header.cwd || deps.cwd;
+        const page = await listStoredSessions(loaded.home, { cwd: sessionCwd, offset: 0, limit: 50 });
         if (page.sessions.length === 0) out("No sessions for this folder yet.");
         for (const s of page.sessions) out(formatListedSession(s));
         if (page.sessions.length > 0) out("Resume one with: karsa chat --resume <id>");

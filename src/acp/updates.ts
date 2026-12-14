@@ -18,7 +18,7 @@ export type SendUpdate = (update: SessionUpdate) => void | Promise<void>;
 
 export interface PlanEntry {
   content: string;
-  status: "pending" | "in_progress" | "completed" | "failed";
+  status: "pending" | "in_progress" | "completed";
   priority?: "high" | "medium" | "low";
 }
 
@@ -41,6 +41,11 @@ export interface TranslatorOptions {
   send: SendUpdate;
   /** Forward thinking deltas as `agent_thought_chunk` updates. Default false. */
   showThinking?: boolean;
+  /**
+   * The client advertised `plan` in `clientCapabilities` (ACP: supplying `{}` enables
+   * `plan_update`/`plan_removed`). Without it, plans MUST go out as the sticky `plan` update.
+   */
+  clientAdvertisesPlan?: boolean;
 }
 
 interface CallState extends ToolCallSnapshot {
@@ -50,6 +55,58 @@ interface CallState extends ToolCallSnapshot {
 
 function textOf(result: ToolResult): string {
   return result.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** The typed ACP diff item(s) from a tool result's `details.diff`/`details.diffs` (edit/write). */
+function diffContent(
+  result: ToolResult,
+  isError: boolean,
+): { type: "diff"; path: string; oldText?: string; newText: string }[] {
+  if (isError) return [];
+  const one = (diff: unknown): { type: "diff"; path: string; oldText?: string; newText: string } | undefined =>
+    isRecord(diff) && typeof diff.path === "string" && typeof diff.newText === "string"
+      ? {
+          type: "diff",
+          path: diff.path,
+          ...(typeof diff.oldText === "string" ? { oldText: diff.oldText } : {}),
+          newText: diff.newText,
+        }
+      : undefined;
+  const details = isRecord(result.details) ? result.details : undefined;
+  if (Array.isArray(details?.diffs)) {
+    return details.diffs.flatMap((d) => {
+      const item = one(d);
+      return item ? [item] : [];
+    });
+  }
+  const single = one(details?.diff);
+  return single ? [single] : [];
+}
+
+/** The todo entries from a todo result's `details.entries`, when well-formed. */
+function todoEntriesOf(result: ToolResult): PlanEntry[] | undefined {
+  const raw = isRecord(result.details) ? result.details.entries : undefined;
+  if (!Array.isArray(raw)) return undefined;
+  const entries: PlanEntry[] = [];
+  for (const e of raw) {
+    if (!isRecord(e) || typeof e.content !== "string") return undefined;
+    const status = e.status === "failed" ? "completed" : e.status;
+    if (status !== "pending" && status !== "in_progress" && status !== "completed") {
+      return undefined;
+    }
+    entries.push({
+      content: e.status === "failed" ? `[failed] ${e.content}` : e.content,
+      status,
+      ...(e.priority === "high" || e.priority === "medium" || e.priority === "low"
+        ? { priority: e.priority }
+        : {}),
+    });
+  }
+  return entries;
 }
 
 export function textBlock(text: string): { type: "text"; text: string } {
@@ -64,6 +121,7 @@ export const UNFINISHED_CALL_TEXT = "The model's response ended before this call
 
 export class TurnTranslator {
   private readonly calls = new Map<string, CallState>();
+  private readonly plans = new Map<string, PlanEntry[]>();
 
   constructor(private readonly opts: TranslatorOptions) {}
 
@@ -167,17 +225,33 @@ export class TurnTranslator {
     this.opts.showThinking = enabled;
   }
 
-  /** A `plan_update`: the agent's current plan entries (sent by the subagent runner today). */
-  async planUpdate(entries: readonly PlanEntry[]): Promise<void> {
-    if (entries.length === 0) return;
-    await this.send({
-      sessionUpdate: "plan_update",
-      entries: entries.map((e) => ({
-        content: e.content,
-        status: e.status,
-        ...(e.priority !== undefined ? { priority: e.priority } : {}),
-      })),
-    });
+  /**
+   * Report a complete plan (full replace, never a delta). Spec: `plan_update`/`plan_removed`
+   * MUST NOT be sent unless the client advertised `plan`; then each identified plan is replaced
+   * wholesale by id and an empty list removes it. Without the capability the sticky `plan`
+   * update carries the list (empty clears/hides it).
+   */
+  async planUpdate(entries: readonly PlanEntry[], planId = "karsa-plan"): Promise<void> {
+    const mapped: PlanEntry[] = entries.map((e) => ({
+      content: e.content,
+      priority: e.priority ?? "medium",
+      status: e.status,
+    }));
+    if (mapped.length === 0) this.plans.delete(planId);
+    else this.plans.set(planId, mapped);
+    if (this.opts.clientAdvertisesPlan === true) {
+      if (mapped.length === 0) {
+        await this.send({ sessionUpdate: "plan_removed", planId });
+      } else {
+        await this.send({
+          sessionUpdate: "plan_update",
+          plan: { type: "items", planId, entries: mapped },
+        });
+      }
+      return;
+    }
+    const merged = [...this.plans.values()].flat();
+    await this.send({ sessionUpdate: "plan", entries: merged });
   }
 
   /** `usage_update` for the last model call; nothing when the context window is unknown. */
@@ -253,7 +327,12 @@ export class TurnTranslator {
       sessionUpdate: "tool_call_update",
       toolCallId: id,
       status: isError ? "failed" : "completed",
-      content: toolContent(textOf(result)),
+      content: [...diffContent(result, isError), ...toolContent(textOf(result))],
     });
+    // The todo tool's whole list is the session plan, reported right after its card closes.
+    if (name === "todo" && !isError) {
+      const entries = todoEntriesOf(result);
+      if (entries !== undefined) await this.planUpdate(entries, "karsa-todo");
+    }
   }
 }

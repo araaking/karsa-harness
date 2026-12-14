@@ -45,6 +45,14 @@ export function buildLlmClient(llm: LlmConfig, apiKey: string, fetch?: FetchFn):
   return createOpenAiCompatClient(options);
 }
 
+/** Field-wise merge: `over` (config) wins per field over `base` (models.dev registry). */
+export function mergePriceOverrides(base: PriceOverrides, over: PriceOverrides): PriceOverrides {
+  const out: Record<string, Partial<{ input: number; output: number; cacheRead: number; cacheWrite: number }>> = {};
+  for (const [model, p] of Object.entries(base)) out[model] = { ...p };
+  for (const [model, p] of Object.entries(over)) out[model] = { ...out[model], ...p };
+  return out;
+}
+
 /** `[pricing."<model>"]` tables as the overrides the pricing functions take. */
 export function priceOverrides(pricing: Config["pricing"]): PriceOverrides {
   const out: Record<string, { input: number; output: number; cacheRead?: number; cacheWrite?: number }> = {};

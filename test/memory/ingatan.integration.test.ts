@@ -162,7 +162,19 @@ suite("ingatan integration (real binary, sandboxed)", () => {
       try {
         expect(session.label).toMatch(/^ingatan: karsa-integration\S* \/ karsa$/);
         for (const t of session.tools) {
-          expect(session.guidance.includes(t.name)).toBe(["ingatan_recall", "ingatan_remember", "ingatan_supersede", "ingatan_retract", "ingatan_forget", "ingatan_confirm", "ingatan_history"].includes(t.name));
+          expect(session.guidance.includes(t.name)).toBe(
+      [
+        "ingatan_recall",
+        "ingatan_remember",
+        "ingatan_supersede",
+        "ingatan_retract",
+        "ingatan_forget",
+        "ingatan_confirm",
+        "ingatan_history",
+        "ingatan_consolidate",
+        "ingatan_consolidate_done",
+      ].includes(t.name),
+    );
         }
       } finally {
         await session.stop();
@@ -284,7 +296,8 @@ suite("ingatan integration (real binary, sandboxed)", () => {
       const checks = await provider().doctor();
       expect(checks.filter((c) => c.status === "fail")).toEqual([]);
       expect(checks[0]).toMatchObject({ name: "ingatan command", status: "pass" });
-      expect(checks.at(-1)).toMatchObject({ name: "memory server", status: "pass" });
+      expect(checks.find((c) => c.name === "memory server")).toMatchObject({ status: "pass" });
+      expect(checks.find((c) => c.name === "consolidate")?.status).not.toBe("fail"); // pass or warn, sandbox-dependent
     },
     LONG,
   );

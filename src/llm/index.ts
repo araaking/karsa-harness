@@ -4,6 +4,21 @@ export { createOpenAiCompatClient, type OpenAiCompatOptions } from "./openai-com
 export { costOf, contextWindowOf, PRICES, CONTEXT_WINDOWS, type ModelPrice, type PriceTier, type PriceOverrides } from "./pricing";
 export { parseSse, SseParser, SSE_DONE, type SseEvent } from "./sse";
 export { listModelIds, LIST_MODELS_TIMEOUT_MS, type ModelsProvider } from "./models";
+export {
+  parseModelsDevRegistry,
+  registryContextWindow,
+  registryPriceOverrides,
+  type ModelRegistry,
+  type RegistryModel,
+} from "./registry";
 export { fetchWithRetry, MAX_RETRIES, type RetryOptions } from "./retry";
+export {
+  classifyLlmError,
+  createFallbackLlmClient,
+  isFatalLlmError,
+  type FallbackEntry,
+  type FallbackOptions,
+  type LlmErrorClass,
+} from "./fallback";
 export type { FetchFn, FetchInit, SleepFn } from "./http";
 export { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, type TimeoutOptions, type Timers } from "./timeouts";

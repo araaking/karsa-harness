@@ -1,5 +1,5 @@
 import type { Message } from "../llm/types";
-import type { StopReason, ToolDescription } from "./types";
+import type { StopReason, ToolDescription, ToolResult } from "./types";
 
 /**
  * Result of a permission check. `source` says who decided: a configured `rule`, the `user`
@@ -35,8 +35,19 @@ export interface TurnSnapshot {
 export interface Hooks {
   /** Called once, at the first `prompt()` of a session, before the first user message is built. */
   onSessionStart(): Promise<void>;
+  /**
+   * Optional: called at the START of every `prompt()`, before the user message is built and
+   * before any model/tool work — the moment to snapshot the workspace (checkpoints).
+   */
+  onPromptStart?(info: { sessionId: string }): Promise<void>;
   /** Called before each tool call that passes validation. A denied call is never executed. */
   beforeToolCall(call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision>;
+  /**
+   * Optional transform applied to a successful tool result before it enters history
+   * (e.g. appending a post-edit verify/lint run). Never called for errors; a throw leaves
+   * the original result untouched.
+   */
+  afterToolCall?(call: ToolCallInfo, result: ToolResult, signal?: AbortSignal): Promise<ToolResult>;
   /**
    * Fires ONCE PER `prompt()` call, after `agent_end` is emitted, for EVERY stop reason
    * (the snapshot carries `stopReason`; consumers decide what to do with it). Note this is

@@ -6,6 +6,7 @@ import { DEFAULT_CURATOR_INTERVAL, reviewLogPath, reviewsDir, type Config } from
 import { Agent, createFileSink, type Hooks, type Tool } from "../core";
 import type { LlmClient, Usage } from "../llm";
 import { createGate, createMemoryRuleStore, type GateOptions } from "../permissions";
+import { snapshotSkills } from "./skill-snapshots";
 import {
   createReviewer,
   type ReviewKind,
@@ -29,6 +30,10 @@ export interface ReviewKit {
   /** The session folder; review logs go to `<dir>/reviews/<n>.jsonl`. */
   dir: string;
   sessionId: string;
+  /** The user's skills folder; snapshotted before curator runs when set. */
+  skillsDir?: string;
+  /** Where skill snapshots go (`<home>/skills-backups`). Required for snapshotting. */
+  skillsBackupsDir?: string;
   /** `read`, limited to the working directory by the gate. */
   readTool: Tool;
   /** `skill_view` and `skill_manage`; empty when skills are off. */
@@ -100,6 +105,21 @@ export function reviewGate(kit: ReviewKit, tools: readonly Tool[], kind?: Review
 
 /** Builds the review agent for one run: its own log, the digest as history, a bounded number of model calls. */
 export function createReviewRun(kit: ReviewKit, request: ReviewRequest): ReviewRun {
+  // Snapshot-before-curate: the curator may merge/delete skills; `karsa skills undo` restores.
+  // Synchronous and best-effort: a failed snapshot warns, never blocks, and adjusts the curator prompt.
+  let snapshotTaken = true;
+  if (request.kind === "curate") {
+    if (kit.skillsDir !== undefined && kit.skillsBackupsDir !== undefined) {
+      try {
+        snapshotTaken = snapshotSkills(kit.skillsDir, kit.skillsBackupsDir, { now: kit.now }) !== undefined;
+      } catch (e) {
+        snapshotTaken = false;
+        kit.onWarning(`skill snapshot before curator failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } else {
+      snapshotTaken = false;
+    }
+  }
   const tools = reviewTools(kit, request.kind);
   const logPath = reviewLogPath(kit.dir, request.index);
   const agent = new Agent({
@@ -121,7 +141,7 @@ export function createReviewRun(kit: ReviewKit, request: ReviewRequest): ReviewR
     onInternalError: (e) => kit.onWarning(`internal error in a review: ${e instanceof Error ? e.message : String(e)}`),
     resume: { messages: request.history, lastSeq: 0, headerWritten: false },
   });
-  return { agent, logPath, toolNames: tools.map((t) => t.name) };
+  return { agent, logPath, toolNames: tools.map((t) => t.name), snapshotTaken };
 }
 
 /** Number of the highest review log that exists in the session folder (0 when none). */

@@ -8,7 +8,7 @@ import {
   isReadOnlyCommand,
   mentionsSecretPath,
 } from "./bash-analysis";
-import { isInsideCwd, resolveConfigRules, type MatchContext, type Platform, type Rule } from "./rules";
+import { isInsideCwd, resolveConfigRules, resolveRealTarget, type MatchContext, type Platform, type Rule } from "./rules";
 import { blockingFindings, hasScanFindings } from "./shell-scan";
 import type { SavedRule } from "./store";
 
@@ -68,14 +68,26 @@ function matchesSaved(rule: SavedRule, call: ToolCallInfo, action: string, resou
   }
 }
 
+function targetIsSecret(resource: string, cwd: string, platform: Platform): boolean {
+  if (isSecretPath(resource)) return true;
+  const real = resolveRealTarget(resource, cwd, platform);
+  return real === undefined || isSecretPath(real);
+}
+
 /** Whether a session grant for this tool may cover this call (the grant itself is checked by the caller). */
-export function sessionGrantApplies(call: ToolCallInfo, ctx: Pick<PolicyContext, "irreversibleTools">): boolean {
+export function sessionGrantApplies(
+  call: ToolCallInfo,
+  ctx: Pick<PolicyContext, "irreversibleTools"> & Partial<Pick<PolicyContext, "cwd" | "platform">>,
+): boolean {
   if (ctx.irreversibleTools.has(call.name)) return false;
   if (isSkillDelete(call)) return false;
   const { action, resource } = actionAndResource(call);
   if (action === "bash" && hasScanFindings(resource)) return false; // suspicious shapes are confirmed one by one
   if (action === "bash") return !mentionsSecretPath(resource);
-  if (action === "read" || action === "write" || action === "edit") return !isSecretPath(resource);
+  if (action === "read" || action === "write" || action === "edit") {
+    if (ctx.cwd !== undefined && ctx.platform !== undefined) return !targetIsSecret(resource, ctx.cwd, ctx.platform);
+    return !isSecretPath(resource);
+  }
   return true;
 }
 
@@ -97,7 +109,14 @@ export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
   }
 
   // 2 and 3 (config part). Deny rules first; then the last matching allow/ask rule.
-  const configVerdict = resolveConfigRules(ctx.rules, action, resource, match, irreversible ? call.name : undefined);
+  const configVerdict = resolveConfigRules(
+    ctx.rules,
+    action,
+    resource,
+    match,
+    irreversible ? call.name : undefined,
+    call.name,
+  );
   if (configVerdict?.effect === "deny") {
     return { kind: "deny", reason: `denied by the rule "${configVerdict.rule.action} ${configVerdict.rule.resource}"` };
   }
@@ -121,7 +140,7 @@ export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
   // 6. Built-in allows.
   if (
     action === "read" &&
-    !isSecretPath(resource) &&
+    !targetIsSecret(resource, ctx.cwd, ctx.platform) &&
     (isInsideCwd(resource, ctx.cwd, ctx.platform) ||
       (ctx.additionalCwds ?? []).some((d) => isInsideCwd(resource, d, ctx.platform)))
   ) {

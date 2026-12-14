@@ -57,13 +57,13 @@ describe("e2e v0.2: skills", () => {
       expect(first).toContain("- release-notes: How this team writes release notes");
       expect(first).not.toContain("STEP 1");
       expect(reqs[0]!.body.messages[0]!.content).toContain("skill_view"); // the one line in the system prompt
-      expect(reqs[0]!.body.tools!.map((t) => t.function.name)).toEqual(["read", "write", "edit", "bash", "skill_view", "skills_list", "skill_manage", "subagent"]);
+      expect(reqs[0]!.body.tools!.map((t) => t.function.name)).toEqual(["read", "write", "edit", "bash", "grep", "glob", "ls", "todo", "skill_view", "skills_list", "skill_manage", "subagent"]);
       // Then the body and the file arrive through skill_view, with no permission question.
       const body = reqs[1]!.body.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_sv_1")!.content!;
       expect(body).toContain("STEP 1: collect the merged PRs.");
       expect(body).toContain("references/format.md");
       const file = reqs[2]!.body.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_sv_2")!.content!;
-      expect(file).toBe("FORMAT: bullet list, past tense");
+      expect(file).toStartWith("FORMAT: bullet list, past tense"); // + ephemeral status line after it
       const { lines } = await readSession(sessionFolders(fx.home)[0]!);
       expect(ofType(lines, "permission/decision").map((l) => `${l.data!.name}:${l.data!.decision}:${l.data!.source}`)).toEqual([
         "skill_view:allow:rule",
@@ -83,7 +83,7 @@ describe("e2e v0.2: skills", () => {
       expect(r.code, r.stderr).toBe(0);
       const req = fx.fake.requests[0]!.body;
       expect(JSON.stringify(req.messages)).not.toContain("<skills>");
-      expect(req.tools!.map((t) => t.function.name)).toEqual(["read", "write", "edit", "bash", "subagent"]);
+      expect(req.tools!.map((t) => t.function.name)).toEqual(["read", "write", "edit", "bash", "grep", "glob", "ls", "todo", "subagent"]);
     },
     TIMEOUT,
   );
@@ -131,7 +131,7 @@ describe("e2e v0.2: resume and trajectory export", () => {
       const sent = fx.fake.requests[1]!.body.messages.filter((m) => m.role !== "system");
       expect(sent.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
       expect(sent[1]!.content).toBe("Jawaban pertama.");
-      expect(sent[2]!.content).toBe("pertanyaan kedua");
+      expect(sent[2]!.content).toStartWith("pertanyaan kedua\n\n[karsa status:"); // + ephemeral status line
 
       // The SAME folder and log grew; one header; seq strictly increasing across both runs.
       expect(sessionFolders(fx.home)).toEqual(folders);

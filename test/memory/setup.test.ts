@@ -256,16 +256,18 @@ describe("ingatan doctor()", () => {
   test("maps command, doctor lines and handshake", async () => {
     const { runner } = fakeRunner(baseTable());
     const checks = await createIngatanProvider({}, { runner, connect: okConnect, cwd: "/proj" }).doctor();
-    expect(checks.map((c) => c.status)).toEqual(["pass", "pass", "pass", "pass", "pass"]);
-    expect(checks.at(-2)).toMatchObject({ name: "episode capture", status: "pass" });
+    expect(checks.map((c) => c.status)).toEqual(["pass", "pass", "pass", "pass", "pass", "warn"]);
+    expect(checks.at(-3)).toMatchObject({ name: "episode capture", status: "pass" });
     expect(checks[0]!.name).toBe("ingatan command");
-    expect(checks.at(-1)!.name).toBe("memory server");
+    expect(checks.at(-2)!.name).toBe("memory server");
+    expect(checks.at(-1)).toMatchObject({ name: "consolidate", status: "warn" }); // fake server offers no consolidate
   });
 
   test("missing command: one fail, the rest skipped", async () => {
     const { runner } = fakeRunner({});
     const checks = await createIngatanProvider({}, { runner, connect: okConnect, cwd: "/p" }).doctor();
-    expect(checks.map((c) => c.status)).toEqual(["fail", "skip", "skip", "skip"]);
+    expect(checks.map((c) => c.status)).toEqual(["fail", "skip", "skip", "skip", "skip"]);
+    expect(checks.at(-1)?.name).toBe("consolidate");
   });
 
   test("failing doctor and handshake are reported", async () => {
@@ -275,6 +277,7 @@ describe("ingatan doctor()", () => {
     };
     const checks = await createIngatanProvider({}, { runner, connect: failing, cwd: "/p" }).doctor();
     expect(checks.some((c) => c.name.includes("database x") && c.status === "fail")).toBe(true);
-    expect(checks.at(-1)).toEqual({ name: "memory server", status: "fail", detail: "down" });
+    expect(checks.at(-2)).toEqual({ name: "memory server", status: "fail", detail: "down" });
+    expect(checks.at(-1)).toEqual({ name: "consolidate", status: "skip", detail: "memory server unreachable" });
   });
 });

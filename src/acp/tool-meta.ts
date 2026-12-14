@@ -23,6 +23,12 @@ export function toolKind(name: string, readOnly: boolean): ToolKind {
       return "edit";
     case "bash":
       return "execute";
+    case "grep":
+    case "glob":
+    case "ls":
+      return "search";
+    case "todo":
+      return "think";
     default:
       break;
   }

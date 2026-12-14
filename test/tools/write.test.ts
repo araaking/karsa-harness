@@ -18,7 +18,13 @@ describe("write", () => {
     const r = await tool.execute("1", { path: "a/b/c.txt", content: "héllo" });
     expect(r.isError).toBeUndefined();
     expect(await readFile(join(tmp.dir, "a/b/c.txt"), "utf8")).toBe("héllo");
-    expect(r.details).toEqual({ path: join(tmp.dir, "a", "b", "c.txt"), bytes: 6, created: true, overwritten: false });
+    expect(r.details).toEqual({
+      path: join(tmp.dir, "a", "b", "c.txt"),
+      bytes: 6,
+      created: true,
+      overwritten: false,
+      diff: { path: join(tmp.dir, "a", "b", "c.txt"), newText: "héllo", truncated: false },
+    });
   });
 
   test("overwrite is reported", async () => {

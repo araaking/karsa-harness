@@ -7,6 +7,75 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added — Batch B & Hardening (2026-12-14)
+
+- **Multi-edit & fuzzy indent fallback (`edit`)**: `edits[]` applies multiple non-overlapping
+  unique replacements atomically against the original file content; when exact/LF matching misses,
+  a unique line-trimming indent fallback (`fuzzy: "indent"`) re-indents replacements to match the
+  file's indentation while preserving BOM and mixed line endings.
+- **Structured LLM compaction**: `core` summarizes older turns with a prune-first structured prompt
+  via injected `compactWith`, preserving files read/modified independently and falling back
+  deterministically when disabled (`[compaction] llm = false`), empty, or failing; compaction
+  usage and cost restore cleanly on replay.
+- **`models.dev` registry cache & `[[llm.fallback]]` chains**: caches compact `models-dev.json`
+  metadata between built-in tables and explicit `[pricing]`/`context_window`; fallback chains
+  retry transient/pre-content errors with 60s cooldowns after repeated failures while stamping the
+  actual served model for accurate billing.
+- **Reflect-loop verification (`[verify]`)**: runs a configured check command after `write`/`edit`
+  in trusted folders (disabled when untrusted or when ACP client-fs is delegated) and attaches
+  bounded diagnostics so the model sees compiler/test failures immediately.
+- **Shadow-git checkpoints & `/undo`**: snapshots workspace state per prompt in `chat`
+  (`KARSA_NO_CHECKPOINTS=1` disables) for transactional `/undo` rollback to before the last prompt.
+- **Session full-text search (`karsa sessions --search`)**: streams stored session logs safely
+  without choking on corrupt lines or huge blobs and strips ANSI sequences from snippets.
+- **Provenance rules, skill snapshots & `ingatan` consolidate**: review prompts require
+  `[src:user|tool|web|subagent]` provenance and bar untrusted-only promotion; curator runs snapshot
+  `<home>/skills` for `karsa skills snapshots` / `karsa skills undo [name]`; `ingatan` guidance
+  and `doctor` surface `consolidate` when available.
+
+### Fixed — Security & correctness audit
+
+- Fixed folder trust canonicalization (`trust.json` atomic writes, symlink resolution, root paths),
+  default fail-closed `createProjectInstructionsProvider`, symlink escape rejection for project
+  skills & `permissions` `isInsideCwd`, and secret-file skipping in `grep` + parent `.gitignore`
+  inheritance + linear-time NFA `matchGlob` (ReDoS-safe).
+- Fixed fallback/review key & `base_url` inheritance across providers, ACP redaction of fallback and
+  review API keys, ACP `plan` capability `false` handling & per-`planId` sticky-plan merging,
+  `minifyToolParameters` preserving parameters literally named `"description"`, and torn multi-byte
+  UTF-8 tail truncation + lock contention in `createFileSink`.
+
+### Added — Batch A (P0 from the references audit, 2026-12-14)
+
+Token diet (same batch, follow-up): outbound tool parameters are minified in `core` (nested
+`description` keys stripped — measured ~1,135 → ~745 tokens/call for the 8 built-in tools);
+`grep` output capped at 100 matches / 16 KiB, `glob` at 200, `ls` at 200 lines, and the repo
+walk at 10,000 files; the todo history marker is compact tuples (legacy format still parses);
+`karsa doctor` reports the estimated tool-schema tokens per call. No new dependencies.
+
+- **Search tools**: `grep` (literal/regex, case option, `include` glob), `glob`, and `ls` run
+  in-process — no ripgrep/fd dependency — skipping `.git`, `node_modules`, ignored paths
+  (simple `.gitignore` subset), binary and oversized files, with byte-capped output.
+- **`todo` tool**: a session checklist replaced wholesale per call; its entries ride in the
+  result `details` and a marker line in the text reseeds the store on resume. In ACP it becomes
+  the session plan.
+- **ACP diff content**: `edit`/`write` results carry `details.diff` (capped), emitted as the
+  typed `{type:"diff"}` tool-call content item.
+- **ACP plan spec fix**: plans now go out as the sticky `plan` update (full replace, empty
+  clears) or, only when the client advertised the `plan` capability, as identified
+  `plan_update`/`plan_removed` — never an unadvertised `plan_update` again.
+- **Loop guard**: consecutively identical tool calls get an advisory reminder in the result
+  from the 3rd repeat (stronger from the 8th); bookkeeping tools (`todo`) neither count nor
+  break a chain. Execution is never blocked.
+- **Per-turn status line**: from the second model call, the outgoing request's last message
+  carries turn/context/cost/elapsed facts for the model. Ephemeral — history, log, and replay
+  never see it.
+- **Folder trust**: project `AGENTS.md` and `.agents/skills` load only from trusted folders
+  (`karsa trust [folder] [--revoke]`, stored in `<home>/trust.json`, or `KARSA_TRUST_PROJECT=1`
+  per run). Untrusted folders get one warning and no project instructions/skills.
+- **Log durability**: the file sink fsyncs every entry, truncates a torn last line (or keeps a
+  complete newline-less one) on open, serializes appends in-process, and refuses a second
+  writer process via a pid lock file (`<log>.lock`, broken when the owner is dead).
+
 ### Fixed — post-review fixes for v0.4 (commit `786f886`, 2026-12-11)
 
 Security:

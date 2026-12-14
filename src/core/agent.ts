@@ -1,5 +1,10 @@
 import type { AssistantMessage, Content, LlmClient, Message, Usage } from "../llm/types";
-import { resolveCompactionSettings, tryCompactMessages, type CompactionSettings } from "./compaction";
+import {
+  executeCompaction,
+  resolveCompactionSettings,
+  type CompactionSettings,
+  type CompactionSummaryResult,
+} from "./compaction";
 import type { AgentEvent, AgentListener } from "./events";
 import type { ContextProvider, Hooks } from "./hooks";
 import { createAbortedPromise, runLoop, type LoopEnv, type LoopOutcome } from "./loop";
@@ -24,6 +29,12 @@ export interface AgentOptions {
   sink?: SessionSink;
   /** Pricing is injected. `undefined` means the cost is unknown. */
   costOf?: (model: string, usage: Usage) => number | undefined;
+  /**
+   * Optional LLM summarizer for structured compaction. Receives the prompt built by core
+   * (`buildStructuredCompactionPrompt`) and returns the summary (plus its usage when known).
+   * Absent/throwing/empty = the deterministic summary, exactly as before.
+   */
+  compactWith?: (prompt: string, signal: AbortSignal) => Promise<CompactionSummaryResult | undefined>;
   /** Clock in ms; defaults to `Date.now`. */
   now?: () => number;
   onInternalError?: (err: unknown) => void;
@@ -186,17 +197,37 @@ export class Agent {
     if (this.controller) return false;
     const settings = resolveCompactionSettings(this.compactionSettings.enabled ? this.compactionSettings : { enabled: false });
     if (!settings.enabled) return false;
-    const result = tryCompactMessages(this.history, settings);
-    if (!result) return false;
-    this.history.splice(0, this.history.length, ...result.messages);
-    this.tracker.clearLastCall();
-    await this.append("compaction/run", {
-      summary: result.summary,
-      keepRecent: settings.keepRecent,
-      droppedMessages: result.droppedMessages,
-    });
-    await this.emit({ type: "compaction", droppedMessages: result.droppedMessages, summary: result.summary });
-    return true;
+    const ctl = new AbortController();
+    this.controller = ctl;
+    try {
+      const outcome = await executeCompaction({
+        messages: this.history,
+        settings,
+        ...(this.currentContextWindow !== undefined ? { contextWindow: this.currentContextWindow } : {}),
+        model: this.currentModel,
+        signal: ctl.signal,
+        ...(this.opts.compactWith ? { compactWith: this.opts.compactWith } : {}),
+        ...(this.opts.costOf ? { costOf: this.opts.costOf } : {}),
+        recordUsage: (u, c) => this.tracker.record(u, c),
+        internalError: (e) => this.internalError(e),
+        requireFit: false,
+      });
+      if (!outcome) return false;
+      this.history.splice(0, this.history.length, ...outcome.messages);
+      this.tracker.clearLastCall();
+      await this.append("compaction/run", {
+        summary: outcome.summary,
+        keepRecent: settings.keepRecent,
+        droppedMessages: outcome.droppedMessages,
+        via: outcome.via,
+        ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
+        ...(outcome.cost !== undefined ? { cost: outcome.cost } : {}),
+      });
+      await this.emit({ type: "compaction", droppedMessages: outcome.droppedMessages, summary: outcome.summary });
+      return true;
+    } finally {
+      if (this.controller === ctl) this.controller = undefined;
+    }
   }
 
   prompt(text: string): Promise<PromptResult> {
@@ -281,6 +312,13 @@ export class Agent {
 
     await this.log.writeHeader();
     await this.emit({ type: "agent_start" });
+    if (hooks.onPromptStart) {
+      try {
+        await hooks.onPromptStart({ sessionId: this.opts.sessionId });
+      } catch (err) {
+        this.internalError(err);
+      }
+    }
 
     let outcome: LoopOutcome;
     try {
@@ -343,6 +381,7 @@ export class Agent {
         internalError: (err) => this.internalError(err),
         takeSteering: () => this.steeringQueue.splice(0),
         hasSteering: () => this.steeringQueue.length > 0,
+        ...(this.opts.compactWith ? { compactWith: this.opts.compactWith } : {}),
       };
       outcome = await runLoop(env);
     } catch (err) {

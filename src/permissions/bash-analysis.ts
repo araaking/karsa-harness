@@ -263,16 +263,9 @@ export function commandVariants(command: string): string[] {
  * Secret-looking files, by base name (case-insensitive). They never ride on the built-in allows.
  * Convenience guard only: recursive or glob reads (`grep -r x .`, `cat *`) can still reach them.
  */
-export function isSecretPath(p: string): boolean {
-  const base = (p.split(/[\\/]/).pop() ?? "").toLowerCase();
-  if (base === "") return false;
-  if (base === ".env") return true;
-  if (base.startsWith(".env.")) return !/^\.env\.(example|sample|template|dist)$/.test(base);
-  if (/\.(pem|key|p12|pfx|jks|keystore|secret)$/.test(base)) return true;
-  if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(base)) return true;
-  if ([".npmrc", ".netrc", ".pypirc", ".git-credentials", "credentials"].includes(base)) return true;
-  return base.startsWith("credentials.") || base.startsWith("secrets.");
-}
+// Re-exported above from `../core`.
+import { isSecretPath } from "../core";
+export { isSecretPath };
 
 const HOME_VAR = String.raw`(?:~|\$home|\$\{home\}|\$env:userprofile|\$userprofile|\$\{userprofile\}|%userprofile%)`;
 const DRIVE_ROOT_RE = /^(?:[a-z]:[\\/]*\*?|\\+\*?)$/i;

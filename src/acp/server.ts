@@ -31,7 +31,7 @@ import {
   type McpServerSpec,
 } from "./params";
 import { createAsk } from "./permission";
-import { conversationToUpdates } from "./replay";
+import { conversationToUpdates, replayPlanEntries } from "./replay";
 import { TurnTranslator, type PlanEntry } from "./updates";
 
 /** Session mode ids, in display order (mirrors the wiring layer's mode names). */
@@ -54,7 +54,7 @@ export interface SessionAgent {
 
 export interface PlanEntryUpdate {
   content: string;
-  status: "pending" | "in_progress" | "completed" | "failed";
+  status: "pending" | "in_progress" | "completed";
   priority?: "high" | "medium" | "low";
 }
 
@@ -137,8 +137,8 @@ export interface OpenParams {
   additionalDirectories?: string[];
   /** Client-supplied system prompt (unstable ACP field); replaces the static one. */
   systemPrompt?: string;
-  /** Plan updates to forward as `plan_update` notifications. */
-  onPlan?(entries: PlanEntryUpdate[]): void | Promise<void>;
+  /** Plan updates to forward as `plan` / `plan_update` notifications. */
+  onPlan?(entries: PlanEntryUpdate[], planId?: string): void | Promise<void>;
 }
 
 export interface SessionSummary {
@@ -325,13 +325,13 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
       ...(extra?.systemPrompt !== undefined ? { systemPrompt: extra.systemPrompt } : {}),
       clientFs: clientFsFor(slot),
       clientTerminal: clientTerminalFor(slot),
-      async onPlan(entries: PlanEntryUpdate[]) {
+      async onPlan(entries: PlanEntryUpdate[], planId?: string) {
         const plan: PlanEntry[] = entries.map((e) => ({
           content: e.content,
           status: e.status,
           ...(e.priority !== undefined ? { priority: e.priority } : {}),
         }));
-        await slot.translator?.planUpdate(plan);
+        await slot.translator?.planUpdate(plan, planId);
       },
       ask: createAsk({
         conn: { request: (m, p, o) => conn.request(m, p, o) },
@@ -357,6 +357,14 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
       usage: () => ({ lastCall: session.agent.lastCallUsage, cost: session.agent.cost }),
       send: (update) => conn.notify("session/update", { sessionId: session.id, update }),
       ...(session.showThinking !== undefined ? { showThinking: session.showThinking } : {}),
+      // ACP: supplying `plan` (e.g. `{}`) or `true` in clientCapabilities enables plan_update/plan_removed;
+      // `{ plan: false }` explicitly disables it.
+      ...(clientCapabilities?.plan === true ||
+      (typeof clientCapabilities?.plan === "object" &&
+        clientCapabilities.plan !== null &&
+        !Array.isArray(clientCapabilities.plan))
+        ? { clientAdvertisesPlan: true }
+        : {}),
     });
     slot.id = session.id;
     slot.translator = translator;
@@ -552,6 +560,8 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     for (const update of conversationToUpdates(items, entry.session.tools, entry.cwd)) {
       await conn.notify("session/update", { sessionId: entry.id, update });
     }
+    const plan = replayPlanEntries(items);
+    if (plan !== undefined) await entry.translator.planUpdate(plan, "karsa-todo");
     await entry.translator.reportUsage();
   }
 

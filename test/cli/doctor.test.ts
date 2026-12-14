@@ -23,7 +23,11 @@ describe("karsa doctor", () => {
     const h = makeHarness(sb);
     const code = await runCli(["doctor"], h.deps);
     expect(code).toBe(0);
-    expect(lines(h.out.text())).toEqual([
+    const ls = lines(h.out.text());
+    expect(ls[4]).toMatch(
+      /^\[pass\] tools: 8 built-in tools, ~\d+ tokens of tool schemas per model call \(skill\/subagent\/memory\/MCP tools extra\)$/,
+    );
+    expect(ls.filter((l) => !l.startsWith("[pass] tools:"))).toEqual([
       "[pass] bun: Bun 1.2.3",
       `[pass] config: ${sb.home}${sb.home.includes("\\") ? "\\" : "/"}config.toml is valid`,
       `[pass] api key: ${KEY_NAME} is set`,

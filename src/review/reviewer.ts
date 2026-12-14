@@ -31,6 +31,8 @@ export interface ReviewRun {
   logPath: string;
   /** The tools the review agent has, named in its prompt. */
   toolNames: string[];
+  /** Whether a pre-curate snapshot was taken (curator prompt adjusts its guidance accordingly). */
+  snapshotTaken?: boolean;
 }
 
 export interface ReviewRequest {
@@ -186,7 +188,9 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
       } else {
         try {
           result = await run.agent.prompt(
-            kind === "curate" ? buildCuratorPrompt(run.toolNames) : buildReviewPrompt(kind, run.toolNames),
+            kind === "curate"
+              ? buildCuratorPrompt(run.toolNames, run.snapshotTaken ?? true)
+              : buildReviewPrompt(kind, run.toolNames),
           );
         } catch (e) {
           result = { stopReason: "error", error: messageOf(e) };

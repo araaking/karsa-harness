@@ -1,0 +1,154 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { loadModelRegistry } from "../../src/cli/registry";
+import { registryCacheExists } from "../../src/cli/registry";
+import { mergePriceOverrides } from "../../src/cli/llm";
+import { modelRegistryCachePath } from "../../src/config";
+import {
+  parseModelsDevRegistry,
+  registryContextWindow,
+  registryPriceOverrides,
+} from "../../src/llm/registry";
+import { makeTmp } from "../tools/helpers";
+
+const legacy = JSON.stringify({
+  anthropic: {
+    models: {
+      "claude-x": {
+        limit: { context: 200_000, output: 8192 },
+        cost: { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
+      },
+      broken: { limit: { context: "many" } },
+    },
+  },
+  openai: {
+    models: {
+      "gpt-y": {
+        limit: { context: 128_000 },
+        cost: { input: 2.5, output: 10 },
+      },
+    },
+  },
+});
+
+const newer = JSON.stringify({
+  prov: {
+    models: {
+      "m-new": {
+        limit: { context: 1_000_000 },
+        cost: {
+          text: {
+            input: { price: 1.25, cache: { read: 0.125, write: 1.5625 } },
+            output: { price: 10 },
+          },
+        },
+      },
+    },
+  },
+});
+
+describe("parseModelsDevRegistry", () => {
+  test("legacy flat shape: context + prices, broken models skipped", () => {
+    const reg = parseModelsDevRegistry(legacy);
+    expect(registryContextWindow(reg, "claude-x")).toBe(200_000);
+    expect(registryPriceOverrides(reg)["claude-x"]).toEqual({
+      input: 3,
+      output: 15,
+      cacheRead: 0.3,
+      cacheWrite: 3.75,
+    });
+    expect(registryPriceOverrides(reg)["gpt-y"]).toEqual({ input: 2.5, output: 10 });
+    expect(reg.has("broken")).toBe(false);
+  });
+
+  test("newer nested shape: cost.text.*.price and cache split", () => {
+    const reg = parseModelsDevRegistry(newer);
+    expect(registryContextWindow(reg, "m-new")).toBe(1_000_000);
+    expect(registryPriceOverrides(reg)["m-new"]).toEqual({
+      input: 1.25,
+      output: 10,
+      cacheRead: 0.125,
+      cacheWrite: 1.5625,
+    });
+  });
+
+  test("garbage in, empty registry out (never throws)", () => {
+    expect(parseModelsDevRegistry("not json").size).toBe(0);
+    expect(parseModelsDevRegistry('{"a":1}').size).toBe(0);
+    expect(parseModelsDevRegistry("[]").size).toBe(0);
+  });
+
+  test("mergePriceOverrides: config wins field-by-field over registry", () => {
+    const merged = mergePriceOverrides(
+      { m: { input: 1, output: 2, cacheRead: 0.1 } },
+      { m: { input: 9, output: 9 } },
+    );
+    expect(merged.m).toEqual({ input: 9, output: 9, cacheRead: 0.1 });
+  });
+});
+
+describe("loadModelRegistry cache", () => {
+  let tmp: Awaited<ReturnType<typeof makeTmp>>;
+  beforeEach(async () => {
+    tmp = await makeTmp();
+  });
+  afterEach(async () => {
+    await tmp.cleanup();
+  });
+
+  test("fetches once, caches, and serves fresh cache without refetching", async () => {
+    let calls = 0;
+    const fetcher = async () => {
+      calls++;
+      return legacy;
+    };
+    const now = () => 1_000_000;
+    const first = await loadModelRegistry(tmp.dir, fetcher, now);
+    expect(first.size).toBe(2);
+    expect(calls).toBe(1);
+    expect(registryCacheExists(tmp.dir)).toBe(true);
+    const second = await loadModelRegistry(tmp.dir, fetcher, now);
+    expect(second.size).toBe(2);
+    expect(calls).toBe(1); // fresh: no second fetch
+    expect(modelRegistryCachePath(tmp.dir)).toContain("models-dev.json");
+  });
+
+  test("stale cache refetches; fetcher failure falls back to stale cache, then empty", async () => {
+    let t = 1_000_000;
+    const now = () => t;
+    await loadModelRegistry(tmp.dir, async () => legacy, now);
+    t += 25 * 60 * 60 * 1000; // >24h later: stale
+    const failing = async (): Promise<string> => {
+      throw new Error("offline");
+    };
+    const stale = await loadModelRegistry(tmp.dir, failing, now);
+    expect(stale.size).toBe(2);
+    const empty = await loadModelRegistry(join2(tmp.dir), failing, now);
+    expect(empty.size).toBe(0);
+    const noFetcher = await loadModelRegistry(join2(tmp.dir), undefined, now);
+    expect(noFetcher.size).toBe(0);
+  });
+
+  test("cache file stores compact version 1 schema and ignores prototype keys", async () => {
+    const evil = JSON.stringify({
+      prov: {
+        models: {
+          __proto__: { limit: { context: 999 }, cost: { input: 1, output: 1 } },
+          "cache-only-write": {
+            limit: { context: 64_000 },
+            cost: { text: { input: { price: 1, cache: { write: { price: 2 } } }, output: { price: 3 } } },
+          },
+        },
+      },
+    });
+    const reg = await loadModelRegistry(tmp.dir, async () => evil, () => 1_000_000);
+    expect(Object.prototype.hasOwnProperty.call(reg, "__proto__")).toBe(false);
+    expect(registryPriceOverrides(reg)["cache-only-write"]).toEqual({ input: 1, output: 3, cacheWrite: 2 });
+    const saved = await Bun.file(modelRegistryCachePath(tmp.dir)).json();
+    expect(saved.version).toBe(1);
+    expect(saved.body).toBeUndefined();
+  });
+});
+
+function join2(dir: string): string {
+  return `${dir}-empty`;
+}

@@ -53,7 +53,7 @@ describe("skills in the session", () => {
     await runCli(["run", "-p", "x"], h.deps);
     const req = h.llm.requests[0]!;
     expect(req.system).toContain("skill_view");
-    expect(req.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "skill_view", "skills_list", "skill_manage", "subagent"]);
+    expect(req.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "grep", "glob", "ls", "todo", "skill_view", "skills_list", "skill_manage", "subagent"]);
     // No skills on disk: no block.
     expect(firstUserText(h)).not.toContain("<skills>");
   });
@@ -65,7 +65,7 @@ describe("skills in the session", () => {
     await runCli(["run", "-p", "x"], h.deps);
     const req = h.llm.requests[0]!;
     expect(req.system).not.toContain("skill");
-    expect(req.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "subagent"]);
+    expect(req.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "grep", "glob", "ls", "todo", "subagent"]);
     expect(firstUserText(h)).not.toContain("<skills>");
   });
 
@@ -131,5 +131,19 @@ describe("skills in the session", () => {
     expect(h.err.text().match(/Skipped skill "broken"/g)).toHaveLength(1);
     expect(firstUserText(h)).toContain("- fine: Fine skill");
     expect(firstUserText(h)).not.toContain("broken");
+  });
+
+  test("symlinked project skill escaping .agents/skills is rejected", async () => {
+    const { symlink } = await import("node:fs/promises");
+    const outside = join(sb.root, "outside-skill");
+    await mkdir(outside, { recursive: true });
+    await Bun.write(join(outside, "SKILL.md"), skillText("escape", "Escaped skill"));
+    await mkdir(projectSkills(), { recursive: true });
+    await symlink(outside, join(projectSkills(), "escape"), "junction");
+
+    const h = makeHarness(sb, { turns: [textReply("ok")] });
+    expect(await runCli(["run", "-p", "x"], h.deps)).toBe(0);
+    expect(h.err.text()).toContain("Skipped skill");
+    expect(firstUserText(h)).not.toContain("Escaped skill");
   });
 });

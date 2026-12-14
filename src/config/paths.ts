@@ -14,6 +14,26 @@ export function configPath(home: string): string {
   return join(home, "config.toml");
 }
 
+/** `<home>/trust.json`: folders whose project instructions/skills Karsa may load. */
+export function trustPath(home: string): string {
+  return join(home, "trust.json");
+}
+
+/** `<home>/checkpoints/<sessionId>/`: shadow-git checkpoint repos (one per session). */
+export function checkpointsDir(home: string): string {
+  return join(home, "checkpoints");
+}
+
+/** `<home>/skills-backups/`: pre-curator skill snapshots (see `karsa skills undo`). */
+export function skillsBackupsDir(home: string): string {
+  return join(home, "skills-backups");
+}
+
+/** `<home>/cache/models-dev.json`: cached models.dev catalog (with its fetch time). */
+export function modelRegistryCachePath(home: string): string {
+  return join(home, "cache", "models-dev.json");
+}
+
 const WINDOWS_DRIVE = /^[a-zA-Z]:[\\/]/;
 const MAX_SLUG = 60;
 

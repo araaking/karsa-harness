@@ -39,8 +39,9 @@ export const SKILL_MANAGE_TOOL = "skill_manage";
 export const SKILLS_LIST_TOOL = "skills_list";
 
 export interface SkillsOptions {
-  /** `<cwd>/.agents/skills`: read-only for Karsa, wins over the user root. */
-  projectRoot: string;
+  /** `<cwd>/.agents/skills`: read-only for Karsa, wins over the user root. Omit for an
+   * untrusted folder: its project skills are then not discovered at all. */
+  projectRoot?: string;
   /** `<KARSA_HOME>/skills`: the only folder Karsa writes skills to. */
   userRoot: string;
   onWarning: (message: string) => void;
@@ -64,7 +65,7 @@ export interface Skills {
 /** Wires discovery, the index provider and the two tools over the two roots. */
 export function createSkills(options: SkillsOptions): Skills {
   const roots: SkillRoot[] = [
-    { dir: options.projectRoot, scope: "project" },
+    ...(options.projectRoot !== undefined ? [{ dir: options.projectRoot, scope: "project" as const }] : []),
     { dir: options.userRoot, scope: "user" },
   ];
   const condition: DiscoverOptions = {

@@ -44,9 +44,11 @@ describe("karsa chat --resume", () => {
     const sent = h.llm.requests[0]!.messages;
     expect(sent.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
     expect(JSON.stringify(sent[1])).toContain("first answer");
-    // The context blocks of the first message are not injected a second time.
+    // The context blocks of the first message are not injected a second time (the second
+    // content block is only the ephemeral per-turn status line on the outgoing copy).
     const lastUser = sent[2]!;
-    expect(lastUser.role === "user" && lastUser.content).toHaveLength(1);
+    expect(lastUser.role === "user" && lastUser.content[0]).toEqual({ type: "text", text: "two" });
+    expect(JSON.stringify(lastUser)).not.toContain("<environment>");
 
     expect(await sessionNames()).toEqual([name]);
     const after = lines(await logOf(name));

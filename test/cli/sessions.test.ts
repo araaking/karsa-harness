@@ -33,6 +33,18 @@ describe("karsa sessions", () => {
     expect(out).toContain(sb.cwd);
   });
 
+  test("--search finds sessions by content with a snippet, and misses cleanly", async () => {
+    await seedSession();
+    const h = makeHarness(sb, { stdin: scriptedStdin([]) });
+    expect(await runCli(["sessions", "--search", "hello"], h.deps)).toBe(0);
+    const out = h.out.text();
+    expect(out).toContain("sess0001");
+    expect(out).toContain("hello there");
+    const miss = makeHarness(sb, { stdin: scriptedStdin([]) });
+    expect(await runCli(["sessions", "--search", "zzabsentzz"], miss.deps)).toBe(0);
+    expect(miss.out.text()).toContain("No sessions match");
+  });
+
   test("--resume continues the same log", async () => {
     await seedSession();
     const h = makeHarness(sb, {
@@ -112,5 +124,28 @@ describe("karsa sessions", () => {
     const stored = await loadSessionForChat(sb.home, sb.cwd, "sess0001");
     expect(JSON.stringify(stored.entries.map((e) => e.type))).toContain("compaction/run");
     expect(JSON.stringify(stored.replay.messages[0])).toContain("<compaction>");
+  });
+
+  test("--search tolerates corrupt lines, strips ANSI from snippet, and rejects --model without --resume", async () => {
+    await seedSession();
+    const stored = await loadSessionForChat(sb.home, sb.cwd, "sess0001");
+    const logPath = join(stored.dir, "session.jsonl");
+    const { appendFile } = await import("node:fs/promises");
+    await appendFile(logPath, "{corrupt json\n", "utf8");
+    await appendFile(
+      logPath,
+      JSON.stringify({ type: "user/message", seq: 99, time: 99, data: { text: "\u001b[31msecret\u001b[0m ansiTerm" } }) + "\n",
+      "utf8",
+    );
+
+    const hit = makeHarness(sb, { stdin: scriptedStdin([]) });
+    expect(await runCli(["sessions", "--search", "ansiTerm"], hit.deps)).toBe(0);
+    expect(hit.out.text()).toContain("sess0001");
+    expect(hit.out.text()).toContain("secret ansiTerm");
+    expect(hit.out.text()).not.toContain("\u001b[31m");
+
+    const bad = makeHarness(sb, { stdin: scriptedStdin([]) });
+    expect(await runCli(["sessions", "--search", "hello", "--model", "x"], bad.deps)).toBe(2);
+    expect(bad.err.text()).toContain("--model");
   });
 });

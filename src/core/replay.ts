@@ -215,6 +215,17 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
           raw.splice(0, raw.length, ...compacted);
           // The token count that triggered the compaction no longer describes the window.
           lastCall = undefined;
+          if (isObject(d.usage)) {
+            const u = d.usage as Partial<Usage>;
+            usage = addUsage(usage, {
+              input: typeof u.input === "number" ? u.input : 0,
+              output: typeof u.output === "number" ? u.output : 0,
+              cacheRead: typeof u.cacheRead === "number" ? u.cacheRead : 0,
+              cacheWrite: typeof u.cacheWrite === "number" ? u.cacheWrite : 0,
+            });
+            if (typeof d.cost === "number" && Number.isFinite(d.cost)) costSum += d.cost;
+            else costKnown = false;
+          }
         }
         break;
       }

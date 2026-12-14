@@ -84,7 +84,7 @@ export type StreamEvent =
   | { type: "tool_call_start"; id: string; name: string }
   | { type: "tool_call_delta"; id: string; argsDelta: string }
   | { type: "tool_call_end"; id: string }
-  | { type: "done"; message: AssistantMessage; usage: Usage; stopReason: LlmStopReason }
+  | { type: "done"; message: AssistantMessage; usage: Usage; stopReason: LlmStopReason; model?: string }
   | { type: "error"; error: string };
 
 export interface ToolSpec {

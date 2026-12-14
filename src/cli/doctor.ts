@@ -2,16 +2,20 @@
 
 import { parseArgs } from "node:util";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { configPath, loadConfig, resolveHome, type Config } from "../config";
+import { estimateToolSpecsTokens } from "../core";
 import { defaultMemoryProviderName, type Check } from "../memory";
-import { resolveShell } from "../tools";
+import { createTools, resolveShell } from "../tools";
 import { errorMessage, type CliDeps } from "./deps";
+import { loadModelRegistry, registryCacheExists } from "./registry";
 import { makeMemoryProvider } from "./session";
 
 export const DOCTOR_HELP = `Usage: karsa doctor
 
 Checks that Karsa can run: the Bun version, the config, the API key variable, the shell,
-and whatever the active memory provider checks. Prints one line per check:
+the built-in tool schema token estimate, any cached/fetched models.dev registry, and whatever
+the active memory provider checks. Prints one line per check:
 
   [pass|warn|FAIL|skip] name: detail
 
@@ -73,6 +77,28 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
     add("shell", "pass", shell);
   } catch (e) {
     add("shell", "fail", errorMessage(e));
+  }
+
+  try {
+    const builtins = createTools({ cwd: deps.cwd, outputsDir: join(home, "sessions") });
+    add(
+      "tools",
+      "pass",
+      `${builtins.length} built-in tools, ~${estimateToolSpecsTokens(builtins)} tokens of tool schemas per model call (skill/subagent/memory/MCP tools extra)`,
+    );
+  } catch (e) {
+    add("tools", "warn", `could not estimate tool schema size: ${errorMessage(e)}`);
+  }
+
+  if (deps.fetchModelsDev !== undefined || registryCacheExists(home)) {
+    const reg = await loadModelRegistry(home, deps.fetchModelsDev, deps.now);
+    add(
+      "model registry",
+      reg.size > 0 ? "pass" : "warn",
+      reg.size > 0
+        ? `${reg.size} models from models.dev (config and built-in tables still apply)`
+        : "no cached models.dev catalog; built-in pricing/context tables only",
+    );
   }
 
   if (!config) {

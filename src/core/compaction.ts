@@ -3,7 +3,7 @@
 // stopping. Pure data-in/data-out so replay can reproduce exactly what the agent did, from
 // the `compaction/run` log entry alone (summary + keepRecent).
 
-import type { Content, Message } from "../llm/types";
+import type { Content, Message, Usage } from "../llm/types";
 
 export interface CompactionSettings {
   enabled: boolean;
@@ -11,6 +11,14 @@ export interface CompactionSettings {
   thresholdFraction: number;
   /** Newest messages kept verbatim after the summary. Default 20. */
   keepRecent: number;
+  /** Use the injected LLM summarizer when present (default true). False = deterministic only. */
+  llmSummary?: boolean;
+}
+
+/** What an injected summarizer returns: the summary text and, when known, what the call cost. */
+export interface CompactionSummaryResult {
+  summary: string;
+  usage?: import("../llm/types").Usage;
 }
 
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
@@ -30,7 +38,12 @@ export function resolveCompactionSettings(input?: Partial<CompactionSettings>): 
     input?.keepRecent !== undefined && Number.isFinite(input.keepRecent)
       ? Math.max(4, Math.floor(input.keepRecent))
       : d.keepRecent;
-  return { enabled: input?.enabled ?? d.enabled, thresholdFraction: threshold, keepRecent: keep };
+  return {
+    enabled: input?.enabled ?? d.enabled,
+    thresholdFraction: threshold,
+    keepRecent: keep,
+    llmSummary: input?.llmSummary ?? true,
+  };
 }
 
 export const COMPACTION_PREFIX =
@@ -155,4 +168,218 @@ export function tryCompactMessages(
   const next = applyCompaction(messages, summary, settings.keepRecent);
   if (estimateMessagesChars(next) >= estimateMessagesChars(messages)) return undefined;
   return { messages: next, summary, droppedMessages: start };
+}
+
+// --- Structured (LLM) summarization: prune first, then let an injected model summarize. ----
+
+export const PRUNE_TEXT_CHARS = 8192;
+export const PRUNE_HEAD_CHARS = 4096;
+export const PRUNE_TAIL_CHARS = 1024;
+const SUMMARY_TRANSCRIPT_CHARS = 100_000;
+
+function pruneText(text: string): string {
+  if (text.length <= PRUNE_TEXT_CHARS) return text;
+  const pruned = text.length - PRUNE_HEAD_CHARS - PRUNE_TAIL_CHARS;
+  return `${text.slice(0, PRUNE_HEAD_CHARS)}\n[… ${pruned} chars pruned for summarization …]\n${text.slice(-PRUNE_TAIL_CHARS)}`;
+}
+
+/** A copy of `messages` with oversized text blocks pruned (head+tail kept) — summarizer input only. */
+export function pruneMessagesForSummary(messages: readonly Message[]): Message[] {
+  return messages.map((m) => ({
+    ...m,
+    content: m.content.map((c) => (c.type === "text" ? { ...c, text: pruneText(c.text) } : c)),
+  })) as Message[];
+}
+
+export interface FileOps {
+  read: string[];
+  modified: string[];
+}
+
+function pathOf(args: unknown): string | undefined {
+  if (typeof args !== "object" || args === null) return undefined;
+  const p = (args as Record<string, unknown>).path;
+  return typeof p === "string" && p !== "" ? p : undefined;
+}
+
+/** Files the conversation read or modified, from tool calls (deterministic; survives any summarizer). */
+export function collectFileOps(messages: readonly Message[]): FileOps {
+  const read = new Set<string>();
+  const modified = new Set<string>();
+  for (const m of messages) {
+    if (m.role !== "assistant") continue;
+    for (const c of m.content) {
+      if (c.type !== "tool_call") continue;
+      const p = pathOf(c.args);
+      if (!p) continue;
+      if (c.name === "read" || c.name === "grep" || c.name === "glob" || c.name === "skill_view") read.add(p);
+      else if (c.name === "write" || c.name === "edit") modified.add(p);
+    }
+  }
+  return { read: [...read].sort(), modified: [...modified].sort() };
+}
+
+export function formatFileOps(ops: FileOps): string {
+  const parts: string[] = [];
+  if (ops.read.length > 0) parts.push(`Files read: ${ops.read.join(", ")}`);
+  if (ops.modified.length > 0) parts.push(`Files modified: ${ops.modified.join(", ")}`);
+  return parts.join("\n");
+}
+
+/** Appends the deterministic file lists to a summary (both LLM and deterministic paths). */
+export function withFileOps(summary: string, messages: readonly Message[]): string {
+  const ops = collectFileOps(messages);
+  const readLine = ops.read.length > 0 ? `Files read: ${ops.read.join(", ")}` : "";
+  const modLine = ops.modified.length > 0 ? `Files modified: ${ops.modified.join(", ")}` : "";
+  const missing = [readLine, modLine].filter((l) => l !== "" && !summary.includes(l));
+  return missing.length === 0 ? summary : `${summary}\n${missing.join("\n")}`;
+}
+
+const SUMMARY_LINE_CHARS = 6_000;
+
+function summaryLineOf(message: Message): string {
+  if (message.role === "user") {
+    const text = textOf(message.content);
+    if (text.startsWith("<compaction>")) {
+      const inner = text
+        .replace(/^<compaction>\n?/, "")
+        .replace(/\n?<\/compaction>$/, "")
+        .replace(COMPACTION_PREFIX, "")
+        .trim();
+      if (inner !== "") return `PREVIOUS SUMMARY:\n${inner}`;
+    }
+    return `USER: ${flatten(text, SUMMARY_LINE_CHARS)}`;
+  }
+  if (message.role === "tool") return `TOOL RESULT: ${flatten(textOf(message.content), SUMMARY_LINE_CHARS)}`;
+  const calls = message.content
+    .filter((c) => c.type === "tool_call")
+    .map((c) => (c.type === "tool_call" ? `${c.name} ${JSON.stringify(c.args).slice(0, 200)}` : ""));
+  const text = flatten(textOf(message.content), 1000);
+  const tools = calls.length > 0 ? `ASSISTANT[tools: ${calls.join("; ")}]` : "ASSISTANT";
+  return text !== "" ? `${tools}: ${text}` : tools;
+}
+
+export const COMPACTION_SUMMARY_TEMPLATE = `## Goal
+## Constraints & preferences
+## Progress (Done / In Progress / Blocked)
+## Key decisions
+## Next steps
+## Critical context (files, commands, errors, identifiers)`;
+
+/**
+ * The prompt an injected summarizer receives: a strict template, the (pruned) transcript, and
+ * the deterministic file lists. Core builds it so every wiring layer summarizes identically.
+ */
+export function buildStructuredCompactionPrompt(messages: readonly Message[]): string {
+  const pruned = pruneMessagesForSummary(messages);
+  const lines: string[] = [];
+  let total = 0;
+  for (let i = pruned.length - 1; i >= 0; i--) {
+    const line = summaryLineOf(pruned[i]!);
+    if (line === "") continue;
+    if (total + line.length + 1 > SUMMARY_TRANSCRIPT_CHARS && lines.length > 0) break;
+    lines.unshift(line);
+    total += line.length + 1;
+  }
+  const ops = formatFileOps(collectFileOps(messages));
+  return [
+    "You are compacting the earlier part of a long coding-agent conversation. Replace it with ONE structured summary using exactly these headings (omit a heading only if truly empty):",
+    COMPACTION_SUMMARY_TEMPLATE,
+    "",
+    "Rules: keep identifiers, file paths, commands and exact error strings verbatim; newer messages supersede older ones when they conflict (note the conflict); do not invent progress that the transcript does not show; output ONLY the summary, no preamble.",
+    "",
+    "Transcript (older messages may be truncated at the start):",
+    lines.join("\n"),
+    ...(ops !== "" ? ["", `Files involved (verify and keep):\n${ops}`] : []),
+  ].join("\n");
+}
+
+export interface ExecuteCompactionParams {
+  messages: readonly Message[];
+  settings: CompactionSettings;
+  contextWindow?: number;
+  model: string;
+  signal: AbortSignal;
+  compactWith?: (prompt: string, signal: AbortSignal) => Promise<CompactionSummaryResult | undefined>;
+  costOf?: (model: string, usage: Usage) => number | undefined;
+  recordUsage: (usage: Usage, cost: number | undefined) => void;
+  internalError: (err: unknown) => void;
+  requireFit: boolean;
+}
+
+export interface ExecuteCompactionOutcome {
+  summary: string;
+  messages: Message[];
+  droppedMessages: number;
+  via: "llm" | "deterministic";
+  usage?: Usage;
+  cost?: number;
+}
+
+/** Shared compaction runner used by both auto-compaction in `runLoop` and manual `Agent.compactNow`. */
+export async function executeCompaction(params: ExecuteCompactionParams): Promise<ExecuteCompactionOutcome | undefined> {
+  const { messages, settings, contextWindow, model, signal, compactWith, costOf, recordUsage, internalError, requireFit } =
+    params;
+  const deterministic = tryCompactMessages(messages, settings);
+  if (!deterministic) return undefined;
+
+  const originalChars = estimateMessagesChars(messages);
+  const dropped = messages.slice(0, deterministic.droppedMessages);
+  const detSummary = withFileOps(deterministic.summary, dropped);
+  const detMessages = applyCompaction(messages, detSummary, settings.keepRecent);
+  const detFits =
+    (!requireFit || contextWindow === undefined || estimateMessagesChars(detMessages) / 4 < contextWindow) &&
+    estimateMessagesChars(detMessages) < originalChars;
+
+  // Size probe: skip spending an LLM call when auto-compacting and even the deterministic cut cannot fit.
+  if (requireFit && !detFits) return undefined;
+
+  let spentUsage: Usage | undefined;
+  let spentCost: number | undefined;
+  if (settings.llmSummary !== false && compactWith) {
+    try {
+      const llmResult = await compactWith(buildStructuredCompactionPrompt(dropped), signal);
+      if (llmResult?.usage) {
+        let cost: number | undefined;
+        try {
+          cost = costOf?.(model, llmResult.usage);
+        } catch (err) {
+          internalError(err);
+        }
+        recordUsage(llmResult.usage, cost);
+        spentUsage = llmResult.usage;
+        spentCost = cost;
+      }
+      if (signal.aborted) return undefined;
+      const llmSummary = llmResult?.summary?.trim();
+      if (llmSummary) {
+        const candidate = withFileOps(llmSummary, dropped);
+        const candidateMessages = applyCompaction(messages, candidate, settings.keepRecent);
+        const fits = contextWindow === undefined || estimateMessagesChars(candidateMessages) / 4 < contextWindow;
+        if (fits && estimateMessagesChars(candidateMessages) < originalChars) {
+          return {
+            summary: candidate,
+            messages: candidateMessages,
+            droppedMessages: deterministic.droppedMessages,
+            via: "llm",
+            ...(spentUsage !== undefined ? { usage: spentUsage } : {}),
+            ...(spentCost !== undefined ? { cost: spentCost } : {}),
+          };
+        }
+      }
+    } catch (err) {
+      if (signal.aborted) return undefined;
+      internalError(err);
+    }
+  }
+
+  if (signal.aborted || !detFits) return undefined;
+  return {
+    summary: detSummary,
+    messages: detMessages,
+    droppedMessages: deterministic.droppedMessages,
+    via: "deterministic",
+    ...(spentUsage !== undefined ? { usage: spentUsage } : {}),
+    ...(spentCost !== undefined ? { cost: spentCost } : {}),
+  };
 }

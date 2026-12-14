@@ -34,6 +34,14 @@ describe("buildGuidance", () => {
     expect(g).toContain("ingatan_history is also available");
     for (const n of ["remember", "supersede", "retract", "forget", "confirm"]) expect(g).not.toContain(`ingatan_${n}`);
   });
+
+  test("emits ingatan_consolidate when offered, and consolidate_done only when present", () => {
+    const withoutDone = buildGuidance(["recall", "consolidate"]);
+    expect(withoutDone).toContain("ingatan_consolidate");
+    expect(withoutDone).not.toContain("ingatan_consolidate_done");
+    const withDone = buildGuidance(["recall", "consolidate", "consolidate_done"]);
+    expect(withDone).toContain("ingatan_consolidate_done");
+  });
 });
 
 describe("buildChildEnv", () => {

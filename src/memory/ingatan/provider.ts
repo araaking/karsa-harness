@@ -44,12 +44,19 @@ export function buildGuidance(serverToolNames: Iterable<string>): string {
     use.push(`Use ${t("recall")} before you answer from memory or act on something that may have been decided earlier.`);
   }
   if (has.has("remember")) use.push(`Use ${t("remember")} to keep durable knowledge worth having in later sessions.`);
+  if (has.has("consolidate")) {
+    const doneNote = has.has("consolidate_done") ? ` and finish with ${t("consolidate_done")}` : "";
+    use.push(
+      `When the brief says housekeeping is due, run ${t("consolidate")}${doneNote}, so stale or duplicate facts get merged instead of accumulating.`,
+    );
+  }
   if (use.length > 0) lines.push(use.join(" "));
 
   const changes: string[] = [];
   if (has.has("supersede")) changes.push(`when a fact changes use ${t("supersede")}`);
   if (has.has("retract")) changes.push(`if it was never true use ${t("retract")} with the reason`);
   if (has.has("forget")) changes.push(`use ${t("forget")} only when the user asks you to erase something`);
+
   const extra = ["confirm", "history"].filter((n) => has.has(n)).map(t);
   const changeText = changes.length > 0 ? `${changes.join("; ").replace(/^./, (c) => c.toUpperCase())}.` : "";
   const extraText =
@@ -272,6 +279,7 @@ export function createIngatanProvider(
       checks.push({ name: "ingatan doctor", status: "skip", detail: "command not available" });
       checks.push({ name: "episode capture", status: "skip", detail: "command not available" });
       checks.push({ name: "memory server", status: "skip", detail: "command not available" });
+      checks.push({ name: "consolidate", status: "skip", detail: "command not available" });
       return checks;
     }
     if (found.version && isVersionSupported(found.version)) {
@@ -310,8 +318,18 @@ export function createIngatanProvider(
     try {
       const names = await smokeTest(cwd);
       checks.push({ name: "memory server", status: "pass", detail: `handshake ok, ${names.length} tools` });
+      checks.push(
+        names.includes("consolidate")
+          ? { name: "consolidate", status: "pass", detail: "offered; the brief hints when housekeeping is due" }
+          : {
+              name: "consolidate",
+              status: "warn",
+              detail: "not offered by this server; enable consolidation in ingatan's own config to turn it on",
+            },
+      );
     } catch (e) {
       checks.push({ name: "memory server", status: "fail", detail: errorMessage(e) });
+      checks.push({ name: "consolidate", status: "skip", detail: "memory server unreachable" });
     }
     return checks;
   }
