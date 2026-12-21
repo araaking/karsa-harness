@@ -21,8 +21,14 @@ entries are keyed by commit until the first release.
   `api_key_env` instead of carrying over the previous preset's env var name, and printed
   copy-pasteable `setx`/`$env:` (Windows) or `export` (POSIX) commands when the API key env var is
   unset.
-- Fixed the `cd karsa-harnes` typo and documented the new installer scripts and Vercel AI Gateway
-  configuration in `README.md` (ID and EN).
+- Added interactive arrow-key prompts, digit jump (short lists), live type-to-filter search
+  (long lists), banner/step headers, and clean `Ctrl+C` handling to `karsa setup` (`22b89c0`).
+- Added `<KARSA_HOME>/.env` secret storage (`src/cli/env-file.ts`, atomic writes with mode `0600`
+  on POSIX, blocked system/trust env names, shell env precedence) and masked (`•`) API key entry
+  during interactive `karsa setup`: pasted keys are immediately used to list live models and are
+  saved only once Step 3 is confirmed, while `config.toml` continues to store only variable names.
+- Fixed the `cd karsa-harnes` typo and documented the new installer scripts, `~/.karsa/.env`, and
+  Vercel AI Gateway configuration in `README.md` (ID and EN).
 
 ### Added & Fixed — Phase 1 completion (2026-12-21)
 

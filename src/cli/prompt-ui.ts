@@ -59,7 +59,7 @@ export function renderStep(step: number, total: number, title: string, color: bo
 
 export function renderDone(question: string, value: string, color: boolean): string {
   const s = style(color);
-  const q = question.replace(/\?\s*$/, "");
+  const q = question.replace(/[?:]\s*$/, "");
   return `${s.green("✓")} ${s.bold(q)}: ${s.cyan(value)}`;
 }
 
@@ -268,6 +268,98 @@ export function interactiveSelect(
       return;
     }
     rawIn.resume?.();
+    rawIn.on("data", onData);
+    rawIn.on("end", onEnd);
+    rawIn.on("close", onEnd);
+    render();
+  });
+}
+
+/**
+ * Masked secret prompt for raw-mode TTYs: echoes bullets (`•`) while typing or pasting, never prints
+ * the secret itself, and collapses to a single checkmark line when confirmed.
+ */
+export function interactiveSecret(
+  stdin: InStream,
+  stdout: OutStream,
+  question: string,
+  color: boolean,
+): Promise<string> {
+  const rawIn = stdin as RawInStream;
+  const s = style(color);
+  let value = "";
+
+  const render = (): void => {
+    const dots = "•".repeat(Math.min(value.length, 48)) + (value.length > 48 ? ` (${value.length})` : "");
+    stdout.write(`\r\x1b[K${s.cyan("?")} ${s.bold(question)} ${s.dim(dots)}`);
+  };
+
+  return new Promise<string>((resolve, reject) => {
+    const prevRaw = rawIn.isRaw === true;
+    let done = false;
+
+    const cleanup = (finalLine: string) => {
+      if (done) return;
+      done = true;
+      rawIn.removeListener("data", onData);
+      rawIn.removeListener("end", onEnd);
+      rawIn.removeListener("close", onEnd);
+      try {
+        rawIn.setRawMode?.(prevRaw);
+      } catch {
+        // Ignore teardown errors on already-closed streams.
+      }
+      rawIn.pause();
+      stdout.write(`\r\x1b[K${finalLine}\n`);
+      stdout.write("\x1b[?25h");
+    };
+
+    const finish = () => {
+      const trimmed = value.trim();
+      cleanup(renderDone(question, trimmed === "" ? "(skipped)" : "(entered)", color));
+      resolve(trimmed);
+    };
+
+    const cancel = () => {
+      cleanup(`${s.yellow("!")} ${s.dim("Cancelled.")}`);
+      reject(new PromptCancelledError());
+    };
+
+    const onEnd = () => finish();
+
+    const onData = (buf: Buffer | string) => {
+      if (done) return;
+      const tokens = parseKeyChunk(typeof buf === "string" ? buf : buf.toString("utf8"));
+      let dirty = false;
+      for (const tok of tokens) {
+        if (tok.type === "ctrl_c") {
+          cancel();
+          return;
+        }
+        if (tok.type === "enter") {
+          finish();
+          return;
+        }
+        if (tok.type === "backspace") {
+          if (value.length > 0) {
+            value = value.slice(0, -1);
+            dirty = true;
+          }
+        } else if (tok.type === "char") {
+          value += tok.ch;
+          dirty = true;
+        }
+      }
+      if (dirty && !done) render();
+    };
+
+    try {
+      rawIn.setRawMode?.(true);
+    } catch {
+      reject(new Error("Could not switch terminal to raw mode."));
+      return;
+    }
+    rawIn.resume();
     rawIn.on("data", onData);
     rawIn.on("end", onEnd);
     rawIn.on("close", onEnd);

@@ -65,7 +65,7 @@ Status: **v0.4, eksperimental.** Paket npm masih `0.0.0` dan belum diterbitkan; 
 - Tool inti — `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` — plus `todo` (checklist sesi) dan tool `subagent` bawaan untuk mendelegasikan satu tugas terbatas. Pencarian berjalan in-process (melewati `.git`/`node_modules`/file terignore) tanpa dependensi ripgrep/fd.
 - Dua jalur model: server kompatibel OpenAI Chat Completions apa pun dan Anthropic (klien HTTP tulisan sendiri, parser SSE sendiri).
 - Izin berurutan yang jelas: deny keras → aturan deny → aturan allow/`--allow`/`--allow-all` → jawaban “selalu” tersimpan → grant sesi → allow bawaan read-only → tanya. Ditambah pemindai shell statis dan perlindungan berkas rahasia (`.env`, `*.pem`, kunci SSH, dst.).
-- Memori pluggable lewat `MemoryProvider`: `ingatan` (bawaan), server MCP generik (`provider = "mcp"`), atau `none`. Karsa tidak pernah menyimpan nilai API key — hanya **nama** env var-nya.
+- Memori pluggable lewat `MemoryProvider`: `ingatan` (bawaan), server MCP generik (`provider = "mcp"`), atau `none`. `config.toml` hanya menyimpan **nama** env var; API key boleh dari shell env atau disimpan terpisah di `~/.karsa/.env` (mode `0600` di POSIX) saat `karsa setup`.
 - Log sesi JSONL dengan replay/resume/branch (`karsa sessions`, `--search`, `--branch --at <seq>`), kompaksi konteks terstruktur oleh model dengan fallback deterministik lokal saat jendela penuh (`[compaction] llm = false` untuk deterministik saja), dan ekspor trajectory ShareGPT/`messages` dengan redaksi rahasia bawaan. Log di-fsync per entry, diperbaiki bila ekornya terpotong crash, dan dijaga single-writer antar-proses.
 - Loop guard & reflect-loop: panggilan identik beruntun diingatkan (sejak ke-3, lebih tegas sejak ke-8) di hasil tool-nya sendiri; model menerima status line ephemeral per turn; dan `[verify] command` (di folder terpercaya) otomatis menjalankan lint/typecheck setelah `write`/`edit`.
 - Keandalan model & workspace: chain fallback `[[llm.fallback]]` dengan cooldown otomatis, cache registri `models.dev` (`cache/models-dev.json`) di atas tabel harga/jendela bawaan, multi-edit & fuzzy indentasi di `edit`, checkpoint shadow-git per prompt di `chat` (`/undo`), dan snapshot otomatis pustaka skill sebelum kurator (`karsa skills snapshots` / `undo`).
@@ -194,7 +194,7 @@ Contoh di dokumen ini memakai `karsa`.
 
 ### Konfigurasi
 
-File config: `config.toml` di folder home Karsa (`~/.karsa`, atau `$KARSA_HOME`). Kunci tak dikenal adalah error — typo ketahuan lebih awal. Nilai API key **tidak pernah** disimpan; config hanya menyimpan nama env var.
+File config: `config.toml` di folder home Karsa (`~/.karsa`, atau `$KARSA_HOME`). Kunci tak dikenal adalah error — typo ketahuan lebih awal. `config.toml` **tidak pernah** menyimpan nilai API key — hanya nama env var. Saat menjalankan `karsa setup` di terminal interaktif, key yang belum ada bisa langsung di-paste (bertopeng `•`) dan disimpan terpisah di `~/.karsa/.env` (mode `0600` di POSIX); env var shell yang sudah terisi tetap diprioritaskan.
 
 Server kompatibel OpenAI:
 
@@ -516,7 +516,7 @@ Status: **v0.4, experimental.** The npm package is still `0.0.0` and unpublished
 - Core tools — `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` — plus `todo` (a session checklist) and a built-in `subagent` tool for delegating one bounded task. Search runs in-process (skipping `.git`/`node_modules`/ignored files) with no ripgrep/fd dependency.
 - Two model paths: any OpenAI-compatible Chat Completions server, and Anthropic (hand-written HTTP client and SSE parser).
 - An explicit permission order: hard deny → deny rules → allow rules/`--allow`/`--allow-all` → saved “always” answers → session grants → built-in read-only allows → ask. Plus a static shell scan and secret-file protection (`.env`, `*.pem`, SSH keys, …).
-- Pluggable memory via `MemoryProvider`: `ingatan` (default), any MCP stdio server (`provider = "mcp"`), or `none`. Karsa never stores key values — only the **name** of the environment variable.
+- Pluggable memory via `MemoryProvider`: `ingatan` (default), any MCP stdio server (`provider = "mcp"`), or `none`. `config.toml` stores only the environment variable **name**; API keys come from your shell env or an optional `~/.karsa/.env` file (`0600` on POSIX) written during `karsa setup`.
 - JSONL session log with replay/resume/branch (`karsa sessions`, `--search`, `--branch --at <seq>`), structured LLM context compaction with local deterministic fallback (`[compaction] llm = false` for deterministic-only), and ShareGPT/`messages` trajectory export with secret redaction by default. The log is fsynced per entry, repaired after a torn crash tail, and guarded single-writer across processes.
 - Loop guard & reflect-loop: consecutively identical calls are flagged in their own tool result (from the 3rd, more firmly from the 8th) without blocking; the model gets an ephemeral per-turn status line; and `[verify] command` (in trusted folders) automatically runs lint/typecheck checks after `write`/`edit`.
 - Model & workspace resilience: `[[llm.fallback]]` provider/model chain with cooldown, `models.dev` pricing & context-window cache (`cache/models-dev.json`) layered above built-in tables, multi-edit & unique indent fuzzy fallback in `edit`, per-prompt shadow-git checkpoints in `chat` (`/undo`), and automatic skill snapshots before curator runs (`karsa skills snapshots` / `undo`).
@@ -645,7 +645,7 @@ Examples below use `karsa`.
 
 ### Configuration
 
-Config file: `config.toml` in the Karsa home folder (`~/.karsa`, or `$KARSA_HOME`). Unknown keys are an error, so a typo is caught early. Key values are **never** stored — config holds only the variable name.
+Config file: `config.toml` in the Karsa home folder (`~/.karsa`, or `$KARSA_HOME`). Unknown keys are an error, so a typo is caught early. `config.toml` **never** stores key values — only the variable name. During interactive `karsa setup`, an unset key can be pasted directly (masked as `•`) and saved separately in `~/.karsa/.env` (`0600` on POSIX); any non-empty shell env var still takes precedence.
 
 OpenAI-compatible server:
 

@@ -3,7 +3,7 @@
 import { createInterface } from "node:readline";
 import type { SetupIO } from "../memory";
 import type { InStream, OutStream } from "./deps";
-import { interactiveSelect, isRawTty, renderDone, style, type SelectItem } from "./prompt-ui";
+import { interactiveSecret, interactiveSelect, isRawTty, renderDone, style, type SelectItem } from "./prompt-ui";
 
 export interface LineReader {
   /**
@@ -112,6 +112,10 @@ export function createLineReader(stdin: InStream, stdout: OutStream): LineReader
 export interface Prompter extends SetupIO {
   /** Free text; an empty answer gives `def`; end of input gives `def` too. */
   input(question: string, def?: string): Promise<string>;
+  /** True when interactive raw-mode prompts (arrows, masked secret input) are active. */
+  readonly interactive: boolean;
+  /** Masked secret input (shows bullets on a TTY; never echoes the value). Empty string skips. */
+  secret(question: string): Promise<string>;
   /** Asks until the answer is one of `choices` (case-insensitive); end of input gives the default. */
   choose(question: string, choices: readonly string[], def: string, descriptions?: Readonly<Record<string, string>>): Promise<string>;
   /**
@@ -188,7 +192,20 @@ export function createPrompter(stdin: InStream, stdout: OutStream, opts: Prompte
   };
 
   const prompter: Prompter = {
+    interactive,
     info: say,
+    async secret(question) {
+      if (interactive) {
+        releaseReader();
+        return interactiveSecret(stdin, stdout, question, color);
+      }
+      const answer = await read(`${question} `);
+      if (answer === undefined) {
+        stdout.write("\n");
+        return "";
+      }
+      return answer.trim();
+    },
     async confirm(question, defaultYes) {
       if (interactive) {
         const picked = await askSelect(

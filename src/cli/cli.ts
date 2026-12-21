@@ -1,10 +1,13 @@
 // `runCli`: argument routing. Returns the exit code; never calls `process.exit`.
 
+import { homedir } from "node:os";
 import pkg from "../../package.json";
+import { resolveHome } from "../config";
 import { acpCommand, ACP_HELP } from "./acp";
 import { chatCommand, CHAT_HELP } from "./chat";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { doctorCommand, DOCTOR_HELP } from "./doctor";
+import { mergeHomeEnv } from "./env-file";
 import { runCommand, RUN_HELP } from "./run";
 import { sessionsCommand, SESSIONS_HELP } from "./sessions";
 import { serveCommand, SERVE_HELP } from "./web";
@@ -76,7 +79,9 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
     return 2;
   }
   try {
-    return await COMMANDS[first]!.run(rest, deps);
+    const home = resolveHome(deps.env, deps.homedir ?? homedir());
+    const env = await mergeHomeEnv(home, deps.env);
+    return await COMMANDS[first]!.run(rest, env === deps.env ? deps : { ...deps, env });
   } catch (e) {
     if (e instanceof CliError) {
       deps.stderr.write(`error: ${e.message}\n`);

@@ -32,6 +32,7 @@ import {
   type MemoryProvider,
 } from "../memory";
 import { CliError, errorMessage, type CliDeps } from "./deps";
+import { envFilePath, saveEnvVar } from "./env-file";
 import { createPrompter } from "./io";
 import { PromptCancelledError, renderBanner, renderStep, style } from "./prompt-ui";
 
@@ -63,7 +64,9 @@ Options:
                           config.toml.bak first; its values are not carried over)
   -h, --help              Show this help
 
-The API key is never stored. Set it in your environment before you run karsa chat.
+The API key is never written into config.toml. During interactive setup you can paste it
+directly to save it in ~/.karsa/.env (mode 0600 on POSIX), or set the environment variable
+yourself before you run karsa chat.
 `;
 
 const SETUP_OPTIONS = {
@@ -211,7 +214,7 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
   const prompter = createPrompter(deps.stdin, deps.stdout, { color });
   try {
     if (!yes) {
-      out(renderBanner("Karsa Setup", "API keys stay in your environment (never saved).", color));
+      out(renderBanner("Karsa Setup", "Keys go to env or ~/.karsa/.env (never config.toml).", color));
       out(renderStep(1, 3, "Memory", color));
     }
     // 1. Memory provider.
@@ -240,8 +243,13 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
 
     // 2. LLM.
     if (!yes) out(renderStep(2, 3, "LLM provider", color));
-    const llm = await resolveLlm(flags, existing, yes, prompter, deps);
-    const keyMissing = llm.apiKeyEnv !== "" && (deps.env[llm.apiKeyEnv] ?? "") === "";
+    const pendingSecrets: { name: string; value: string }[] = [];
+    const llm = await resolveLlm(flags, existing, yes, prompter, deps, home, pendingSecrets);
+    const keySet =
+      llm.apiKeyEnv === "" ||
+      (deps.env[llm.apiKeyEnv] ?? "") !== "" ||
+      pendingSecrets.some((entry) => entry.name === llm.apiKeyEnv && entry.value !== "");
+    const keyMissing = !keySet;
     if (keyMissing) {
       warn(`The environment variable ${llm.apiKeyEnv} is not set in this shell. Set it before you run karsa chat or karsa run.`);
     }
@@ -282,7 +290,16 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     } catch (e) {
       throw new CliError(`Could not write ${path}: ${errorMessage(e)}`);
     }
+    let savedEnvPath: string | undefined;
+    for (const secret of pendingSecrets) {
+      try {
+        savedEnvPath = await saveEnvVar(home, secret.name, secret.value);
+      } catch (e) {
+        throw new CliError(`Config was written, but could not save ${secret.name}: ${errorMessage(e)}`);
+      }
+    }
     out(`${s.green("✓")} Config written to ${path}.`);
+    if (savedEnvPath !== undefined) out(`${s.green("✓")} API key saved to ${savedEnvPath}.`);
     if (backup !== undefined) out(`The previous config was saved as ${backup}.`);
     out("");
     out(s.bold("Next steps:"));
@@ -422,6 +439,8 @@ async function resolveLlm(
   yes: boolean,
   prompter: Prompter,
   deps: CliDeps,
+  home: string,
+  pendingSecrets: { name: string; value: string }[],
 ): Promise<LlmAnswers> {
   const old = existing?.llm;
   // Interactive setup without a provider flag starts from a preset (or the custom flow).
@@ -467,9 +486,24 @@ async function resolveLlm(
   }
   if (provider === "anthropic" && apiKeyEnv === "") throw new CliError("The anthropic provider needs --key-env <NAME>.");
 
+  // On an interactive TTY, let the user paste the key right here (like Hermes/OpenCode) instead of
+  // manually running `setx`/`export`. It is saved to `<home>/.env` only once Step 3 confirms.
+  let modelDeps = deps;
+  if (!yes && prompter.interactive && apiKeyEnv !== "") {
+    if ((deps.env[apiKeyEnv] ?? "") !== "") {
+      prompter.info(`${apiKeyEnv} is already set.`);
+    } else {
+      const entered = await prompter.secret(`Paste ${apiKeyEnv} (saved to ${envFilePath(home)}, Enter to skip):`);
+      if (entered !== "") {
+        pendingSecrets.push({ name: apiKeyEnv, value: entered });
+        modelDeps = { ...deps, env: { ...deps.env, [apiKeyEnv]: entered } };
+      }
+    }
+  }
+
   let model = flags.model;
   if (model === undefined && !yes) {
-    model = await pickModelFromProvider(deps, prompter, provider, baseUrl, apiKeyEnv, sameProvider ? old?.model : undefined);
+    model = await pickModelFromProvider(modelDeps, prompter, provider, baseUrl, apiKeyEnv, sameProvider ? old?.model : undefined);
   }
   if (model === undefined) model = sameProvider ? old?.model : undefined;
   if (model === undefined || model.trim() === "") throw new CliError("A model id is required (--model <id>).");
