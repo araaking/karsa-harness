@@ -2,6 +2,7 @@
 // `permissions`, optionally observed (ACP reports decisions to the client) and optionally
 // held back until the pending workspace checkpoint finished.
 
+import type { PermissionMode } from "../config";
 import type { AskPermission, GateDecision, Hooks, Tool, ToolCallInfo } from "../core";
 import { createFileRuleStore, createGate, type GateOptions } from "../permissions";
 import { SKILLS_LIST_TOOL, SKILL_VIEW_TOOL } from "../skills";
@@ -27,6 +28,7 @@ export interface SessionGateInputs {
   gateObserver?: ((call: ToolCallInfo, decision: GateDecision) => void | Promise<void>) | undefined;
   checkpoints?: CheckpointController | undefined;
   isPlanMode?: (() => boolean) | undefined;
+  getPermissionMode?: (() => PermissionMode) | undefined;
   onWarning: (message: string) => void;
 }
 
@@ -52,6 +54,7 @@ export function buildSessionGate(inputs: SessionGateInputs): NonNullable<Hooks["
     knownTools: new Set(tools.map((t) => t.name)),
     readOnlyTools: new Set(tools.filter((t) => t.readOnly === true).map((t) => t.name)),
     ...(inputs.isPlanMode ? { isPlanMode: inputs.isPlanMode } : {}),
+    ...(inputs.getPermissionMode ? { getPermissionMode: inputs.getPermissionMode } : {}),
     ...(inputs.platform ? { platform: inputs.platform as NodeJS.Platform } : {}),
   });
   const observer = inputs.gateObserver;

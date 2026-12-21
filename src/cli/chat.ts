@@ -6,7 +6,7 @@ import { readFile, stat } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { DEFAULT_COMPACTION, projectSkillsDir, sessionOutputsDir } from "../config";
+import { DEFAULT_COMPACTION, PERMISSION_MODES, projectSkillsDir, sessionOutputsDir, type PermissionMode } from "../config";
 import {
   DEFAULT_COMPACTION_SETTINGS,
   estimateMessagesChars,
@@ -54,6 +54,7 @@ Options:
       --allow <x>       Allow a tool by name, or a bash command by prefix, without asking (repeatable)
       --allow-all       Allow every tool call except those marked irreversible, without asking
                         (hard-denied commands are still refused)
+      --permission <m>  Permission mode: strict, ask (default), auto-edit, or auto
       --model <id>      Use this model instead of the one in the config
       --mode <m>        minimal (read-only tools only), standard, or parallel (concurrent tools)
       --show-thinking   Show the model's thinking while it works (see also [ui] show_thinking)
@@ -78,6 +79,7 @@ In the chat:
   /undo                 Restore the workspace to before the last prompt; repeat it to go
                         further back (gitignored and secret files are not restored)
   /plan [on|off]        Toggle read-only plan mode (mutating tools are blocked)
+  /perm [mode]          Set permission mode: strict | ask | auto-edit | auto
   /queue <text>         Queue a follow-up prompt (or /dequeue to cancel queued follow-ups)
   /paste [caption]      Attach an image from your clipboard (also Ctrl+V at the prompt)
   image:<path>          Send an image file (png, jpg, gif, webp), or just paste/drag its path:
@@ -101,6 +103,7 @@ export const CHAT_COMMANDS_HELP = `Commands:
   /undo                 Restore the workspace files to before the last prompt (repeat to go
                         further back; gitignored and secret files are not restored)
   /plan                 Toggle read-only plan mode (/plan on|off|status)
+  /perm [mode]          Set permission mode: strict | ask | auto-edit | auto
   /queue <msg>          Queue a follow-up prompt (/dequeue clears queued follow-ups)
   /paste [caption]      Send an image from your clipboard (also Ctrl+V on TTY; or paste a path)
   /exit                 Leave the chat (also /quit, or Ctrl+C at the prompt)
@@ -110,6 +113,7 @@ Anything else you type is sent to the model (while running in a terminal, lines 
 const CHAT_OPTIONS = {
   allow: { type: "string", multiple: true },
   "allow-all": { type: "boolean" },
+  permission: { type: "string" },
   model: { type: "string" },
   mode: { type: "string" },
   "show-thinking": { type: "boolean" },
@@ -216,6 +220,7 @@ export const CHAT_COMMAND_NAMES: ReadonlySet<string> = new Set([
   "skills",
   "mcp",
   "plan",
+  "perm",
   "queue",
   "dequeue",
   "paste",
@@ -291,7 +296,22 @@ const SLASH_SUBCOMMANDS: Readonly<Record<string, readonly string[]>> = {
   skills: ["list", "add", "view", "remove"],
   mcp: ["list", "add", "enable", "disable", "remove"],
   plan: ["on", "off", "status"],
+  perm: [...PERMISSION_MODES],
 };
+
+const PERMISSION_MODE_DESC: Readonly<Record<PermissionMode, string>> = {
+  strict: "Ask before every edit, write, and bash command (incl. read-only bash)",
+  ask: "Auto-allow safe reads; ask before edits, writes, and mutating bash",
+  "auto-edit": "Auto-approve edits/writes inside the project; still ask for bash",
+  auto: "Auto-approve safe tools and bash (still guards secrets, .git, hard-deny)",
+};
+
+function parsePermissionMode(raw: string | undefined): PermissionMode | undefined {
+  if (raw === undefined) return undefined;
+  const val = raw.trim().toLowerCase();
+  if ((PERMISSION_MODES as readonly string[]).includes(val)) return val as PermissionMode;
+  throw new CliError(`--permission must be one of: ${PERMISSION_MODES.join(", ")} (got "${raw}").`, 2);
+}
 
 const SLASH_ARGS_REQUIRED = new Set(["queue"]);
 
@@ -516,6 +536,9 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
             mode: "interactive",
             allow: values.allow ?? [],
             allowAll: values["allow-all"] === true,
+            ...(parsePermissionMode(values.permission) !== undefined
+              ? { permissionMode: parsePermissionMode(values.permission) }
+              : {}),
             ...(values.model !== undefined ? { model: values.model } : {}),
             ...(parseSessionMode(values.mode) !== undefined ? { sessionMode: parseSessionMode(values.mode) } : {}),
             // A session resumed from another folder runs in its own folder (tools, memory, rules).
@@ -818,6 +841,52 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         { description: "Cancel queued follow-up prompts", builtin: true },
       );
       host.commands.register(
+        "perm",
+        async (cmdArgs) => {
+          const arg = cmdArgs.trim().toLowerCase();
+          if (arg === "") {
+            if (!rawTty) {
+              const rows = PERMISSION_MODES.map(
+                (m) => `  ${m === session.permissionMode ? "*" : " "} ${m.padEnd(10)} ${PERMISSION_MODE_DESC[m]}`,
+              );
+              return { handled: true, output: `Permission mode: ${session.permissionMode}\n${rows.join("\n")}\nSet with: /perm <${PERMISSION_MODES.join("|")}>` };
+            }
+            releaseReader();
+            const items = PERMISSION_MODES.map((m) => ({
+              value: m,
+              label: m,
+              hint: PERMISSION_MODE_DESC[m],
+            }));
+            const defIdx = Math.max(0, PERMISSION_MODES.indexOf(session.permissionMode));
+            try {
+              const picked = (await interactiveSelect(
+                deps.stdin,
+                deps.stdout,
+                "Permission mode",
+                items,
+                defIdx,
+                color,
+              )) as PermissionMode;
+              session.setPermissionMode(picked);
+              return { handled: true, output: `Permission mode set to ${picked} — ${PERMISSION_MODE_DESC[picked]}.` };
+            } catch (e) {
+              if (e instanceof PromptCancelledError) return { handled: true, output: `Permission mode unchanged (${session.permissionMode}).` };
+              throw e;
+            }
+          }
+          if (!(PERMISSION_MODES as readonly string[]).includes(arg)) {
+            return {
+              handled: true,
+              output: `Usage: /perm [${PERMISSION_MODES.join("|")}] (current: ${session.permissionMode})`,
+            };
+          }
+          const next = arg as PermissionMode;
+          session.setPermissionMode(next);
+          return { handled: true, output: `Permission mode set to ${next} — ${PERMISSION_MODE_DESC[next]}.` };
+        },
+        { description: "Switch permission mode", argumentHint: "[strict|ask|auto-edit|auto]", builtin: true },
+      );
+      host.commands.register(
         "paste",
         async (cmdArgs) => {
           const maxBytes = imageByteLimitForConfig(loaded.config);
@@ -944,6 +1013,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         const metaParts = [`session ${session.sessionId}`];
         if (session.memory.label) metaParts.push(session.memory.label);
         if (mcpCount > 0) metaParts.push(`${mcpCount} mcp tool${mcpCount === 1 ? "" : "s"}`);
+        if (session.permissionMode !== "ask") metaParts.push(`perm ${session.permissionMode}`);
         if (session.planMode) metaParts.push("plan mode");
         out(renderBanner("Karsa Chat", `${session.model} · ${shortCwd(sessionCwd, deps.homedir)}`, true));
         out(s.dim(`  ${metaParts.join(" · ")}`));

@@ -15,6 +15,7 @@ import {
   sessionDir,
   sessionOutputsDir,
   type Config,
+  type PermissionMode,
   type SessionModeName,
   type SubagentConfig,
 } from "../config";
@@ -101,6 +102,9 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   const model = opts.model ?? config.llm.model;
   const subagentCfg: SubagentConfig = config.subagent ?? { ...DEFAULT_SUBAGENT };
   let currentMode: SessionModeName = opts.sessionMode ?? config.mode?.default ?? DEFAULT_MODE.default;
+  let currentPermissionMode: PermissionMode = opts.allowAll
+    ? "auto"
+    : (opts.permissionMode ?? config.permissions.defaultMode ?? "ask");
   let planMode = false;
 
   let memory: MemorySession | undefined;
@@ -174,6 +178,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       gateObserver: opts.gateObserver,
       checkpoints,
       isPlanMode: () => planMode,
+      getPermissionMode: () => currentPermissionMode,
       onWarning,
     });
 
@@ -295,6 +300,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       get mode() { return currentMode; },
       get planMode() { return planMode; },
       setPlanMode(on: boolean) { planMode = on; },
+      get permissionMode() { return currentPermissionMode; },
+      setPermissionMode(next: PermissionMode) { currentPermissionMode = next; },
       setMode(next: SessionModeName) {
         currentMode = next;
         // A live switch is explicit: standard is sequential even if the config enabled parallel.

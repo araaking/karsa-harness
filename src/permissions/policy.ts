@@ -1,3 +1,4 @@
+import type { PermissionMode } from "../config";
 import type { ToolCallInfo } from "../core/hooks";
 import {
   commandHasPrefix,
@@ -30,6 +31,8 @@ export interface PolicyContext {
   readOnlyTools?: ReadonlySet<string>;
   /** When true, every mutating action is denied at the gate (even with `--allow-all` or config allow rules). */
   planMode?: boolean;
+  /** Approval posture: `strict`, `ask` (default), `auto-edit`, or `auto` (same as allowAll). */
+  permissionMode?: PermissionMode;
   /** Tool names granted "for this session" (in memory only). Optional: none when absent. */
   sessionGrants?: ReadonlySet<string>;
   /**
@@ -174,21 +177,28 @@ export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
   if (configVerdict?.effect === "ask") return { kind: "ask", byRule: true };
   if (configVerdict?.effect === "allow") return { kind: "allow", step: "explicit" };
 
-  // 3. --allow flags and --allow-all. (A skill delete still asks: neither a session grant nor
-  // --allow-all covers it; an explicit tool allow or config rule still can.)
+  const mode: PermissionMode = ctx.permissionMode ?? (ctx.allowAll ? "auto" : "ask");
+  const isStrict = mode === "strict";
+
+  // 3. --allow flags and auto / --allow-all. (A skill delete still asks: neither a session grant nor
+  // auto covers it; an explicit tool allow or config rule still can.)
   if (ctx.allow.some((v) => matchesAllowFlag(v, call, action, resource, ctx))) return { kind: "allow", step: "explicit" };
-  // --allow-all does not cover a write into `.git/` or Karsa's data folder either: those always ask.
+  // auto / --allow-all does not cover a write into `.git/` or Karsa's data folder either: those always ask.
   const protectedWrite = WRITE_ACTIONS.has(action) && isProtectedTarget(resource, ctx.cwd, ctx.platform);
-  if (ctx.allowAll && !irreversible && !isGuardedSkillCall(call) && !protectedWrite) return { kind: "allow", step: "explicit" };
+  if ((ctx.allowAll || mode === "auto") && !isStrict && !irreversible && !isGuardedSkillCall(call) && !protectedWrite) {
+    return { kind: "allow", step: "explicit" };
+  }
 
-  // 4. Saved "always" rules. A bash command the shell scan flagged (warn — blocks already denied
-  // above) is never waved through by a saved prefix: the saved approval was for a narrower shape.
+  // 4. Saved "always" rules. Skipped in `strict` mode; warned bash shapes never ride on saved prefixes.
   const scanFlagged = action === "bash" && hasScanFindings(resource);
-  if (!scanFlagged && ctx.saved.some((r) => matchesSaved(r, call, action, resource, ctx))) return { kind: "allow", step: "saved" };
+  if (!isStrict && !scanFlagged && ctx.saved.some((r) => matchesSaved(r, call, action, resource, ctx))) {
+    return { kind: "allow", step: "saved" };
+  }
 
-  // 5. Session grants ("allow this tool for the rest of this session"). Never for irreversible tools,
-  // and never for a call that touches a secret file.
-  if (ctx.sessionGrants?.has(call.name) && sessionGrantApplies(call, ctx)) return { kind: "allow", step: "session" };
+  // 5. Session grants ("allow this tool for the rest of this session"). Skipped in `strict` mode.
+  if (!isStrict && ctx.sessionGrants?.has(call.name) && sessionGrantApplies(call, ctx)) {
+    return { kind: "allow", step: "session" };
+  }
 
   // 6. Built-in allows.
   if (
@@ -199,7 +209,18 @@ export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
   ) {
     return { kind: "allow", step: "builtin" };
   }
-  if (action === "bash" && isReadOnlyCommand(resource) && !(ctx.repoConfigTouched && isGitCommand(resource))) {
+  // auto-edit mode approves write/edit inside the project folder (still never secret or protected targets).
+  if (
+    mode === "auto-edit" &&
+    WRITE_ACTIONS.has(action) &&
+    !irreversible &&
+    !protectedWrite &&
+    !targetIsSecret(resource, ctx.cwd, ctx.platform) &&
+    isInsideCwd(resource, ctx.cwd, ctx.platform)
+  ) {
+    return { kind: "allow", step: "builtin" };
+  }
+  if (!isStrict && action === "bash" && isReadOnlyCommand(resource) && !(ctx.repoConfigTouched && isGitCommand(resource))) {
     return { kind: "allow", step: "builtin" };
   }
   if (ctx.defaultAllowTools.has(call.name) && !irreversible) return { kind: "allow", step: "builtin" };

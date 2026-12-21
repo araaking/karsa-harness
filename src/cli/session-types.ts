@@ -1,6 +1,6 @@
 // Types of a wired session (see session.ts `openSession`).
 
-import type { Config, SessionModeName } from "../config";
+import type { Config, PermissionMode, SessionModeName } from "../config";
 import type { Agent, AskPermission, AskUser, FileStateStore, GateDecision, Tool, ToolCallInfo } from "../core";
 import type { costOf } from "../llm";
 import type { MemorySession } from "../memory";
@@ -24,6 +24,8 @@ export interface SessionOptions {
   /** Values of `--allow`. */
   allow: string[];
   allowAll: boolean;
+  /** Initial permission posture (`strict`, `ask`, `auto-edit`, `auto`). */
+  permissionMode?: PermissionMode;
   /** `--model`. */
   model?: string;
   /** Required for `interactive`. */
@@ -79,6 +81,9 @@ export interface Session {
   /** When true, the permission gate refuses all mutating tool calls. */
   readonly planMode: boolean;
   setPlanMode(on: boolean): void;
+  /** Active permission posture (`strict`, `ask`, `auto-edit`, `auto`). */
+  readonly permissionMode: PermissionMode;
+  setPermissionMode(mode: PermissionMode): void;
   config: Config;
   contextWindow: number | undefined;
   /** Effective context window for `modelId` (explicit config for primary model -> models.dev -> built-in). */

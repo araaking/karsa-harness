@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { PermissionMode } from "../config";
 import type { AskPermission, GateDecision, Hooks, PermissionRequest, ToolCallInfo } from "../core/hooks";
 import { actionAndResource, evaluate, savedRuleFor, sessionGrantApplies, touchesRepoConfig, type PolicyContext } from "./policy";
 import type { Rule } from "./rules";
@@ -25,6 +26,8 @@ export interface GateOptions {
   readOnlyTools?: ReadonlySet<string>;
   /** Live reader for plan mode (when true, mutating calls are denied at the gate). */
   isPlanMode?: () => boolean;
+  /** Live reader for the active permission posture (`strict`, `ask`, `auto-edit`, `auto`). */
+  getPermissionMode?: () => PermissionMode;
   platform?: NodeJS.Platform;
 }
 
@@ -69,6 +72,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     knownTools: options.knownTools,
     ...(options.readOnlyTools ? { readOnlyTools: options.readOnlyTools } : {}),
     ...(options.isPlanMode?.() ? { planMode: true } : {}),
+    ...(options.getPermissionMode ? { permissionMode: options.getPermissionMode() } : {}),
     sessionGrants,
     repoConfigTouched,
   });

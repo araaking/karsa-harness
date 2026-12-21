@@ -58,6 +58,9 @@ export interface PriceEntry {
 export const MODES = ["minimal", "standard", "parallel"] as const;
 export type SessionModeName = (typeof MODES)[number];
 
+export const PERMISSION_MODES = ["strict", "ask", "auto-edit", "auto"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
 /** How a role's (subagent, review, compaction) LLM client gets its fallback chain: the main chain, or none. */
 export const FALLBACK_POLICIES = ["inherit", "none"] as const;
 export type FallbackPolicy = (typeof FALLBACK_POLICIES)[number];
@@ -125,7 +128,7 @@ export interface Config {
     /** Every `[memory.<name>]` table, opaque to this module; the CLI hands the active one to its provider. */
     settings: Record<string, Record<string, unknown>>;
   };
-  permissions: { rules: ConfigRule[] };
+  permissions: { rules: ConfigRule[]; defaultMode?: PermissionMode };
   pricing: Record<string, PriceEntry>;
   skills: SkillsConfig;
   review: ReviewConfig;
@@ -515,9 +518,10 @@ function parseMemory(root: Table, defaultProvider: string): Config["memory"] {
 
 function parsePermissions(root: Table): Config["permissions"] {
   const t = section(root, "permissions");
-  rejectUnknown(t, "permissions", ["rules"]);
+  rejectUnknown(t, "permissions", ["rules", "default_mode"]);
+  const defaultMode = optEnum(t, "permissions", "default_mode", PERMISSION_MODES);
   const raw = t.rules;
-  if (raw === undefined) return { rules: [] };
+  if (raw === undefined) return { rules: [], ...(defaultMode !== undefined ? { defaultMode } : {}) };
   if (!Array.isArray(raw)) fail("permissions.rules", "must be an array of tables ([[permissions.rules]]).");
   const rules: ConfigRule[] = raw.map((r, i) => {
     const key = `permissions.rules[${i}]`;
@@ -529,7 +533,7 @@ function parsePermissions(root: Table): Config["permissions"] {
     if (effect === undefined) fail(`${key}.effect`, "is required (allow, deny or ask).");
     return { action, resource, effect };
   });
-  return { rules };
+  return { rules, ...(defaultMode !== undefined ? { defaultMode } : {}) };
 }
 
 function parsePricing(root: Table): Config["pricing"] {
@@ -919,8 +923,12 @@ export function toToml(config: Config): Table {
   for (const [name, settings] of Object.entries(config.memory.settings)) memory[name] = settings;
 
   const out: Table = { llm: llmTable, limits, bash, memory };
-  if (config.permissions.rules.length > 0) {
-    out.permissions = { rules: config.permissions.rules.map((r) => ({ ...r })) };
+  const hasDefaultMode = config.permissions.defaultMode !== undefined && config.permissions.defaultMode !== "ask";
+  if (config.permissions.rules.length > 0 || hasDefaultMode) {
+    const perm: Table = {};
+    if (hasDefaultMode) perm.default_mode = config.permissions.defaultMode;
+    if (config.permissions.rules.length > 0) perm.rules = config.permissions.rules.map((r) => ({ ...r }));
+    out.permissions = perm;
   }
   const pricing: Table = {};
   for (const [model, p] of Object.entries(config.pricing)) {
