@@ -14,6 +14,8 @@ export interface TtyOutStream extends OutStream {
 }
 
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
+const TERMINAL_CONTROL_RE =
+  /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b.|[\x00-\x1f\x7f-\x9f]/g;
 const ANSI_RESET = "\x1b[0m";
 
 export const DEFAULT_COLUMNS = 80;
@@ -38,6 +40,11 @@ export function subscribeResize(stdout: TtyOutStream, onResize: () => void): () 
 /** Removes ANSI SGR color/style sequences. */
 export function stripAnsi(text: string): string {
   return text.replace(ANSI_SGR_RE, "");
+}
+
+/** Removes OSC/CSI/DCS/ESC escape sequences and C0/C1 control characters from untrusted terminal text. */
+export function stripTerminalControls(text: string): string {
+  return text.replace(TERMINAL_CONTROL_RE, "");
 }
 
 function charWidth(cp: number): number {
@@ -177,17 +184,25 @@ export function windowLine(
   }
   const clippedLeft = start > 0;
   const clippedRight = end < pts.length;
-  // Reserve 1 column on the right for ellipsis if clipped right.
-  if (clippedRight && shownWidth > (clippedLeft ? safeMax - 2 : safeMax - 1)) {
-    while (end > cursorPt && shownWidth > (clippedLeft ? safeMax - 2 : safeMax - 1)) {
+  // Reserve 1 column for each ellipsis so the rendered slice never exceeds `safeMax`.
+  const maxBody = (left: boolean, right: boolean) => safeMax - (left ? 1 : 0) - (right ? 1 : 0);
+  if (clippedRight && shownWidth > maxBody(clippedLeft, true)) {
+    while (end > cursorPt && shownWidth > maxBody(start > 0, true)) {
       end--;
       shownWidth -= pts[end]!.w;
     }
+    while (start < cursorPt && shownWidth > maxBody(start > 0, true)) {
+      shownWidth -= pts[start]!.w;
+      start++;
+    }
   }
+  const finalClippedLeft = start > 0;
+  const finalClippedRight = end < pts.length;
   const slice = pts.slice(start, end).map((p) => p.ch).join("");
-  const visible = `${clippedLeft ? "…" : ""}${slice}${clippedRight ? "…" : ""}`;
-  const cursorCol = (clippedLeft ? 1 : 0) + pts.slice(start, Math.min(cursorPt, end)).reduce((a, p) => a + p.w, 0);
-  return { visible, cursorCol, clippedLeft, clippedRight };
+  const visible = `${finalClippedLeft ? "…" : ""}${slice}${finalClippedRight ? "…" : ""}`;
+  const cursorCol =
+    (finalClippedLeft ? 1 : 0) + pts.slice(start, Math.min(cursorPt, end)).reduce((a, p) => a + p.w, 0);
+  return { visible, cursorCol, clippedLeft: finalClippedLeft, clippedRight: finalClippedRight };
 }
 
 /** Word-wraps plain text to fit within `maxCols`. Preserves explicit newlines. */
@@ -261,14 +276,14 @@ export function splitRow(left: string, right: string, width: number, minGap = 2)
  * Falls back cleanly to plain text with no ANSI codes when `color` is false.
  */
 export function highlightRow(content: string, width: number, color: boolean, tone: "blue" | "subtle" = "blue"): string {
-  const clipped = truncateVisible(content, width);
+  const safe = stripTerminalControls(content);
+  const clipped = truncateVisible(safe, width);
   const pad = Math.max(0, width - visibleLength(clipped));
   if (!color) return clipped;
-  const plain = stripAnsi(clipped);
   if (tone === "subtle") {
-    return `\x1b[48;5;237m\x1b[97m${plain}${" ".repeat(pad)}${ANSI_RESET}`;
+    return `\x1b[48;5;237m\x1b[97m${clipped}${" ".repeat(pad)}${ANSI_RESET}`;
   }
-  return `\x1b[48;5;24m\x1b[97m\x1b[1m${plain}${" ".repeat(pad)}${ANSI_RESET}`;
+  return `\x1b[48;5;24m\x1b[97m\x1b[1m${clipped}${" ".repeat(pad)}${ANSI_RESET}`;
 }
 
 /** Renders a calm left-bar callout block (inspired by Agy's announcement callout). */

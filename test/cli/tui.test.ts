@@ -11,6 +11,7 @@ import {
   renderHeaderBlock,
   splitRow,
   stripAnsi,
+  stripTerminalControls,
   truncateVisible,
   visibleLength,
   windowLine,
@@ -91,6 +92,22 @@ describe("tui layout primitives", () => {
     expect(start.clippedLeft).toBe(false);
     expect(start.clippedRight).toBe(true);
     expect(start.visible.startsWith("0123")).toBe(true);
+
+    // Cursor directly at the right clipping boundary must still fit within maxCols.
+    const mid = windowLine(text, 13, 14);
+    expect(visibleLength(mid.visible)).toBeLessThanOrEqual(14);
+    const wide = windowLine("abcdefghij" + "界界界界界界", 16, 12);
+    expect(visibleLength(wide.visible)).toBeLessThanOrEqual(12);
+  });
+
+  test("stripTerminalControls removes OSC 52, CSI cursor sequences, and C0/C1 controls", () => {
+    const evil = "ok\x1b]52;c;ZXZpbA==\x07\x1b[2J\x9b31m!\x00";
+    expect(stripTerminalControls(evil)).toBe("ok!");
+    const hi = highlightRow(evil, 12, true, "blue");
+    expect(hi).not.toContain("\x1b]52");
+    expect(hi).not.toContain("\x1b[2J");
+    expect(hi).not.toContain("\x9b");
+    expect(hi).toContain("ok!");
   });
 
   test("highlightRow pads to full width; header and callout avoid ANSI when color is false", () => {
@@ -176,7 +193,7 @@ describe("interactive Folder access trust gate", () => {
 
     await waitForText(stdout, () => stdout.buf.includes("Folder access") && stdout.buf.includes("Trust and continue"));
     expect(stdout.buf).toContain("AGENTS.md");
-    stdin.write("\r");
+    stdin.write("\x1b[A\r");
     await waitForText(stdout, () => stdout.buf.includes("Karsa Chat"));
     expect(isFolderTrusted(sb.home, sb.cwd)).toBe(true);
     expect(stdout.buf).not.toContain("Untrusted folder");
@@ -191,7 +208,8 @@ describe("interactive Folder access trust gate", () => {
     const done = runCli(["chat"], h.deps);
 
     await waitForText(stdout, () => stdout.buf.includes("Folder access"));
-    stdin.write("\x1b[B\r");
+    // Default option is "Continue without trusting" (safe fail-closed default on Enter).
+    stdin.write("\r");
     await waitForText(stdout, () => stdout.buf.includes("Karsa Chat") && stdout.buf.includes("Untrusted folder"));
     expect(isFolderTrusted(sb.home, sb.cwd)).toBe(false);
     expect(h.err.text()).not.toContain("not trusted");

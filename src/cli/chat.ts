@@ -55,7 +55,7 @@ import {
 } from "./session-store";
 import { inspectProjectTrustFiles, resolveFolderTrust } from "./session-toolset";
 import { formatSkillsList, installSkillSource, listInstalledSkills, removeUserSkill } from "./skills";
-import { getColumns, renderCallout, renderHeaderBlock, type TtyOutStream } from "./tui";
+import { getColumns, renderCallout, renderHeaderBlock, stripTerminalControls, type TtyOutStream } from "./tui";
 
 export const CHAT_HELP = `Usage: karsa chat [options]
 
@@ -441,10 +441,10 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
           { value: "skip", label: "Continue without trusting" },
           { value: "exit", label: "Exit" },
         ],
-        0,
+        1,
         color,
         {
-          subtitle: root,
+          subtitle: stripTerminalControls(root),
           body: `Trust this folder? Karsa can load its ${listed}. Project settings can affect agent behavior and MCP commands. Continue only if you trust these files. Your trust decision will be saved.`,
           footer: "enter continue · esc exit",
           framed: true,

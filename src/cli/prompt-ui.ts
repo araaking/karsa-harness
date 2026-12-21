@@ -137,7 +137,7 @@ export function parseKeyChunk(chunk: string): KeyToken[] {
       tokens.push({ type: "enter" });
     } else if (ch === "\x7f" || ch === "\b") {
       tokens.push({ type: "backspace" });
-    } else if (ch >= " ") {
+    } else if (ch >= " " && !(ch >= "\x7f" && ch <= "\x9f")) {
       tokens.push({ type: "char", ch });
     }
   }
@@ -170,6 +170,8 @@ export function interactiveSelect(
   const accentColor = opts.accent === "amber" ? s.yellow : s.cyan;
   const safeDefault = defaultIndex >= 0 && defaultIndex < items.length ? defaultIndex : 0;
 
+  const syncStart = color ? "\x1b[?2026h" : "";
+  const syncEnd = color ? "\x1b[?2026l" : "";
   let query = "";
   let cursor = safeDefault;
   let drawnLines = 0;
@@ -182,7 +184,7 @@ export function interactiveSelect(
   };
 
   const render = (): void => {
-    if (drawnLines > 0) stdout.write(`\x1b[${drawnLines}A\r\x1b[J`);
+    const clear = drawnLines > 0 ? `\x1b[${drawnLines}A\r\x1b[J` : "";
     const width = getColumns(ttyOut);
     const rule = hairline(width, color);
     const rows = filtered();
@@ -246,7 +248,7 @@ export function interactiveSelect(
     lines.push(truncateVisible(s.dim(footer), width));
     if (framed) lines.push(rule);
 
-    stdout.write(`${lines.join("\n")}\n`);
+    stdout.write(`${syncStart}${clear}${lines.join("\n")}\n${syncEnd}`);
     drawnLines = lines.length;
   };
 
@@ -268,9 +270,9 @@ export function interactiveSelect(
         // Ignore teardown errors on already-closed streams.
       }
       rawIn.pause?.();
-      if (drawnLines > 0) stdout.write(`\x1b[${drawnLines}A\r\x1b[J`);
-      if (finalLine !== undefined) stdout.write(`${finalLine}\n`);
-      stdout.write("\x1b[?25h");
+      const clear = drawnLines > 0 ? `\x1b[${drawnLines}A\r\x1b[J` : "";
+      const tail = finalLine !== undefined ? `${finalLine}\n` : "";
+      stdout.write(`${syncStart}${clear}${tail}\x1b[?25h${syncEnd}`);
     };
 
     const finish = (item: SelectItem) => {

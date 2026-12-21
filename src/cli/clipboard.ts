@@ -2,9 +2,12 @@
 // inside the session's `outputs/` folder. Zero extra npm dependencies.
 
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MAX_IMAGE_BYTES_DEFAULT, sniffImageBytes } from "../core";
+
+const CLIPBOARD_TIMEOUT_MS = 10_000;
 
 export interface ClipboardExecResult {
   status: number;
@@ -15,7 +18,7 @@ export interface ClipboardExecResult {
 export type ClipboardExec = (cmd: string, args: string[]) => ClipboardExecResult;
 
 function defaultExec(cmd: string, args: string[]): ClipboardExecResult {
-  const res = spawnSync(cmd, args, { maxBuffer: 32 * 1024 * 1024 });
+  const res = spawnSync(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: CLIPBOARD_TIMEOUT_MS });
   return {
     status: res.status ?? 1,
     stdout: Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout ?? ""),
@@ -45,16 +48,29 @@ export function readClipboardImage(
   const exec = opts.exec ?? defaultExec;
   const stamp = (opts.now ?? Date.now)();
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
-  const target = join(outDir, `paste-${stamp}.png`);
+  const target = join(outDir, `paste-${stamp}-${randomUUID().slice(0, 8)}.png`);
+
+  const removeTarget = () => {
+    try {
+      unlinkSync(target);
+    } catch {}
+  };
 
   const validateSaved = (): ClipboardImageResult => {
     try {
+      const st = lstatSync(target);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        removeTarget();
+        return { ok: false, error: "Clipboard output path is not a regular file." };
+      }
+      if (st.size > maxBytes) {
+        removeTarget();
+        return { ok: false, error: `Clipboard image exceeds max size (${st.size} > ${maxBytes} bytes).` };
+      }
       const data = readFileSync(target);
       const checked = sniffImageBytes(data, maxBytes);
       if ("error" in checked) {
-        try {
-          unlinkSync(target);
-        } catch {}
+        removeTarget();
         return { ok: false, error: `Clipboard data is not a supported image: ${checked.error}` };
       }
       if (platform !== "win32") {
@@ -71,6 +87,9 @@ export function readClipboardImage(
   if (platform === "darwin") {
     const pngpaste = exec("pngpaste", [target]);
     if (pngpaste.status === 0) return validateSaved();
+    if (/[\r\n]/.test(target)) {
+      return { ok: false, error: "Clipboard output path contains invalid newline characters." };
+    }
 
     const script = [
       `set imgData to the clipboard as «class PNGf»`,
@@ -81,9 +100,7 @@ export function readClipboardImage(
     ];
     const osa = exec("osascript", script.flatMap((l) => ["-e", l]));
     if (osa.status === 0) return validateSaved();
-    try {
-      unlinkSync(target);
-    } catch {}
+    removeTarget();
     return {
       ok: false,
       error: "No image found in clipboard. Copy a screenshot/image first (or paste its file path).",
@@ -119,6 +136,7 @@ export function readClipboardImage(
       `$img.Dispose()`;
     const res = exec("powershell", ["-NoProfile", "-STA", "-Command", ps]);
     if (res.status === 0) return validateSaved();
+    removeTarget();
     return {
       ok: false,
       error: "No image found in clipboard. Copy a screenshot/image first (or paste its file path).",

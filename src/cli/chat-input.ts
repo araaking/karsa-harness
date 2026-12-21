@@ -132,7 +132,7 @@ export function parseChatKeyChunk(chunk: string): ChatKey[] {
     else if (ch === "\t") out.push({ type: "tab" });
     else if (ch === "\r" || ch === "\n") out.push({ type: "enter" });
     else if (ch === "\x7f" || ch === "\b") out.push({ type: "backspace" });
-    else if (ch >= " ") out.push({ type: "char", ch });
+    else if (ch >= " " && !(ch >= "\x7f" && ch <= "\x9f")) out.push({ type: "char", ch });
   }
   return out;
 }
@@ -157,8 +157,41 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
   let savedDraft = "";
   let drawnFrame = false;
   let cursorRowFromTop = 0;
+  let prevBelow = false;
+  let prevClipped = false;
+  let prevStatusNotice: { text: string; tone: "cyan" | "amber" } | undefined;
+  let cachedWidth = 0;
+  let cachedRule = "";
+  let cachedMetaLine: string | undefined;
+  let cachedFooterRow = "";
+  let footerDirty = true;
   let statusNotice: { text: string; tone: "cyan" | "amber" } | undefined;
   let pasting = false;
+  const syncStart = color ? "\x1b[?2026h" : "";
+  const syncEnd = color ? "\x1b[?2026l" : "";
+
+  const computeChrome = (width: number): void => {
+    if (width !== cachedWidth) {
+      cachedWidth = width;
+      cachedRule = hairline(width, color);
+      const metaRaw = opts.getMetaRight?.() ?? "";
+      cachedMetaLine = metaRaw !== "" ? rightAlignRow(metaRaw, width) : undefined;
+      footerDirty = true;
+    }
+    if (footerDirty) {
+      footerDirty = false;
+      const rightRaw = opts.getFooterRight?.() ?? "";
+      if (opts.getFooterLeft || opts.getFooterRight) {
+        const leftRaw = opts.getFooterLeft?.() ?? "";
+        cachedFooterRow = leftRaw !== "" || rightRaw !== "" ? splitRow(leftRaw, rightRaw, width) : "";
+      } else if (opts.getFooter) {
+        const footer = opts.getFooter();
+        cachedFooterRow = footer !== "" ? truncateVisible(footer, width) : "";
+      } else {
+        cachedFooterRow = "";
+      }
+    }
+  };
 
   const currentItems = (): SlashMenuItem[] => {
     if (menuDismissed || !buf.startsWith("/")) return [];
@@ -171,24 +204,47 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
     if (items.length === 0) menuIndex = 0;
     else if (menuIndex >= items.length) menuIndex = items.length - 1;
 
-    const metaRaw = opts.getMetaRight?.() ?? "";
-    const metaLine = metaRaw !== "" ? rightAlignRow(metaRaw, width) : undefined;
-    const rule = hairline(width, color);
+    const showMenu = items.length > 0;
     const inputMax = Math.max(8, width - promptWidth);
-
     let lineContent: string;
     let cursorOffset = 0;
+    let clipped = false;
     if (buf === "") {
       lineContent = dim(truncateVisible(placeholder, inputMax));
       cursorOffset = 0;
+      clipped = visibleLength(placeholder) > inputMax;
     } else {
       const win = windowLine(buf, cursor, inputMax);
       lineContent = win.visible;
       cursorOffset = win.cursorCol;
+      clipped = win.clippedLeft || win.clippedRight;
     }
 
+    const cursorMove = `\r${promptWidth + cursorOffset > 0 ? `\x1b[${promptWidth + cursorOffset}C` : ""}`;
+
+    // Fast path: repaint ONLY the input line when typing unclipped plain text with no dropdown,
+    // notice transition, footer change, or terminal resize (cuts ~10x bytes and eliminates `\x1b[J` flicker).
+    if (
+      drawnFrame &&
+      !showMenu &&
+      !prevBelow &&
+      !prevClipped &&
+      !clipped &&
+      !footerDirty &&
+      statusNotice === prevStatusNotice &&
+      statusNotice === undefined &&
+      width === cachedWidth
+    ) {
+      stdout.write(`${syncStart}\r\x1b[K${prompt}${lineContent}${cursorMove}${syncEnd}`);
+      return;
+    }
+
+    computeChrome(width);
+    const metaLine = cachedMetaLine;
+    const rule = cachedRule;
+
     const below: string[] = [];
-    if (items.length > 0) {
+    if (showMenu) {
       const start =
         items.length <= MAX_MENU_ROWS
           ? 0
@@ -224,21 +280,13 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
       } else {
         below.push(dim(truncateVisible("  ↑/↓ move · Tab fill · Enter run · Esc hide", width)));
       }
-    } else {
+    } else if (statusNotice) {
       const rightRaw = opts.getFooterRight?.() ?? "";
-      if (statusNotice) {
-        const dot = statusNotice.tone === "amber" ? (color ? `\x1b[33m●\x1b[0m` : "●") : cyan("●");
-        const left = `${dot} ${statusNotice.tone === "amber" ? statusNotice.text : dim(statusNotice.text)}`;
-        below.push(splitRow(left, rightRaw, width));
-      } else if (opts.getFooterLeft || opts.getFooterRight) {
-        const leftRaw = opts.getFooterLeft?.() ?? "";
-        if (leftRaw !== "" || rightRaw !== "") {
-          below.push(splitRow(leftRaw, rightRaw, width));
-        }
-      } else if (opts.getFooter) {
-        const footer = opts.getFooter();
-        if (footer !== "") below.push(truncateVisible(footer, width));
-      }
+      const dot = statusNotice.tone === "amber" ? (color ? `\x1b[33m●\x1b[0m` : "●") : cyan("●");
+      const left = `${dot} ${statusNotice.tone === "amber" ? statusNotice.text : dim(statusNotice.text)}`;
+      below.push(splitRow(left, rightRaw, width));
+    } else if (cachedFooterRow !== "") {
+      below.push(cachedFooterRow);
     }
 
     const lines: string[] = [];
@@ -257,11 +305,13 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
 
     const upFromBottom = lines.length - 1 - inputRow;
     const moveUp = upFromBottom > 0 ? `\x1b[${upFromBottom}A` : "";
-    const cursorMove = `\r${promptWidth + cursorOffset > 0 ? `\x1b[${promptWidth + cursorOffset}C` : ""}`;
 
-    stdout.write(`${clearPrefix}${lines.join("\n")}${moveUp}${cursorMove}`);
+    stdout.write(`${syncStart}${clearPrefix}${lines.join("\n")}${moveUp}${cursorMove}${syncEnd}`);
     drawnFrame = true;
     cursorRowFromTop = inputRow;
+    prevBelow = showMenu || statusNotice !== undefined;
+    prevClipped = clipped;
+    prevStatusNotice = statusNotice;
   };
 
   return new Promise<string | undefined>((resolve) => {
@@ -288,7 +338,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
           ? `\x1b[${cursorRowFromTop}A\r\x1b[J`
           : "\r\x1b[J"
         : "\r\x1b[J";
-      stdout.write(`${clearPrefix}${finalText !== undefined ? `${prompt}${finalText}` : ""}\n`);
+      stdout.write(`${syncStart}${clearPrefix}${finalText !== undefined ? `${prompt}${finalText}` : ""}\n${syncEnd}`);
       drawnFrame = false;
       cursorRowFromTop = 0;
     };
@@ -353,6 +403,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
           case "shift_tab":
             if (opts.onCyclePermissionMode) {
               const next = opts.onCyclePermissionMode();
+              footerDirty = true;
               statusNotice = { text: `Permission mode: ${next}`, tone: next === "auto" ? "amber" : "cyan" };
               dirty = true;
             }

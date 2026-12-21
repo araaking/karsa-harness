@@ -5,29 +5,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import {
-  configPath,
-  DEFAULT_MODE,
-  DEFAULT_SUBAGENT,
-  loadConfig,
-  MODES,
-  permissionsPath,
-  resolveHome,
-  sessionDir,
-  sessionOutputsDir,
-  type Config,
-  type PermissionMode,
-  type SessionModeName,
-  type SubagentConfig,
+  configPath, DEFAULT_MODE, DEFAULT_SUBAGENT, loadConfig, MODES, permissionsPath, resolveHome,
+  sessionDir, sessionOutputsDir, type Config, type PermissionMode, type SessionModeName, type SubagentConfig,
 } from "../config";
 import { createFileStateStore, type Agent } from "../core";
 import { costOf } from "../llm";
-import {
-  createMemoryProvider,
-  defaultMemoryProviderName,
-  startMemory,
-  type MemoryProvider,
-  type MemorySession,
-} from "../memory";
+import { createMemoryProvider, defaultMemoryProviderName, startMemory, type MemoryProvider, type MemorySession } from "../memory";
 import { createAskUserTool, createLiveGroups, createTools, liveBashGroups } from "../tools";
 import type { McpTools } from "../mcp";
 import { CliError, errorMessage, type CliDeps } from "./deps";
@@ -111,8 +94,21 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   let configuredMcp: McpTools | undefined;
   try {
     const provider = makeMemoryProvider(deps, config);
-    memory = await startMemory(provider, { cwd, sessionId, onWarning }, onWarning);
-    const memorySession = memory;
+    const trust = resolveFolderTrust({ cwd, home, deps, onWarning });
+    // Overlap memory subprocess spawn, MCP server handshakes, and model registry load.
+    const [memRes, mcpRes, modelRes] = await Promise.allSettled([
+      startMemory(provider, { cwd, sessionId, onWarning }, onWarning),
+      connectConfiguredMcpServers({ config, cwd, trust, env: deps.env, hiddenEnv, onWarning }),
+      resolveModelInfo({ config, home, deps, model, onWarning }),
+    ]);
+    if (memRes.status === "fulfilled") memory = memRes.value;
+    if (mcpRes.status === "fulfilled") configuredMcp = mcpRes.value;
+    if (memRes.status === "rejected") throw memRes.reason;
+    if (mcpRes.status === "rejected") throw mcpRes.reason;
+    if (modelRes.status === "rejected") throw modelRes.reason;
+    const memorySession = memRes.value;
+    const mcpSession = mcpRes.value;
+    const { windowOf, overrides, contextWindow } = modelRes.value;
 
     // `cmd &` process groups of this session: killed in stop() and, via the parent, at process exit.
     const bashGroups = createLiveGroups({ parent: liveBashGroups });
@@ -146,11 +142,9 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         )
       : undefined;
 
-    const trust = resolveFolderTrust({ cwd, home, deps, onWarning });
-    configuredMcp = await connectConfiguredMcpServers({ config, cwd, trust, env: deps.env, hiddenEnv, onWarning });
     const toolsetBuilder = createToolsetBuilder({
       config, home, cwd, platform: deps.platform, projectTrusted: trust.trusted, base,
-      memoryTools: memorySession.tools, extraTools: [...configuredMcp.tools, ...(opts.askUser ? [createAskUserTool(opts.askUser)] : []), ...(opts.extraTools ?? [])],
+      memoryTools: memorySession.tools, extraTools: [...mcpSession.tools, ...(opts.askUser ? [createAskUserTool(opts.askUser)] : []), ...(opts.extraTools ?? [])],
       subagentTool, subagentToolName: SUBAGENT_TOOL, onWarning,
     });
     let toolset = toolsetBuilder.buildToolset(currentMode);
@@ -163,38 +157,18 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         : undefined;
 
     const gate = buildSessionGate({
-      cwd,
-      additionalCwds: opts.additionalCwds,
-      mode: opts.mode,
-      ask: opts.ask,
-      rules: config.permissions.rules,
-      allow: opts.allow,
-      allowAll: opts.allowAll,
-      rulesPath: permissionsPath(home, cwd),
-      platform: deps.platform,
-      tools: toolset.all,
-      memoryTools: memorySession.tools,
-      skillsEnabled: toolset.skills !== undefined,
-      gateObserver: opts.gateObserver,
-      checkpoints,
-      isPlanMode: () => planMode,
-      getPermissionMode: () => currentPermissionMode,
-      onWarning,
+      cwd, additionalCwds: opts.additionalCwds, mode: opts.mode, ask: opts.ask, rules: config.permissions.rules,
+      allow: opts.allow, allowAll: opts.allowAll, rulesPath: permissionsPath(home, cwd), platform: deps.platform,
+      tools: toolset.all, memoryTools: memorySession.tools, skillsEnabled: toolset.skills !== undefined,
+      gateObserver: opts.gateObserver, checkpoints, isPlanMode: () => planMode,
+      getPermissionMode: () => currentPermissionMode, onWarning,
     });
-
     const providersFor = createContextProviderSet({
-      cwd,
-      additionalCwds: opts.additionalCwds,
-      shellPath: config.bash.shell,
-      env: deps.env,
-      now: deps.now,
-      platform: deps.platform,
-      projectTrusted: trust.trusted,
-      memoryProvider: memorySession.contextProvider,
+      cwd, additionalCwds: opts.additionalCwds, shellPath: config.bash.shell, env: deps.env, now: deps.now,
+      platform: deps.platform, projectTrusted: trust.trusted, memoryProvider: memorySession.contextProvider,
     });
     const agentRef: { agent?: Agent } = {};
 
-    const { windowOf, overrides, contextWindow } = await resolveModelInfo({ config, home, deps, model, onWarning });
     const priced = (usage: Parameters<typeof costOf>[1]) => costOf(agentRef.agent?.model ?? model, usage, overrides);
 
     const system = buildSessionSystem({
@@ -208,62 +182,20 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         ? undefined
         : buildCompactionSummarizer(resolveCompactionLlm({ config, chain, apiKey, mainModel: () => agentRef.agent?.model ?? model }));
     const verifyHook = buildVerifyHook({
-      config,
-      cwd,
-      deps,
-      hiddenEnv,
-      trust,
-      clientDelegatedFs: opts.clientDelegatedFs === true,
-      onWarning,
+      config, cwd, deps, hiddenEnv, trust, clientDelegatedFs: opts.clientDelegatedFs === true, onWarning,
     });
-
     runSubagentImpl = buildSubagentRunner({
-      config,
-      subagent: subagentCfg,
-      sessionId,
-      cwd,
-      system,
-      parent: () => agentRef.agent,
-      defaultModel: model,
-      mainLlm: llm,
-      primaryLlm: primary,
-      wrapFallbacks,
+      config, subagent: subagentCfg, sessionId, cwd, system, parent: () => agentRef.agent, defaultModel: model,
+      mainLlm: llm, primaryLlm: primary, wrapFallbacks,
       clientForModel: (m) => buildClient(buildVariantLlmConfig(config.llm, { model: m }), apiKey),
-      windowOf,
-      childTools: () => toolset.childTools,
-      mode: () => currentMode,
-      gate: () => gate,
-      afterToolCall: verifyHook,
-      compactWith,
-      priceOverrides: overrides,
-      now: deps.now,
-      onPlan: opts.onPlan,
-      onWarning,
+      windowOf, childTools: () => toolset.childTools, mode: () => currentMode, gate: () => gate,
+      afterToolCall: verifyHook, compactWith, priceOverrides: overrides, now: deps.now, onPlan: opts.onPlan, onWarning,
     });
-
     let activeProviders = providersFor(toolset.skills);
     const agent = buildMainAgent({
-      llm,
-      model,
-      system,
-      compactWith,
-      tools: toolset.offered,
-      sessionId,
-      dir,
-      cwd,
-      config,
-      contextWindow,
-      mode: currentMode,
-      explicitMode: opts.sessionMode !== undefined,
-      gate,
-      checkpoints,
-      verifyHook,
-      memory: memorySession,
-      providers: activeProviders,
-      priceOverrides: overrides,
-      now: deps.now,
-      onWarning,
-      resume,
+      llm, model, system, compactWith, tools: toolset.offered, sessionId, dir, cwd, config, contextWindow,
+      mode: currentMode, explicitMode: opts.sessionMode !== undefined, gate, checkpoints, verifyHook,
+      memory: memorySession, providers: activeProviders, priceOverrides: overrides, now: deps.now, onWarning, resume,
     });
     agentRef.agent = agent;
 
@@ -348,7 +280,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     };
   } catch (e) {
     // Do not leave a started memory session (and its child process) behind.
-    await configuredMcp?.stop();
+    await configuredMcp?.stop().catch(() => {});
     if (memory) await memory.stop().catch(() => {});
     throw e;
   }

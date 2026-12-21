@@ -3,21 +3,8 @@
 import { homedir } from "node:os";
 import pkg from "../../package.json";
 import { resolveHome } from "../config";
-import { acpCommand, ACP_HELP } from "./acp";
-import { chatCommand, CHAT_HELP } from "./chat";
 import { CliError, errorMessage, type CliDeps } from "./deps";
-import { doctorCommand, DOCTOR_HELP } from "./doctor";
 import { mergeHomeEnv } from "./env-file";
-import { runCommand, RUN_HELP } from "./run";
-import { sessionsCommand, SESSIONS_HELP } from "./sessions";
-import { serveCommand, SERVE_HELP } from "./web";
-import { telegramCommand, TELEGRAM_HELP } from "./telegram";
-import { setupCommand, SETUP_HELP } from "./setup";
-import { trajectoryCommand, TRAJECTORY_HELP } from "./trajectory";
-import { trustCommand, TRUST_HELP } from "./trust";
-import { skillsCommand, SKILLS_HELP } from "./skills";
-import { mcpCommand, MCP_HELP } from "./mcp";
-import { updateCommand, UPDATE_HELP } from "./update";
 
 export const VERSION: string = pkg.version;
 
@@ -49,28 +36,69 @@ Files live in ~/.karsa (set KARSA_HOME to use another folder).
 `;
 
 type Command = (args: string[], deps: CliDeps) => Promise<number>;
+type CommandEntry = { run: Command; help: string };
 
-const COMMANDS: Record<string, { run: Command; help: string }> = {
-  setup: { run: setupCommand, help: SETUP_HELP },
-  doctor: { run: doctorCommand, help: DOCTOR_HELP },
-  chat: { run: chatCommand, help: CHAT_HELP },
-  sessions: { run: sessionsCommand, help: SESSIONS_HELP },
-  run: { run: runCommand, help: RUN_HELP },
-  trajectory: { run: trajectoryCommand, help: TRAJECTORY_HELP },
-  acp: { run: acpCommand, help: ACP_HELP },
-  serve: { run: serveCommand, help: SERVE_HELP },
-  telegram: { run: telegramCommand, help: TELEGRAM_HELP },
-  trust: { run: trustCommand, help: TRUST_HELP },
-  skills: { run: skillsCommand, help: SKILLS_HELP },
-  mcp: { run: mcpCommand, help: MCP_HELP },
-  update: { run: updateCommand, help: UPDATE_HELP },
+const COMMANDS: Record<string, () => Promise<CommandEntry>> = {
+  setup: async () => {
+    const m = await import("./setup");
+    return { run: m.setupCommand, help: m.SETUP_HELP };
+  },
+  doctor: async () => {
+    const m = await import("./doctor");
+    return { run: m.doctorCommand, help: m.DOCTOR_HELP };
+  },
+  chat: async () => {
+    const m = await import("./chat");
+    return { run: m.chatCommand, help: m.CHAT_HELP };
+  },
+  sessions: async () => {
+    const m = await import("./sessions");
+    return { run: m.sessionsCommand, help: m.SESSIONS_HELP };
+  },
+  run: async () => {
+    const m = await import("./run");
+    return { run: m.runCommand, help: m.RUN_HELP };
+  },
+  trajectory: async () => {
+    const m = await import("./trajectory");
+    return { run: m.trajectoryCommand, help: m.TRAJECTORY_HELP };
+  },
+  acp: async () => {
+    const m = await import("./acp");
+    return { run: m.acpCommand, help: m.ACP_HELP };
+  },
+  serve: async () => {
+    const m = await import("./web");
+    return { run: m.serveCommand, help: m.SERVE_HELP };
+  },
+  telegram: async () => {
+    const m = await import("./telegram");
+    return { run: m.telegramCommand, help: m.TELEGRAM_HELP };
+  },
+  trust: async () => {
+    const m = await import("./trust");
+    return { run: m.trustCommand, help: m.TRUST_HELP };
+  },
+  skills: async () => {
+    const m = await import("./skills");
+    return { run: m.skillsCommand, help: m.SKILLS_HELP };
+  },
+  mcp: async () => {
+    const m = await import("./mcp");
+    return { run: m.mcpCommand, help: m.MCP_HELP };
+  },
+  update: async () => {
+    const m = await import("./update");
+    return { run: m.updateCommand, help: m.UPDATE_HELP };
+  },
 };
 
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   const [first, ...rest] = argv;
   if (first === undefined || first === "--help" || first === "-h" || first === "help") {
     if (first === "help" && rest[0] !== undefined && Object.hasOwn(COMMANDS, rest[0])) {
-      deps.stdout.write(COMMANDS[rest[0]]!.help);
+      const entry = await COMMANDS[rest[0]]!();
+      deps.stdout.write(entry.help);
       return 0;
     }
     deps.stdout.write(MAIN_HELP);
@@ -86,8 +114,8 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   }
   try {
     const home = resolveHome(deps.env, deps.homedir ?? homedir());
-    const env = await mergeHomeEnv(home, deps.env);
-    return await COMMANDS[first]!.run(rest, env === deps.env ? deps : { ...deps, env });
+    const [env, entry] = await Promise.all([mergeHomeEnv(home, deps.env), COMMANDS[first]!()]);
+    return await entry.run(rest, env === deps.env ? deps : { ...deps, env });
   } catch (e) {
     if (e instanceof CliError) {
       deps.stderr.write(`error: ${e.message}\n`);
