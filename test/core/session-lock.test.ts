@@ -56,12 +56,15 @@ describe("session log writer lock", () => {
     await sink.close();
   });
 
-  test("a recycled pid is not a live owner; an old pid-only lock still is", async () => {
+  // Windows has no cheap start time of a process, so a recycled pid counts as alive there.
+  test.skipIf(process.platform === "win32")("a recycled pid is not a live owner", async () => {
     await writeFile(`${path}.lock`, `${process.ppid} not-its-start\n`);
     const sink = createFileSink(path);
     await sink.ensureWritable();
     await sink.close();
+  });
 
+  test("the owner of an old pid-only lock is still a live owner", async () => {
     await writeFile(`${path}.lock`, `${process.ppid}\n`);
     const refused = createFileSink(path);
     await expect(refused.ensureWritable()).rejects.toThrow(SessionLockedError);

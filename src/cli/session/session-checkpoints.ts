@@ -6,6 +6,7 @@ import type { Hooks } from "../../core";
 import {
   createCheckpointStore,
   lastPromptNumber,
+  repoIdle,
   listCheckpoints as listCheckpointRefs,
   restoreCheckpoint,
   takeCheckpoint,
@@ -30,7 +31,7 @@ export interface CheckpointController {
   wrapGate(gate: NonNullable<Hooks["beforeToolCall"]>, readOnlyToolNames: ReadonlySet<string>): NonNullable<Hooks["beforeToolCall"]>;
   list(): Promise<{ ref: string; label: string }[]>;
   undo(): Promise<UndoResult>;
-  /** Waits for a snapshot still being written, but not long: closing must not hang on a huge folder. */
+  /** Waits for a snapshot or a diff still running, but not long: closing must not hang on a huge folder. */
   settle(): Promise<void>;
 }
 
@@ -112,7 +113,7 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
       }
       return gate(call, signal);
     },
-    settle: () => untilAborted(pending, AbortSignal.timeout(SETTLE_MS)),
+    settle: () => untilAborted(pending.then(() => repoIdle(store)), AbortSignal.timeout(SETTLE_MS)),
     async list() {
       await pending;
       return listCheckpointRefs(store);

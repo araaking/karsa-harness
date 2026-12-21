@@ -8,6 +8,7 @@ import {
   CHECKPOINT_LIMITS,
   checkWorkspaceSize,
   createCheckpointStore,
+  diffWorkspace,
   listCheckpoints,
   restoreCheckpoint,
   takeCheckpoint,
@@ -418,7 +419,9 @@ describe("what is stored and restored", () => {
     expect(await read("w.txt")).toBe("line1\r\nline2\r\n");
   }, 60_000);
 
-  const SECRETS = ["prod.secret", "api.SECRET", "SERVER.PEM", ".ENV", "Credentials", "sub/Secrets.yaml", "a [b] *.secret"];
+  // Windows has no file names with a `*`.
+  const GLOB_NAME = process.platform === "win32" ? "a [b].secret" : "a [b] *.secret";
+  const SECRETS = ["prod.secret", "api.SECRET", "SERVER.PEM", ".ENV", "Credentials", "sub/Secrets.yaml", GLOB_NAME];
 
   test("every file isSecretPath names stays out of the shadow repo, and folders are private", async () => {
     const cwd = await project(Object.fromEntries([...SECRETS.map((s) => [s, "x\n"]), ["ok.txt", "ok\n"], [".env.example", "A=\n"]]));
@@ -469,7 +472,13 @@ describe("what is stored and restored", () => {
     const controller = createCheckpointController({ home: tmp.dir, sessionId: "settle", cwd, onWarning: () => {} });
     await controller.onPromptStart();
     await controller.settle();
-    expect((await listCheckpoints(createCheckpointStore(tmp.dir, "settle", cwd))).map((c) => c.label)).toEqual(["prompt 1"]);
+    const store = createCheckpointStore(tmp.dir, "settle", cwd);
+    expect((await listCheckpoints(store)).map((c) => c.label)).toEqual(["prompt 1"]);
+
+    let counted = false;
+    void diffWorkspace(store, "HEAD", 0).then(() => (counted = true));
+    await controller.settle();
+    expect(counted).toBe(true);
   }, 60_000);
 });
 

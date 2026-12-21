@@ -297,6 +297,15 @@ function exclusive<T>(store: CheckpointStore, work: () => Promise<T>): Promise<T
   return run;
 }
 
+/** Resolves when no work is running or queued on the shadow repo. */
+export async function repoIdle(store: CheckpointStore): Promise<void> {
+  for (let tail = repoQueue.get(store.gitDir); tail !== undefined; ) {
+    await tail;
+    const next = repoQueue.get(store.gitDir);
+    tail = next === tail ? undefined : next;
+  }
+}
+
 /** Brings the shadow index up to date with the worktree; throws once the guard refuses it. */
 async function stageWorktree(store: CheckpointStore): Promise<void> {
   await ensureRepo(store);

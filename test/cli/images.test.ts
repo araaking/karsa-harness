@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { runCli } from "../../src/cli";
 import { parseImageLine } from "../../src/cli/frontends/chat/chat";
 import { readClipboardImageAsync, runClipboardHelper } from "../../src/cli/ui/clipboard";
@@ -86,8 +87,8 @@ describe("parseImageLine", () => {
       path: "/Users/a/Screen Shot.png",
       caption: "lihat",
     });
-    expect(parseImageLine("file:///tmp/demo.webp caption")).toEqual({
-      path: "/tmp/demo.webp",
+    expect(parseImageLine(`${pathToFileURL("/tmp/demo.webp").href} caption`)).toEqual({
+      path: resolve("/tmp/demo.webp"),
       caption: "caption",
     });
     expect(parseImageLine("shot.png is broken")).toBeUndefined();

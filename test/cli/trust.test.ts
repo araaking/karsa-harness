@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli/cli";
-import { loadTrustedFolders } from "../../src/config";
+import { loadTrustedFolders, trustKey } from "../../src/config";
 import { makeHarness, makeSandbox, waitFor, writeTestConfig, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
@@ -24,7 +24,7 @@ describe("karsa trust", () => {
     };
     expect((await run("--list")).out).toBe("No trusted folders yet.\n");
     expect((await run()).code).toBe(0);
-    const root = await realpath(sb.cwd);
+    const root = trustKey(sb.cwd);
     expect([...loadTrustedFolders(sb.home)]).toEqual([root]);
     expect((await run("--list")).out).toBe(`${root}\n`);
     expect((await run("--revoke")).code).toBe(0);

@@ -150,12 +150,14 @@ command = "/nonexistent/karsa-missing-mcp-bin"
       const out = capture();
       const code = await doctorCommand([], {
         cwd: sb.cwd,
-        env: { KARSA_HOME: sb.home, [KEY_NAME]: KEY_VALUE, PATH: "" },
+        // Without PATH, Windows finds Git Bash through ProgramFiles.
+        env: { KARSA_HOME: sb.home, [KEY_NAME]: KEY_VALUE, PATH: "", ProgramFiles: process.env.ProgramFiles },
         stdout: out,
         stderr: capture(),
         stdin: process.stdin,
         now: () => 0,
       });
+      expect(out.text().split("\n").filter((l) => /\[fail\]/i.test(l))).toEqual([]);
       expect(code).toBe(0);
       expect(out.text()).toContain("[warn] mcp/gone:");
       expect(out.text()).toContain("not found on PATH");

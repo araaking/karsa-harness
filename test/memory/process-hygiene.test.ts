@@ -42,7 +42,8 @@ describe("buildChildEnv (the ingatan child)", () => {
     expect(env.DATABASE_URL).toBeUndefined();
     expect(env.INGATAN_HOME).toBe("/tmp/ing-home");
     expect(env.INGATAN_API_KEY).toBe("ing-own-key");
-    expect(env.PATH).toBe(process.env.PATH);
+    // Windows spells it `Path`.
+    expect(Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1]).toBe(process.env.PATH!);
     expect(env.INGATAN_AGENT).toBe("karsa");
   });
 

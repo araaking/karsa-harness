@@ -346,7 +346,8 @@ describe("TTY markdown & pretty renderer", () => {
     stdin.write("write file\r");
     await waitFor(() => buf.includes("Permission needed (write)") && buf.includes("Choose action") && buf.includes("Allow once"));
     stdin.write("\r");
-    await waitFor(() => buf.includes("wrote-it"));
+    // A line typed before the turn has ended would steer it instead.
+    await waitFor(() => buf.includes("wrote-it") && buf.includes("Ask anything", buf.indexOf("wrote-it")));
     pickerClock.now = realNow;
     stdin.write("/exit\r");
     expect(await done).toBe(0);

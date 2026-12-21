@@ -21,7 +21,7 @@ export function watchChanges(scope: ChatScope, notices: Notices) {
     const list = (await session.listCheckpoints()).filter((c) => isPromptLabel(c.label));
     // No new snapshot means checkpoints are off or disabled. With queued follow-ups the turn took
     // one per prompt: compare with the first.
-    if (mine !== turn || !list[0] || list[0].ref === reported) return;
+    if (mine !== turn || ui.leaving || !list[0] || list[0].ref === reported) return;
     reported = list[0].ref;
     const base = list[Math.min(prompts, list.length) - 1]!;
     const summary = await changesSince({ loaded, deps: ui.deps, cwd: scope.cwd, session, color: ui.color }, base.ref);
@@ -37,7 +37,7 @@ export function watchChanges(scope: ChatScope, notices: Notices) {
     /** The turn ended. */
     end(): void {
       // Only a tool can have changed a file.
-      if (!ui.rawTty || !usedTools || cycles === 0) return;
+      if (!ui.rawTty || ui.leaving || !usedTools || cycles === 0) return;
       void report(turn, cycles).catch(() => {});
     },
   };

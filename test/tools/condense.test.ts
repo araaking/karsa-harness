@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createTools } from "../../src/tools";
 import { createBashTool, type BashDetails } from "../../src/tools/bash";
 import { condenseOutput } from "../../src/tools/condense";
@@ -107,7 +107,7 @@ describe("write/edit describe", () => {
     for (const [name, args] of [["write", { path, content: "x" }], ["edit", { path, oldText: "a", newText: "b" }]] as const) {
       const d = byName(tools, name).describe!(args);
       expect(d.summary).toContain("chars)…");
-      expect(d.detail).toBe(path);
+      expect(d.detail).toBe(resolve(path));
     }
     expect(byName(tools, "write").describe!({ path: "a.ts", content: "x" }).detail).toBeUndefined();
   });

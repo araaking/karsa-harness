@@ -382,7 +382,8 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
   });
 
   test("the exit review gives up after review.exit_timeout_s", async () => {
-    await writeTestConfig(sb, { review: REVIEW_ON("exit_timeout_s = 0.05\n") });
+    // Long enough for the review to reach its model call on a slow machine.
+    await writeTestConfig(sb, { review: REVIEW_ON("exit_timeout_s = 1\n") });
     const h = makeHarness(sb, {
       stdin: scriptedStdin(["hello", "again", "more", "/exit"]),
       turns: [textReply("Hi."), textReply("Hi."), textReply("Hi."), waitUntilAborted()],
