@@ -17,6 +17,7 @@ import { trajectoryCommand, TRAJECTORY_HELP } from "./trajectory";
 import { trustCommand, TRUST_HELP } from "./trust";
 import { skillsCommand, SKILLS_HELP } from "./skills";
 import { mcpCommand, MCP_HELP } from "./mcp";
+import { updateCommand, UPDATE_HELP } from "./update";
 
 export const VERSION: string = pkg.version;
 
@@ -37,6 +38,7 @@ Commands:
   trust       Trust this folder's AGENTS.md and project skills (karsa trust [--revoke] [folder])
   skills      List, add, remove skills, or undo curator snapshots (karsa skills list|add|remove)
   mcp         Manage MCP servers in config.toml (karsa mcp list|add|remove|enable|disable)
+  update      Pull the latest Karsa updates and sync dependencies (karsa update [--check])
 
 Options:
   -h, --help       Show help (also: karsa <command> --help)
@@ -61,6 +63,7 @@ const COMMANDS: Record<string, { run: Command; help: string }> = {
   trust: { run: trustCommand, help: TRUST_HELP },
   skills: { run: skillsCommand, help: SKILLS_HELP },
   mcp: { run: mcpCommand, help: MCP_HELP },
+  update: { run: updateCommand, help: UPDATE_HELP },
 };
 
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {

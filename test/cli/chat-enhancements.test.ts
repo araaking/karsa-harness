@@ -6,6 +6,7 @@ import { runCli } from "../../src/cli";
 import { buildLlmClient, isVercelAiGateway, sessionAffinityHeaders } from "../../src/cli/llm";
 import { createMarkdownStream } from "../../src/cli/markdown";
 import { createRenderer } from "../../src/cli/render";
+import { runUpdate } from "../../src/cli/update";
 import { loadConfig } from "../../src/config";
 import { defaultMemoryProviderName } from "../../src/memory";
 import { textReply } from "../support/fake-llm";
@@ -172,6 +173,21 @@ describe("karsa mcp list/add/enable/disable/remove", () => {
 });
 
 describe("in-chat /resume, /compact, /skills, /mcp", () => {
+  test("/new starts a fresh session with empty history inside chat", async () => {
+    let nextId = 0;
+    const ids = ["old00001", "fresh002"];
+    const h = makeHarness(sb, {
+      turns: [textReply("first-reply"), textReply("fresh-reply")],
+      stdin: scriptedStdin(["secret-old-msg", "/new", "hello-fresh", "/exit"]),
+    });
+    h.deps.newSessionId = () => ids[nextId++]!;
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("fresh-reply");
+    const secondReq = JSON.stringify(h.llm.requests[1]!.messages);
+    expect(secondReq).toContain("hello-fresh");
+    expect(secondReq).not.toContain("secret-old-msg");
+  });
+
   test("/resume switches cleanly to an earlier session inside chat", async () => {
     let nextId = 0;
     const ids = ["sess0001", "sess0002"];
@@ -290,6 +306,62 @@ describe("TTY markdown & pretty renderer", () => {
     expect(out).toContain("╰─");
   });
 
+  test("permission prompt uses arrow-key picker on raw TTY", async () => {
+    const stdin = new PassThrough() as PassThrough & { isTTY: boolean; isRaw: boolean; setRawMode: (m: boolean) => void };
+    stdin.isTTY = true;
+    stdin.isRaw = false;
+    stdin.setRawMode = (m) => {
+      stdin.isRaw = m;
+    };
+    const stdout = new PassThrough() as PassThrough & { isTTY: boolean };
+    stdout.isTTY = true;
+    let buf = "";
+    stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+    });
+
+    const h = makeHarness(sb, {
+      turns: [
+        [{ type: "tool_call_start", id: "w1", name: "write" }, { type: "tool_call_delta", id: "w1", argsDelta: JSON.stringify({ path: "pick.txt", content: "ok" }) }, { type: "tool_call_end", id: "w1" }, { type: "done", message: { role: "assistant", content: [{ type: "tool_call", id: "w1", name: "write", args: { path: "pick.txt", content: "ok" } }] }, usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0 }, stopReason: "tool_use" }],
+        textReply("wrote-it"),
+      ],
+      stdin,
+    });
+    h.deps.stdout = stdout;
+    const done = runCli(["chat"], h.deps);
+
+    const waitFor = async (pred: () => boolean) => {
+      const end = Date.now() + 3000;
+      while (!pred() && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+      if (!pred()) throw new Error(`Timed out waiting. Output so far:\n${buf}`);
+    };
+
+    await waitFor(() => buf.includes("Karsa Chat"));
+    stdin.write("write file\r");
+    await waitFor(() => buf.includes("Permission needed (write)") && buf.includes("Choose action") && buf.includes("Allow once"));
+    stdin.write("\r");
+    await waitFor(() => buf.includes("wrote-it"));
+    stdin.write("/exit\r");
+    expect(await done).toBe(0);
+    expect(await Bun.file(join(sb.cwd, "pick.txt")).text()).toBe("ok");
+  });
+
+  test("markdown stream emits partial mid-line tokens immediately without waiting for newline", () => {
+    let out = "";
+    const md = createMarkdownStream((s) => {
+      out += s;
+    });
+    md.write("\n\n");
+    expect(out).toBe(""); // leading blank lines suppressed
+    md.write("Hai! Saya ");
+    expect(out).toBe("Hai! Saya ");
+    md.write("**Kar");
+    expect(out).toBe("Hai! Saya \x1b[1mKar");
+    md.write("sa**!");
+    expect(out).toBe("Hai! Saya \x1b[1mKarsa\x1b[0m!");
+    md.flush(true);
+  });
+
   test("pretty renderer draws single-line tool status, colored diff, and cache hit footer", () => {
     const text = capture();
     const info = capture();
@@ -335,5 +407,56 @@ describe("TTY markdown & pretty renderer", () => {
     expect(out).toContain("+ const a = 2;");
     expect(out).toContain("cache 80%");
     expect(out).toContain("$0.0020");
+  });
+});
+
+describe("karsa update", () => {
+  test("refuses dirty repo, handles up-to-date, and updates + runs bun install when HEAD advances", async () => {
+    const fakeRepo = join(sb.root, "repo");
+    await mkdir(join(fakeRepo, ".git"), { recursive: true });
+    const out: string[] = [];
+    const err: string[] = [];
+
+    await expect(
+      runUpdate({
+        repoRoot: fakeRepo,
+        stdout: (l) => out.push(l),
+        stderr: (l) => err.push(l),
+        exec: (_cmd, args) => {
+          if (args[0] === "rev-parse") return { status: 0, stdout: "aaa1111\n", stderr: "" };
+          if (args[0] === "status") return { status: 0, stdout: " M src/cli/chat.ts\n", stderr: "" };
+          return { status: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ).rejects.toThrow("uncommitted changes");
+
+    const calls: string[] = [];
+    let revCalls = 0;
+    const code = await runUpdate({
+      repoRoot: fakeRepo,
+      bunPath: "bun",
+      stdout: (l) => out.push(l),
+      stderr: (l) => err.push(l),
+      exec: (cmd, args) => {
+        calls.push(`${cmd} ${args.join(" ")}`);
+        if (args[0] === "rev-parse") return { status: 0, stdout: revCalls++ === 0 ? "aaa1111\n" : "bbb2222\n", stderr: "" };
+        if (args[0] === "status") return { status: 0, stdout: "", stderr: "" };
+        return { status: 0, stdout: "Updating aaa1111..bbb2222\n", stderr: "" };
+      },
+    });
+    expect(code).toBe(0);
+    expect(calls).toContain("git pull --ff-only");
+    expect(calls).toContain("bun install");
+    expect(out.join("\n")).toContain("Updated aaa1111 -> bbb2222.");
+
+    out.length = 0;
+    const same = await runUpdate({
+      repoRoot: fakeRepo,
+      stdout: (l) => out.push(l),
+      stderr: (l) => err.push(l),
+      exec: (_cmd, args) => ({ status: 0, stdout: args[0] === "rev-parse" ? "bbb2222\n" : "", stderr: "" }),
+    });
+    expect(same).toBe(0);
+    expect(out.join("\n")).toContain("Already up to date (bbb2222).");
   });
 });

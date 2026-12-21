@@ -66,6 +66,7 @@ Options:
 In the chat:
   /help                 List the commands
   /sessions             List this folder's sessions
+  /new                  Start a fresh session in this folder
   /resume [id|last]     Pick an earlier session interactively, or switch to one by id/path
   /compact              Compact the earlier conversation into a summary, freeing the window
   /skills [subcmd]      List, add (<path|url>), view, or remove user skills
@@ -87,6 +88,7 @@ keeping (memory, skills). See [review] in the config; it can be turned off.
 export const CHAT_COMMANDS_HELP = `Commands:
   /help                 Show this list
   /sessions             List this folder's sessions
+  /new                  Start a fresh session (clears current context)
   /resume [id|last]     Pick an earlier session (arrow keys on a TTY) or switch by id/path
   /compact              Compact the earlier conversation into a summary, freeing context
   /skills [subcmd]      Manage skills: list | add <path|url> [--force] | view <name> | remove <name>
@@ -149,6 +151,7 @@ export const CHAT_COMMAND_NAMES: ReadonlySet<string> = new Set([
   "undo",
   "checkpoints",
   "sessions",
+  "new",
   "resume",
   "skills",
   "mcp",
@@ -316,6 +319,22 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
   const ask: AskPermission = async (req, signal) => {
     steerPause?.();
     try {
+      if (rawTty && !signal.aborted) {
+        renderer?.breakLine();
+        out(`${s.yellow("⚠")} ${s.bold(`Permission needed (${req.tool})`)}: ${s.dim(req.summary)}`);
+        releaseReader();
+        const items = req.options.map((o) => ({ value: o.id, label: o.name }));
+        try {
+          const picked = await interactiveSelect(deps.stdin, deps.stdout, "Choose action", items, 0, color);
+          return { outcome: "selected", optionId: picked };
+        } catch (e) {
+          if (e instanceof PromptCancelledError) {
+            onInterruptRef();
+            return { outcome: "cancelled" };
+          }
+          throw e;
+        }
+      }
       return await rawAsk(req, signal);
     } finally {
       steerResume?.();
@@ -400,7 +419,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
       const { session } = host;
       const { agent } = session;
       const sessionCwd = resume?.replay.header.cwd || deps.cwd;
-      let switchTo: StoredSession | undefined;
+      let switchTo: StoredSession | "new" | undefined;
 
       const noArgs =
         (
@@ -489,6 +508,14 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
           };
         }),
         { description: "List this folder's sessions", builtin: true },
+      );
+      host.commands.register(
+        "new",
+        noArgs("new", () => {
+          switchTo = "new";
+          return { handled: true, exit: true };
+        }),
+        { description: "Start a fresh session", builtin: true },
       );
       host.commands.register(
         "resume",
@@ -778,7 +805,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         if (session.planMode) metaParts.push("plan mode");
         out(renderBanner("Karsa Chat", `${session.model} · ${shortCwd(sessionCwd, deps.homedir)}`, true));
         out(s.dim(`  ${metaParts.join(" · ")}`));
-        out(s.dim("  /help · /resume · /compact · /skills · /mcp · /exit"));
+        out(s.dim("  /help · /new · /resume · /compact · /skills · /mcp · /exit"));
         if (resume) {
           out(s.green(`  ✓ Resumed ${session.sessionId} (${session.resumedMessages} messages)`));
           for (const line of previewResumedMessages(resume.replay.messages)) out(s.dim(line));
@@ -790,7 +817,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         out("Type /help for commands, /exit to leave.");
       }
 
-      const promptLabel = pretty ? `${s.cyan(s.bold("❯"))} ` : "> ";
+      const promptLabel = pretty ? "\x1b[1;36m❯\x1b[0m " : "> ";
 
       try {
         while (!leaving && switchTo === undefined) {
@@ -880,7 +907,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
       noticeQueue.flush();
 
       if (switching) {
-        resume = switchTo;
+        resume = switchTo === "new" ? undefined : switchTo;
         continue;
       }
       break;
