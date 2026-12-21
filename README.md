@@ -157,16 +157,28 @@ Sudah teruji di **Windows 11 + Git Bash**. Platform POSIX (Linux/macOS), TTY sun
 Dari sumber (belum ada paket npm yang diterbitkan):
 
 ```powershell
-git clone <url-repo-karsa>
-cd karsa-harnes
-bun install
+git clone https://github.com/araaking/karsa-harness.git
+cd karsa-harness
 ```
 
-Jalankan dengan salah satu cara:
+Cara paling mudah (install dependency, buat perintah `karsa` di `PATH`, lalu jalankan setup):
 
 ```powershell
+# Windows (PowerShell)
+.\scripts\install.ps1 -Setup
+```
+
+```bash
+# Linux / macOS
+sh scripts/install.sh --setup
+```
+
+Atau manual:
+
+```powershell
+bun install
 bun run src/cli/main.ts <command>   # dari folder repo
-bun link                            # membuat perintah `karsa` di PATH
+bun link                            # membuat perintah `karsa` di PATH (di Windows, jika belum muncul, pakai install.ps1)
 karsa <command>
 ```
 
@@ -578,16 +590,28 @@ Tested on **Windows 11 + Git Bash**. POSIX platforms (Linux/macOS), a real TTY, 
 From source (no published npm package yet):
 
 ```powershell
-git clone <karsa-repo-url>
-cd karsa-harnes
-bun install
+git clone https://github.com/araaking/karsa-harness.git
+cd karsa-harness
 ```
 
-Run it one of two ways:
+Easiest way (installs dependencies, ensures `karsa` is on `PATH`, then runs setup):
 
 ```powershell
+# Windows (PowerShell)
+.\scripts\install.ps1 -Setup
+```
+
+```bash
+# Linux / macOS
+sh scripts/install.sh --setup
+```
+
+Or manually:
+
+```powershell
+bun install
 bun run src/cli/main.ts <command>   # from the repo folder
-bun link                            # puts a `karsa` command on PATH
+bun link                            # puts a `karsa` command on PATH (on Windows, use install.ps1 if no shim appears)
 karsa <command>
 ```
 

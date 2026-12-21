@@ -227,7 +227,8 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
 
     // 2. LLM.
     const llm = await resolveLlm(flags, existing, yes, prompter, deps);
-    if (llm.apiKeyEnv !== "" && (deps.env[llm.apiKeyEnv] ?? "") === "") {
+    const keyMissing = llm.apiKeyEnv !== "" && (deps.env[llm.apiKeyEnv] ?? "") === "";
+    if (keyMissing) {
       warn(`The environment variable ${llm.apiKeyEnv} is not set in this shell. Set it before you run karsa chat or karsa run.`);
     }
 
@@ -270,6 +271,15 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     if (backup !== undefined) out(`The previous config was saved as ${backup}.`);
     out("");
     out("Next steps:");
+    if (keyMissing) {
+      const isWin = (deps.platform ?? process.platform) === "win32";
+      if (isWin) {
+        out(`  setx ${llm.apiKeyEnv} "<your-key>"        # permanent (reopen terminal), or:`);
+        out(`  $env:${llm.apiKeyEnv}="<your-key>"        # this PowerShell session only`);
+      } else {
+        out(`  export ${llm.apiKeyEnv}="<your-key>"      # set the API key in this shell`);
+      }
+    }
     out("  karsa doctor   check that everything is in place");
     out("  karsa chat     start chatting");
     return 0;
@@ -413,7 +423,9 @@ async function resolveLlm(
     if (baseUrl === undefined || baseUrl.trim() === "") throw new CliError("A base URL is required for openai-compat (--base-url <url>).");
   }
 
-  let apiKeyEnv = flags.keyEnv ?? (sameProvider ? old?.apiKeyEnv : undefined) ?? preset?.apiKeyEnv;
+  const samePreset =
+    sameProvider && (preset === undefined || preset.baseUrl === undefined || old?.baseUrl === preset.baseUrl);
+  let apiKeyEnv = flags.keyEnv ?? (samePreset ? old?.apiKeyEnv : undefined) ?? preset?.apiKeyEnv;
   if (apiKeyEnv === undefined) {
     if (yes) {
       apiKeyEnv = provider === "anthropic" ? "ANTHROPIC_API_KEY" : "";

@@ -132,17 +132,30 @@ describe("karsa setup --yes", () => {
     expect(await Bun.file(cfgFile()).exists()).toBe(false);
   });
 
-  test("it warns, but does not fail, when the key variable is not set right now", async () => {
+  test("it warns, prints the command to set the key, and does not fail when the key variable is unset", async () => {
     const h = makeHarness(sb, { env: { SOME_UNSET_KEY: undefined } });
     const code = await runCli(
       ["setup", "--memory", "none", "--yes", "--provider", "anthropic", "--model", "m", "--key-env", "SOME_UNSET_KEY"],
-      h.deps,
+      { ...h.deps, platform: "linux" },
     );
     expect(code).toBe(0);
     expect(h.err.text()).toContain("warning: The environment variable SOME_UNSET_KEY is not set");
+    expect(h.out.text()).toContain('export SOME_UNSET_KEY="<your-key>"');
+
+    const win = makeHarness(sb, { env: { SOME_UNSET_KEY: undefined } });
+    expect(
+      await runCli(
+        ["setup", "--memory", "none", "--yes", "--provider", "anthropic", "--model", "m", "--key-env", "SOME_UNSET_KEY"],
+        { ...win.deps, platform: "win32" },
+      ),
+    ).toBe(0);
+    expect(win.out.text()).toContain('setx SOME_UNSET_KEY "<your-key>"');
+    expect(win.out.text()).toContain('$env:SOME_UNSET_KEY="<your-key>"');
+
     const set = makeHarness(sb, { env: { SOME_SET_KEY: "x" } });
     await runCli(["setup", "--memory", "none", "--yes", "--provider", "anthropic", "--model", "m", "--key-env", "SOME_SET_KEY"], set.deps);
     expect(set.err.text()).toBe("");
+    expect(set.out.text()).not.toContain('SOME_SET_KEY="<your-key>"');
   });
 });
 
@@ -249,6 +262,26 @@ describe("karsa setup (interactive)", () => {
     expect(await runCli(["setup"], h.deps)).toBe(0);
     expect(h.out.text()).toContain("vercel — Vercel AI Gateway (incl. Token Pass)");
     expect(queries).toEqual([{ provider: "openai-compat", baseUrl: "https://ai-gateway.vercel.sh/v1", apiKey: "vck_test" }]);
+    const config = await loadConfig(configPath(sb.home), OPTS);
+    expect(config.llm).toEqual({
+      provider: "openai-compat",
+      model: "zai/glm-5.3",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      apiKeyEnv: "AI_GATEWAY_API_KEY",
+    });
+  });
+
+  test("switching between openai-compat presets uses the new preset's api_key_env", async () => {
+    await Bun.write(
+      cfgFile(),
+      `[llm]\nprovider = "openai-compat"\nmodel = "old"\nbase_url = "https://openrouter.ai/api/v1"\napi_key_env = "OPENROUTER_API_KEY"\n[memory]\nprovider = "none"\n`,
+    );
+    const h = makeHarness(sb, {
+      stdin: scriptedStdin(["none", "7", "1", "y"]),
+      env: { AI_GATEWAY_API_KEY: "vck_test" },
+      listModels: async () => ["zai/glm-5.3"],
+    });
+    expect(await runCli(["setup"], h.deps)).toBe(0);
     const config = await loadConfig(configPath(sb.home), OPTS);
     expect(config.llm).toEqual({
       provider: "openai-compat",

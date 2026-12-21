@@ -1,0 +1,66 @@
+#!/usr/bin/env sh
+# Installs Karsa Harness on Linux/macOS and ensures `karsa` works from any folder.
+# Usage (from the repo folder):
+#   sh scripts/install.sh
+#   sh scripts/install.sh --setup   # also runs `karsa setup` right away
+
+set -eu
+
+RUN_SETUP=0
+for arg in "$@"; do
+  case "$arg" in
+    --setup) RUN_SETUP=1 ;;
+    *)
+      printf 'Unknown argument: %s\nUsage: sh scripts/install.sh [--setup]\n' "$arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+ENTRY="$REPO_ROOT/src/cli/main.ts"
+BUN_BIN="${BUN_INSTALL:-$HOME/.bun}/bin"
+
+if ! command -v bun >/dev/null 2>&1; then
+  if [ -x "$BUN_BIN/bun" ]; then
+    PATH="$BUN_BIN:$PATH"
+    export PATH
+  else
+    printf 'Bun is not installed. Install it first with:\n  curl -fsSL https://bun.sh/install | bash\n' >&2
+    exit 1
+  fi
+fi
+
+cd "$REPO_ROOT"
+printf 'Installing dependencies...\n'
+bun install
+
+printf 'Linking karsa...\n'
+bun link || printf 'warning: bun link failed; falling back to a wrapper shim.\n' >&2
+
+mkdir -p "$BUN_BIN"
+if [ ! -e "$BUN_BIN/karsa" ] && ! command -v karsa >/dev/null 2>&1; then
+  SHIM="$BUN_BIN/karsa"
+  escaped_entry=$(printf '%s' "$ENTRY" | sed "s/'/'\\\\''/g")
+  bun_bin_path=$(command -v bun)
+  escaped_bun=$(printf '%s' "$bun_bin_path" | sed "s/'/'\\\\''/g")
+  printf '#!/usr/bin/env sh\nexec '\''%s'\'' run '\''%s'\'' "$@"\n' "$escaped_bun" "$escaped_entry" > "$SHIM"
+  chmod +x "$SHIM"
+  printf 'Created wrapper shim at %s\n' "$SHIM"
+fi
+
+case ":$PATH:" in
+  *":$BUN_BIN:"*) ;;
+  *)
+    PATH="$BUN_BIN:$PATH"
+    export PATH
+    printf 'Note: add %s to your PATH (e.g. export PATH="%s:$PATH" in your shell profile).\n' "$BUN_BIN" "$BUN_BIN"
+    ;;
+esac
+
+if [ "$RUN_SETUP" -eq 1 ]; then
+  exec karsa setup
+fi
+
+printf '\nDone! Try:\n  karsa setup\n  karsa doctor\n'
