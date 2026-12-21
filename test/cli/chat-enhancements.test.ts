@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { runCli } from "../../src/cli";
+import { completeSlashLine } from "../../src/cli/chat";
 import { buildLlmClient, isVercelAiGateway, sessionAffinityHeaders } from "../../src/cli/llm";
 import { createMarkdownStream } from "../../src/cli/markdown";
 import { createRenderer } from "../../src/cli/render";
@@ -428,7 +429,7 @@ describe("karsa update", () => {
           return { status: 0, stdout: "", stderr: "" };
         },
       }),
-    ).rejects.toThrow("uncommitted changes");
+    ).rejects.toThrow("src/cli/chat.ts");
 
     const calls: string[] = [];
     let revCalls = 0;
@@ -458,5 +459,50 @@ describe("karsa update", () => {
     });
     expect(same).toBe(0);
     expect(out.join("\n")).toContain("Already up to date (bbb2222).");
+  });
+});
+
+describe("slash command completion and picker", () => {
+  test("completeSlashLine completes commands and subcommands", () => {
+    const names = ["compact", "exit", "help", "mcp", "new", "plan", "resume", "sessions", "skills"];
+    expect(completeSlashLine("/s", names)[0]).toEqual(["/sessions", "/skills"]);
+    expect(completeSlashLine("/skills a", names)[0]).toEqual(["/skills add"]);
+    expect(completeSlashLine("/mcp d", names)[0]).toEqual(["/mcp disable"]);
+    expect(completeSlashLine("plain text", names)[0]).toEqual([]);
+  });
+
+  test("typing / on raw TTY opens arrow-key command picker", async () => {
+    const stdin = new PassThrough() as PassThrough & { isTTY: boolean; isRaw: boolean; setRawMode: (m: boolean) => void };
+    stdin.isTTY = true;
+    stdin.isRaw = false;
+    stdin.setRawMode = (m) => {
+      stdin.isRaw = m;
+    };
+    const stdout = new PassThrough() as PassThrough & { isTTY: boolean };
+    stdout.isTTY = true;
+    let buf = "";
+    stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+    });
+
+    const h = makeHarness(sb, { turns: [], stdin });
+    h.deps.stdout = stdout;
+    const done = runCli(["chat"], h.deps);
+
+    const waitFor = async (pred: () => boolean) => {
+      const end = Date.now() + 3000;
+      while (!pred() && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+      if (!pred()) throw new Error(`Timed out waiting. Output so far:\n${buf}`);
+    };
+
+    await waitFor(() => buf.includes("Karsa Chat"));
+    stdin.write("/\r");
+    await waitFor(() => buf.includes("Commands") && buf.includes("/compact") && buf.includes("/help"));
+    stdin.write("help");
+    await waitFor(() => buf.includes("Filter:") && buf.includes("help"));
+    stdin.write("\r");
+    await waitFor(() => buf.includes("Show this list"));
+    stdin.write("/exit\r");
+    expect(await done).toBe(0);
   });
 });

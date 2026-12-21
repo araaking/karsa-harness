@@ -26,12 +26,17 @@ interface Waiter {
   resolve: (line: string | undefined) => void;
 }
 
-export function createLineReader(stdin: InStream, stdout: OutStream): LineReader {
+export interface LineReaderOptions {
+  completer?: (line: string) => [string[], string];
+}
+
+export function createLineReader(stdin: InStream, stdout: OutStream, opts: LineReaderOptions = {}): LineReader {
   const terminal = stdin.isTTY === true;
   const rl = createInterface({
     input: stdin,
     ...(terminal ? { output: stdout as NodeJS.WritableStream } : {}),
     terminal,
+    ...(terminal && opts.completer ? { completer: opts.completer } : {}),
   });
   const queue: string[] = [];
   const waiters: Waiter[] = [];

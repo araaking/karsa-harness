@@ -226,6 +226,30 @@ function splitCommandArgs(raw: string): string[] {
   return out;
 }
 
+const SLASH_SUBCOMMANDS: Readonly<Record<string, readonly string[]>> = {
+  skills: ["list", "add", "view", "remove"],
+  mcp: ["list", "add", "enable", "disable", "remove"],
+  plan: ["on", "off", "status"],
+};
+
+/** Tab-completer for `/commands` and known subcommands inside `karsa chat`. */
+export function completeSlashLine(line: string, commandNames: readonly string[]): [string[], string] {
+  if (!line.startsWith("/")) return [[], line];
+  const subMatch = /^\/([a-z0-9_-]+)\s+(\S*)$/i.exec(line);
+  if (subMatch) {
+    const cmd = subMatch[1]!.toLowerCase();
+    const partial = subMatch[2]!.toLowerCase();
+    const subs = SLASH_SUBCOMMANDS[cmd];
+    if (!subs) return [[], line];
+    const hits = subs.filter((s) => s.startsWith(partial)).map((s) => `/${cmd} ${s}`);
+    return [hits.length > 0 ? hits : [], line];
+  }
+  if (/\s/.test(line)) return [[], line];
+  const prefix = line.slice(1).toLowerCase();
+  const hits = commandNames.filter((n) => n.startsWith(prefix)).map((n) => `/${n}`);
+  return [hits, line];
+}
+
 function previewResumedMessages(messages: readonly Message[], limit = 4): string[] {
   const picked: string[] = [];
   for (let i = messages.length - 1; i >= 0 && picked.length < limit; i--) {
@@ -287,9 +311,12 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
   let activeReader: LineReader | undefined;
   let offActiveReader: (() => void) | undefined;
   let onInterruptRef: ((signal?: NodeJS.Signals) => void) = () => {};
+  let activeCommandNames: readonly string[] = [...CHAT_COMMAND_NAMES].sort();
   const ensureReader = (): LineReader => {
     if (!activeReader) {
-      activeReader = createLineReader(deps.stdin, deps.stdout);
+      activeReader = createLineReader(deps.stdin, deps.stdout, {
+        completer: (line) => completeSlashLine(line, activeCommandNames),
+      });
       offActiveReader = activeReader.onInterrupt((sig?: NodeJS.Signals) => onInterruptRef(sig));
     }
     return activeReader;
@@ -818,6 +845,32 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
       }
 
       const promptLabel = pretty ? "\x1b[1;36m❯\x1b[0m " : "> ";
+      activeCommandNames = host.commands.names();
+
+      const pickSlashCommand = async (filterPrefix: string): Promise<{ name: string; args: string } | undefined> => {
+        const all = host.commands.list();
+        const matches = filterPrefix === "" ? all : all.filter((c) => c.name.startsWith(filterPrefix));
+        if (matches.length === 0) return undefined;
+        releaseReader();
+        const items = matches.map((c) => ({
+          value: c.name,
+          label: `/${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ""}`,
+          ...(c.description ? { hint: c.description } : {}),
+        }));
+        let chosen: string;
+        try {
+          chosen = await interactiveSelect(deps.stdin, deps.stdout, "Commands", items, 0, color);
+        } catch (e) {
+          if (e instanceof PromptCancelledError) return undefined;
+          throw e;
+        }
+        if (chosen === "queue") {
+          const msg = await ensureReader().readLine(pretty ? "\x1b[36m?\x1b[0m Message to queue: " : "Message to queue: ");
+          if (!msg || msg.trim() === "") return undefined;
+          return { name: chosen, args: msg.trim() };
+        }
+        return { name: chosen, args: "" };
+      };
 
       try {
         while (!leaving && switchTo === undefined) {
@@ -829,24 +882,50 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
           }
           const text = line.trim();
           if (text === "") continue;
-          const slash = parseSlashInput(text);
           let promptText = text;
-          if (slash !== undefined) {
-            if (host.commands.has(slash.name)) {
-              const res = await host.runCommand(slash.name, slash.args);
-              if (res.output !== undefined && res.output !== "") out(res.output);
-              if (switchTo !== undefined) break;
-              if (res.exit) {
-                leaving = true;
-                break;
+          if (text === "/" && rawTty) {
+            const picked = await pickSlashCommand("");
+            if (!picked) continue;
+            const res = await host.runCommand(picked.name, picked.args);
+            if (res.output !== undefined && res.output !== "") out(res.output);
+            if (switchTo !== undefined) break;
+            if (res.exit) {
+              leaving = true;
+              break;
+            }
+            if (res.prompt === undefined) continue;
+            promptText = res.prompt;
+          } else {
+            const slash = parseSlashInput(text);
+            if (slash !== undefined) {
+              if (host.commands.has(slash.name)) {
+                const res = await host.runCommand(slash.name, slash.args);
+                if (res.output !== undefined && res.output !== "") out(res.output);
+                if (switchTo !== undefined) break;
+                if (res.exit) {
+                  leaving = true;
+                  break;
+                }
+                if (res.prompt === undefined) continue;
+                promptText = res.prompt;
+              } else if (rawTty && slash.args === "" && host.commands.list().some((c) => c.name.startsWith(slash.name))) {
+                const picked = await pickSlashCommand(slash.name);
+                if (!picked) continue;
+                const res = await host.runCommand(picked.name, picked.args);
+                if (res.output !== undefined && res.output !== "") out(res.output);
+                if (switchTo !== undefined) break;
+                if (res.exit) {
+                  leaving = true;
+                  break;
+                }
+                if (res.prompt === undefined) continue;
+                promptText = res.prompt;
+              } else if (!(await pathExists(`/${slash.raw}`))) {
+                out(
+                  `Unknown command /${slash.raw}. Type /help for the list. (To send a line that starts with / as plain text, begin it with another word.)`,
+                );
+                continue;
               }
-              if (res.prompt === undefined) continue;
-              promptText = res.prompt;
-            } else if (!(await pathExists(`/${slash.raw}`))) {
-              out(
-                `Unknown command /${slash.raw}. Type /help for the list. (To send a line that starts with / as plain text, begin it with another word.)`,
-              );
-              continue;
             }
           }
           const image = parseImageLine(promptText);

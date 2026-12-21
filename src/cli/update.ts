@@ -84,8 +84,14 @@ export async function runUpdate(opts: {
     throw new CliError(`git status failed: ${dirty.stderr.trim() || "unknown error"}`, 1);
   }
   if (dirty.stdout.trim() !== "") {
+    const lines = dirty.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l !== "");
+    const shown = lines.slice(0, 5).map((l) => `  ${l}`).join("\n");
+    const more = lines.length > 5 ? `\n  ... and ${lines.length - 5} more` : "";
     throw new CliError(
-      `Refusing to update: uncommitted changes in ${repoRoot}. Commit or stash them first, then re-run \`karsa update\`.`,
+      `Refusing to update: uncommitted changes in ${repoRoot}:\n${shown}${more}\nCommit or stash them first (e.g. \`git status -s\`), then re-run \`karsa update\`.`,
       1,
     );
   }
