@@ -18,6 +18,7 @@ import { imageByteLimitForConfig } from "./llm";
 import { formatRegistryHelp, parseSlashInput } from "./commands";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { createTerminalAsk } from "./ask";
+import { readChatLine, type SlashMenuItem } from "./chat-input";
 import { createLineReader, type LineReader } from "./io";
 import {
   buildMcpAddSpec,
@@ -232,6 +233,40 @@ const SLASH_SUBCOMMANDS: Readonly<Record<string, readonly string[]>> = {
   plan: ["on", "off", "status"],
 };
 
+const SLASH_ARGS_REQUIRED = new Set(["queue"]);
+
+function buildSlashMenuItems(
+  line: string,
+  commands: readonly { name: string; description: string; argumentHint?: string }[],
+): SlashMenuItem[] {
+  if (!line.startsWith("/")) return [];
+  const subMatch = /^\/([a-z0-9_-]+)\s+(\S*)$/i.exec(line);
+  if (subMatch) {
+    const cmd = subMatch[1]!.toLowerCase();
+    const partial = subMatch[2]!.toLowerCase();
+    const subs = SLASH_SUBCOMMANDS[cmd];
+    if (!subs) return [];
+    const matches = subs.filter((s) => s.startsWith(partial));
+    return matches.map((sub) => ({
+      name: `${cmd} ${sub}`,
+      label: `/${cmd} ${sub}`,
+      insertText: `/${cmd} ${sub}${sub === "add" || sub === "remove" || sub === "view" || sub === "enable" || sub === "disable" ? " " : ""}`,
+      needsArgs: sub === "add" || sub === "remove" || sub === "view" || sub === "enable" || sub === "disable",
+    }));
+  }
+  if (/\s/.test(line)) return [];
+  const prefix = line.slice(1).toLowerCase();
+  return commands
+    .filter((c) => c.name.startsWith(prefix))
+    .map((c) => ({
+      name: c.name,
+      label: `/${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ""}`,
+      ...(c.description ? { description: c.description } : {}),
+      insertText: SLASH_ARGS_REQUIRED.has(c.name) ? `/${c.name} ` : `/${c.name}`,
+      needsArgs: SLASH_ARGS_REQUIRED.has(c.name),
+    }));
+}
+
 /** Tab-completer for `/commands` and known subcommands inside `karsa chat`. */
 export function completeSlashLine(line: string, commandNames: readonly string[]): [string[], string] {
   if (!line.startsWith("/")) return [[], line];
@@ -399,6 +434,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
   let leaving = false;
   let exitCode = 0;
   let failure: unknown;
+  const promptHistory: string[] = [];
 
   try {
     while (!leaving && failure === undefined) {
@@ -875,7 +911,21 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
       try {
         while (!leaving && switchTo === undefined) {
           noticeQueue.flush();
-          const line = await ensureReader().readLine(promptLabel);
+          let line: string | undefined;
+          if (rawTty) {
+            releaseReader();
+            line = await readChatLine({
+              stdin: deps.stdin,
+              stdout: deps.stdout,
+              prompt: promptLabel,
+              color,
+              history: promptHistory,
+              getSlashItems: (input) => buildSlashMenuItems(input, host.commands.list()),
+              onInterrupt: () => onInterruptRef(),
+            });
+          } else {
+            line = await ensureReader().readLine(promptLabel);
+          }
           if (line === undefined) {
             leaving = true;
             break;

@@ -471,7 +471,7 @@ describe("slash command completion and picker", () => {
     expect(completeSlashLine("plain text", names)[0]).toEqual([]);
   });
 
-  test("typing / on raw TTY opens arrow-key command picker", async () => {
+  test("typing / on raw TTY immediately shows live slash command dropdown without Enter", async () => {
     const stdin = new PassThrough() as PassThrough & { isTTY: boolean; isRaw: boolean; setRawMode: (m: boolean) => void };
     stdin.isTTY = true;
     stdin.isRaw = false;
@@ -496,10 +496,11 @@ describe("slash command completion and picker", () => {
     };
 
     await waitFor(() => buf.includes("Karsa Chat"));
-    stdin.write("/\r");
-    await waitFor(() => buf.includes("Commands") && buf.includes("/compact") && buf.includes("/help"));
+    // No Enter pressed: typing "/" alone must immediately show the dropdown below the prompt.
+    stdin.write("/");
+    await waitFor(() => buf.includes("/compact") && buf.includes("/help") && buf.includes("Show this help"));
     stdin.write("help");
-    await waitFor(() => buf.includes("Filter:") && buf.includes("help"));
+    await waitFor(() => buf.includes("❯") && buf.includes("/help"));
     stdin.write("\r");
     await waitFor(() => buf.includes("Show this list"));
     stdin.write("/exit\r");
