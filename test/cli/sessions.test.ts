@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat, truncate, writeFile } from "node:fs/promises";
+import { sessionDir, sessionLogPath } from "../../src/config";
+import { describeCoverage, searchStoredSessionsDetailed } from "../../src/cli/sessions";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { loadSessionForChat } from "../../src/cli/session-store";
@@ -43,6 +45,37 @@ describe("karsa sessions", () => {
     const miss = makeHarness(sb, { stdin: scriptedStdin([]) });
     expect(await runCli(["sessions", "--search", "zzabsentzz"], miss.deps)).toBe(0);
     expect(miss.out.text()).toContain("No sessions match");
+  });
+
+  test("BUG-40: --search says on stderr when it skipped an oversized log, and what the limits are", async () => {
+    await seedSession();
+    // A sparse 51 MB log: over the 50 MB scan limit, but costs no disk and no time.
+    const big = sessionDir(sb.home, sb.cwd, "big00001", Date.now() - 1000);
+    await mkdir(big, { recursive: true });
+    await writeFile(sessionLogPath(big), "");
+    await truncate(sessionLogPath(big), 51 * 1024 * 1024);
+    const h = makeHarness(sb, { stdin: scriptedStdin([]) });
+    expect(await runCli(["sessions", "--search", "zzabsentzz"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("No sessions match");
+    expect(h.err.text()).toContain("searched 1 of 2 sessions (skipped 1 log larger than 50 MB");
+    expect(h.err.text()).toContain("--cwd");
+    // A complete search stays quiet.
+    const ok = makeHarness(sb, { stdin: scriptedStdin([]) });
+    await runCli(["sessions", "--search", "hello", "--cwd", sb.cwd], ok.deps);
+    expect(ok.out.text()).toContain("sess0001");
+  });
+
+  test("BUG-40: the scan limit is reported and --cwd widens it", async () => {
+    await seedSession();
+    const second = sessionDir(sb.home, sb.cwd, "second01", Date.now() + 5000);
+    await mkdir(second, { recursive: true });
+    await writeFile(sessionLogPath(second), "");
+    const a = await searchStoredSessionsDetailed(sb.home, "hello", { maxScan: 1 });
+    expect(a.coverage).toMatchObject({ searched: 1, total: 2, skippedBeyondLimit: 1, skippedLarge: 0, maxScan: 1 });
+    expect(describeCoverage(a.coverage)).toContain("1 older than the newest 1");
+    const b = await searchStoredSessionsDetailed(sb.home, "hello", { cwd: sb.cwd });
+    expect(b.coverage.maxScan).toBeGreaterThan(200);
+    expect(describeCoverage(b.coverage)).toBeUndefined();
   });
 
   test("--resume continues the same log", async () => {
@@ -98,6 +131,16 @@ describe("karsa sessions", () => {
     const original = await loadSessionForChat(sb.home, sb.cwd, "sess0001");
     expect(original.replay.header.parentId).toBeUndefined();
     expect(original.replay.messages).toHaveLength(2);
+  });
+
+  test.skipIf(process.platform === "win32")("--branch writes a private folder (0700) and log (0600)", async () => {
+    await seedSession();
+    const h = makeHarness(sb, { stdin: scriptedStdin(["/exit"]) });
+    const deps = { ...h.deps, newSessionId: () => "branch03" };
+    expect(await runCli(["sessions", "--branch", "sess0001"], deps)).toBe(0);
+    const branch = await loadSessionForChat(sb.home, sb.cwd, "branch03");
+    expect((await stat(branch.dir)).mode & 0o777).toBe(0o700);
+    expect((await stat(branch.logPath)).mode & 0o777).toBe(0o600);
   });
 
   test("chat --list prints this folder's sessions and leaves", async () => {

@@ -261,7 +261,12 @@ describe("e2e v0.3: karsa acp", () => {
       expect(listed.sessions.map((s: any) => s.sessionId)).toEqual([sessionId]);
       expect(listed.sessions[0].title).toBe("remember the word kenari");
       expect((await b.client.call("session/load", { sessionId, cwd: fx.proj, mcpServers: [] })).modes.currentModeId).toBe("standard");
-      expect(b.client.updates(sessionId).map((u) => u.sessionUpdate)).toEqual(["user_message_chunk", "agent_message_chunk", "usage_update"]);
+      expect(b.client.updates(sessionId).map((u) => u.sessionUpdate)).toEqual([
+        "user_message_chunk",
+        "agent_message_chunk",
+        "usage_update",
+        "available_commands_update",
+      ]);
       expect(b.client.updates(sessionId)[0].content.text).toBe("remember the word kenari");
       await b.client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "what was the word?" }] });
       const sent = JSON.stringify(fx.fake.requests[1]!.body.messages);

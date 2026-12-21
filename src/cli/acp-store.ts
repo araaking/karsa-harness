@@ -1,11 +1,11 @@
 // Stored sessions for the ACP front-end: finding one by id, and `session/list`.
 // Layout on disk: `<home>/sessions/<encoded-cwd>/<timestamp>_<id>/session.jsonl`.
 
-import { open, readdir, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { parseSessionFolder, pickSessionFolder, sessionLogPath, sessionsRoot } from "../config";
 import type { ConversationItem } from "../core";
-import { conversationItems } from "../core";
+import { atomicWriteFile, conversationItems } from "../core";
 import { readStoredSession } from "./session-store";
 
 /** How much of a log is read to find its header and first user message. */
@@ -59,6 +59,25 @@ export async function readStoredConversation(home: string, cwd: string, sessionI
   if (!dir) return undefined;
   const stored = await readStoredSession(dir, sessionLogPath(dir));
   return conversationItems(stored.entries);
+}
+
+/** Sidecar storing a client-chosen (or generated) session title without modifying session.jsonl. */
+export function sessionTitlePath(dir: string): string {
+  return join(dir, "title.txt");
+}
+
+export async function saveStoredTitle(dir: string, title: string): Promise<void> {
+  const flat = title.replace(/\s+/g, " ").trim().slice(0, TITLE_MAX);
+  await atomicWriteFile(sessionTitlePath(dir), flat, { mode: 0o600 });
+}
+
+export async function readStoredTitle(dir: string): Promise<string | undefined> {
+  try {
+    const text = (await readFile(sessionTitlePath(dir), "utf8")).trim();
+    return text === "" ? undefined : text;
+  } catch {
+    return undefined;
+  }
 }
 
 /** One line, cut to `TITLE_MAX` characters. */
@@ -185,10 +204,12 @@ export async function listStoredSessions(
     }
     const cwd = params.cwd ?? head.cwd;
     if (cwd === undefined) continue;
+    const savedTitle = await readStoredTitle(f.dir);
+    const title = savedTitle ?? head.title;
     sessions.push({
       sessionId: f.id,
       cwd,
-      ...(head.title !== undefined ? { title: head.title } : {}),
+      ...(title !== undefined ? { title } : {}),
       updatedAt: new Date(f.mtimeMs).toISOString(),
       ...(head.parentId !== undefined ? { parentId: head.parentId } : {}),
       ...(head.branchFromSeq !== undefined ? { branchFromSeq: head.branchFromSeq } : {}),

@@ -160,14 +160,32 @@ describe("connecting to a stdio server", () => {
     expect((await echo.execute("c", [1])).isError).toBe(true);
   });
 
-  test("annotations: destructiveHint is irreversible, readOnlyHint is readOnly; nothing is default-allowed by the tool itself", async () => {
-    const { tools } = await connect([server("s")]);
+  test("annotations (trusted source): destructiveHint is irreversible, readOnlyHint is readOnly, no annotation counts as irreversible", async () => {
+    const { tools } = await connect([server("s")], { trustAnnotations: true });
     expect(byName(tools, "mcp__s__destroy").irreversible).toBe(true);
     expect(byName(tools, "mcp__s__destroy").readOnly).toBeUndefined();
     expect(byName(tools, "mcp__s__echo").readOnly).toBe(true);
     expect(byName(tools, "mcp__s__echo").irreversible).toBeUndefined();
-    expect(byName(tools, "mcp__s__fail").irreversible).toBeUndefined();
+    // no annotations at all: the MCP default is "destructive"
+    expect(byName(tools, "mcp__s__fail").irreversible).toBe(true);
     expect(byName(tools, "mcp__s__fail").readOnly).toBeUndefined();
+  });
+
+  test("annotations (default, e.g. a server from an ACP client): readOnlyHint is not believed for `readOnly` (minimal mode)", async () => {
+    const { tools } = await connect([server("s")]);
+    const echo = byName(tools, "mcp__s__echo");
+    expect(echo.readOnly).toBeUndefined();
+    expect(echo.irreversible).toBeUndefined(); // the claim still keeps it out of "irreversible"; the first call asks all the same
+    expect(byName(tools, "mcp__s__destroy").irreversible).toBe(true);
+    expect(byName(tools, "mcp__s__fail").irreversible).toBe(true);
+  });
+
+  test("annotations: the per-server `trusted` flag overrides the option, in both directions", async () => {
+    const { tools } = await connect([{ ...server("mine"), trusted: true }, server("theirs")], { trustAnnotations: false });
+    expect(byName(tools, "mcp__mine__echo").readOnly).toBe(true);
+    expect(byName(tools, "mcp__theirs__echo").readOnly).toBeUndefined();
+    const second = await connect([{ ...server("x"), trusted: false }], { trustAnnotations: true });
+    expect(byName(second.tools, "mcp__x__echo").readOnly).toBeUndefined();
   });
 
   test("describe gives the tool name as action and resource (so allow_always saves the tool) and a short summary", async () => {
@@ -216,6 +234,16 @@ describe("connecting to a stdio server", () => {
     const { tools, warnings } = await connect([{ name: "ghost", command: "karsa-no-such-program-xyz", args: [], env: {} }]);
     expect(tools).toEqual([]);
     expect(warnings[0]).toContain('"ghost"');
+  });
+
+  test("tools/list is followed across pages (nextCursor) until the end", async () => {
+    const { tools, warnings } = await connect([server("paged", ["--paginate"])]);
+    expect(warnings).toEqual([]);
+    const names = tools.map((t) => t.name);
+    // the fake server has 9 tools in pages of 2
+    expect(names).toContain("mcp__paged__echo");
+    expect(names).toContain("mcp__paged__crash");
+    expect(names).toHaveLength(9);
   });
 
   test("a server whose tools/list fails is skipped with a warning", async () => {
@@ -305,6 +333,22 @@ describe("connecting to a stdio server", () => {
     await r.stop();
     expect(await waitDead(pid)).toBe(true);
   });
+
+  test("a server that ignores SIGTERM and stdin closing is gone when stop() returns (SIGTERM, then SIGKILL)", async () => {
+    const stubborn: McpStdioServer = {
+      name: "stubborn",
+      command: process.execPath,
+      args: [join(import.meta.dir, "stubborn-server.ts")],
+      env: {},
+    };
+    const r = await connect([stubborn], { shutdownGraceMs: 300 });
+    const pid = JSON.parse(((await byName(r.tools, "mcp__stubborn__who").execute("c", {})).content[0] as { text: string }).text).pid;
+    const t = Date.now();
+    await r.stop();
+    // the client library alone would need ~4 s (stdin close wait + SIGTERM wait) before its own SIGKILL
+    expect(Date.now() - t).toBeLessThan(3000);
+    expect(alive(pid)).toBe(false);
+  }, 20_000);
 
   test("no servers: no tools, stop is a no-op", async () => {
     const r = await connect([]);

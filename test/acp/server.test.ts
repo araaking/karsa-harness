@@ -96,7 +96,7 @@ class FakeHost implements SessionHost {
 
 const CWD = process.platform === "win32" ? "C:\\work" : "/work";
 
-function boot(host = new FakeHost(), over: { redact?: (s: string) => string; pageSize?: number } = {}) {
+function boot(host = new FakeHost(), over: { redact?: (s: string) => string; pageSize?: number; maxImageBytes?: number } = {}) {
   const peer = new AcpPeer();
   const lines = (async function* () {
     for await (const chunk of peer.stdin) {
@@ -281,6 +281,25 @@ describe("server: sessions", () => {
 });
 
 describe("server: prompt", () => {
+  test("the image size limit comes from the wiring (provider), default the strictest", async () => {
+    const big = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(6 * 1024 * 1024)]).toString("base64");
+    const prompt = [{ type: "text", text: "look" }, { type: "image", data: big, mimeType: "image/png" }];
+    const strict = await ready();
+    const s1 = await strict.peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    const refused = await strict.peer.request("session/prompt", { sessionId: s1.sessionId, prompt });
+    expect(refused.error?.message).toMatch(/limit is 5\.0 MB/);
+    strict.peer.end();
+    await strict.done;
+
+    const roomy = await ready({ maxImageBytes: 20 * 1024 * 1024 });
+    const s2 = await roomy.peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    const accepted = await roomy.peer.request("session/prompt", { sessionId: s2.sessionId, prompt });
+    expect(accepted.error).toBeUndefined();
+    expect(accepted.result).toEqual({ stopReason: "end_turn" });
+    roomy.peer.end();
+    await roomy.done;
+  });
+
   test("the prompt text reaches the agent; the answer is the stop reason; extra fields are ignored", async () => {
     const b = await ready();
     const { sessionId } = await b.peer.call("session/new", { cwd: CWD, mcpServers: [] });

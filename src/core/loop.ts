@@ -2,6 +2,7 @@ import type {
   AssistantMessage,
   Content,
   LlmClient,
+  LlmErrorKind,
   LlmStopReason,
   Message,
   StreamEvent,
@@ -11,12 +12,17 @@ import type {
   Usage,
 } from "../llm/types";
 import {
+  estimateMessagesChars,
   executeCompaction,
   resolveCompactionSettings,
   type CompactionSettings,
   type CompactionSummaryResult,
 } from "./compaction";
+import { declaredArgNames, repairArgs, suggestToolName, unknownArgNames } from "./args-repair";
 import type { AgentEvent } from "./events";
+import { createLoopGuard, DEFAULT_EXEMPT_TOOLS, DEFAULT_PROGRESS_TOOLS, UNKNOWN_TOOL_DETAILS, type LoopGuard } from "./loop-guard";
+import { stripImageBlocks } from "./images";
+import { DEFAULT_PRUNE_SETTINGS, pruneForRequest, type PruneSettings } from "./prune";
 import type { GateDecision, Hooks } from "./hooks";
 import type { EntryDataMap, EntryType } from "./session-log";
 import type { StopReason, Tool, ToolResult } from "./types";
@@ -33,6 +39,10 @@ export interface ResolvedLimits {
   contextWindow?: number;
   compaction?: CompactionSettings;
   parallelTools?: boolean;
+  /** Pruning of old tool output in the outgoing request (never the history). Absent = defaults (on). */
+  prune?: Partial<PruneSettings>;
+  /** `advisory` (default): reminders only. `strict`: a detected loop also ends the prompt. */
+  loopGuard?: "advisory" | "strict";
 }
 
 /** Everything the loop needs; the Agent builds one per `prompt()`. */
@@ -59,12 +69,18 @@ export interface LoopEnv {
   takeSteering?: () => string[];
   /** Whether a steering text is queued (so an `end_turn` can still continue the prompt). */
   hasSteering?: () => boolean;
-  /** Loop-guard state (consecutive identical calls); created by `runLoop`, lives one prompt. */
-  repeatGuard?: { key: string; streak: number };
+  /** Loop guard (repeat/cycle/failure-spiral detection); created by `runLoop`, lives one prompt. */
+  loopGuard?: LoopGuard;
+  /** Set when the loop guard (strict mode) decided the run must stop; `runTurn` ends the prompt on it. */
+  loopStop?: string;
   /** Ephemeral per-turn status line for the model; set by `runLoop` before each model call. */
   statusLine?: string;
   /** Optional LLM summarizer for structured compaction (injected by the wiring layer). */
   compactWith?: (prompt: string, signal: AbortSignal) => Promise<CompactionSummaryResult | undefined>;
+  /** Looks up the spill file saved for a previous tool call (for hard-cleared stubs). */
+  spillPath?: (toolCallId: string) => string | undefined;
+  /** Records the spill file path emitted by a tool result (so later requests can name it). */
+  recordSpillPath?: (toolCallId: string, path: string) => void;
 }
 
 export interface LoopOutcome {
@@ -96,55 +112,49 @@ function toolCallsOf(message: AssistantMessage): ToolCallContent[] {
   return message.content.filter((c): c is ToolCallContent => c.type === "tool_call");
 }
 
-/** Tools whose repetition is bookkeeping, not a loop: never counted, and they do not break a chain. */
-const REPEAT_EXEMPT = new Set(["todo"]);
-
-/** Identical consecutive calls get an advisory reminder in the result at these streaks (never a block). */
-const REPEAT_REMIND_AT = 3;
-const REPEAT_STRONG_AT = 8;
-
-function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "undefined";
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj)
-    .sort()
-    .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`)
-    .join(",")}}`;
-}
-
-/** Counts one prepared call; returns its consecutive-identical streak (0 for exempt tools). */
-function countRepeat(env: LoopEnv, call: ToolCallContent): number {
-  if (REPEAT_EXEMPT.has(call.name) || !env.repeatGuard) return 0;
-  const key = `${call.name}\n${stableStringify(call.args)}`;
-  if (env.repeatGuard.key === key) env.repeatGuard.streak++;
-  else {
-    env.repeatGuard.key = key;
-    env.repeatGuard.streak = 1;
+/**
+ * Feeds one finished call to the loop guard and applies its verdict to the result: a reminder is
+ * appended, a stub replaces the content, a stop ends the prompt after this turn's results are in.
+ * Interrupted results (the user cancelled) are never observed.
+ */
+function applyLoopGuard(env: LoopEnv, call: ToolCallContent, result: ToolResult): ToolResult {
+  if (!env.loopGuard || env.signal.aborted) return result;
+  const verdict = env.loopGuard.observe({ name: call.name, args: call.args }, result);
+  switch (verdict.kind) {
+    case "none":
+      return result;
+    case "remind":
+      return { ...result, content: [...result.content, { type: "text", text: verdict.text }] };
+    case "stub":
+      return { ...result, content: [{ type: "text", text: verdict.text }] };
+    case "stop":
+      env.loopStop ??= verdict.reason;
+      return {
+        ...result,
+        content: [...result.content, { type: "text", text: `\n[loop-guard: stopping this run: ${verdict.reason}.]` }],
+      };
   }
-  return env.repeatGuard.streak;
-}
-
-function withRepeatReminder(result: ToolResult, call: ToolCallContent, repeat: number): ToolResult {
-  if (repeat < REPEAT_REMIND_AT) return result;
-  const text =
-    repeat >= REPEAT_STRONG_AT
-      ? `\n[loop-guard: you have now called ${call.name} with identical arguments ${repeat} times in a row. This looks like a loop: stop repeating it, change your approach based on the error, or tell the user what is blocking you.]`
-      : `\n[loop-guard: ${call.name} has been called with identical arguments ${repeat} times in a row. If nothing changed since the last call, a different approach will work better.]`;
-  return { ...result, content: [...result.content, { type: "text", text }] };
 }
 
 /**
  * One line of budget facts for the model (turn, context use, cost, elapsed), or undefined when
- * there is nothing honest to report yet. Ephemeral by design: it decorates the outgoing copy of
- * the last message only, so history, the log, and replay never see it.
+ * there is nothing honest to report yet. Ephemeral by design: it travels as `LlmRequest.trailer`
+ * (never inside the messages), so history, the log, replay and the prompt-cache prefix never see it.
  */
 function makeStatusLine(env: LoopEnv, modelCalls: number, startedAt: number): string | undefined {
   const last = env.usage.lastCall;
   if (!last) return undefined;
   const parts: string[] = [`turn ${modelCalls}/${env.limits.maxTurns}`];
   const used = contextTokens(last);
-  if (env.limits.contextWindow !== undefined) {
+  if (env.usage.lastCallEstimated) {
+    // The provider sent no usage: the number is chars/4 of what was sent, say so.
+    if (env.limits.contextWindow !== undefined) {
+      const pct = Math.round((used / env.limits.contextWindow) * 100);
+      parts.push(`context ~${pct}% used (~${used}/${env.limits.contextWindow} tokens, estimated)`);
+    } else {
+      parts.push(`context ~${used} tokens (estimated)`);
+    }
+  } else if (env.limits.contextWindow !== undefined) {
     const pct = Math.round((used / env.limits.contextWindow) * 100);
     parts.push(`context ${pct}% used (${used}/${env.limits.contextWindow} tokens)`);
   } else {
@@ -154,14 +164,6 @@ function makeStatusLine(env: LoopEnv, modelCalls: number, startedAt: number): st
   const elapsed = Math.max(0, Math.round((env.now() - startedAt) / 1000));
   parts.push(`elapsed ${elapsed}s`);
   return `[karsa status: ${parts.join(", ")}]`;
-}
-
-function withStatusLine(messages: Message[], status: string | undefined): Message[] {
-  if (status === undefined || messages.length === 0) return messages;
-  const copy = messages.slice();
-  const last = copy[copy.length - 1]!;
-  copy[copy.length - 1] = { ...last, content: [...last.content, { type: "text", text: `\n${status}` }] } as Message;
-  return copy;
 }
 
 const PROPERTY_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
@@ -214,13 +216,20 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
   let modelCalls = 0;
   let compactedSinceLastCall = false;
   const promptStartedAt = env.now();
-  env.repeatGuard ??= { key: "", streak: 0 };
+  env.loopGuard ??= createLoopGuard({
+    mode: env.limits.loopGuard ?? "advisory",
+    progressTools: DEFAULT_PROGRESS_TOOLS,
+    exempt: DEFAULT_EXEMPT_TOOLS,
+  });
   for (;;) {
     if (env.signal.aborted) return { stopReason: "cancelled" };
     // Steering texts queued while idle or during the previous turn enter the history here:
     // after the previous turn's tool results, before the next model call.
     if (env.takeSteering) {
-      for (const text of env.takeSteering()) {
+      const steering = env.takeSteering();
+      // The user steered: whatever looked like a loop before may not be one any more.
+      if (steering.length > 0) env.loopGuard.reset();
+      for (const text of steering) {
         const msg: Message = { role: "user", content: [{ type: "text", text }] };
         env.messages.push(msg);
         await env.emit({ type: "message_start", message: msg });
@@ -279,6 +288,9 @@ function checkGuards(env: LoopEnv, modelCalls: number): LoopOutcome | undefined 
   return undefined;
 }
 
+/** `compaction/run` payload (`tailTrimChars` is optional and ignored by older readers). */
+export type CompactionRunData = EntryDataMap["compaction/run"];
+
 /**
  * Replaces the older history with a summary, in place, and records it in the log (replay reads
  * the same entry and does the same replacement). `false` when compaction is off or there is
@@ -295,21 +307,35 @@ async function tryCompact(env: LoopEnv): Promise<boolean> {
     signal: env.signal,
     ...(env.compactWith ? { compactWith: env.compactWith } : {}),
     ...(env.costOf ? { costOf: env.costOf } : {}),
-    recordUsage: (u, c) => env.usage.record(u, c),
+    // The summarizer's call says nothing about the window: totals only, `lastCall` stays untouched.
+    recordUsage: (u, c) => env.usage.addExternal(u, c),
     internalError: (e) => env.internalError(e),
     requireFit: true,
   });
   if (!outcome) return false;
+  if (env.hooks.beforeCompaction) {
+    const dropped = env.messages.slice(0, outcome.droppedMessages);
+    try {
+      await env.hooks.beforeCompaction(dropped, env.signal);
+    } catch (err) {
+      env.internalError(err);
+    }
+  }
   env.messages.splice(0, env.messages.length, ...outcome.messages);
   env.usage.clearLastCall();
-  await env.log("compaction/run", {
+  env.loopGuard?.reset(); // the earlier results the guard remembers are gone from the context
+  // `keepRecent` is the tail actually kept (the ladder may have shrunk it) and `tailTrimChars` is set
+  // when oversized tool results in the tail were cut: replay applies exactly the same cut.
+  const data: CompactionRunData = {
     summary: outcome.summary,
-    keepRecent: settings.keepRecent,
+    keepRecent: outcome.keepRecent,
     droppedMessages: outcome.droppedMessages,
     via: outcome.via,
+    ...(outcome.tailTrimChars !== undefined ? { tailTrimChars: outcome.tailTrimChars } : {}),
     ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
     ...(outcome.cost !== undefined ? { cost: outcome.cost } : {}),
-  });
+  };
+  await env.log("compaction/run", data);
   await env.emit({ type: "compaction", droppedMessages: outcome.droppedMessages, summary: outcome.summary });
   return true;
 }
@@ -321,7 +347,53 @@ interface TurnResult {
 }
 
 async function runTurn(env: LoopEnv, specs: ToolSpec[]): Promise<TurnResult> {
-  const model = await streamModel(env, specs);
+  let model = await streamModel(env, specs);
+  const first = model.failure;
+  if (first?.kind === "error" && first.errorKind === "context_overflow" && model.message === undefined) {
+    // The provider says the request exceeded the window: compact once and call the model once more.
+    if (await tryCompact(env)) {
+      env.statusLine = undefined; // it described the pre-compaction window
+      model = await streamModel(env, specs);
+      const second = model.failure;
+      if (second?.kind === "error" && second.errorKind === "context_overflow") {
+        model = {
+          ...model,
+          failure: { ...second, error: `${second.error} (the context window is still exceeded after compacting the history)` },
+        };
+      }
+    } else {
+      model = {
+        ...model,
+        failure: {
+          ...first,
+          error: `${first.error} (the context window is full and the history could not be compacted any further; start a new session or remove large inputs)`,
+        },
+      };
+    }
+  }
+  const rejected = model.failure;
+  if (rejected?.kind === "error" && rejected.errorKind === "image_rejected" && model.message === undefined) {
+    // The provider refused an image. Left in the history it would be re-sent (and refused) on every
+    // later call and on resume: replace the images by a marker, log it (replay repeats it), retry once.
+    const stripped = stripImageBlocks(env.messages);
+    if (stripped.removed > 0) {
+      env.messages.splice(0, env.messages.length, ...stripped.messages);
+      const reason = rejected.error.length > 500 ? `${rejected.error.slice(0, 500)}…` : rejected.error;
+      await env.log("history/strip-images", { reason, removed: stripped.removed });
+      await env.emit({ type: "images_removed", removed: stripped.removed, reason });
+      model = await streamModel(env, specs);
+    }
+  }
+  if (model.empty) {
+    // Empty answer (no text, no tool call): ask once more. A second one is an error, not a silent end.
+    model = await streamModel(env, specs);
+    if (model.empty) {
+      return {
+        toolResults: [],
+        outcome: { stopReason: "error", error: "The model returned an empty response twice (no text and no tool call)." },
+      };
+    }
+  }
   const message = model.message;
   const calls = message ? toolCallsOf(message) : [];
 
@@ -357,7 +429,8 @@ async function runTurn(env: LoopEnv, specs: ToolSpec[]): Promise<TurnResult> {
   if (calls.length === 0) return { message, toolResults: [], outcome: { stopReason: "end_turn" } };
 
   if (env.limits.parallelTools && calls.length > 1) {
-    return { message, toolResults: await processCallsParallel(env, calls) };
+    const toolResults = await processCallsParallel(env, calls);
+    return loopStopped(env) ? { message, toolResults, outcome: loopStopped(env)! } : { message, toolResults };
   }
   const toolResults: ToolResult[] = [];
   for (const call of calls) {
@@ -368,7 +441,14 @@ async function runTurn(env: LoopEnv, specs: ToolSpec[]): Promise<TurnResult> {
     }
   }
   if (env.signal.aborted) return { message, toolResults, outcome: { stopReason: "cancelled" } };
-  return { message, toolResults };
+  const stopped = loopStopped(env);
+  return stopped ? { message, toolResults, outcome: stopped } : { message, toolResults };
+}
+
+/** The outcome for a run the loop guard stopped (strict mode), once every call of the turn has its result. */
+function loopStopped(env: LoopEnv): LoopOutcome | undefined {
+  if (env.loopStop === undefined || env.signal.aborted) return undefined;
+  return { stopReason: "max_turn_requests", detail: "loop_detected", error: env.loopStop };
 }
 
 interface ModelResult {
@@ -376,7 +456,17 @@ interface ModelResult {
   message?: AssistantMessage;
   /** Model stop reason; defined only when the stream finished normally. */
   stop?: LlmStopReason;
-  failure?: { kind: "error"; error: string } | { kind: "cancelled" };
+  failure?: { kind: "error"; error: string; errorKind?: LlmErrorKind } | { kind: "cancelled" };
+  /** The model ended its turn with no text and no tool call; nothing was committed to the history or the log. */
+  empty?: boolean;
+}
+
+/** An answer that says nothing: no visible text and no tool call (thinking alone does not count). */
+function isEmptyResponse(message: AssistantMessage, stop: LlmStopReason): boolean {
+  if (stop !== "end_turn") return false;
+  return !message.content.some(
+    (c) => c.type === "tool_call" || (c.type === "text" && c.text.trim() !== ""),
+  );
 }
 
 async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<ModelResult> {
@@ -467,9 +557,12 @@ async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<ModelResult
     return message;
   };
 
-  const fail = async (error: string): Promise<ModelResult> => {
+  const fail = async (error: string, errorKind?: LlmErrorKind): Promise<ModelResult> => {
     if (env.signal.aborted) return { message: await commitPartial(), failure: { kind: "cancelled" } };
-    return { message: await commitPartial(), failure: { kind: "error", error } };
+    return {
+      message: await commitPartial(),
+      failure: { kind: "error", error, ...(errorKind !== undefined ? { errorKind } : {}) },
+    };
   };
 
   let iterator: AsyncIterator<StreamEvent> | undefined;
@@ -479,8 +572,22 @@ async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<ModelResult
         {
           model: env.model,
           system: env.system,
-          messages: withStatusLine(env.messages.slice(), env.statusLine),
+          // Pruned copy for the wire only; the live history, the log and replay keep the full output.
+          messages: pruneForRequest(
+            env.messages,
+            {
+              ...DEFAULT_PRUNE_SETTINGS,
+              ...env.limits.prune,
+              ...(env.spillPath ? { spillPath: env.spillPath } : {}),
+            },
+            {
+              ...(env.limits.contextWindow !== undefined ? { contextWindow: env.limits.contextWindow } : {}),
+              ...(env.usage.lastCall ? { lastCallTokens: contextTokens(env.usage.lastCall) } : {}),
+              overheadTokens: Math.round((env.system.length + JSON.stringify(specs).length) / 4),
+            },
+          ),
           tools: specs,
+          ...(env.statusLine !== undefined ? { trailer: env.statusLine } : {}),
           ...(env.maxTokens !== undefined ? { maxTokens: env.maxTokens } : {}),
         },
         env.signal,
@@ -496,20 +603,33 @@ async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<ModelResult
       const ev = next.value;
       if (ev.type === "error") {
         closeQuietly(iterator);
-        return await fail(ev.error);
+        return await fail(ev.error, ev.kind);
       }
       if (ev.type === "done") {
         closeQuietly(iterator);
         const message: AssistantMessage = { ...ev.message, usage: ev.usage, stopReason: ev.stopReason };
         await ensureStart();
-        env.messages.push(message);
+        const empty = isEmptyResponse(message, ev.stopReason);
+        if (!empty) env.messages.push(message);
         let cost: number | undefined;
-        try {
-          cost = env.costOf?.(ev.model ?? env.model, ev.usage);
-        } catch (err) {
-          env.internalError(err);
+        if (ev.usageMissing) {
+          // Nothing was measured: the guard gets a chars/4 estimate of the context, the cost stays unknown.
+          const chars = env.system.length + JSON.stringify(specs).length + estimateMessagesChars(env.messages);
+          env.usage.recordMissing(chars / 4);
+        } else {
+          try {
+            cost = env.costOf?.(ev.model ?? env.model, ev.usage);
+          } catch (err) {
+            env.internalError(err);
+          }
+          env.usage.record(ev.usage, cost);
         }
-        env.usage.record(ev.usage, cost);
+        if (empty) {
+          // The call was paid for (usage is recorded) but an empty message is never kept: it would
+          // be replayed to the provider on every later call. The caller retries once.
+          await env.emit({ type: "message_end", message: { role: "assistant", content: [] } });
+          return { stop: ev.stopReason, empty: true };
+        }
         await env.emit({ type: "message_end", message });
         await env.log("assistant/message", {
           message,
@@ -573,6 +693,7 @@ async function processCall(
   const details = result.details;
   const outputPath =
     isPlainObject(details) && typeof details.outputPath === "string" ? details.outputPath : undefined;
+  if (outputPath !== undefined) env.recordSpillPath?.(call.id, outputPath);
   await env.log("tool/result", {
     toolCallId: call.id,
     isError,
@@ -593,8 +714,15 @@ async function processCall(
 }
 
 type PreparedCall =
-  | { ready: true; tool: Tool; repeat: number }
-  | { ready: false; result: ToolResult; repeat: number };
+  | {
+      ready: true;
+      tool: Tool;
+      /** The call as executed: the model's call with auto-repaired arguments (same object when none). */
+      call: ToolCallContent;
+      repairs: string[];
+      unknownArgs: string[];
+    }
+  | { ready: false; result: ToolResult };
 
 /**
  * Validates one call and asks the permission gate. Split from execution so the parallel path
@@ -604,11 +732,23 @@ type PreparedCall =
 async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<PreparedCall> {
   const interrupted = () => textResult(INTERRUPTED_TEXT, true);
   const tool = env.tools.find((t) => t.name === call.name);
-  if (!tool) return { ready: false, repeat: 0, result: textResult(`Unknown tool: ${call.name}`, true) };
+  if (!tool) {
+    const names = env.tools.map((t) => t.name);
+    const suggestion = suggestToolName(call.name, names);
+    const hint =
+      suggestion !== undefined
+        ? `. Did you mean ${suggestion}?`
+        : names.length > 0
+          ? `. Available tools: ${names.join(", ")}.`
+          : "";
+    return {
+      ready: false,
+      result: { ...textResult(`Unknown tool: ${call.name}${hint}`, true), details: UNKNOWN_TOOL_DETAILS },
+    };
+  }
   if (call.argsError !== undefined) {
     return {
       ready: false,
-      repeat: 0,
       result: textResult(
         `Invalid arguments for ${call.name}: the arguments were not valid JSON (${call.argsError}). Call the tool again with valid JSON.`,
         true,
@@ -618,11 +758,17 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
   if (!isPlainObject(call.args)) {
     return {
       ready: false,
-      repeat: 0,
       result: textResult(`Invalid arguments for ${call.name}: the arguments must be a JSON object.`, true),
     };
   }
-  const repeat = countRepeat(env, call);
+
+  // Auto-repair unambiguous slips (a number as a string, a stringified array, null for an optional
+  // property) BEFORE describe and the gate, so permissions judge what will actually run. The log keeps
+  // the model's own arguments (`processCall` records `call.args` as received).
+  const fixed = repairArgs(tool.parameters, call.args);
+  const effective: ToolCallContent = fixed.repairs.length > 0 ? { ...call, args: fixed.args } : call;
+  const args = effective.args as Record<string, unknown>;
+  const unknownArgs = unknownArgNames(tool.parameters, args);
 
   // Permission gate.
   let decision: GateDecision;
@@ -631,15 +777,15 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
     let describe: ReturnType<NonNullable<Tool["describe"]>> | undefined;
     if (tool.describe) {
       try {
-        describe = tool.describe(call.args);
+        describe = tool.describe(args);
       } catch {
         describe = undefined;
       }
     }
     try {
-      const info = { id: call.id, name: call.name, args: call.args, ...(describe ? { describe } : {}) };
+      const info = { id: call.id, name: call.name, args, ...(describe ? { describe } : {}) };
       const raced = await Promise.race([gate(info, env.signal), env.aborted]);
-      if (raced === ABORTED) return { ready: false, repeat, result: interrupted() };
+      if (raced === ABORTED) return { ready: false, result: interrupted() };
       decision = raced;
     } catch (err) {
       env.internalError(err);
@@ -662,15 +808,14 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
   if (decision.decision === "deny") {
     return {
       ready: false,
-      repeat,
       result: textResult(
         `Permission denied: ${decision.reason ?? "no reason given"}. Do not retry the same call; choose a different approach or ask the user.`,
         true,
       ),
     };
   }
-  if (env.signal.aborted) return { ready: false, repeat, result: interrupted() };
-  return { ready: true, tool, repeat };
+  if (env.signal.aborted) return { ready: false, result: interrupted() };
+  return { ready: true, tool, call: effective, repairs: fixed.repairs, unknownArgs };
 }
 
 /** Runs one approved tool call. Never throws. */
@@ -705,6 +850,26 @@ async function executePrepared(env: LoopEnv, call: ToolCallContent, tool: Tool):
   return value as unknown as ToolResult;
 }
 
+/**
+ * Makes repairs and ignored arguments visible: the repairs go to `details.repairs` (UIs, events; not
+ * the model, to save tokens), and one line about ignored unknown arguments goes to the successful
+ * result so the model learns the real parameter names.
+ */
+function annotateResult(prepared: Extract<PreparedCall, { ready: true }>, result: ToolResult): ToolResult {
+  let out = result;
+  if (prepared.repairs.length > 0) {
+    const d = result.details;
+    if (d === undefined) out = { ...out, details: { repairs: prepared.repairs } };
+    else if (isPlainObject(d)) out = { ...out, details: { ...d, repairs: prepared.repairs } };
+  }
+  if (prepared.unknownArgs.length > 0 && result.isError !== true) {
+    const valid = declaredArgNames(prepared.tool.parameters);
+    const line = `[ignored unknown argument(s): ${prepared.unknownArgs.join(", ")}.${valid.length > 0 ? ` Valid: ${valid.join(", ")}` : ""}]`;
+    out = { ...out, content: [...out.content, { type: "text", text: `\n${line}` }] };
+  }
+  return out;
+}
+
 /** Applies the optional `afterToolCall` hook (successful results only); never throws. */
 async function applyAfterToolCall(env: LoopEnv, call: ToolCallContent, result: ToolResult): Promise<ToolResult> {
   const hook = env.hooks.afterToolCall;
@@ -721,9 +886,9 @@ async function applyAfterToolCall(env: LoopEnv, call: ToolCallContent, result: T
 /** Validates, gates and runs one tool call (the sequential path). Never throws. */
 async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolResult> {
   const prepared = await prepareCall(env, call);
-  if (!prepared.ready) return withRepeatReminder(prepared.result, call, prepared.repeat);
-  const executed = await executePrepared(env, call, prepared.tool);
-  return withRepeatReminder(await applyAfterToolCall(env, call, executed), call, prepared.repeat);
+  if (!prepared.ready) return applyLoopGuard(env, call, prepared.result);
+  const executed = await executePrepared(env, prepared.call, prepared.tool);
+  return applyLoopGuard(env, call, annotateResult(prepared, await applyAfterToolCall(env, prepared.call, executed)));
 }
 
 /**
@@ -734,7 +899,7 @@ async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolRe
  */
 async function processCallsParallel(env: LoopEnv, calls: ToolCallContent[]): Promise<ToolResult[]> {
   const results: ToolResult[] = new Array(calls.length) as ToolResult[];
-  const pending: { index: number; call: ToolCallContent; tool: Tool; repeat: number }[] = [];
+  const pending: { index: number; call: ToolCallContent; prepared: Extract<PreparedCall, { ready: true }> }[] = [];
   for (let i = 0; i < calls.length; i++) {
     const call = calls[i]!;
     if (env.signal.aborted) {
@@ -743,16 +908,20 @@ async function processCallsParallel(env: LoopEnv, calls: ToolCallContent[]): Pro
     }
     const prepared = await prepareCall(env, call);
     if (!prepared.ready) {
-      results[i] = await processCall(env, call, async () => withRepeatReminder(prepared.result, call, prepared.repeat));
+      results[i] = await processCall(env, call, async () => applyLoopGuard(env, call, prepared.result));
     } else {
-      pending.push({ index: i, call, tool: prepared.tool, repeat: prepared.repeat });
+      pending.push({ index: i, call, prepared });
     }
   }
   await Promise.all(
     pending.map(async (p) => {
       results[p.index] = await processCall(env, p.call, async () => {
-        const executed = await executePrepared(env, p.call, p.tool);
-        return withRepeatReminder(await applyAfterToolCall(env, p.call, executed), p.call, p.repeat);
+        const executed = annotateResult(
+          p.prepared,
+          await applyAfterToolCall(env, p.prepared.call, await executePrepared(env, p.prepared.call, p.prepared.tool)),
+        );
+        // Observed as each call finishes (the result must be final before its message is logged).
+        return applyLoopGuard(env, p.call, executed);
       });
     }),
   );

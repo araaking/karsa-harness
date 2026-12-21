@@ -7,7 +7,9 @@ import {
   isCompound,
   isReadOnlyCommand,
   mentionsSecretPath,
+  tokenize,
 } from "./bash-analysis";
+import { isProtected, isProtectedTarget } from "./protected";
 import { isInsideCwd, resolveConfigRules, resolveRealTarget, type MatchContext, type Platform, type Rule } from "./rules";
 import { blockingFindings, hasScanFindings } from "./shell-scan";
 import type { SavedRule } from "./store";
@@ -24,8 +26,19 @@ export interface PolicyContext {
   irreversibleTools: ReadonlySet<string>;
   defaultAllowTools: ReadonlySet<string>;
   knownTools: ReadonlySet<string>;
+  /** Tools marked read-only (allowed during plan mode alongside built-in read-only checks). */
+  readOnlyTools?: ReadonlySet<string>;
+  /** When true, every mutating action is denied at the gate (even with `--allow-all` or config allow rules). */
+  planMode?: boolean;
   /** Tool names granted "for this session" (in memory only). Optional: none when absent. */
   sessionGrants?: ReadonlySet<string>;
+  /**
+   * Set by the gate once this session let something write into a `.git` folder (or run `git config`).
+   * From then on the repo config may name programs for `git status`/`diff`/`log`/`show` to run
+   * (`core.fsmonitor`, `diff.external`, `core.pager`), so no git command is waved through by the
+   * built-in allow or a saved prefix for the rest of the session; each one asks.
+   */
+  repoConfigTouched?: boolean;
 }
 
 export type Verdict =
@@ -38,11 +51,15 @@ export function actionAndResource(call: ToolCallInfo): { action: string; resourc
   return { action: call.describe?.action ?? call.name, resource: call.describe?.resource ?? "" };
 }
 
-/** Deleting a skill is deliberately harder to allow away than editing one. */
-function isSkillDelete(call: ToolCallInfo): boolean {
+/**
+ * Deleting a skill, and importing one from a URL (remote text that becomes persistent instructions),
+ * are deliberately harder to allow away than editing one: no session grant, saved rule or --allow-all
+ * covers them; an explicit tool allow or config rule still can.
+ */
+function isGuardedSkillCall(call: ToolCallInfo): boolean {
   if (call.name !== "skill_manage") return false;
   const args = (typeof call.args === "object" && call.args !== null ? call.args : {}) as Record<string, unknown>;
-  return args.action === "delete";
+  return args.action === "delete" || args.action === "import_url";
 }
 
 function matchesAllowFlag(value: string, call: ToolCallInfo, action: string, resource: string, ctx: PolicyContext): boolean {
@@ -51,10 +68,29 @@ function matchesAllowFlag(value: string, call: ToolCallInfo, action: string, res
   return action === "bash" && commandHasPrefix(resource, value);
 }
 
+/** Is this a (simple) git command? Used to switch off the git allows once the repo config may be tampered with. */
+function isGitCommand(resource: string): boolean {
+  return (tokenize(resource) ?? [])[0] === "git";
+}
+
+const WRITE_ACTIONS: ReadonlySet<string> = new Set(["write", "edit"]);
+const PLAN_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  "read",
+  "grep",
+  "glob",
+  "ls",
+  "todo",
+  "ask_user",
+  "skill_view",
+  "skills_list",
+]);
+export const PLAN_MODE_DENY_REASON = "plan mode: describe the plan; do not change anything";
+
 function matchesSaved(rule: SavedRule, call: ToolCallInfo, action: string, resource: string, ctx: PolicyContext): boolean {
-  if (isSkillDelete(call)) return false; // a saved "always skill_manage" from a patch must not cover deletes
+  if (isGuardedSkillCall(call)) return false; // a saved "always skill_manage" from a patch must not cover deletes
   switch (rule.kind) {
     case "bash_prefix":
+      if (ctx.repoConfigTouched && isGitCommand(resource)) return false;
       return action === "bash" && commandHasPrefix(resource, rule.prefix);
     case "tool":
       // A saved whole-tool allow must never cover bash (it would allow compound commands) or irreversible tools.
@@ -63,7 +99,8 @@ function matchesSaved(rule: SavedRule, call: ToolCallInfo, action: string, resou
       if (rule.tool !== call.name || action !== call.name) return false;
       if (ctx.irreversibleTools.has(call.name)) return false;
       const same = isInsideCwd(rule.cwd, ctx.cwd, ctx.platform) && isInsideCwd(ctx.cwd, rule.cwd, ctx.platform);
-      return same && isInsideCwd(resource, ctx.cwd, ctx.platform);
+      // `.git/**` and Karsa's data folder never ride on "always in this folder".
+      return same && isInsideCwd(resource, ctx.cwd, ctx.platform) && !isProtectedTarget(resource, ctx.cwd, ctx.platform);
     }
   }
 }
@@ -80,12 +117,17 @@ export function sessionGrantApplies(
   ctx: Pick<PolicyContext, "irreversibleTools"> & Partial<Pick<PolicyContext, "cwd" | "platform">>,
 ): boolean {
   if (ctx.irreversibleTools.has(call.name)) return false;
-  if (isSkillDelete(call)) return false;
+  if (isGuardedSkillCall(call)) return false;
   const { action, resource } = actionAndResource(call);
   if (action === "bash" && hasScanFindings(resource)) return false; // suspicious shapes are confirmed one by one
   if (action === "bash") return !mentionsSecretPath(resource);
   if (action === "read" || action === "write" || action === "edit") {
-    if (ctx.cwd !== undefined && ctx.platform !== undefined) return !targetIsSecret(resource, ctx.cwd, ctx.platform);
+    const protectedWrite = WRITE_ACTIONS.has(action);
+    if (ctx.cwd !== undefined && ctx.platform !== undefined) {
+      if (protectedWrite && isProtectedTarget(resource, ctx.cwd, ctx.platform)) return false;
+      return !targetIsSecret(resource, ctx.cwd, ctx.platform);
+    }
+    if (protectedWrite && isProtected(resource)) return false;
     return !isSecretPath(resource);
   }
   return true;
@@ -108,6 +150,15 @@ export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
     }
   }
 
+  // 1b. Plan mode: deny every mutating call before any allow rule, `--allow-all`, saved rule, or session grant.
+  if (ctx.planMode) {
+    const allowedInPlan =
+      PLAN_ALLOWED_TOOLS.has(call.name) ||
+      ctx.readOnlyTools?.has(call.name) === true ||
+      (action === "bash" && isReadOnlyCommand(resource));
+    if (!allowedInPlan) return { kind: "deny", reason: PLAN_MODE_DENY_REASON };
+  }
+
   // 2 and 3 (config part). Deny rules first; then the last matching allow/ask rule.
   const configVerdict = resolveConfigRules(
     ctx.rules,
@@ -126,7 +177,9 @@ export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
   // 3. --allow flags and --allow-all. (A skill delete still asks: neither a session grant nor
   // --allow-all covers it; an explicit tool allow or config rule still can.)
   if (ctx.allow.some((v) => matchesAllowFlag(v, call, action, resource, ctx))) return { kind: "allow", step: "explicit" };
-  if (ctx.allowAll && !irreversible && !isSkillDelete(call)) return { kind: "allow", step: "explicit" };
+  // --allow-all does not cover a write into `.git/` or Karsa's data folder either: those always ask.
+  const protectedWrite = WRITE_ACTIONS.has(action) && isProtectedTarget(resource, ctx.cwd, ctx.platform);
+  if (ctx.allowAll && !irreversible && !isGuardedSkillCall(call) && !protectedWrite) return { kind: "allow", step: "explicit" };
 
   // 4. Saved "always" rules. A bash command the shell scan flagged (warn — blocks already denied
   // above) is never waved through by a saved prefix: the saved approval was for a narrower shape.
@@ -146,7 +199,9 @@ export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
   ) {
     return { kind: "allow", step: "builtin" };
   }
-  if (action === "bash" && isReadOnlyCommand(resource)) return { kind: "allow", step: "builtin" };
+  if (action === "bash" && isReadOnlyCommand(resource) && !(ctx.repoConfigTouched && isGitCommand(resource))) {
+    return { kind: "allow", step: "builtin" };
+  }
   if (ctx.defaultAllowTools.has(call.name) && !irreversible) return { kind: "allow", step: "builtin" };
 
   // 7. Ask.
@@ -161,7 +216,7 @@ export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
 export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule | null {
   const { action, resource } = actionAndResource(call);
   if (ctx.irreversibleTools.has(call.name)) return null;
-  if (isSkillDelete(call)) return null; // never offered: a delete is confirmed every time
+  if (isGuardedSkillCall(call)) return null; // never offered: a delete is confirmed every time
   if (action === "bash" && hasScanFindings(resource)) return null; // never offered for scanned shapes
   if (action === "bash") {
     if (isCompound(resource)) return null;
@@ -169,6 +224,18 @@ export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule 
     return prefix ? { kind: "bash_prefix", prefix: prefix.join(" ") } : null;
   }
   if (action === "read") return null;
-  if (action === "write" || action === "edit") return { kind: "tool_in_cwd", tool: call.name, cwd: ctx.cwd };
+  if (action === "write" || action === "edit") {
+    if (isProtectedTarget(resource, ctx.cwd, ctx.platform)) return null; // `.git/**` is confirmed one call at a time
+    return { kind: "tool_in_cwd", tool: call.name, cwd: ctx.cwd };
+  }
   return { kind: "tool", tool: call.name };
+}
+
+/** Does an allowed call put the repo config at risk (a write into `.git/`, `git config`, …)? The gate uses it to set `repoConfigTouched`. */
+export function touchesRepoConfig(call: ToolCallInfo, cwd: string, platform: Platform): boolean {
+  const { action, resource } = actionAndResource(call);
+  if (WRITE_ACTIONS.has(action)) return isProtectedTarget(resource, cwd, platform);
+  if (action !== "bash") return false;
+  if (/\bgit\s+(?:-\S+\s+)*config\b|\bGIT_CONFIG|--git-dir/.test(resource)) return true;
+  return resource.split(/[\s;&|<>()'"`=]+/).some((w) => w !== "" && isProtected(w));
 }

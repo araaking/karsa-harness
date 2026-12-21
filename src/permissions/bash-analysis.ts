@@ -3,6 +3,8 @@
  * command text the way a careful human would, and when in doubt it answers "ask".
  */
 
+import { isProtected } from "./protected";
+
 /** Commands whose first TWO words identify what is being run (`git status`, `npm test`). */
 export const TWO_WORD_COMMANDS: ReadonlySet<string> = new Set([
   "git", "npm", "bun", "pnpm", "yarn", "npx", "bunx", "docker", "cargo", "go", "pip", "uv", "gh",
@@ -134,18 +136,153 @@ function argIsRisky(arg: string): boolean {
   return false;
 }
 
+/**
+ * Is there a glob metacharacter (`*` `?`) outside quotes and escapes? The shell would expand it into
+ * file names the static text does not show (`cat id_*`, `cat server.k*`). Quoted ones (a grep
+ * pattern, `"a.*b"`) are literal and fine.
+ */
+function hasUnquotedGlob(command: string): boolean {
+  let q: "" | "'" | '"' = "";
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i] as string;
+    if (q === "'") {
+      if (c === "'") q = "";
+    } else if (q === '"') {
+      if (c === "\\") i++;
+      else if (c === '"') q = "";
+    } else if (c === "\\") {
+      i++;
+    } else if (c === "'" || c === '"') {
+      q = c;
+    } else if (c === "*" || c === "?") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** `-r`, `-R`, `--recursive`, `-d recurse`, `--directories=recurse`, also inside a bundle like `-rn`. */
+function grepRecurses(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] as string;
+    if (a === "--") break;
+    if (a.startsWith("--")) {
+      if (a === "--recursive" || a === "--dereference-recursive") return true;
+      if (a === "--directories=recurse" || (a === "--directories" && args[i + 1] === "recurse")) return true;
+      continue;
+    }
+    if (a.length > 1 && a.startsWith("-")) {
+      if (/^-[A-Za-z0-9]*[rR]/.test(a)) return true; // -r, -R, -rn, -nr, -ir …
+      if (a === "-d" && args[i + 1] === "recurse") return true;
+      if (a.startsWith("-d") && a.slice(2) === "recurse") return true;
+    }
+  }
+  return false;
+}
+
+/** `rg` options that take the next word as their value (so it is not mistaken for a file operand). */
+const RG_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "-A", "--after-context", "-B", "--before-context",
+  "-C", "--context", "-m", "--max-count", "-j", "--threads", "-M", "--max-columns", "-E", "--encoding", "-r",
+  "--replace", "-d", "--max-depth", "--max-filesize", "--type-add", "--type-clear", "--sort", "--sortr", "--engine",
+  "--colors", "--color", "--ignore-file", "--path-separator", "--context-separator", "--dfa-size-limit",
+  "--regex-size-limit", "--field-context-separator", "--field-match-separator", "--pre-glob", "--max-columns-preview",
+]);
+
+/** A word that names a file rather than a directory: no trailing slash, and an extension on its last segment. */
+function looksLikeFileOperand(word: string): boolean {
+  if (/[\\/]$/.test(word)) return false;
+  const last = word.split(/[\\/]/).pop() ?? "";
+  return last !== "." && last !== ".." && /^[^.].*\.[A-Za-z0-9]+$|^\.[^.]+\.[A-Za-z0-9]+$/.test(last);
+}
+
+/**
+ * `rg` searches directories recursively and silently skips what its ignore rules cover; `--hidden`,
+ * `-u` and `--no-ignore*` widen that to everything. The built-in allow therefore needs explicit
+ * file operands (`rg foo src/a.ts`) and none of those flags; anything else asks.
+ */
+function rgNeedsApproval(args: readonly string[]): boolean {
+  const positionals: string[] = [];
+  let patternGiven = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] as string;
+    if (a === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("--")) {
+      const name = a.split("=")[0] as string;
+      if (name === "--hidden" || name === "--unrestricted" || name.startsWith("--no-ignore")) return true;
+      if (name === "--files" || name === "--type-list") return true;
+      if (name === "--regexp" || name === "--file") {
+        patternGiven = true;
+        if (!a.includes("=")) i++;
+      } else if (RG_VALUE_FLAGS.has(name) && !a.includes("=")) {
+        i++;
+      }
+      continue;
+    }
+    if (a.length > 1 && a.startsWith("-")) {
+      if (/^-[A-Za-z]*u/.test(a)) return true; // -u, -uu, -uuu, or u inside a bundle
+      if (a === "-e" || a === "-f") {
+        patternGiven = true;
+        i++;
+      } else if (a.startsWith("-e") || a.startsWith("-f")) {
+        patternGiven = true;
+      } else if (RG_VALUE_FLAGS.has(a)) {
+        i++;
+      }
+      continue;
+    }
+    positionals.push(a);
+  }
+  const operands = patternGiven ? positionals : positionals.slice(1);
+  return operands.length === 0 || !operands.every(looksLikeFileOperand);
+}
+
+/** `tail -f`, `-F`, `--follow`, `--retry` (also in a bundle like `-fn5`) never end by themselves. */
+function tailFollows(args: readonly string[]): boolean {
+  for (const a of args) {
+    if (a === "--") break;
+    if (a.startsWith("--")) {
+      if (a === "--follow" || a.startsWith("--follow=") || a === "--retry") return true;
+      continue;
+    }
+    if (/^-[A-Za-z0-9]*[fF]/.test(a)) return true;
+  }
+  return false;
+}
+
+/** `git show|log|diff rev:path` reads a file out of history; a secret or protected path there is as bad as `cat`. */
+function gitObjectPathRisky(args: readonly string[]): boolean {
+  for (const a of args) {
+    if (a.startsWith("-")) continue;
+    const m = /^(?:[^:]*:(?:[0-3]:)?|:[0-3]:|:)(.+)$/.exec(a);
+    const path = m?.[1];
+    if (path === undefined) continue;
+    if (isSecretPath(path) || isProtected(path)) return true;
+  }
+  return false;
+}
+
 /** Built-in read-only allow list. Never true for compound commands or risky arguments. */
 export function isReadOnlyCommand(command: string): boolean {
   if (isCompound(command)) return false;
   const words = tokenize(command);
   if (!words || words.length === 0) return false;
+  if (hasUnquotedGlob(command)) return false;
   const first = words[0] as string;
   let args: string[];
   if (first === "git") {
-    if (!READ_ONLY_GIT.has(words[1] ?? "")) return false;
+    const sub = words[1] ?? "";
+    if (!READ_ONLY_GIT.has(sub)) return false;
     args = words.slice(2);
+    if ((sub === "show" || sub === "log" || sub === "diff") && gitObjectPathRisky(args)) return false;
   } else if (READ_ONLY_SINGLE.has(first)) {
     args = words.slice(1);
+    if (first === "grep" && grepRecurses(args)) return false;
+    if (first === "rg" && rgNeedsApproval(args)) return false;
+    if (first === "tail" && tailFollows(args)) return false;
   } else {
     return false;
   }

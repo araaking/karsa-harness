@@ -1,6 +1,6 @@
 // `karsa trajectory export`: a view of a session log as training/archive data. Never writes the log.
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -83,7 +83,10 @@ export async function trajectoryCommand(args: string[], deps: CliDeps): Promise<
   const target = isAbsolute(values.out) ? values.out : resolve(deps.cwd, values.out);
   try {
     await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, text, "utf8");
+    // An export can still hold sensitive text, so it is owner-only (POSIX). `mode` applies to a
+    // new file only, hence the chmod for one that already existed with looser permissions.
+    await writeFile(target, text, { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") await chmod(target, 0o600);
   } catch (e) {
     throw new CliError(`Cannot write ${target}: ${errorMessage(e)}`);
   }

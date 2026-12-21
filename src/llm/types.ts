@@ -84,8 +84,49 @@ export type StreamEvent =
   | { type: "tool_call_start"; id: string; name: string }
   | { type: "tool_call_delta"; id: string; argsDelta: string }
   | { type: "tool_call_end"; id: string }
-  | { type: "done"; message: AssistantMessage; usage: Usage; stopReason: LlmStopReason; model?: string }
-  | { type: "error"; error: string };
+  | {
+      type: "done";
+      message: AssistantMessage;
+      usage: Usage;
+      stopReason: LlmStopReason;
+      model?: string;
+      /** The provider reported no token usage for this call: `usage` is a zero placeholder, not a measurement. */
+      usageMissing?: boolean;
+    }
+  | {
+      type: "error";
+      error: string;
+      kind?: LlmErrorKind;
+      /** HTTP status of the failed request, when the error came from a response. */
+      status?: number;
+      /** How long the provider asked us to wait (`retry-after`), in milliseconds. */
+      retryAfterMs?: number;
+    };
+
+/**
+ * Structured class of a provider error, set by the adapters when they can tell. `context_overflow`:
+ * the request exceeded the model's context window (the loop compacts once and retries once).
+ * `image_rejected`: the provider refused an image in the request (unsupported by the model, too
+ * large, undecodable); the loop replaces the images in the history with a marker and retries once.
+ */
+export type LlmErrorKind =
+  | "context_overflow"
+  | "image_rejected"
+  /** 401/403, bad or missing key: no other attempt with the same key helps, so no fallback. */
+  | "auth"
+  /** 429 or a quota error: back off (`retryAfterMs`), another provider may serve. */
+  | "rate_limit"
+  /** 503/529 or an `overloaded_error`: the provider is busy; try another, cool this one down. */
+  | "overloaded"
+  /** Other 5xx / `api_error`: a provider-side failure. */
+  | "server"
+  /** The provider declined the request content. */
+  | "refusal"
+  /** Connection failure, interrupted or idle stream. */
+  | "network"
+  /** 400/404/422 that is neither overflow nor image: the request itself is wrong. */
+  | "invalid_request"
+  | "other";
 
 export interface ToolSpec {
   name: string;
@@ -100,6 +141,12 @@ export interface LlmRequest {
   tools: ToolSpec[];
   /** Output limit. Undefined lets the adapter decide (Anthropic: 64000; OpenAI-compatible: no limit sent). */
   maxTokens?: number;
+  /**
+   * Ephemeral text for the model (the per-turn status line). NOT part of the history: adapters put
+   * it AFTER the prompt-cache breakpoint (Anthropic) or at the end of the last message, so the
+   * cached prefix of one request is still the prefix of the next.
+   */
+  trailer?: string;
 }
 
 export interface LlmClient {

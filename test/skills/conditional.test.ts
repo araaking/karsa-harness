@@ -104,6 +104,9 @@ describe("skill_manage import_url", () => {
       if (req.url === "/skill.md") {
         res.writeHead(200, { "content-type": "text/markdown" });
         res.end(skillMd("imported-skill", "From the web"));
+      } else if (req.url === "/go") {
+        res.writeHead(302, { location: "/skill.md" });
+        res.end();
       } else if (req.url === "/not-a-skill") {
         res.writeHead(200, { "content-type": "text/plain" });
         res.end("just some text");
@@ -121,7 +124,12 @@ describe("skill_manage import_url", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  const manage = () => sb.skills.tools.find((t) => t.name === "skill_manage")!;
+  // These tests talk to a local server on 127.0.0.1, which import_url refuses by default (BUG-05);
+  // the test-only switch lets them through, the refusal itself is tested in skill-manage-safety.test.ts.
+  const manage = () =>
+    createSkills({ projectRoot: sb.project, userRoot: sb.user, onWarning: () => {}, allowPrivateHosts: true }).tools.find(
+      (t) => t.name === "skill_manage",
+    )!;
 
   test("imports a SKILL.md from a URL under its frontmatter name", async () => {
     const res = await manage().execute("c1", { action: "import_url", name: "", url: `${base}/skill.md` });
@@ -130,6 +138,12 @@ describe("skill_manage import_url", () => {
     const found = await discoverSkills(roots(), () => {});
     expect(found.map((s) => s.name)).toEqual(["imported-skill"]);
     expect(join(sb.user, "imported-skill", "SKILL.md")).toBeDefined();
+  });
+
+  test("a real HTTP redirect is followed hop by hop", async () => {
+    const res = await manage().execute("c1", { action: "import_url", name: "", url: `${base}/go` });
+    expect(res.isError).toBeUndefined();
+    expect(textOf(res)).toContain('Imported skill "imported-skill"');
   });
 
   test("a mismatched given name, a non-skill body, and a 404 import nothing", async () => {

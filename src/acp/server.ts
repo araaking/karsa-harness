@@ -7,8 +7,8 @@
 // The client's fs and terminal (when advertised) are used through requests WE send
 // (fs/read_text_file, terminal/create, …); incoming calls to those methods are not ours to answer.
 
-import type { AgentListener, AskPermission, Content, ConversationItem, GateDecision, PromptResult, Tool, ToolCallInfo, Usage } from "../core";
-import { promptToParts, promptToText } from "./content";
+import type { AgentListener, AskPermission, AskUser, Content, ConversationItem, GateDecision, PromptResult, Tool, ToolCallInfo, Usage } from "../core";
+import { partsToText, promptToParts } from "./content";
 import {
   createConnection,
   ErrorCode,
@@ -95,6 +95,12 @@ export interface ConfigOptionDef {
   options: { value: string; name: string }[];
 }
 
+export interface AvailableCommand {
+  name: string;
+  description: string;
+  input?: { hint: string };
+}
+
 /** One open Karsa session, as the server sees it. */
 export interface HostSession {
   id: string;
@@ -107,11 +113,17 @@ export interface HostSession {
   mode?: string;
   /** Current model id. */
   model?: string;
+  /** Existing session title, if any. */
+  title?: string;
   /** Models `session/set_model` may pick from. */
   availableModels?: readonly AcpModel[];
+  /** Slash commands advertised via `available_commands_update`. */
+  availableCommands?: readonly AvailableCommand[];
   setMode?(mode: string): void | Promise<void>;
   setModel?(modelId: string): void | Promise<void>;
   setShowThinking?(on: boolean): void | Promise<void>;
+  setTitle?(title: string): void | Promise<void>;
+  expandCommand?(name: string, args: string): Promise<{ handled: boolean; prompt?: string; output?: string }>;
   /** Deletes this session's stored log (called after the session was closed). */
   deleteStored?(): Promise<void>;
   /**
@@ -127,6 +139,8 @@ export interface OpenParams {
   mcpServers: McpServerSpec[];
   /** The gate's way of asking (`session/request_permission`). */
   ask: AskPermission;
+  /** Structured question callback (`elicitation/create` when supported, else `request_permission`). */
+  askUser?: AskUser;
   /** Called after the gate decided a call (before it runs); lets the server report `in_progress`. */
   onGateDecision(call: ToolCallInfo, decision: GateDecision): Promise<void>;
   /** The client's fs, when advertised; the host delegates read/write tools to it. */
@@ -171,6 +185,8 @@ export interface AcpServerOptions {
   /** Removes secrets from an error text before it goes to the client. */
   redact?(text: string): string;
   onDiagnostic?(message: string): void;
+  /** Largest accepted prompt image in bytes (the wiring layer knows the provider). Default: the strictest limit. */
+  maxImageBytes?: number;
 }
 
 export interface AcpServer {
@@ -196,6 +212,7 @@ interface Entry {
   running: boolean;
   cancelled: boolean;
   closing: boolean;
+  hasTitle: boolean;
   settled: Promise<void> | undefined;
 }
 
@@ -343,6 +360,81 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
             kind: "other",
           },
       }),
+      askUser: async (req, signal) => {
+        const opts = req.options ?? [];
+        const hasElicitation =
+          clientCapabilities?.elicitation === true ||
+          (typeof clientCapabilities?.elicitation === "object" && clientCapabilities.elicitation !== null);
+        if (hasElicitation) {
+          const requestedSchema =
+            opts.length > 0
+              ? {
+                  type: "object",
+                  properties: {
+                    choice: {
+                      type: "string",
+                      enum: opts.map((o) => o.id),
+                    },
+                    ...(req.allowFreeText !== false ? { text: { type: "string" } } : {}),
+                  },
+                }
+              : {
+                  type: "object",
+                  properties: { text: { type: "string" } },
+                };
+          try {
+            const raw = asRecord(
+              await conn.request(
+                "elicitation/create",
+                { sessionId: slot.id ?? "", message: req.question, requestedSchema },
+                { signal },
+              ),
+            );
+            if (raw?.action !== "accept") return { kind: "cancelled" };
+            const content = asRecord(raw.content);
+            if (typeof content?.choice === "string" && content.choice !== "") {
+              return { kind: "option", id: content.choice };
+            }
+            if (typeof content?.text === "string" && content.text.trim() !== "") {
+              return { kind: "text", text: content.text.trim() };
+            }
+            return { kind: "cancelled" };
+          } catch {
+            return { kind: "cancelled" };
+          }
+        }
+        // Fallback when client does not advertise elicitation: request_permission with the question options.
+        const fallbackOptions =
+          opts.length > 0
+            ? [
+                ...opts.map((o) => ({ optionId: o.id, name: o.label, kind: "allow_once" })),
+                { optionId: "__cancel__", name: "Cancel", kind: "reject_once" },
+              ]
+            : [
+                { optionId: "__yes__", name: "Yes", kind: "allow_once" },
+                { optionId: "__cancel__", name: "Cancel", kind: "reject_once" },
+              ];
+        try {
+          const res = asRecord(
+            await conn.request(
+              "session/request_permission",
+              {
+                sessionId: slot.id ?? "",
+                toolCall: { toolCallId: `ask_${Date.now()}`, title: req.question, kind: "other" },
+                options: fallbackOptions,
+              },
+              { signal },
+            ),
+          );
+          const outcome = asRecord(res?.outcome);
+          const selected = outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : undefined;
+          if (!selected || selected === "__cancel__") return { kind: "cancelled" };
+          if (selected === "__yes__") return { kind: "text", text: "yes" };
+          return { kind: "option", id: selected };
+        } catch {
+          return { kind: "cancelled" };
+        }
+      },
       async onGateDecision(call, decision) {
         if (decision.decision === "allow") await slot.translator?.executionApproved(call.id);
       },
@@ -378,6 +470,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
       running: false,
       cancelled: false,
       closing: false,
+      hasTitle: session.title !== undefined && session.title.trim() !== "",
       settled: undefined,
     };
     entries.set(session.id, entry);
@@ -494,7 +587,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
         loadSession: true,
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
         mcpCapabilities: { http: true, sse: true },
-        sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {} },
+        sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {}, title: {} },
       },
       agentInfo: options.agentInfo,
       authMethods: [],
@@ -515,6 +608,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
       }),
     );
     const entry = register(session, cwd, slot, additionalDirectories);
+    await sendAvailableCommands(entry);
     return { sessionId: session.id, ...sessionExtras(entry) };
   }
 
@@ -550,6 +644,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
       );
       const entry = register(session, cwd, slot, additionalDirectories);
       if (replay) await sendReplay(entry, conversation);
+      await sendAvailableCommands(entry);
       return sessionExtras(entry);
     } finally {
       opening.delete(sessionId);
@@ -718,13 +813,68 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     return {};
   }
 
+  async function sendAvailableCommands(entry: Entry): Promise<void> {
+    const cmds = entry.session.availableCommands;
+    if (!cmds || cmds.length === 0) return;
+    await conn.notify("session/update", {
+      sessionId: entry.id,
+      update: {
+        sessionUpdate: "available_commands_update",
+        availableCommands: cmds.map((c) => ({
+          name: c.name,
+          description: c.description,
+          ...(c.input ? { input: c.input } : {}),
+        })),
+      },
+    });
+  }
+
+  async function emitTitleUpdate(entry: Entry, title: string): Promise<void> {
+    entry.hasTitle = true;
+    await entry.session.setTitle?.(title);
+    await conn.notify("session/update", {
+      sessionId: entry.id,
+      update: { sessionUpdate: "session_info_update", title, updatedAt: new Date().toISOString() },
+    });
+  }
+
+  async function setTitle(params: unknown): Promise<unknown> {
+    const p = asParams(params);
+    const sessionId = reqString(p, "sessionId");
+    const rawTitle = reqString(p, "title");
+    const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, 80);
+    if (title === "") throw invalidParams("title must not be empty.");
+    const entry = need(sessionId);
+    await emitTitleUpdate(entry, title);
+    return { title };
+  }
+
   /** `session/prompt`. The agent's `prompt` is called before the first await, so a cancel that follows finds it running. */
   async function prompt(params: unknown, ctx: RequestContext): Promise<unknown> {
     const p = asParams(params);
     const sessionId = reqString(p, "sessionId");
-    const parts = promptToParts(p.prompt);
+    let parts = promptToParts(p.prompt, options.maxImageBytes !== undefined ? { maxImageBytes: options.maxImageBytes } : {});
     const entry = need(sessionId);
     if (entry.running) throw invalidRequest(`Session ${sessionId} is already running a prompt.`);
+
+    const rawText = partsToText(parts).trim();
+    const slash = /^\/([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/.exec(rawText);
+    if (slash && entry.session.expandCommand) {
+      const cmdRes = await entry.session.expandCommand(slash[1]!.toLowerCase(), (slash[2] ?? "").trim());
+      if (cmdRes.handled) {
+        if (cmdRes.prompt !== undefined) {
+          parts = [{ type: "text", text: cmdRes.prompt }];
+        } else {
+          if (cmdRes.output) {
+            await conn.notify("session/update", {
+              sessionId: entry.id,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: cmdRes.output } },
+            });
+          }
+          return { stopReason: "end_turn" };
+        }
+      }
+    }
 
     entry.running = true;
     entry.cancelled = false;
@@ -738,7 +888,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
         result =
           entry.session.agent.promptContent !== undefined
             ? await entry.session.agent.promptContent(parts)
-            : await entry.session.agent.prompt(promptToText(p.prompt));
+            : await entry.session.agent.prompt(partsToText(parts));
       } catch (err) {
         if (entry.cancelled) result = { stopReason: "cancelled" };
         else throw new RpcError(ErrorCode.InternalError, redact(messageOf(err)));
@@ -748,6 +898,11 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
         // A failure caused by the abort is a cancellation, not an error.
         if (entry.cancelled) return { stopReason: "cancelled" };
         throw new RpcError(ErrorCode.InternalError, redact(result.error ?? "The model call failed."));
+      }
+      if (!entry.hasTitle && result.stopReason !== "cancelled" && rawText !== "") {
+        const flat = rawText.replace(/\s+/g, " ").trim();
+        const candidate = flat.length > 80 ? `${flat.slice(0, 77)}...` : flat;
+        if (candidate !== "") await emitTitleUpdate(entry, candidate);
       }
       return { stopReason: result.stopReason };
     } finally {
@@ -781,6 +936,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     "session/set_mode": (p) => setMode(p),
     "session/set_model": (p) => setModel(p),
     "session/set_config_option": (p) => setConfigOption(p),
+    "session/set_title": (p) => setTitle(p),
     "session/prompt": (p, ctx) => prompt(p, ctx),
     // `session/cancel` is a notification; answered here only if a client sends it as a request.
     "session/cancel": async (p) => {

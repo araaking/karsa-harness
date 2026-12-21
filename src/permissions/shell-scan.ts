@@ -20,10 +20,19 @@ export interface ShellFinding {
 }
 
 const INTERPRETERS: ReadonlySet<string> = new Set([
-  "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
-  "python", "python3", "py", "node", "deno", "bun", "perl", "ruby", "php",
-  "powershell", "pwsh", "cmd",
+  "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "ash", "mksh", "posh", "yash", "rbash", "nu", "xonsh", "elvish",
+  "python", "python3", "py", "node", "deno", "bun", "perl", "ruby", "php", "lua", "luajit", "tclsh", "wish", "expect",
+  "julia", "rscript",
+  "powershell", "pwsh", "cmd", "iex",
+  // `source f` / `. f` run a file in the current shell: as good as `sh f`
+  "source", ".",
 ]);
+
+/** Shells that take a command string with `-c`. */
+const SHELLS_WITH_C: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "mksh", "posh", "yash", "rbash"]);
+const AWKS: ReadonlySet<string> = new Set(["awk", "gawk", "mawk", "nawk"]);
+/** `xargs` options that take the next word as their value. */
+const XARGS_VALUE_OPTS: ReadonlySet<string> = new Set(["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "-J", "-R", "-S"]);
 
 const WRAPPERS: ReadonlySet<string> = new Set([
   "sudo", "doas", "env", "command", "nohup", "time", "exec", "nice", "stdbuf", "timeout",
@@ -96,6 +105,35 @@ function commandWord(segment: string): { word: string; words: string[] } {
   }
   const first = words[i] ?? "";
   return { word: baseName(first), words: words.slice(i) };
+}
+
+/**
+ * Does running this command hand its input (or argument text) to something that executes it?
+ * Returns a short description for the finding, or undefined. `words[0]` is the raw command word.
+ */
+function runsCode(word: string, words: string[], depth = 0): string | undefined {
+  if (word === "") return undefined;
+  // `$SHELL`, `${SHELL}`, `$0`, `$(which sh)`: the command is only known at run time.
+  if (/^["']?(?:\$|`)/.test(words[0] ?? "")) return "a command chosen at run time (a variable or substitution)";
+  if (isInterpreter(word)) return word;
+  if (AWKS.has(word) && /system\s*\(|\|\s*"|\|&/.test(words.slice(1).join(" "))) return `${word} with system() or a command pipe`;
+  if ((word === "busybox" || word === "toybox") && depth < 2 && words[1] !== undefined) {
+    const inner = runsCode(baseName(words[1]), words.slice(1), depth + 1);
+    if (inner !== undefined) return `${word} ${inner}`;
+  }
+  if (word === "xargs" && depth < 2) {
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i]!;
+      if (w === "--") continue;
+      if (w.startsWith("-")) {
+        if (XARGS_VALUE_OPTS.has(w)) i++;
+        continue;
+      }
+      const inner = runsCode(baseName(w), words.slice(i), depth + 1);
+      return inner === undefined ? undefined : `xargs ${inner}`;
+    }
+  }
+  return undefined;
 }
 
 /** Splits on single `|` (not `||`) outside quotes. */
@@ -194,12 +232,20 @@ function quotedIndexes(command: string): ReadonlySet<number> {
   return out;
 }
 
-/** Bodies of `$(…)` and backtick substitutions (outside single quotes, where they are literal). */
-function substitutionBodies(command: string): string[] {
-  const text = withoutSingleQuotes(command);
-  const bodies: string[] = [];
+interface SubstitutionSpan {
+  /** Index of the opener (`$(`, `<(`, `>(` or a backtick) in the text passed in. */
+  start: number;
+  body: string;
+}
+
+/** `$(…)`, backtick and process (`<(…)`, `>(…)`) substitutions of a text that has no single-quoted spans. */
+function substitutionSpans(text: string): SubstitutionSpan[] {
+  const spans: SubstitutionSpan[] = [];
   for (let i = 0; i < text.length; i++) {
-    if (text[i] === "$" && text[i + 1] === "(" && text[i + 2] !== "(") {
+    const c = text[i];
+    const paren =
+      (c === "$" && text[i + 1] === "(" && text[i + 2] !== "(") || ((c === "<" || c === ">") && text[i + 1] === "(");
+    if (paren) {
       let depth = 1;
       let j = i + 2;
       while (j < text.length && depth > 0) {
@@ -207,20 +253,57 @@ function substitutionBodies(command: string): string[] {
         else if (text[j] === ")") depth--;
         j++;
       }
-      bodies.push(text.slice(i + 2, Math.max(i + 2, j - 1)));
+      spans.push({ start: i, body: text.slice(i + 2, Math.max(i + 2, j - 1)) });
       i = j - 1;
-    } else if (text[i] === "`") {
+    } else if (c === "`") {
       const end = text.indexOf("`", i + 1);
       if (end === -1) break;
-      bodies.push(text.slice(i + 1, end));
+      spans.push({ start: i, body: text.slice(i + 1, end) });
       i = end;
     }
   }
-  return bodies;
+  return spans;
 }
 
+/** Bodies of `$(…)`, backtick and process substitutions (outside single quotes, where they are literal). */
+function substitutionBodies(command: string): string[] {
+  return substitutionSpans(withoutSingleQuotes(command)).map((span) => span.body);
+}
+
+/** Output file names a curl/wget segment writes to: `-o f`, `-Of`, `--output=f`, `> f`, or the URL's file name for `-O`/wget. */
+function downloadTargets(word: string, args: string[], segmentText: string): string[] {
+  const out: string[] = [];
+  let named = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    // `-o f`, `--output f`, wget's `-O f`, also at the end of a bundle (`-sSo f`, `-qO f`)
+    const valueFlag =
+      a === "--output" || a === "--output-document" || (word === "curl" ? /^-[A-Za-z]*o$/.test(a) : /^-[A-Za-z]*O$/.test(a));
+    if (valueFlag && !(word === "curl" && a === "--output-document")) {
+      if (args[i + 1] !== undefined) out.push(args[++i]!);
+      named = true;
+    } else if (/^--output(?:-document)?=/.test(a)) {
+      out.push(a.slice(a.indexOf("=") + 1));
+      named = true;
+    } else if (/^-o\S/.test(a) || (word === "wget" && /^-O\S/.test(a))) {
+      out.push(a.slice(2));
+      named = true;
+    }
+  }
+  for (const m of segmentText.matchAll(/(?:^|[^>])(?:\d?>>?)\s*([^\s;&|<>]+)/g)) out.push(m[1]!);
+  const remoteName = word === "wget" ? !named : args.some((a) => a === "-O" || a === "--remote-name" || /^-[A-Za-z]*O/.test(a));
+  if (remoteName) {
+    const url = args.find((a) => /^[a-z][a-z0-9+.-]*:\/\//i.test(a));
+    const file = url?.replace(/[?#].*$/, "").split("/").pop();
+    if (file) out.push(file);
+  }
+  return out.map((t) => t.replace(/\\(.)/g, "$1").replace(/["']/g, "").replace(/^\.\//, ""));
+}
+
+const FETCH_WORD = /\b(?:curl|wget)\b/;
+
 /** Scans one bash command string and returns every finding, in rule order. */
-export function scanBash(command: string): ShellFinding[] {
+export function scanBash(command: string, depth = 0): ShellFinding[] {
   const findings: ShellFinding[] = [];
   const add = (rule: string, severity: ShellSeverity, detail: string): void => {
     if (!findings.some((f) => f.rule === rule)) findings.push({ rule, severity, detail });
@@ -231,9 +314,10 @@ export function scanBash(command: string): ShellFinding[] {
 
   // pipe-to-interpreter: `curl … | sh`, `wget -qO- … | python3`, …
   for (let i = 1; i < pipes.length; i++) {
-    const { word } = commandWord(pipes[i]!);
-    if (isInterpreter(word)) {
-      add("pipe-to-interpreter", "block", `output is piped into ${word}, which would run it`);
+    const { word, words } = commandWord(pipes[i]!);
+    const why = runsCode(word, words);
+    if (why !== undefined) {
+      add("pipe-to-interpreter", "block", `output is piped into ${why}, which would run it`);
       break;
     }
   }
@@ -259,11 +343,25 @@ export function scanBash(command: string): ShellFinding[] {
   for (const body of substitutionBodies(command)) {
     const parts = splitPipes(body);
     for (let i = 1; i < parts.length; i++) {
-      const { word } = commandWord(parts[i]!);
-      if (isInterpreter(word)) {
-        add("pipe-to-interpreter", "block", `substitution pipes its output into ${word}, which would run it`);
+      const { word, words } = commandWord(parts[i]!);
+      const why = runsCode(word, words);
+      if (why !== undefined) {
+        add("pipe-to-interpreter", "block", `substitution pipes its output into ${why}, which would run it`);
         break;
       }
+    }
+  }
+  // …and so is handing the output of a download to an interpreter as its argument or script:
+  // `sh -c "$(curl …)"`, `bash <(curl …)`, `source <(curl …)`, `eval "$(curl …)"`, `python3 -c "$(wget …)"`.
+  const plain = withoutSingleQuotes(command);
+  for (const span of substitutionSpans(plain)) {
+    if (!FETCH_WORD.test(span.body)) continue;
+    const owner = splitSegments(plain.slice(0, span.start)).pop() ?? "";
+    const { word, words } = commandWord(owner);
+    const why = word === "eval" ? "eval" : runsCode(word, words);
+    if (why !== undefined) {
+      add("download-exec", "block", `${why} would run the output of a download (${span.body.trim().slice(0, 60)})`);
+      break;
     }
   }
 
@@ -281,9 +379,27 @@ export function scanBash(command: string): ShellFinding[] {
     }
   }
 
+  // download, then run what was downloaded: `curl x > f && sh f`, `curl -o a.sh x; bash a.sh`, `wget x && ./x`
+  const downloaded = new Set<string>();
+
   for (const seg of segments) {
     const { word, words } = commandWord(seg);
     const args = words.slice(1);
+    if (downloaded.size > 0) {
+      const normalized = (w: string) => w.replace(/["']/g, "").replace(/^\.\//, "");
+      const ran = runsCode(word, words) !== undefined ? args.filter((a) => !a.startsWith("-")) : [words[0] ?? ""];
+      const hit = ran.map(normalized).find((t) => downloaded.has(t));
+      if (hit !== undefined) add("download-then-run", "block", `${hit} is downloaded and then run`);
+    }
+    if (word === "curl" || word === "wget") for (const t of downloadTargets(word, args, seg)) downloaded.add(t);
+    // `sh -c "curl x | sh"`: look inside the command string of a shell
+    if (SHELLS_WITH_C.has(word) && depth < 2) {
+      const ci = args.findIndex((a) => /^-[A-Za-z]*c$/.test(a));
+      const inner = ci >= 0 ? args[ci + 1] : undefined;
+      if (inner !== undefined) {
+        for (const f of scanBash(inner, depth + 1)) if (f.severity === "block") add(f.rule, "block", `inside ${word} -c: ${f.detail}`);
+      }
+    }
     const segWords = tokenize(seg) ?? [];
     const rawFirst = baseName(segWords[0] ?? "");
     // sudo anywhere in the segment counts (`FOO=1 sudo …`, `timeout 5 sudo …`, `nice sudo …`).

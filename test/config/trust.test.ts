@@ -18,6 +18,14 @@ afterEach(async () => {
   await tmp.cleanup();
 });
 
+describe("trust.json file mode", () => {
+  test.skipIf(process.platform === "win32")("is written 0600", async () => {
+    const { statSync } = await import("node:fs");
+    setFolderTrusted(tmp.dir, tmp.dir, true, "linux");
+    expect(statSync(join(tmp.dir, "trust.json")).mode & 0o777).toBe(0o600);
+  });
+});
+
 describe("folder trust store", () => {
   test("grant, persist, revoke round-trip", () => {
     expect(isFolderTrusted(tmp.dir, tmp.dir)).toBe(false);

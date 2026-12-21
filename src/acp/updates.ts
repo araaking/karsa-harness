@@ -323,11 +323,19 @@ export class TurnTranslator {
   private async complete(id: string, name: string, result: ToolResult, isError: boolean): Promise<void> {
     if (!this.calls.has(id)) await this.announce(id, name);
     this.calls.delete(id);
+    const terminalId =
+      isRecord(result.details) && typeof result.details.terminalId === "string" && result.details.terminalId !== ""
+        ? result.details.terminalId
+        : undefined;
     await this.send({
       sessionUpdate: "tool_call_update",
       toolCallId: id,
       status: isError ? "failed" : "completed",
-      content: [...diffContent(result, isError), ...toolContent(textOf(result))],
+      content: [
+        ...(terminalId !== undefined ? [{ type: "terminal", terminalId }] : []),
+        ...diffContent(result, isError),
+        ...toolContent(textOf(result)),
+      ],
     });
     // The todo tool's whole list is the session plan, reported right after its card closes.
     if (name === "todo" && !isError) {

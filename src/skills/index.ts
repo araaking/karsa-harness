@@ -3,6 +3,7 @@
 import type { ContextProvider, Tool } from "../core";
 import { discoverSkills, type DiscoverOptions, type Skill, type SkillRoot } from "./discover";
 import { createSkillsContextProvider } from "./index-provider";
+import type { HostLookup } from "./netguard";
 import { createSkillManageTool } from "./skill-manage";
 import { createSkillViewTool } from "./skill-view";
 import { createSkillsListTool } from "./skills-list";
@@ -23,6 +24,13 @@ export {
   type SkillScope,
 } from "./discover";
 export { parseFrontmatter, type Frontmatter } from "./frontmatter";
+export {
+  COMMAND_NAME_PATTERN,
+  expandCommand,
+  loadCommands,
+  MAX_COMMAND_CHARS,
+  type CommandDef,
+} from "./commands";
 export { createSkillsContextProvider, MAX_INDEX_CHARS, renderSkillsBlock } from "./index-provider";
 export {
   createSkillManageTool,
@@ -51,6 +59,10 @@ export interface SkillsOptions {
   availableTools?: ReadonlySet<string>;
   /** Fetch override for `skill_manage` import_url (tests). Default global `fetch`. */
   fetch?: typeof fetch;
+  /** Host resolver for the `import_url` public-host check (tests). Default: the system resolver. */
+  lookup?: HostLookup;
+  /** Skip the `import_url` public-host check (tests that use a local server only; the CLI never sets it). */
+  allowPrivateHosts?: boolean;
 }
 
 export interface Skills {
@@ -86,6 +98,8 @@ export function createSkills(options: SkillsOptions): Skills {
         onWarning: options.onWarning,
         condition,
         ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+        ...(options.lookup !== undefined ? { lookup: options.lookup } : {}),
+        ...(options.allowPrivateHosts === true ? { allowPrivateHosts: true } : {}),
       }),
     ],
   };

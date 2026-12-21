@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import type { LlmConfig, LlmProviderName } from "../config";
 import type { LlmClient } from "../llm";
 import type { MemoryProvider } from "../memory";
+import { liveBashGroups } from "../tools";
 
 /** One model-listing request from `karsa setup`. */
 export interface ListModelsQuery {
@@ -45,13 +46,79 @@ export interface CliDeps {
   createMemoryProvider?: (name: string, settings: Record<string, unknown>) => MemoryProvider;
   /** Test seam: list the models a provider offers during setup. Default queries the provider's models endpoint. */
   listModels?: (query: ListModelsQuery) => Promise<string[]>;
-  /** Subscribe to Ctrl+C style interrupts (SIGINT). Returns an unsubscribe function. */
-  interrupts?: (handler: () => void) => () => void;
+  /**
+   * Subscribe to Ctrl+C style interrupts: SIGINT, and also SIGTERM and SIGHUP (a service stop or a
+   * closed terminal), which take the same stop path. The handler is told which signal arrived, so a
+   * front-end that treats Ctrl+C as "cancel the turn" can still shut down on SIGTERM/SIGHUP.
+   * Returns an unsubscribe function that detaches all of them.
+   */
+  interrupts?: (handler: (signal?: NodeJS.Signals) => void) => () => void;
   /**
    * Fetches the models.dev catalog body. Only `realDeps` sets this; test harnesses leave it
    * unset so sessions stay offline and use cache/built-in tables only.
    */
   fetchModelsDev?: () => Promise<string>;
+}
+
+/** The part of `process` the interrupt wiring needs; injectable for tests. */
+export interface SignalHost {
+  on(signal: NodeJS.Signals, listener: () => void): unknown;
+  off(signal: NodeJS.Signals, listener: () => void): unknown;
+}
+
+const STOP_SIGNALS: Record<"SIGTERM" | "SIGHUP", number> = { SIGTERM: 15, SIGHUP: 1 };
+/** After SIGTERM/SIGHUP the front-end gets this long to stop cleanly before the process is ended. */
+export const FORCE_EXIT_AFTER_MS = 10_000;
+
+export interface InterruptOptions {
+  host?: SignalHost;
+  /** Ends the process. Default `process.exit`. */
+  exit?: (code: number) => void;
+  /** Kills the bash process groups that are still alive. Default: the process-wide registry. */
+  killBackground?: () => void;
+  forceExitAfterMs?: number;
+}
+
+/**
+ * SIGINT, SIGTERM and SIGHUP all call `handler`. SIGTERM and SIGHUP additionally arm a backstop: if the
+ * front-end has not ended the process within `forceExitAfterMs`, or the same signal arrives twice,
+ * background bash groups are killed and the process exits with 128 + the signal number. POSIX
+ * signals only; on Windows SIGTERM/SIGHUP are never delivered, so this is just Ctrl+C there.
+ */
+export function createInterrupts(options: InterruptOptions = {}): CliDeps["interrupts"] & {} {
+  const host = options.host ?? process;
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  const killBackground = options.killBackground ?? (() => liveBashGroups.killAll());
+  const graceMs = options.forceExitAfterMs ?? FORCE_EXIT_AFTER_MS;
+  return (handler) => {
+    const listeners: [NodeJS.Signals, () => void][] = [];
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const forceExit = (signal: "SIGTERM" | "SIGHUP"): void => {
+      killBackground();
+      exit(128 + STOP_SIGNALS[signal]);
+    };
+    const add = (signal: NodeJS.Signals, listener: () => void): void => {
+      host.on(signal, listener);
+      listeners.push([signal, listener]);
+    };
+    add("SIGINT", () => handler("SIGINT"));
+    for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+      let seen = false;
+      add(signal, () => {
+        if (seen) return forceExit(signal);
+        seen = true;
+        const timer = setTimeout(() => forceExit(signal), graceMs);
+        (timer as { unref?: () => void }).unref?.();
+        timers.add(timer);
+        handler(signal);
+      });
+    }
+    return () => {
+      for (const [signal, listener] of listeners) host.off(signal, listener);
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+    };
+  };
 }
 
 /** The deps `main.ts` uses: the real terminal and process. */
@@ -66,12 +133,7 @@ export function realDeps(): CliDeps {
     homedir: homedir(),
     platform: process.platform,
     runtimeVersion: typeof Bun !== "undefined" ? Bun.version : undefined,
-    interrupts(handler) {
-      process.on("SIGINT", handler);
-      return () => {
-        process.off("SIGINT", handler);
-      };
-    },
+    interrupts: createInterrupts(),
     async fetchModelsDev() {
       const MAX_BYTES = 16 * 1024 * 1024;
       const controller = new AbortController();

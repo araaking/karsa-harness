@@ -1,6 +1,8 @@
+import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, normalize, resolve } from "node:path";
 import type { TSchema, Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
+import { hashContent, type FileStateStore } from "../core/file-state";
 import type { ToolResult } from "../core/types";
 
 export function textResult(text: string, details?: unknown): ToolResult {
@@ -62,4 +64,51 @@ export function errnoCode(e: unknown): string | undefined {
   return typeof e === "object" && e !== null && "code" in e
     ? String((e as { code: unknown }).code)
     : undefined;
+}
+
+/** A tool-call id made safe for use as a file name. */
+export function safeFileName(id: string): string {
+  const cleaned = id.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
+  return cleaned === "" ? "call" : cleaned;
+}
+
+/** The message for a file the model has not (or no longer validly) read; null when the state is fine. */
+export function fileStateProblem(status: "fresh" | "unread" | "stale", abs: string, verb: "edit" | "overwrite"): string | null {
+  if (status === "fresh") return null;
+  if (status === "unread") {
+    return `${abs} exists but you have not read it in this session; read it first (read tool), then ${verb} it.`;
+  }
+  return `${abs} changed on disk since you last read it; read it again before you ${verb} it.`;
+}
+
+/** Thrown by the pre-rename guard when the file changed under an in-flight write. */
+export class StaleFileError extends Error {}
+
+/**
+ * A `beforeRename` hook for `atomicWriteFile`: re-checks the file against the store right before
+ * the rename replaces it, so a change that landed during the write is refused, not overwritten.
+ */
+export function staleGuard(abs: string, store: FileStateStore, verb: "edit" | "overwrite"): () => Promise<void> {
+  return async () => {
+    let status: "fresh" | "unread" | "stale";
+    try {
+      const [s, buf] = await Promise.all([stat(abs), readFile(abs)]);
+      status = store.check(abs, { mtimeMs: s.mtimeMs, size: s.size, hash: hashContent(buf) });
+    } catch (e) {
+      if (errnoCode(e) === "ENOENT") return; // gone meanwhile: the write recreates it
+      throw e;
+    }
+    const problem = fileStateProblem(status, abs, verb);
+    if (problem) throw new StaleFileError(problem);
+  };
+}
+
+/** Records the file as just written by the agent: stat after the write, hash of the bytes written. */
+export async function recordOwnWrite(store: FileStateStore, abs: string, data: string | Uint8Array): Promise<void> {
+  try {
+    const s = await stat(abs);
+    store.recordWrite(abs, { mtimeMs: s.mtimeMs, size: s.size }, hashContent(data));
+  } catch {
+    store.forget(abs);
+  }
 }

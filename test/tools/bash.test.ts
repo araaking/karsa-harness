@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createBashTool, filterEnv, type BashDetails } from "../../src/tools/bash";
+import { createBashTool, createLiveGroups, filterEnv, liveBashGroups, MAX_OUTPUT_FILE_BYTES, type BashDetails } from "../../src/tools/bash";
 import { createTools } from "../../src/tools";
 import { byName, makeTmp, textOf } from "./helpers";
 
@@ -263,5 +263,156 @@ describe("createTools", () => {
     });
     const r = await byName(tools, "bash").execute("x1", { command: 'echo "[$ZZ_TOKEN]"' });
     expect(textOf(r).split("\n")[0]).toBe("[]");
+  });
+});
+
+const posix = process.platform !== "win32";
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+async function waitDead(pid: number, ms = 4000): Promise<boolean> {
+  const start = Date.now();
+  while (alive(pid)) {
+    if (Date.now() - start > ms) return false;
+    await sleep(50);
+  }
+  return true;
+}
+
+describe("bash completion does not wait for background children", () => {
+  test.skipIf(!posix)("`sleep 5 & echo hi` returns right away with exit 0", async () => {
+    const groups = createLiveGroups();
+    const started = Date.now();
+    const r = await bash({ liveGroups: groups }).execute("bg1", { command: "sleep 5 & echo hi" });
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(r.isError).toBeUndefined();
+    expect(textOf(r)).toMatch(/^hi\n\[exit 0, /);
+    expect(details(r).exitCode).toBe(0);
+    groups.killAll();
+  }, 15000);
+
+  test.skipIf(!posix)("the background child stays alive and is killed with the registry", async () => {
+    const groups = createLiveGroups();
+    const r = await bash({ liveGroups: groups }).execute("bg2", { command: "sleep 30 & echo $!" });
+    const pid = Number(textOf(r).split("\n")[0]);
+    expect(pid).toBeGreaterThan(1);
+    expect(alive(pid)).toBe(true);
+    expect(groups.size).toBe(1);
+    groups.killAll();
+    expect(await waitDead(pid)).toBe(true);
+    expect(groups.size).toBe(0);
+  }, 15000);
+
+  test.skipIf(!posix)("a group whose background child ends later is forgotten (no exit-time kill of a reused pid)", async () => {
+    const groups = createLiveGroups();
+    await bash({ liveGroups: groups }).execute("bg7", { command: "sleep 0.8 & echo hi" });
+    expect(groups.size).toBe(1);
+    const deadline = Date.now() + 5000;
+    while (groups.size > 0 && Date.now() < deadline) await sleep(50);
+    expect(groups.size).toBe(0);
+  }, 15000);
+
+  test.skipIf(!posix)("a per-session registry also registers in its parent, and its killAll ends only its own groups", async () => {
+    const parent = createLiveGroups();
+    const sessionA = createLiveGroups({ parent });
+    const sessionB = createLiveGroups({ parent });
+    const ra = await bash({ liveGroups: sessionA }).execute("pa", { command: "sleep 30 & echo $!" });
+    const rb = await bash({ liveGroups: sessionB }).execute("pb", { command: "sleep 30 & echo $!" });
+    const pidA = Number(textOf(ra).split("\n")[0]);
+    const pidB = Number(textOf(rb).split("\n")[0]);
+    expect(parent.size).toBe(2);
+    sessionA.killAll();
+    expect(await waitDead(pidA)).toBe(true);
+    expect(alive(pidB)).toBe(true);
+    expect(parent.size).toBe(1);
+    parent.killAll();
+    expect(await waitDead(pidB)).toBe(true);
+  }, 15000);
+
+  test.skipIf(!posix)("a group with no survivors is not kept in the registry", async () => {
+    const groups = createLiveGroups();
+    await bash({ liveGroups: groups }).execute("bg3", { command: "echo done" });
+    expect(groups.size).toBe(0);
+  });
+
+  test.skipIf(!posix)("the process-wide registry is used by default and killAll works on it", async () => {
+    const r = await bash().execute("bg4", { command: "sleep 30 & echo $!" });
+    const pid = Number(textOf(r).split("\n")[0]);
+    expect(alive(pid)).toBe(true);
+    liveBashGroups.killAll();
+    expect(await waitDead(pid)).toBe(true);
+  }, 15000);
+
+  test.skipIf(!posix)("a background child can keep writing to the inherited pipe without dying of a broken pipe", async () => {
+    const groups = createLiveGroups();
+    const marker = join(tmp.dir, "bg-survived.txt").replace(/\\/g, "/");
+    const r = await bash({ liveGroups: groups }).execute("bg6", {
+      command: `(sleep 1; echo noise; echo ok > "${marker}") & echo first`,
+    });
+    expect(textOf(r)).toContain("first");
+    await sleep(2000);
+    expect(existsSync(join(tmp.dir, "bg-survived.txt"))).toBe(true);
+    groups.killAll();
+  }, 15000);
+
+  test("output that arrives after the shell exited is still collected", async () => {
+    const r = await bash().execute("bg5", { command: "(sleep 0.05; echo late) & echo first" });
+    expect(textOf(r)).toContain("first");
+    expect(textOf(r)).toContain("late");
+  });
+});
+
+describe("bash output backpressure", () => {
+  test.skipIf(!posix)("a runaway producer keeps memory bounded and the file at the cap", async () => {
+    const before = process.memoryUsage().rss;
+    const r = await bash().execute("yes1", { command: "yes xxxxxxxx", timeout_s: 3 });
+    const after = process.memoryUsage().rss;
+    expect(details(r).timedOut).toBe(true);
+    expect(after - before).toBeLessThan(250 * 1024 * 1024);
+    const size = statSync(details(r).outputPath).size;
+    expect(size).toBeLessThanOrEqual(MAX_OUTPUT_FILE_BYTES + 256);
+    expect(size).toBeGreaterThan(1024 * 1024);
+    const tail = (await readFile(details(r).outputPath, "utf8")).slice(-200);
+    if (size > MAX_OUTPUT_FILE_BYTES) expect(tail).toContain("[output truncated on disk]");
+    expect(textOf(r)).toContain("[killed after 3s timeout]");
+  }, 30000);
+
+  test.skipIf(!posix)("past the cap the marker is written once and the tool result still shows the end", async () => {
+    // 70 MiB of lines, finite: the file stops at the cap, the in-memory tail keeps the last line.
+    const r = await bash().execute("yes2", {
+      command: "i=0; yes 0123456789abcdef0123456789abcdef | head -c 73400320; echo; echo THE-END",
+      timeout_s: 60,
+    });
+    expect(details(r).exitCode).toBe(0);
+    expect(textOf(r)).toContain("THE-END");
+    const file = await readFile(details(r).outputPath, "utf8");
+    expect(file.length).toBeLessThanOrEqual(MAX_OUTPUT_FILE_BYTES + 256);
+    expect(file.split("[output truncated on disk]").length - 1).toBe(1);
+  }, 90000);
+});
+
+describe("bash output file", () => {
+  test.skipIf(!posix)("is private to the user (mode 0600)", async () => {
+    const r = await bash().execute("mode1", { command: "echo secret-ish" });
+    expect(statSync(details(r).outputPath).mode & 0o777).toBe(0o600);
+  });
+});
+
+describe("bash environment, wider secret filter", () => {
+  test("password, credential, auth, cookie and database url variables are removed", async () => {
+    const baseEnv = {
+      ...process.env,
+      DB_PASSWORD: "p", PASSWD: "p2", GOOGLE_CREDENTIALS: "c", AUTH_HEADER: "a", COOKIE_JAR: "j",
+      DATABASE_URL: "postgres://u:p@h/db", SSL_PRIVATE: "x", GIT_AUTHOR_NAME: "Ann", KARSA_PLAIN: "ok",
+    };
+    const r = await bash({ baseEnv }).execute("e3", {
+      command: 'echo "[$DB_PASSWORD$PASSWD$GOOGLE_CREDENTIALS$AUTH_HEADER$COOKIE_JAR$DATABASE_URL$SSL_PRIVATE] $GIT_AUTHOR_NAME $KARSA_PLAIN"',
+    });
+    expect(textOf(r).split("\n")[0]).toBe("[] Ann ok");
   });
 });

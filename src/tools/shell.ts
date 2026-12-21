@@ -12,6 +12,8 @@ export interface ShellResolveOptions {
   exists?: (path: string) => boolean;
   /** PATH lookup (like `which`); injectable for tests. Returns an absolute path or undefined. */
   which?: (name: string) => string | undefined;
+  /** Called when the choice is worth telling the user about (the POSIX `sh` fallback). */
+  onWarn?: (message: string) => void;
 }
 
 export class ShellNotFoundError extends Error {
@@ -24,6 +26,16 @@ export class ShellNotFoundError extends Error {
 const NOT_FOUND_WINDOWS =
   "No usable bash found. Install Git for Windows (https://git-scm.com/download/win) or set the shell path in the Karsa config. " +
   "The WSL launcher (C:\\Windows\\System32\\bash.exe) is not supported.";
+
+/** Shown when no bash was found on a POSIX machine and the plain `sh` is used instead. */
+export const SH_FALLBACK_WARNING =
+  "bash was not found; the bash tool runs commands with /bin/sh (POSIX sh). Bash-only syntax such as [[ ]], arrays and `source` may fail. " +
+  "Install bash or set the shell path in the Karsa config.";
+
+/** True when `path` is the POSIX `sh` fallback rather than a bash. */
+export function isShFallback(path: string): boolean {
+  return /(^|[\\/])sh$/.test(path);
+}
 
 /** WSL launchers masquerade as bash.exe; they must never be picked. */
 export function isWslLauncher(path: string): boolean {
@@ -96,17 +108,25 @@ export function resolveShell(options: ShellResolveOptions = {}): string {
   const which = options.which ?? defaultWhich(env, platform, exists);
 
   if (options.shellPath) {
-    if (platform === "win32" && isWslLauncher(options.shellPath)) {
+    // A bare name (`zsh`, `bash`) is looked up on PATH, like a shell would; anything with a separator is a path.
+    const bare = !/[\\/]/.test(options.shellPath);
+    const resolved = bare ? which(options.shellPath) : options.shellPath;
+    if (resolved === undefined) {
       throw new ShellNotFoundError(
-        `Configured shell ${options.shellPath} is a WSL launcher, not Git Bash. ${NOT_FOUND_WINDOWS}`,
+        `Configured shell not found on PATH: ${options.shellPath}. Use a full path, install it, or remove the shell setting to auto-detect.`,
       );
     }
-    if (!exists(options.shellPath)) {
+    if (platform === "win32" && isWslLauncher(resolved)) {
+      throw new ShellNotFoundError(
+        `Configured shell ${resolved} is a WSL launcher, not Git Bash. ${NOT_FOUND_WINDOWS}`,
+      );
+    }
+    if (!exists(resolved)) {
       throw new ShellNotFoundError(
         `Configured shell not found: ${options.shellPath}. Fix the shell path in the Karsa config or remove it to auto-detect.`,
       );
     }
-    return options.shellPath;
+    return resolved;
   }
 
   if (platform === "win32") {
@@ -119,7 +139,10 @@ export function resolveShell(options: ShellResolveOptions = {}): string {
   if (exists("/bin/bash")) return "/bin/bash";
   const onPath = which("bash");
   if (onPath) return onPath;
-  if (exists("/bin/sh")) return "/bin/sh";
+  if (exists("/bin/sh")) {
+    options.onWarn?.(SH_FALLBACK_WARNING);
+    return "/bin/sh";
+  }
   throw new ShellNotFoundError(
     "No shell found (looked for /bin/bash, bash on PATH, /bin/sh). Install bash or set the shell path in the Karsa config.",
   );

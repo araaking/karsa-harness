@@ -98,6 +98,21 @@ export function projectSkillsDir(cwd: string): string {
   return join(cwd, ".agents", "skills");
 }
 
+/** `<project>/.agents/mcp.toml`: project-scoped MCP servers (loaded only in trusted folders). */
+export function projectMcpPath(cwd: string): string {
+  return join(cwd, ".agents", "mcp.toml");
+}
+
+/** `<home>/commands/`: user markdown slash commands. */
+export function commandsDir(home: string): string {
+  return join(home, "commands");
+}
+
+/** `<project>/.agents/commands/`: project markdown slash commands (loaded only in trusted folders). */
+export function projectCommandsDir(cwd: string): string {
+  return join(cwd, ".agents", "commands");
+}
+
 /** `<session dir>/reviews/`: the logs of the background reviews of one session. */
 export function reviewsDir(dir: string): string {
   return join(dir, "reviews");

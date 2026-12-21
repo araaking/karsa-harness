@@ -11,6 +11,17 @@ import {
   type PriceOverrides,
 } from "../llm";
 import type { Config } from "../config";
+import { imageByteLimit } from "../core";
+
+/**
+ * Largest image (decoded bytes) the configured provider chain accepts: the strictest of the primary
+ * and the fallbacks, since a fallback may serve the same request (Anthropic: 5 MB, others: 20 MB).
+ */
+export function imageByteLimitForConfig(config: Pick<Config, "llm">): number {
+  const anthropicInChain =
+    config.llm.provider === "anthropic" || (config.llm.fallbacks ?? []).some((f) => f.provider === "anthropic");
+  return imageByteLimit(anthropicInChain ? "anthropic" : config.llm.provider);
+}
 
 /** Config seconds as the adapters' millisecond options; unset keeps the adapter default. */
 function timeouts(llm: LlmConfig): { connectTimeoutMs?: number; idleTimeoutMs?: number } {

@@ -11,14 +11,22 @@ export interface CompactionSettings {
   thresholdFraction: number;
   /** Newest messages kept verbatim after the summary. Default 20. */
   keepRecent: number;
+  /**
+   * Token budget of the verbatim tail (estimated, chars/4). When set it replaces the message count:
+   * the tail is as many of the newest messages as fit, never splitting a tool call from its result.
+   * The log still records the resulting message count (`keepRecent`), so replay is unchanged.
+   */
+  keepRecentTokens?: number;
   /** Use the injected LLM summarizer when present (default true). False = deterministic only. */
   llmSummary?: boolean;
 }
 
-/** What an injected summarizer returns: the summary text and, when known, what the call cost. */
+/** What an injected summarizer returns: the summary text and, when known, what the call cost and which model answered. */
 export interface CompactionSummaryResult {
   summary: string;
   usage?: import("../llm/types").Usage;
+  /** Model id that answered (for pricing when compaction runs on its own model or fallback). */
+  model?: string;
 }
 
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
@@ -43,6 +51,9 @@ export function resolveCompactionSettings(input?: Partial<CompactionSettings>): 
     thresholdFraction: threshold,
     keepRecent: keep,
     llmSummary: input?.llmSummary ?? true,
+    ...(input?.keepRecentTokens !== undefined && Number.isFinite(input.keepRecentTokens) && input.keepRecentTokens >= 1
+      ? { keepRecentTokens: Math.floor(input.keepRecentTokens) }
+      : {}),
   };
 }
 
@@ -106,12 +117,19 @@ export function buildCompactionSummary(messages: readonly Message[]): string {
   return lines.join("\n");
 }
 
+/** What an image block counts for in size estimates (chars, ~1.5k tokens): its base64 payload is not text. */
+export const IMAGE_ESTIMATE_CHARS = 6_000;
+
 /** Rough size of a history, for "did compaction actually shrink anything". */
 export function estimateMessagesChars(messages: readonly Message[]): number {
   let n = 0;
   for (const m of messages) {
     try {
-      n += JSON.stringify(m.content).length;
+      if (m.content.some((c) => c.type === "image")) {
+        for (const c of m.content) n += c.type === "image" ? IMAGE_ESTIMATE_CHARS : JSON.stringify(c).length;
+      } else {
+        n += JSON.stringify(m.content).length;
+      }
     } catch {
       n += 0;
     }
@@ -131,19 +149,76 @@ export function compactionSplitIndex(messages: readonly Message[], keepRecent: n
 }
 
 /**
+ * Token-budget variant of `compactionSplitIndex`: walks back from the newest message while the
+ * estimated tokens (chars/4) fit in `keepTokens`, then further back so a tool result stays with its
+ * call. The newest message is always kept (even when it alone exceeds the budget).
+ */
+export function compactionSplitIndexByTokens(messages: readonly Message[], keepTokens: number): number {
+  let used = 0;
+  let start = messages.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const t = estimateMessagesChars([messages[i]!]) / 4;
+    if (start < messages.length && used + t > keepTokens) break;
+    used += t;
+    start = i;
+  }
+  while (start > 0 && messages[start]?.role === "tool") start--;
+  return start;
+}
+
+/**
+ * The message count a tail of `settings.keepRecentTokens` amounts to for this history (what gets
+ * logged as `keepRecent`); `settings.keepRecent` when no token budget is set.
+ */
+export function effectiveKeepRecent(messages: readonly Message[], settings: CompactionSettings): number {
+  if (settings.keepRecentTokens === undefined) return settings.keepRecent;
+  return messages.length - compactionSplitIndexByTokens(messages, settings.keepRecentTokens);
+}
+
+/** Keep-recent values tried, in order, when the first cut cannot fit the window (see `executeCompaction`). */
+export const KEEP_RECENT_LADDER = [20, 10, 6, 4] as const;
+
+/** Max chars per tool-result text block in the kept tail, tried in order after the ladder alone fails. */
+export const TAIL_TRIM_LADDER = [8192, 2048] as const;
+
+/** Deterministic head+tail cut of one text: the same input and `max` always give the same output. */
+export function trimTextTo(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const tail = Math.floor(max / 8);
+  const head = max - tail;
+  const cut = text.length - head - tail;
+  return `${text.slice(0, head)}\n[… ${cut} chars trimmed to fit the context window …]\n${text.slice(text.length - tail)}`;
+}
+
+/** A copy of the kept tail where every tool-result text block longer than `maxChars` is cut (pure, deterministic). */
+export function trimToolResults(messages: readonly Message[], maxChars: number): Message[] {
+  return messages.map((m) =>
+    m.role !== "tool"
+      ? m
+      : ({
+          ...m,
+          content: m.content.map((c) => (c.type === "text" ? { ...c, text: trimTextTo(c.text, maxChars) } : c)),
+        } as Message),
+  );
+}
+
+/**
  * Replaces everything before the kept tail with one summary user message. This is the exact
  * operation both the live agent and replay perform, so both histories stay identical.
+ * `tailTrimChars` (recorded in the log when it was needed) also cuts oversized tool results in the kept tail.
  */
 export function applyCompaction(
   messages: readonly Message[],
   summary: string,
   keepRecent: number,
+  tailTrimChars?: number,
 ): Message[] {
   const start = compactionSplitIndex(messages, keepRecent);
   if (start === 0) return messages.slice();
+  const tail = messages.slice(start);
   return [
     { role: "user", content: [{ type: "text", text: compactionText(summary) }] },
-    ...messages.slice(start),
+    ...(tailTrimChars !== undefined && tailTrimChars > 0 ? trimToolResults(tail, tailTrimChars) : tail),
   ];
 }
 
@@ -161,11 +236,12 @@ export interface CompactionResult {
 export function tryCompactMessages(
   messages: readonly Message[],
   settings: CompactionSettings,
+  tailTrimChars?: number,
 ): CompactionResult | undefined {
   const start = compactionSplitIndex(messages, settings.keepRecent);
   if (start === 0) return undefined;
   const summary = buildCompactionSummary(messages.slice(0, start));
-  const next = applyCompaction(messages, summary, settings.keepRecent);
+  const next = applyCompaction(messages, summary, settings.keepRecent, tailTrimChars);
   if (estimateMessagesChars(next) >= estimateMessagesChars(messages)) return undefined;
   return { messages: next, summary, droppedMessages: start };
 }
@@ -312,21 +388,59 @@ export interface ExecuteCompactionOutcome {
   messages: Message[];
   droppedMessages: number;
   via: "llm" | "deterministic";
+  /** The tail length actually kept (what the log records, so replay cuts at the same place). */
+  keepRecent: number;
+  /** Set when oversized tool results in the kept tail were cut (recorded in the log for exact replay). */
+  tailTrimChars?: number;
   usage?: Usage;
   cost?: number;
 }
 
-/** Shared compaction runner used by both auto-compaction in `runLoop` and manual `Agent.compactNow`. */
+/**
+ * Shared compaction runner used by both auto-compaction in `runLoop` and manual `Agent.compactNow`.
+ *
+ * With `requireFit` (auto-compaction near the window) a first cut that cannot fit is retried with a
+ * shorter kept tail (`KEEP_RECENT_LADDER`), then with oversized tool results in the tail cut
+ * (`TAIL_TRIM_LADDER`), before giving up. A manual compaction tries the configured cut only.
+ */
 export async function executeCompaction(params: ExecuteCompactionParams): Promise<ExecuteCompactionOutcome | undefined> {
-  const { messages, settings, contextWindow, model, signal, compactWith, costOf, recordUsage, internalError, requireFit } =
-    params;
-  const deterministic = tryCompactMessages(messages, settings);
+  const { signal } = params;
+  // A token budget becomes the equivalent message count first: everything below (and the log, and
+  // replay) works on counts, so the cut is reproduced exactly.
+  const settings: CompactionSettings =
+    params.settings.keepRecentTokens !== undefined
+      ? (() => {
+          const { keepRecentTokens: _unused, ...rest } = params.settings;
+          void _unused;
+          return { ...rest, keepRecent: effectiveKeepRecent(params.messages, params.settings) };
+        })()
+      : params.settings;
+  if (!params.requireFit) return attemptCompaction(params, settings, undefined);
+  const keeps = [settings.keepRecent, ...KEEP_RECENT_LADDER.filter((k) => k < settings.keepRecent)];
+  const trims: (number | undefined)[] = [undefined, ...TAIL_TRIM_LADDER];
+  for (const trim of trims) {
+    for (const keep of keeps) {
+      if (signal.aborted) return undefined;
+      const outcome = await attemptCompaction(params, { ...settings, keepRecent: keep }, trim);
+      if (outcome) return outcome;
+    }
+  }
+  return undefined;
+}
+
+async function attemptCompaction(
+  params: ExecuteCompactionParams,
+  settings: CompactionSettings,
+  tailTrimChars: number | undefined,
+): Promise<ExecuteCompactionOutcome | undefined> {
+  const { messages, contextWindow, model, signal, compactWith, costOf, recordUsage, internalError, requireFit } = params;
+  const deterministic = tryCompactMessages(messages, settings, tailTrimChars);
   if (!deterministic) return undefined;
 
   const originalChars = estimateMessagesChars(messages);
   const dropped = messages.slice(0, deterministic.droppedMessages);
   const detSummary = withFileOps(deterministic.summary, dropped);
-  const detMessages = applyCompaction(messages, detSummary, settings.keepRecent);
+  const detMessages = applyCompaction(messages, detSummary, settings.keepRecent, tailTrimChars);
   const detFits =
     (!requireFit || contextWindow === undefined || estimateMessagesChars(detMessages) / 4 < contextWindow) &&
     estimateMessagesChars(detMessages) < originalChars;
@@ -334,6 +448,11 @@ export async function executeCompaction(params: ExecuteCompactionParams): Promis
   // Size probe: skip spending an LLM call when auto-compacting and even the deterministic cut cannot fit.
   if (requireFit && !detFits) return undefined;
 
+  const shape = {
+    droppedMessages: deterministic.droppedMessages,
+    keepRecent: settings.keepRecent,
+    ...(tailTrimChars !== undefined ? { tailTrimChars } : {}),
+  };
   let spentUsage: Usage | undefined;
   let spentCost: number | undefined;
   if (settings.llmSummary !== false && compactWith) {
@@ -342,7 +461,7 @@ export async function executeCompaction(params: ExecuteCompactionParams): Promis
       if (llmResult?.usage) {
         let cost: number | undefined;
         try {
-          cost = costOf?.(model, llmResult.usage);
+          cost = costOf?.(llmResult.model ?? model, llmResult.usage);
         } catch (err) {
           internalError(err);
         }
@@ -354,14 +473,14 @@ export async function executeCompaction(params: ExecuteCompactionParams): Promis
       const llmSummary = llmResult?.summary?.trim();
       if (llmSummary) {
         const candidate = withFileOps(llmSummary, dropped);
-        const candidateMessages = applyCompaction(messages, candidate, settings.keepRecent);
+        const candidateMessages = applyCompaction(messages, candidate, settings.keepRecent, tailTrimChars);
         const fits = contextWindow === undefined || estimateMessagesChars(candidateMessages) / 4 < contextWindow;
         if (fits && estimateMessagesChars(candidateMessages) < originalChars) {
           return {
             summary: candidate,
             messages: candidateMessages,
-            droppedMessages: deterministic.droppedMessages,
             via: "llm",
+            ...shape,
             ...(spentUsage !== undefined ? { usage: spentUsage } : {}),
             ...(spentCost !== undefined ? { cost: spentCost } : {}),
           };
@@ -377,8 +496,8 @@ export async function executeCompaction(params: ExecuteCompactionParams): Promis
   return {
     summary: detSummary,
     messages: detMessages,
-    droppedMessages: deterministic.droppedMessages,
     via: "deterministic",
+    ...shape,
     ...(spentUsage !== undefined ? { usage: spentUsage } : {}),
     ...(spentCost !== undefined ? { cost: spentCost } : {}),
   };

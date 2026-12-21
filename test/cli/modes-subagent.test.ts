@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { runCli } from "../../src/cli";
 import { filterToolsForMode } from "../../src/cli/session";
+import { createSubagentTool } from "../../src/cli/subagent";
 import type { Tool } from "../../src/core";
 import { makeHarness, makeSandbox, scriptedStdin, writeTestConfig, type Sandbox } from "./helpers";
 import { textReply, toolCallTurn } from "../support/fake-llm";
@@ -91,4 +92,30 @@ describe("the subagent tool in a chat", () => {
     expect(await runCli(["run", "-p", "x", "--mode", "minimal"], h.deps)).toBe(0);
     expect(names(h.llm.requests[0]!.tools)).not.toContain("subagent");
   });
+});
+
+describe("subagent stop reasons (BUG-19)", () => {
+  const run = (stopReason: "end_turn" | "max_turn_requests" | "max_tokens" | "refusal" | "error" | "cancelled") =>
+    createSubagentTool(async () => ({ text: "half done", modelCalls: 3, costUsd: undefined, stopReason })).execute(
+      "id",
+      { prompt: "go" },
+      new AbortController().signal,
+    );
+  const textOf = (r: { content: { type: string; text?: string }[] }) => r.content.map((c) => c.text ?? "").join("");
+
+  test("a normal finish is not an error and has no stop note", async () => {
+    const r = await run("end_turn");
+    expect(r.isError).toBeUndefined();
+    expect(textOf(r)).not.toContain("stopped:");
+  });
+
+  test.each(["max_turn_requests", "max_tokens", "refusal", "error", "cancelled"] as const)(
+    "%s is an error and the footer names the reason",
+    async (reason) => {
+      const r = await run(reason);
+      expect(r.isError).toBe(true);
+      expect(textOf(r)).toContain(`stopped: ${reason}`);
+      expect(textOf(r)).toContain("half done");
+    },
+  );
 });

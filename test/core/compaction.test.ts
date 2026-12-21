@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   applyCompaction,
+  executeCompaction,
+  KEEP_RECENT_LADDER,
   buildCompactionSummary,
   replaySession,
   tryCompactMessages,
@@ -124,5 +126,162 @@ describe("agent compaction (automatic at the window threshold)", () => {
     const h = makeAgent([textReply("hi")], { limits: { contextWindow: 100000 } });
     await h.agent.prompt("hello");
     expect(await h.agent.compactNow()).toBe(false);
+  });
+});
+
+describe("executeCompaction: a tail too big for the first cut (BUG-10)", () => {
+  const huge = (id: string): Message[] => [
+    { role: "assistant", content: [{ type: "tool_call", id, name: "t", args: {} }] },
+    { role: "tool", toolCallId: id, content: [{ type: "text", text: `${id}:${"z".repeat(200_000)}` }] },
+  ];
+  const history: Message[] = [
+    { role: "user", content: [{ type: "text", text: "go" }] },
+    ...huge("a"),
+    ...huge("b"),
+    ...huge("c"),
+    { role: "assistant", content: [{ type: "text", text: "done" }] },
+    { role: "user", content: [{ type: "text", text: "continue" }] },
+  ];
+  const run = (requireFit: boolean) =>
+    executeCompaction({
+      messages: history,
+      settings: { enabled: true, thresholdFraction: 0.85, keepRecent: 20, llmSummary: false },
+      contextWindow: 100_000, // ~400 KB: the 600 KB of tool results cannot all stay
+      model: "m",
+      signal: new AbortController().signal,
+      recordUsage: () => {},
+      internalError: () => {},
+      requireFit,
+    });
+
+  test("the ladder constant is 20, 10, 6, 4", () => {
+    expect([...KEEP_RECENT_LADDER]).toEqual([20, 10, 6, 4]);
+  });
+
+  test("with requireFit it shrinks the tail / trims tool results and returns a result that fits", async () => {
+    const out = await run(true);
+    expect(out).toBeDefined();
+    expect(out!.keepRecent).toBeLessThan(20);
+    const chars = JSON.stringify(out!.messages).length;
+    expect(chars / 4).toBeLessThan(100_000);
+    // Replaying exactly what was recorded gives the same messages.
+    const again = applyCompaction(history, out!.summary, out!.keepRecent, out!.tailTrimChars);
+    expect(again).toEqual(out!.messages);
+  });
+
+  test("a manual (not requireFit) compaction keeps the configured cut: nothing older to drop means undefined", async () => {
+    expect(await run(false)).toBeUndefined();
+  });
+});
+
+describe("keep_recent_tokens: token-based cut (P1-6)", () => {
+  const { compactionSplitIndexByTokens, effectiveKeepRecent } = require("../../src/core") as typeof import("../../src/core");
+  const call = (id: string): Message => ({ role: "assistant", content: [{ type: "tool_call", id, name: "t", args: {} }] });
+  const res = (id: string, chars: number): Message => ({ role: "tool", toolCallId: id, content: [{ type: "text", text: "r".repeat(chars) }] });
+  const user = (chars: number): Message => ({ role: "user", content: [{ type: "text", text: "u".repeat(chars) }] });
+  const history: Message[] = [
+    user(400),
+    call("a"),
+    res("a", 4000),
+    call("b"),
+    res("b", 4000),
+    call("c"),
+    res("c", 400),
+    { role: "assistant", content: [{ type: "text", text: "ok" }] },
+    user(200),
+  ];
+
+  test("keeps as many newest messages as fit the budget", () => {
+    // ~ tokens: u200=50+, text=~20, res c=~100+, call ~25 ...
+    const start = compactionSplitIndexByTokens(history, 300);
+    expect(start).toBeGreaterThan(0);
+    const kept = history.slice(start);
+    const tokens = kept.reduce((n, m) => n + JSON.stringify(m.content).length / 4, 0);
+    // the tail may exceed the budget only by the call that must stay with its result
+    expect(tokens).toBeLessThan(300 + 100);
+    expect(history.length - start).toBeGreaterThanOrEqual(3);
+  });
+
+  test("never splits a tool result from its call", () => {
+    for (const budget of [1, 50, 150, 300, 1000, 1500, 5000]) {
+      const start = compactionSplitIndexByTokens(history, budget);
+      expect(history[start]?.role).not.toBe("tool");
+    }
+    // a budget that would land right on the result of "b" backs up to its call
+    const res_b = history.findIndex((m) => m.role === "tool" && m.toolCallId === "b");
+    for (let budget = 100; budget < 2600; budget += 50) {
+      const start = compactionSplitIndexByTokens(history, budget);
+      if (start === res_b) throw new Error(`cut landed on a tool result at budget ${budget}`);
+    }
+  });
+
+  test("the newest message is always kept, even when it alone exceeds the budget", () => {
+    const start = compactionSplitIndexByTokens([user(10), user(10), user(40_000)], 10);
+    expect(start).toBe(2);
+  });
+
+  test("agent: keep_recent_tokens is honoured and the log records the equivalent count; replay is exact", async () => {
+    const h = makeAgent(
+      [
+        ...Array.from({ length: 6 }, (_, i) => toolCallTurn([{ id: `c${i}`, name: "t", args: { n: i } }], { usage: usage(i === 5 ? 90_000 : 10_000) })),
+        textReply("done", { usage: usage(10) }),
+      ],
+      { tools: [longTool], limits: { maxTurns: 30, contextWindow: 100_000, compaction: { keepRecent: 4, keepRecentTokens: 600, llmSummary: false } } },
+    );
+    await h.agent.prompt("go");
+    const runs = entriesOfType(h.sink.entries, "compaction/run");
+    expect(runs.length).toBeGreaterThanOrEqual(1);
+    const d = (runs[0] as unknown as { data: { keepRecent: number } }).data;
+    // 600 tokens fits ~2 call/result pairs of ~1000 chars each (250+ tokens): far fewer than 20 messages
+    expect(d.keepRecent).toBeLessThanOrEqual(8);
+    const text = h.sink.entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+    const parsed = replaySession(text);
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.replay.messages).toEqual([...h.agent.messages]);
+  });
+
+  test("effectiveKeepRecent is the plain count without a token budget", () => {
+    expect(effectiveKeepRecent(history, { enabled: true, thresholdFraction: 0.85, keepRecent: 7 })).toBe(7);
+  });
+
+  test("beforeCompaction receives dropped messages; errors never block compaction; prompt-scope providers run per prompt", async () => {
+    const queries: (string | undefined)[] = [];
+    const droppedCounts: number[] = [];
+    const h = makeAgent(
+      [
+        ...Array.from({ length: 6 }, (_, i) => toolCallTurn([{ id: `c${i}`, name: "t", args: { n: i } }], { usage: usage(i === 5 ? 90_000 : 10_000) })),
+        textReply("done", { usage: usage(10) }),
+        textReply("second", { usage: usage(10) }),
+      ],
+      {
+        tools: [longTool],
+        limits: { maxTurns: 30, contextWindow: 100_000, compaction: { keepRecent: 4, llmSummary: false } },
+        contextProviders: [
+          {
+            scope: "prompt",
+            blocks: async (q) => {
+              queries.push(q);
+              return q ? [`<recall>${q}</recall>`] : [];
+            },
+          },
+        ],
+        hooks: {
+          beforeCompaction: async (dropped) => {
+            droppedCounts.push(dropped.length);
+            throw new Error("flush failed");
+          },
+        },
+      },
+    );
+    await h.agent.prompt("first");
+    await h.agent.prompt("second");
+    expect(queries).toEqual(["first", "second"]);
+    expect(droppedCounts.length).toBeGreaterThanOrEqual(1);
+    expect(droppedCounts[0]).toBeGreaterThan(0);
+    // Compaction succeeded despite beforeCompaction throwing, and replay is exact.
+    expect(entriesOfType(h.sink.entries, "compaction/run").length).toBeGreaterThanOrEqual(1);
+    const parsed = replaySession(h.sink.entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.replay.messages).toEqual([...h.agent.messages]);
   });
 });

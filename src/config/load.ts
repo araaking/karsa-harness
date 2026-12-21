@@ -1,7 +1,8 @@
 // Reads, validates and writes `config.toml`. The config stores the NAME of the environment
 // variable that holds the API key, never the key itself.
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { parse, stringify } from "smol-toml";
 
@@ -57,10 +58,28 @@ export interface PriceEntry {
 export const MODES = ["minimal", "standard", "parallel"] as const;
 export type SessionModeName = (typeof MODES)[number];
 
+/** How a role's (subagent, review, compaction) LLM client gets its fallback chain: the main chain, or none. */
+export const FALLBACK_POLICIES = ["inherit", "none"] as const;
+export type FallbackPolicy = (typeof FALLBACK_POLICIES)[number];
+
+export const LOOP_GUARD_MODES = ["advisory", "strict"] as const;
+export type LoopGuardMode = (typeof LOOP_GUARD_MODES)[number];
+
 export interface CompactionConfig {
   enabled: boolean;
   thresholdFraction: number;
   keepRecent: number;
+  /**
+   * Token budget of the verbatim tail kept by compaction. Takes precedence over `keepRecent`
+   * (a message count) when set. Absent = count-based, as before.
+   */
+  keepRecentTokens?: number;
+  /** Model for the summarizer (a cheaper one); absent uses the main model. */
+  model?: string;
+  /** Fallback chain of the summarizer client. Absent = `inherit`. */
+  fallback?: FallbackPolicy;
+  /** Prune old tool output from the outgoing request (never from the history). Default true. */
+  prune?: boolean;
   /** Structured LLM summarization when compaction triggers. Default true; false = deterministic only. */
   llmSummary?: boolean;
 }
@@ -78,6 +97,8 @@ export interface SubagentConfig {
   enabled: boolean;
   /** Model override for sub-agents; absent uses the main model. */
   model?: string;
+  /** Fallback chain of sub-agent clients. Absent = `inherit` (the main chain); `none` disables it. */
+  fallback?: FallbackPolicy;
   maxTurns: number;
 }
 
@@ -97,7 +118,7 @@ export interface TelegramConfig {
 
 export interface Config {
   llm: LlmConfig;
-  limits: { maxTurns: number; maxCostUsd?: number; parallelTools?: boolean };
+  limits: { maxTurns: number; maxCostUsd?: number; parallelTools?: boolean; loopGuard?: LoopGuardMode };
   bash: { shell?: string; timeoutS: number; maxTimeoutS: number; envPassthrough: string[] };
   memory: {
     provider: string;
@@ -120,6 +141,26 @@ export interface Config {
   telegram?: TelegramConfig;
   /** Absent unless a `[verify]` table with a command is present: post-edit verify reflect-loop. */
   verify?: VerifyConfig;
+  /** Absent unless an `[mcp]` table is present. */
+  mcp?: McpConfig;
+}
+
+export const MCP_TRANSPORTS = ["stdio", "http", "sse"] as const;
+export type McpTransport = (typeof MCP_TRANSPORTS)[number];
+
+export interface McpServerConfig {
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  transport?: McpTransport;
+  enabled?: boolean;
+  timeoutS?: number;
+}
+
+export interface McpConfig {
+  enabled: boolean;
+  servers: Record<string, McpServerConfig>;
 }
 
 export interface VerifyConfig {
@@ -147,6 +188,8 @@ export interface ReviewConfig {
   onExit: boolean;
   /** Seconds `chat` waits for that review (and for one already running) before giving up. */
   exitTimeoutS: number;
+  /** Fallback chain of the review client when it uses the main provider. Absent = `inherit`; `none` disables it. */
+  fallback?: FallbackPolicy;
   /** Model override for review agents; absent uses the main model. */
   model?: string;
   provider?: LlmProviderName;
@@ -259,7 +302,19 @@ function optBool(t: Table, prefix: string, k: string): boolean | undefined {
   return v;
 }
 
-function optNumber(t: Table, prefix: string, k: string, o: { integer?: boolean; min?: number } = {}): number | undefined {
+/**
+ * Upper bound (24 h) for every `*_timeout_s`. The harness multiplies by 1000 for `setTimeout`, which
+ * overflows past 2^31-1 ms (about 24.8 days) and then fires after about 1 ms, so a huge value would
+ * silently mean "time out immediately". 0 still means "off" where a key allows it.
+ */
+export const MAX_TIMEOUT_S = 86_400;
+
+function optNumber(
+  t: Table,
+  prefix: string,
+  k: string,
+  o: { integer?: boolean; min?: number; max?: number } = {},
+): number | undefined {
   const v = t[k];
   if (v === undefined) return undefined;
   const n = typeof v === "bigint" ? Number(v) : v;
@@ -268,6 +323,7 @@ function optNumber(t: Table, prefix: string, k: string, o: { integer?: boolean; 
   if (o.min !== undefined && n < o.min) {
     fail(`${prefix}.${k}`, o.min > 0 ? `must be at least ${o.min}.` : "must not be negative.");
   }
+  if (o.max !== undefined && n > o.max) fail(`${prefix}.${k}`, `must be at most ${o.max}.`);
   return n;
 }
 
@@ -347,9 +403,9 @@ function parseLlm(root: Table): LlmConfig {
     if (version.trim() === "") fail("llm.anthropic_version", "must not be empty.");
     out.anthropicVersion = version;
   }
-  const connectTimeoutS = optNumber(t, "llm", "connect_timeout_s", { min: 0 });
+  const connectTimeoutS = optNumber(t, "llm", "connect_timeout_s", { min: 0, max: MAX_TIMEOUT_S });
   if (connectTimeoutS !== undefined) out.connectTimeoutS = connectTimeoutS;
-  const idleTimeoutS = optNumber(t, "llm", "idle_timeout_s", { min: 0 });
+  const idleTimeoutS = optNumber(t, "llm", "idle_timeout_s", { min: 0, max: MAX_TIMEOUT_S });
   if (idleTimeoutS !== undefined) out.idleTimeoutS = idleTimeoutS;
 
   // [[llm.fallback]] entries: same validation as the primary, minus the tuning knobs.
@@ -404,15 +460,17 @@ function parseLlm(root: Table): LlmConfig {
 
 function parseLimits(root: Table): Config["limits"] {
   const t = section(root, "limits");
-  rejectUnknown(t, "limits", ["max_turns", "max_cost_usd", "parallel_tools"]);
+  rejectUnknown(t, "limits", ["max_turns", "max_cost_usd", "parallel_tools", "loop_guard"]);
   const maxTurns = optNumber(t, "limits", "max_turns", { integer: true, min: 1 }) ?? DEFAULT_MAX_TURNS;
   const maxCostUsd = optNumber(t, "limits", "max_cost_usd", { min: 0 });
   if (maxCostUsd !== undefined && maxCostUsd <= 0) fail("limits.max_cost_usd", "must be greater than 0.");
   const parallelTools = optBool(t, "limits", "parallel_tools");
+  const loopGuard = optEnum(t, "limits", "loop_guard", LOOP_GUARD_MODES);
   return {
     maxTurns,
     ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
     ...(parallelTools !== undefined ? { parallelTools } : {}),
+    ...(loopGuard !== undefined ? { loopGuard } : {}),
   };
 }
 
@@ -420,8 +478,8 @@ function parseBash(root: Table): Config["bash"] {
   const t = section(root, "bash");
   rejectUnknown(t, "bash", ["shell", "timeout_s", "max_timeout_s", "env_passthrough"]);
   const shell = optString(t, "bash", "shell");
-  const timeoutS = optNumber(t, "bash", "timeout_s", { integer: true, min: 1 }) ?? DEFAULT_TIMEOUT_S;
-  const maxTimeoutS = optNumber(t, "bash", "max_timeout_s", { integer: true, min: 1 }) ?? DEFAULT_MAX_TIMEOUT_S;
+  const timeoutS = optNumber(t, "bash", "timeout_s", { integer: true, min: 1, max: MAX_TIMEOUT_S }) ?? DEFAULT_TIMEOUT_S;
+  const maxTimeoutS = optNumber(t, "bash", "max_timeout_s", { integer: true, min: 1, max: MAX_TIMEOUT_S }) ?? DEFAULT_MAX_TIMEOUT_S;
   if (maxTimeoutS < timeoutS) fail("bash.max_timeout_s", "must not be smaller than bash.timeout_s.");
   const raw = t.env_passthrough;
   let envPassthrough: string[] = [];
@@ -518,6 +576,7 @@ function parseReview(root: Table, mainProvider: string): ReviewConfig {
     "api_key_env",
     "context_window",
     "curator_interval",
+    "fallback",
   ]);
   const d = DEFAULT_REVIEW;
   const out: ReviewConfig = {
@@ -526,7 +585,7 @@ function parseReview(root: Table, mainProvider: string): ReviewConfig {
     skillInterval: optNumber(t, "review", "skill_interval", { integer: true, min: 0 }) ?? d.skillInterval,
     maxIterations: optNumber(t, "review", "max_iterations", { integer: true, min: 1 }) ?? d.maxIterations,
     onExit: optBool(t, "review", "on_exit") ?? d.onExit,
-    exitTimeoutS: optNumber(t, "review", "exit_timeout_s", { min: 0 }) ?? d.exitTimeoutS,
+    exitTimeoutS: optNumber(t, "review", "exit_timeout_s", { min: 0, max: MAX_TIMEOUT_S }) ?? d.exitTimeoutS,
   };
   const model = optString(t, "review", "model");
   if (model !== undefined) {
@@ -564,13 +623,15 @@ function parseReview(root: Table, mainProvider: string): ReviewConfig {
   if (contextWindow !== undefined) out.contextWindow = contextWindow;
   const curatorInterval = optNumber(t, "review", "curator_interval", { integer: true, min: 0 });
   if (curatorInterval !== undefined) out.curatorInterval = curatorInterval;
+  const fallback = optEnum(t, "review", "fallback", FALLBACK_POLICIES);
+  if (fallback !== undefined) out.fallback = fallback;
   return out;
 }
 
 function parseCompaction(root: Table): CompactionConfig | undefined {
   if (root.compaction === undefined) return undefined;
   const t = section(root, "compaction");
-  rejectUnknown(t, "compaction", ["enabled", "threshold_fraction", "keep_recent", "llm"]);
+  rejectUnknown(t, "compaction", ["enabled", "threshold_fraction", "keep_recent", "llm", "keep_recent_tokens", "model", "fallback", "prune"]);
   const threshold = optNumber(t, "compaction", "threshold_fraction", { min: 0 });
   if (threshold !== undefined && (threshold <= 0 || threshold > 1)) {
     fail("compaction.threshold_fraction", "must be greater than 0 and at most 1.");
@@ -582,6 +643,17 @@ function parseCompaction(root: Table): CompactionConfig | undefined {
   };
   const llm = optBool(t, "compaction", "llm");
   if (llm !== undefined) out.llmSummary = llm;
+  const keepTokens = optNumber(t, "compaction", "keep_recent_tokens", { integer: true, min: 1 });
+  if (keepTokens !== undefined) out.keepRecentTokens = keepTokens;
+  const model = optString(t, "compaction", "model");
+  if (model !== undefined) {
+    if (model.trim() === "") fail("compaction.model", "must not be empty.");
+    out.model = model;
+  }
+  const fallback = optEnum(t, "compaction", "fallback", FALLBACK_POLICIES);
+  if (fallback !== undefined) out.fallback = fallback;
+  const prune = optBool(t, "compaction", "prune");
+  if (prune !== undefined) out.prune = prune;
   return out;
 }
 
@@ -602,12 +674,14 @@ function parseUi(root: Table): UiConfig | undefined {
 function parseSubagent(root: Table): SubagentConfig | undefined {
   if (root.subagent === undefined) return undefined;
   const t = section(root, "subagent");
-  rejectUnknown(t, "subagent", ["enabled", "model", "max_turns"]);
+  rejectUnknown(t, "subagent", ["enabled", "model", "max_turns", "fallback"]);
   const model = optString(t, "subagent", "model");
   if (model !== undefined && model.trim() === "") fail("subagent.model", "must not be empty.");
+  const subFallback = optEnum(t, "subagent", "fallback", FALLBACK_POLICIES);
   return {
     enabled: optBool(t, "subagent", "enabled") ?? DEFAULT_SUBAGENT.enabled,
     ...(model !== undefined ? { model } : {}),
+    ...(subFallback !== undefined ? { fallback: subFallback } : {}),
     maxTurns: optNumber(t, "subagent", "max_turns", { integer: true, min: 1 }) ?? DEFAULT_SUBAGENT.maxTurns,
   };
 }
@@ -649,12 +723,92 @@ function parseVerify(root: Table): VerifyConfig | undefined {
   rejectUnknown(t, "verify", ["command", "timeout_s"]);
   const command = optString(t, "verify", "command");
   if (command !== undefined && command.trim() === "") fail("verify.command", "must not be empty (omit the table to disable).");
-  const timeoutS = optNumber(t, "verify", "timeout_s", { min: 0 });
+  const timeoutS = optNumber(t, "verify", "timeout_s", { min: 0, max: MAX_TIMEOUT_S });
   if (timeoutS !== undefined && timeoutS <= 0) fail("verify.timeout_s", "must be greater than 0.");
   return {
     ...(command !== undefined ? { command } : {}),
     ...(timeoutS !== undefined ? { timeoutS } : {}),
   };
+}
+
+function parseMcpServer(t: Table, sec: string): McpServerConfig {
+  rejectUnknown(t, sec, ["command", "args", "env", "url", "transport", "enabled", "timeout_s"]);
+  const command = optString(t, sec, "command");
+  const url = optString(t, sec, "url");
+  const transport = optEnum(t, sec, "transport", MCP_TRANSPORTS);
+  const enabled = optBool(t, sec, "enabled");
+  const timeoutS = optNumber(t, sec, "timeout_s", { min: 0, max: MAX_TIMEOUT_S });
+  if (timeoutS !== undefined && timeoutS <= 0) fail(`${sec}.timeout_s`, "must be greater than 0.");
+  if (command !== undefined && command.trim() === "") fail(`${sec}.command`, "must not be empty.");
+  if (url !== undefined && url.trim() === "") fail(`${sec}.url`, "must not be empty.");
+  if (command !== undefined && url !== undefined) fail(sec, "must specify either command or url, not both.");
+  if (command === undefined && url === undefined) fail(sec, "must specify either command (stdio) or url (http/sse).");
+  if (command !== undefined && transport !== undefined && transport !== "stdio") {
+    fail(`${sec}.transport`, 'must be "stdio" when command is set.');
+  }
+  if (url !== undefined) {
+    let parsed: URL | undefined;
+    try {
+      parsed = new URL(url);
+    } catch {
+      parsed = undefined;
+    }
+    if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+      fail(`${sec}.url`, "must be an http:// or https:// URL.");
+    }
+    if (transport === "stdio") fail(`${sec}.transport`, 'must be "http" or "sse" when url is set.');
+  }
+  let args: string[] | undefined;
+  if (t.args !== undefined) {
+    if (!Array.isArray(t.args) || t.args.some((x) => typeof x !== "string")) fail(`${sec}.args`, "must be an array of strings.");
+    args = [...(t.args as string[])];
+  }
+  let env: Record<string, string> | undefined;
+  if (t.env !== undefined) {
+    if (!isTable(t.env)) fail(`${sec}.env`, "must be a table of string values.");
+    env = {};
+    for (const [k, v] of Object.entries(t.env)) {
+      if (typeof v !== "string") fail(`${sec}.env.${k}`, "must be a string.");
+      env[k] = v;
+    }
+  }
+  return {
+    ...(command !== undefined ? { command } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(env !== undefined ? { env } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(transport !== undefined ? { transport } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(timeoutS !== undefined ? { timeoutS } : {}),
+  };
+}
+
+function parseMcp(root: Table): McpConfig | undefined {
+  if (root.mcp === undefined) return undefined;
+  const t = section(root, "mcp");
+  rejectUnknown(t, "mcp", ["enabled", "servers"]);
+  const enabled = optBool(t, "mcp", "enabled") ?? true;
+  const servers: Record<string, McpServerConfig> = {};
+  if (t.servers !== undefined) {
+    if (!isTable(t.servers)) fail("mcp.servers", "must be a table of [mcp.servers.<name>] tables.");
+    for (const [name, v] of Object.entries(t.servers)) {
+      if (!isTable(v)) fail(`mcp.servers.${name}`, "must be a table.");
+      servers[name] = parseMcpServer(v, `mcp.servers.${name}`);
+    }
+  }
+  return { enabled, servers };
+}
+
+/** Parses a standalone `.agents/mcp.toml` file (same `[mcp]` / `[mcp.servers.<name>]` shape). */
+export function parseMcpFile(text: string): McpConfig {
+  let root: Table;
+  try {
+    root = parse(text) as Table;
+  } catch (e) {
+    throw new ConfigError(`MCP config is not valid TOML: ${e instanceof Error ? (e.message.split("\n")[0] ?? "") : String(e)}`);
+  }
+  rejectUnknown(root, "(top level)", ["mcp"]);
+  return parseMcp(root) ?? { enabled: true, servers: {} };
 }
 
 /** Parses and validates config text; applies defaults. Throws `ConfigError` naming the offending key. */
@@ -680,6 +834,7 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     "subagent",
     "telegram",
     "verify",
+    "mcp",
   ]);
   const compaction = parseCompaction(root);
   const mode = parseMode(root);
@@ -687,6 +842,7 @@ export function parseConfig(text: string, options: ParseOptions): Config {
   const subagent = parseSubagent(root);
   const telegram = parseTelegram(root);
   const verify = parseVerify(root);
+  const mcp = parseMcp(root);
   const llm = parseLlm(root);
   return {
     llm,
@@ -703,6 +859,7 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     ...(subagent ? { subagent } : {}),
     ...(telegram ? { telegram } : {}),
     ...(verify ? { verify } : {}),
+    ...(mcp ? { mcp } : {}),
   };
 }
 
@@ -750,6 +907,7 @@ export function toToml(config: Config): Table {
   const limits: Table = { max_turns: config.limits.maxTurns };
   if (config.limits.maxCostUsd !== undefined) limits.max_cost_usd = config.limits.maxCostUsd;
   if (config.limits.parallelTools !== undefined) limits.parallel_tools = config.limits.parallelTools;
+  if (config.limits.loopGuard !== undefined) limits.loop_guard = config.limits.loopGuard;
 
   const bash: Table = {};
   if (config.bash.shell !== undefined) bash.shell = config.bash.shell;
@@ -789,6 +947,7 @@ export function toToml(config: Config): Table {
   if (r.apiKeyEnv !== undefined) review.api_key_env = r.apiKeyEnv;
   if (r.contextWindow !== undefined) review.context_window = r.contextWindow;
   if (r.curatorInterval !== undefined) review.curator_interval = r.curatorInterval;
+  if (r.fallback !== undefined) review.fallback = r.fallback;
   if (Object.keys(review).length > 0) out.review = review;
   // Optional sections: written (possibly empty) whenever the object is present, so a config
   // that carries one round-trips; absent stays absent.
@@ -799,6 +958,10 @@ export function toToml(config: Config): Table {
     if (c.thresholdFraction !== DEFAULT_COMPACTION.thresholdFraction) t.threshold_fraction = c.thresholdFraction;
     if (c.keepRecent !== DEFAULT_COMPACTION.keepRecent) t.keep_recent = c.keepRecent;
     if (c.llmSummary === false) t.llm = false;
+    if (c.keepRecentTokens !== undefined) t.keep_recent_tokens = c.keepRecentTokens;
+    if (c.model !== undefined) t.model = c.model;
+    if (c.fallback !== undefined) t.fallback = c.fallback;
+    if (c.prune !== undefined) t.prune = c.prune;
     out.compaction = t;
   }
   if (config.mode !== undefined) {
@@ -816,6 +979,7 @@ export function toToml(config: Config): Table {
     const t: Table = {};
     if (s.enabled !== DEFAULT_SUBAGENT.enabled) t.enabled = s.enabled;
     if (s.model !== undefined) t.model = s.model;
+    if (s.fallback !== undefined) t.fallback = s.fallback;
     if (s.maxTurns !== DEFAULT_SUBAGENT.maxTurns) t.max_turns = s.maxTurns;
     out.subagent = t;
   }
@@ -835,6 +999,23 @@ export function toToml(config: Config): Table {
     if (config.verify.timeoutS !== undefined) t.timeout_s = config.verify.timeoutS;
     out.verify = t;
   }
+  if (config.mcp !== undefined) {
+    const t: Table = { enabled: config.mcp.enabled };
+    const servers: Table = {};
+    for (const [name, s] of Object.entries(config.mcp.servers)) {
+      const entry: Table = {};
+      if (s.command !== undefined) entry.command = s.command;
+      if (s.args !== undefined) entry.args = s.args;
+      if (s.env !== undefined) entry.env = s.env;
+      if (s.url !== undefined) entry.url = s.url;
+      if (s.transport !== undefined) entry.transport = s.transport;
+      if (s.enabled !== undefined) entry.enabled = s.enabled;
+      if (s.timeoutS !== undefined) entry.timeout_s = s.timeoutS;
+      servers[name] = entry;
+    }
+    if (Object.keys(servers).length > 0) t.servers = servers;
+    out.mcp = t;
+  }
   return out;
 }
 
@@ -842,8 +1023,23 @@ export function stringifyConfig(config: Config): string {
   return `${stringify(toToml(config))}\n`;
 }
 
+/**
+ * Writes `text` to `path` through a temp file and a rename (a crash never leaves a half-written
+ * file), with owner-only permissions (0600) on POSIX. The mode is a no-op on Windows.
+ */
+export async function writeFileAtomic(path: string, text: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    await writeFile(tmp, text, process.platform === "win32" ? "utf8" : { encoding: "utf8", mode: 0o600 });
+    await rename(tmp, path);
+  } catch (e) {
+    await unlink(tmp).catch(() => {});
+    throw e;
+  }
+}
+
 /** Writes the config (creating the folder). The file holds names of env vars, never keys. */
 export async function writeConfig(path: string, config: Config): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, stringifyConfig(config), "utf8");
+  await writeFileAtomic(path, stringifyConfig(config));
 }

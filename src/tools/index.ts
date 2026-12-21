@@ -1,6 +1,7 @@
 import type { Message } from "../core";
+import type { FileStateStore } from "../core/file-state";
 import type { Tool } from "../core/types";
-import { createBashTool } from "./bash";
+import { createBashTool, type LiveGroups } from "./bash";
 import { createEditTool } from "./edit";
 import { createReadTool } from "./read";
 import { createGlobTool, createGrepTool, createLsTool } from "./search";
@@ -18,20 +19,29 @@ export interface CreateToolsOptions {
     maxTimeoutS?: number;
     /** Variable names exempt from the KEY/SECRET/TOKEN filter. */
     envPassthrough?: string[];
+    /** Receives non-fatal shell warnings (the POSIX `sh` fallback). */
+    onWarning?: (message: string) => void;
+    /** Process-group registry for `cmd &` children. Default: the process-wide one (killed at exit). */
+    liveGroups?: LiveGroups;
   };
   /** Environment the child process starts from. Default `process.env`. */
   baseEnv?: Record<string, string | undefined>;
   /** A resumed history to reseed the todo list from (its last recorded todo state wins). */
   resumeMessages?: readonly Message[];
+  /**
+   * Freshness tracker shared by read/edit/write (one per session): edit and write refuse an existing file the
+   * model has not read, or that changed on disk since it did. Omitted = no check.
+   */
+  fileState?: FileStateStore;
 }
 
 export function createTools(options: CreateToolsOptions): Tool[] {
   const { cwd, outputsDir } = options;
   const todoSeed = options.resumeMessages ? todoEntriesFromMessages(options.resumeMessages) : undefined;
   return [
-    createReadTool({ cwd }),
-    createWriteTool({ cwd }),
-    createEditTool({ cwd }),
+    createReadTool({ cwd, outputsDir, ...(options.fileState ? { fileState: options.fileState } : {}) }),
+    createWriteTool({ cwd, ...(options.fileState ? { fileState: options.fileState } : {}) }),
+    createEditTool({ cwd, ...(options.fileState ? { fileState: options.fileState } : {}) }),
     createBashTool({ cwd, outputsDir, ...options.bash, baseEnv: options.baseEnv }),
     createGrepTool({ cwd }),
     createGlobTool({ cwd }),
@@ -40,7 +50,9 @@ export function createTools(options: CreateToolsOptions): Tool[] {
   ];
 }
 
-export { resolveShell, ShellNotFoundError } from "./shell";
+export { ASK_USER_TOOL, createAskUserTool, MAX_ASK_USER_OPTIONS } from "./ask-user";
+export { createLiveGroups, liveBashGroups, type LiveGroups } from "./bash";
+export { isShFallback, resolveShell, SH_FALLBACK_WARNING, ShellNotFoundError } from "./shell";
 export type { ShellResolveOptions } from "./shell";
 export { truncateMiddle, MAX_LINES, MAX_BYTES } from "./truncate";
 export { createGrepTool, createGlobTool, createLsTool, globToRegExp } from "./search";

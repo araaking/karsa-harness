@@ -16,6 +16,28 @@ export function isSecretPath(p: string): boolean {
   return base.startsWith("credentials.") || base.startsWith("secrets.");
 }
 
+/** Lowercased, trailing dots/spaces removed (Windows ignores them), to compare one path segment. */
+function segmentKey(seg: string): string {
+  return seg.replace(/[. ]+$/, "").toLowerCase();
+}
+
+/**
+ * Targets that must never ride on a session grant, an "always in this folder" rule or `--allow-all`
+ * (they stay one-by-one prompts; only an explicit config rule can allow them): any `.git` path
+ * segment (hooks and repo config run code), plus any segment the caller adds in `extraSegments`
+ * (the caller owns the name of its own data folder). Windows spellings count too: case, trailing
+ * dots/spaces and the `GIT~1` short name.
+ */
+export function isProtectedPath(p: string, extraSegments: readonly string[] = []): boolean {
+  const extras = new Set(extraSegments.map(segmentKey));
+  for (const seg of p.split(/[\\/]/)) {
+    const key = segmentKey(seg);
+    if (key === "") continue;
+    if (key === ".git" || /^git~\d+$/.test(key) || extras.has(key)) return true;
+  }
+  return false;
+}
+
 const MAX_SYMLINK_HOPS = 32;
 
 /**

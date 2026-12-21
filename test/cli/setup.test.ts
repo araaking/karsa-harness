@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { configPath, loadConfig } from "../../src/config";
+import { statSync } from "node:fs";
 import { createMemoryProvider, defaultMemoryProviderName, memoryProviderNames } from "../../src/memory";
 import { KEY_NAME, fakeMemory, makeHarness, makeSandbox, scriptedStdin, type Sandbox } from "./helpers";
 
@@ -275,5 +276,151 @@ describe("karsa setup (interactive)", () => {
     expect(code).toBe(1);
     expect(h.err.text()).toContain("A model id is required");
     expect(await Bun.file(cfgFile()).exists()).toBe(false);
+  });
+});
+
+const FULL_CONFIG = `[llm]
+provider = "anthropic"
+model = "old-model"
+api_key_env = "MY_KEY"
+context_window = 5000
+max_tokens = 4096
+idle_timeout_s = 120
+
+[[llm.fallback]]
+provider = "openai-compat"
+model = "backup-model"
+base_url = "http://localhost:11434/v1"
+api_key_env = "BACKUP_KEY"
+
+[limits]
+max_turns = 7
+max_cost_usd = 2.5
+parallel_tools = true
+
+[bash]
+timeout_s = 90
+max_timeout_s = 900
+env_passthrough = ["MY_TOKEN"]
+
+[memory]
+provider = "none"
+
+[[permissions.rules]]
+action = "bash"
+resource = "ls"
+effect = "allow"
+
+[pricing."old-model"]
+input = 1
+output = 2
+
+[skills]
+enabled = false
+
+[review]
+enabled = false
+memory_interval = 4
+
+[compaction]
+enabled = true
+threshold_fraction = 0.7
+keep_recent = 12
+
+[mode]
+default = "parallel"
+
+[ui]
+show_thinking = true
+
+[subagent]
+enabled = false
+max_turns = 5
+
+[telegram]
+allowed_chat_ids = [111, 222]
+allowed_user_ids = [333]
+
+[verify]
+command = "bun test"
+timeout_s = 60
+`;
+
+describe("karsa setup keeps the rest of the config (BUG-31)", () => {
+  test("round trip: --yes --model new changes the model and nothing else", async () => {
+    await Bun.write(cfgFile(), FULL_CONFIG);
+    const before = await loadConfig(configPath(sb.home), OPTS);
+    const h = makeHarness(sb);
+    expect(await runCli(["setup", "--yes", "--model", "new-model"], h.deps)).toBe(0);
+    const after = await loadConfig(configPath(sb.home), OPTS);
+    expect(after.llm.model).toBe("new-model");
+    // Every section, the LLM extras and the fallback chain are identical to what was there.
+    expect({ ...after, llm: { ...after.llm, model: "old-model" } }).toEqual(before);
+    expect(after.telegram?.allowedChatIds).toEqual([111, 222]);
+    expect(after.verify?.command).toBe("bun test");
+    expect(after.subagent?.enabled).toBe(false);
+    expect(after.mode?.default).toBe("parallel");
+    expect(after.ui?.showThinking).toBe(true);
+    expect(after.compaction?.keepRecent).toBe(12);
+    expect(after.llm.fallbacks).toHaveLength(1);
+  });
+
+  test("the old file is saved as config.toml.bak (0600) before it is replaced", async () => {
+    await Bun.write(cfgFile(), FULL_CONFIG);
+    const h = makeHarness(sb);
+    expect(await runCli(["setup", "--yes", "--model", "new-model"], h.deps)).toBe(0);
+    expect(await Bun.file(`${cfgFile()}.bak`).text()).toBe(FULL_CONFIG);
+    expect(h.out.text()).toContain("config.toml.bak");
+    if (process.platform !== "win32") {
+      expect(statSync(`${cfgFile()}.bak`).mode & 0o777).toBe(0o600);
+      expect(statSync(cfgFile()).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  test("a first setup (no config yet) writes no backup", async () => {
+    const h = makeHarness(sb);
+    expect(await runCli(["setup", "--memory", "none", "--yes", ...LLM_FLAGS], h.deps)).toBe(0);
+    expect(await Bun.file(`${cfgFile()}.bak`).exists()).toBe(false);
+  });
+
+  test("an existing config that does not validate is not overwritten without --force", async () => {
+    const broken = `[llm]\nprovider = "anthropic"\nmodel = "old"\nbogus_key = 1\n[telegram]\nallowed_chat_ids = [1]\n`;
+    await Bun.write(cfgFile(), broken);
+    const h = makeHarness(sb);
+    expect(await runCli(["setup", "--yes", "--memory", "none", ...LLM_FLAGS], h.deps)).toBe(1);
+    expect(h.err.text()).toContain("not valid");
+    expect(h.err.text()).toContain("bogus_key");
+    expect(h.err.text()).toContain("--force");
+    expect(await Bun.file(cfgFile()).text()).toBe(broken);
+    expect(await Bun.file(`${cfgFile()}.bak`).exists()).toBe(false);
+  });
+
+  test("--force replaces an invalid config after saving its text as config.toml.bak", async () => {
+    const broken = `[llm]\nprovider = "anthropic"\nmodel = "old"\nbogus_key = 1\n`;
+    await Bun.write(cfgFile(), broken);
+    const h = makeHarness(sb);
+    expect(await runCli(["setup", "--yes", "--force", "--memory", "none", ...LLM_FLAGS], h.deps)).toBe(0);
+    expect(await Bun.file(`${cfgFile()}.bak`).text()).toBe(broken);
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.model).toBe("m1");
+  });
+
+  test("changing the provider does not silently carry the old fallbacks over: it says so", async () => {
+    await Bun.write(cfgFile(), FULL_CONFIG);
+    const h = makeHarness(sb);
+    expect(
+      await runCli(
+        ["setup", "--yes", "--provider", "openai-compat", "--model", "gpt", "--base-url", "http://localhost:1/v1", "--key-env", "OPENAI_API_KEY"],
+        h.deps,
+      ),
+    ).toBe(0);
+    const after = await loadConfig(configPath(sb.home), OPTS);
+    expect(after.llm.fallbacks).toBeUndefined();
+    expect(after.llm.contextWindow).toBeUndefined();
+    expect(h.err.text()).toContain("[[llm.fallback]]");
+    expect(h.err.text()).toContain("config.toml.bak");
+    // The non-LLM sections still survive a provider change.
+    expect(after.telegram?.allowedChatIds).toEqual([111, 222]);
+    expect(after.verify?.command).toBe("bun test");
+    expect(await Bun.file(`${cfgFile()}.bak`).text()).toBe(FULL_CONFIG);
   });
 });

@@ -6,7 +6,6 @@
 import {
   defaultFetch,
   defaultSleep,
-  describeHttpError,
   errorText,
   parseToolArgs,
   redact,
@@ -14,6 +13,7 @@ import {
   type FetchFn,
   type SleepFn,
 } from "./http";
+import { errorEvent, httpErrorEvent, networkErrorEvent } from "./overflow";
 import { fetchWithRetry } from "./retry";
 import { parseSse } from "./sse";
 import { RequestGuard, type TimeoutOptions } from "./timeouts";
@@ -111,6 +111,15 @@ export function toWireMessages(system: string, messages: Message[]): WireMessage
   return out;
 }
 
+/** The outgoing copy with the ephemeral trailer appended to the last message (server-side caching is by prefix). */
+function withTrailer(messages: Message[], trailer: string | undefined): Message[] {
+  if (trailer === undefined || trailer === "" || messages.length === 0) return messages;
+  const copy = messages.slice();
+  const last = copy[copy.length - 1]!;
+  copy[copy.length - 1] = { ...last, content: [...last.content, { type: "text", text: `\n${trailer}` }] } as Message;
+  return copy;
+}
+
 export function toWireTools(tools: ToolSpec[]): unknown[] {
   return tools.map((t) => ({
     type: "function",
@@ -156,7 +165,7 @@ function mapFinish(reason: string | null | undefined, hasToolCalls: boolean): Ll
 }
 
 interface WireChunk {
-  error?: { message?: string; type?: string } | string;
+  error?: { message?: string; type?: string; code?: unknown } | string;
   choices?: Array<{
     delta?: {
       content?: string | null;
@@ -195,7 +204,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
       if (signal.aborted) return;
       const body: Record<string, unknown> = {
         model: request.model,
-        messages: toWireMessages(request.system, request.messages),
+        messages: toWireMessages(request.system, withTrailer(request.messages, request.trailer)),
         stream: true,
         stream_options: { include_usage: true },
       };
@@ -214,15 +223,15 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
         res = await fetchWithRetry(() => guard.send((s) => doFetch(url, { method: "POST", headers, body: payload, signal: s })), { signal, sleep });
       } catch (e) {
         if (signal.aborted) return;
-        yield { type: "error", error: redact(`Network error: ${errorText(e)}`, secrets) };
+        yield networkErrorEvent(redact(`Network error: ${errorText(e)}`, secrets));
         return;
       }
       if (!res.ok) {
-        yield { type: "error", error: await describeHttpError(res, secrets) };
+        yield await httpErrorEvent(res, secrets);
         return;
       }
       if (!res.body) {
-        yield { type: "error", error: "Empty response body" };
+        yield networkErrorEvent("Empty response body");
         return;
       }
 
@@ -255,7 +264,8 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
           if (chunk.error) {
             const e = chunk.error;
             const msg = typeof e === "string" ? e : (e.message ?? e.type ?? "unknown error");
-            yield { type: "error", error: redact(`Provider error: ${msg}`, secrets) };
+            const etype = typeof e === "string" ? undefined : (e.type ?? (typeof e.code === "string" ? e.code : undefined));
+            yield errorEvent(redact(`Provider error: ${msg}`, secrets), undefined, etype !== undefined ? { type: etype } : {});
             return;
           }
           if (chunk.usage) usage = chunk.usage;
@@ -310,19 +320,19 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
       } catch (e) {
         if (signal.aborted) return;
         if (guard.idleTimedOut) {
-          yield { type: "error", error: guard.idleMessage() };
+          yield networkErrorEvent(guard.idleMessage());
           return;
         }
-        yield { type: "error", error: redact(`Stream interrupted: ${errorText(e)}`, secrets) };
+        yield networkErrorEvent(redact(`Stream interrupted: ${errorText(e)}`, secrets));
         return;
       }
       if (signal.aborted) return;
       if (guard.idleTimedOut) {
-        yield { type: "error", error: guard.idleMessage() };
+        yield networkErrorEvent(guard.idleMessage());
         return;
       }
       if (finish == null) {
-        yield { type: "error", error: "Stream ended before the model finished" };
+        yield networkErrorEvent("Stream ended before the model finished");
         return;
       }
 
@@ -345,7 +355,9 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
       const stopReason = mapFinish(finish, calls.some((c) => c.started));
       const mapped = mapUsage(usage);
       const message: AssistantMessage = { role: "assistant", content, usage: mapped, stopReason };
-      yield { type: "done", message, usage: mapped, stopReason };
+      // A server that ignores `stream_options.include_usage` (or reports all zeros) did not measure anything.
+      const usageMissing = usage === undefined || (num(usage.prompt_tokens) === 0 && num(usage.completion_tokens) === 0);
+      yield { type: "done", message, usage: mapped, stopReason, ...(usageMissing ? { usageMissing: true } : {}) };
     }
   }
 

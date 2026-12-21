@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { filterSecretEnv } from "../../core/secret-env";
+import { killTreeNow } from "./proc";
 
 export interface CliResult {
   /** Exit code; null when the process could not start or was killed on timeout. */
@@ -20,11 +22,18 @@ export interface CliRunOptions {
 export type CliRunner = (command: string, args: string[], options: CliRunOptions) => Promise<CliResult>;
 
 export const DEFAULT_CLI_TIMEOUT_MS = 60_000;
+/** Each of stdout and stderr keeps at most this much; the rest is dropped (the child is not slowed down). */
+export const MAX_CLI_STREAM_BYTES = 4 * 1024 * 1024;
 
-/** Environment for every child process: process env + settings env + the agent identity lock. */
+/**
+ * Environment for every child process: the process env without secret-looking variables (the LLM
+ * and web keys Karsa itself runs on never reach ingatan), plus its own `INGATAN_*` settings, plus
+ * the settings env (a deliberate choice of the operator, so it may carry a key), plus the agent
+ * identity lock.
+ */
 export function buildChildEnv(extra: Record<string, string> | undefined): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+  const own = Object.keys(process.env).filter((k) => k.toUpperCase().startsWith("INGATAN_"));
+  const env = filterSecretEnv(process.env, own);
   Object.assign(env, extra ?? {});
   env.INGATAN_AGENT = "karsa";
   // Karsa never sets INGATAN_BUSINESS; one the user exported themselves is their choice.
@@ -39,8 +48,8 @@ export function buildChildEnv(extra: Record<string, string> | undefined): Record
  */
 export const runCli: CliRunner = (command, args, options) =>
   new Promise((resolve) => {
-    const out: Buffer[] = [];
-    const err: Buffer[] = [];
+    const out = new BoundedBuffer(MAX_CLI_STREAM_BYTES);
+    const err = new BoundedBuffer(MAX_CLI_STREAM_BYTES);
     const timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     let settled = false;
     let timedOut = false;
@@ -51,13 +60,15 @@ export const runCli: CliRunner = (command, args, options) =>
       clearTimeout(timer);
       resolve({
         code,
-        stdout: Buffer.concat(out).toString("utf8"),
-        stderr: Buffer.concat(err).toString("utf8") + extraErr,
+        stdout: out.text(),
+        stderr: err.text() + extraErr,
       });
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      child?.kill();
+      // The whole tree: a launcher (uv, a Python shim) starts the real worker as a child.
+      if (child?.pid !== undefined) void killTreeNow(child.pid);
+      else child?.kill();
       finish(null, `timed out after ${timeoutMs} ms`);
     }, timeoutMs);
     try {
@@ -67,6 +78,8 @@ export const runCli: CliRunner = (command, args, options) =>
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         shell: false,
+        // Its own process group on POSIX, so a timeout can end the children too.
+        detached: process.platform !== "win32",
       });
     } catch (e) {
       finish(null, `failed to start: ${e instanceof Error ? e.message : String(e)}`);
@@ -82,3 +95,28 @@ export const runCli: CliRunner = (command, args, options) =>
     if (options.stdin !== undefined) child.stdin?.write(options.stdin, "utf8");
     child.stdin?.end();
   });
+
+/** Collects chunks up to a byte limit; later data is counted and dropped. */
+class BoundedBuffer {
+  private chunks: Buffer[] = [];
+  private size = 0;
+  private dropped = 0;
+  constructor(private readonly limit: number) {}
+
+  push(chunk: Buffer): void {
+    const room = this.limit - this.size;
+    if (room <= 0) {
+      this.dropped += chunk.length;
+      return;
+    }
+    const kept = chunk.length > room ? chunk.subarray(0, room) : chunk;
+    this.chunks.push(kept);
+    this.size += kept.length;
+    this.dropped += chunk.length - kept.length;
+  }
+
+  text(): string {
+    const body = Buffer.concat(this.chunks).toString("utf8");
+    return this.dropped > 0 ? `${body}\n[output truncated: ${this.dropped} more bytes dropped]` : body;
+  }
+}

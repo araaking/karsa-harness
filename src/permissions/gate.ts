@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AskPermission, GateDecision, Hooks, PermissionRequest, ToolCallInfo } from "../core/hooks";
-import { actionAndResource, evaluate, savedRuleFor, sessionGrantApplies, type PolicyContext } from "./policy";
+import { actionAndResource, evaluate, savedRuleFor, sessionGrantApplies, touchesRepoConfig, type PolicyContext } from "./policy";
 import type { Rule } from "./rules";
 import { scanBash } from "./shell-scan";
 import type { RuleStore, SavedRule } from "./store";
@@ -21,6 +21,10 @@ export interface GateOptions {
   /** Tools allowed out of the box (still never if irreversible). */
   defaultAllowTools: ReadonlySet<string>;
   knownTools: ReadonlySet<string>;
+  /** Tools marked read-only (allowed during plan mode). */
+  readOnlyTools?: ReadonlySet<string>;
+  /** Live reader for plan mode (when true, mutating calls are denied at the gate). */
+  isPlanMode?: () => boolean;
   platform?: NodeJS.Platform;
 }
 
@@ -45,6 +49,12 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
   const platform = options.platform ?? process.platform;
   // Session grants live and die with this gate (one Karsa session); never persisted.
   const sessionGrants = new Set<string>();
+  // Set once an allowed call may have changed a `.git` config; switches the git allows off (see PolicyContext).
+  let repoConfigTouched = false;
+  const allowed = (call: ToolCallInfo, source: "rule" | "user"): GateDecision => {
+    if (!repoConfigTouched && touchesRepoConfig(call, options.cwd, platform)) repoConfigTouched = true;
+    return { decision: "allow", source };
+  };
 
   const context = (): PolicyContext => ({
     cwd: options.cwd,
@@ -57,14 +67,17 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     irreversibleTools: options.irreversibleTools,
     defaultAllowTools: options.defaultAllowTools,
     knownTools: options.knownTools,
+    ...(options.readOnlyTools ? { readOnlyTools: options.readOnlyTools } : {}),
+    ...(options.isPlanMode?.() ? { planMode: true } : {}),
     sessionGrants,
+    repoConfigTouched,
   });
 
   return async (call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision> => {
     const ctx = context();
     const verdict = evaluate(call, ctx);
     if (verdict.kind === "deny") return { decision: "deny", source: "rule", reason: verdict.reason };
-    if (verdict.kind === "allow") return { decision: "allow", source: "rule" };
+    if (verdict.kind === "allow") return allowed(call, "rule");
 
     if (options.mode !== "interactive" || !options.ask) {
       return { decision: "deny", source: "unattended", reason: UNATTENDED_REASON };
@@ -103,7 +116,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     }
     if (chosen.id === "allow_session") {
       if (grantable) sessionGrants.add(call.name);
-      return { decision: "allow", source: "user" };
+      return allowed(call, "user");
     }
     if (chosen.kind === "allow_always" && toSave) {
       try {
@@ -112,6 +125,6 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
         // Could not persist; the user's answer still applies to this call.
       }
     }
-    return { decision: "allow", source: "user" };
+    return allowed(call, "user");
   };
 }

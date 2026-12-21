@@ -1,7 +1,8 @@
 import type { Tool, ToolResult } from "../../core/types";
-import type { TurnSnapshot } from "../../core/hooks";
+import type { ContextProvider, TurnSnapshot } from "../../core/hooks";
+import type { Message } from "../../core";
 import type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "../types";
-import { createBriefContextProvider, fetchBrief, parseBriefIdentity } from "./brief";
+import { fetchBrief, parseBriefIdentity } from "./brief";
 import { runCli, type CliRunner } from "./cli-runner";
 import { judgeDoctor, parseDoctorOutput } from "./doctor";
 import { captureEpisode } from "./episode";
@@ -13,6 +14,12 @@ export interface IngatanSettings {
   command?: string;
   /** Extra environment for every child process (tests pass the sandbox here). */
   env?: Record<string, string>;
+  /** Automatically call `recall` before each prompt (default true). */
+  auto_recall?: boolean;
+  /** Token budget for auto-recalled context per prompt (default 1200). */
+  recall_budget_tokens?: number;
+  /** Automatically pass explicit directives ("remember:", "ingat ya:", "catat:") to `remember` (default true). */
+  directive_capture?: boolean;
 }
 
 /** Test seams; production code uses the defaults. */
@@ -71,7 +78,18 @@ export function buildGuidance(serverToolNames: Iterable<string>): string {
   return lines.join("\n");
 }
 
-function parseSettings(settings: Record<string, unknown>): { command: string; env: Record<string, string> } {
+const DEFAULT_RECALL_BUDGET_TOKENS = 1_200;
+const FACT_ID_RE = /\bf_[0-9a-f]{8,16}\b/gi;
+const DIRECTIVE_RE = /^\s*(?:remember|note|ingat(?:\s+ya)?|catat)\s*:\s*(.+)|^\s*ingat\s+bahwa\s+(.+)/gim;
+const DISCONNECT_RE = /closed|epipe|econnreset|broken pipe|not connected|\beof\b|connection/i;
+
+function parseSettings(settings: Record<string, unknown>): {
+  command: string;
+  env: Record<string, string>;
+  autoRecall: boolean;
+  recallBudgetTokens: number;
+  directiveCapture: boolean;
+} {
   const command = typeof settings.command === "string" && settings.command !== "" ? settings.command : "ingatan";
   const env: Record<string, string> = {};
   if (settings.env && typeof settings.env === "object") {
@@ -79,7 +97,47 @@ function parseSettings(settings: Record<string, unknown>): { command: string; en
       if (typeof v === "string") env[k] = v;
     }
   }
-  return { command, env };
+  const autoRecall = typeof settings.auto_recall === "boolean" ? settings.auto_recall : true;
+  const rawBudget = settings.recall_budget_tokens;
+  const recallBudgetTokens =
+    typeof rawBudget === "number" && Number.isFinite(rawBudget) && rawBudget >= 1
+      ? Math.floor(rawBudget)
+      : DEFAULT_RECALL_BUDGET_TOKENS;
+  const directiveCapture = typeof settings.directive_capture === "boolean" ? settings.directive_capture : true;
+  return { command, env, autoRecall, recallBudgetTokens, directiveCapture };
+}
+
+function extractFactIds(text: string): string[] {
+  const out = new Set<string>();
+  for (const m of text.matchAll(FACT_ID_RE)) out.add(m[0]);
+  return [...out];
+}
+
+function extractDirectives(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(DIRECTIVE_RE)) {
+    const body = (m[1] ?? m[2] ?? "").trim();
+    if (body !== "") out.push(body);
+  }
+  return out;
+}
+
+function trimToBudget(text: string, maxTokens: number): string {
+  const maxChars = maxTokens * 4;
+  if (text.length <= maxChars) return text;
+  const slice = text.slice(0, maxChars);
+  const nl = slice.lastIndexOf("\n");
+  return `${nl > maxChars / 2 ? slice.slice(0, nl) : slice}\n[... truncated to recall budget ...]`;
+}
+
+function isEmptyRecall(text: string): boolean {
+  const t = text.trim();
+  return t === "" || /^(?:no\s+(?:facts?|memories?|results?|matches?)|0\s+results?|nothing found)\b/i.test(t);
+}
+
+function hasProperty(schema: Record<string, unknown>, name: string): boolean {
+  const props = schema.properties;
+  return typeof props === "object" && props !== null && !Array.isArray(props) && name in props;
 }
 
 function summarizeArgs(args: unknown): string {
@@ -106,7 +164,7 @@ export function createIngatanProvider(
   rawSettings: Record<string, unknown> = {},
   deps: IngatanDeps = {},
 ): MemoryProvider {
-  const { command, env } = parseSettings(rawSettings);
+  const { command, env, autoRecall, recallBudgetTokens, directiveCapture } = parseSettings(rawSettings);
   const runner = deps.runner ?? runCli;
   const connect = deps.connect ?? connectMcp;
 
@@ -336,14 +394,54 @@ export function createIngatanProvider(
 
   async function start(ctx: StartContext): Promise<MemorySession> {
     const warn = (m: string) => (ctx.onWarning ?? deps.onWarning)?.(m);
-    const conn = await connect(mcpOptions(ctx.cwd));
+    let conn = await connect(mcpOptions(ctx.cwd));
+    let reconnecting: Promise<McpConnection> | undefined;
+    let reconnectWarned = false;
+    const reconnect = (): Promise<McpConnection> => {
+      reconnecting ??= (async () => {
+        const prev = conn;
+        await prev.close().catch(() => {});
+        const next = await connect(mcpOptions(ctx.cwd));
+        conn = next;
+        reconnectWarned = false;
+        return next;
+      })().finally(() => {
+        reconnecting = undefined;
+      });
+      return reconnecting;
+    };
+    const callWithReconnect = async (
+      name: string,
+      args: Record<string, unknown>,
+      signal?: AbortSignal,
+    ) => {
+      try {
+        return await conn.callTool(name, args, signal);
+      } catch (e) {
+        if (signal?.aborted || !DISCONNECT_RE.test(errorMessage(e))) throw e;
+        if (!reconnectWarned) {
+          reconnectWarned = true;
+          warn(`Memory: connection lost (${errorMessage(e)}); reconnecting once.`);
+        }
+        const fresh = await reconnect();
+        return await fresh.callTool(name, args, signal);
+      }
+    };
+
     let brief: Awaited<ReturnType<typeof fetchBrief>>;
     try {
-      brief = await fetchBrief((name, args) => conn.callTool(name, args));
+      brief = await fetchBrief((name, args) => callWithReconnect(name, args));
     } catch (e) {
       await conn.close();
       throw e;
     }
+
+    const recallTool = conn.tools.find((t) => t.name === "recall");
+    const rememberTool = conn.tools.find((t) => t.name === "remember");
+    const recallSupportsSkipServed = recallTool !== undefined && hasProperty(recallTool.inputSchema, "skip_served");
+    const servedIds = new Set<string>(brief.block ? extractFactIds(brief.block) : []);
+    const rememberedDirectives = new Set<string>();
+    let briefServed = false;
 
     const tools: Tool[] = conn.tools
       .filter((t) => t.name !== "brief")
@@ -356,7 +454,7 @@ export function createIngatanProvider(
           async execute(_id, params, signal): Promise<ToolResult> {
             const args = params && typeof params === "object" && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
             try {
-              const res = await conn.callTool(t.name, args, signal);
+              const res = await callWithReconnect(t.name, args, signal);
               const texts = res.texts.length > 0 ? res.texts : ["(no output)"];
               return {
                 content: texts.map((text) => ({ type: "text" as const, text })),
@@ -367,11 +465,53 @@ export function createIngatanProvider(
             }
           },
         };
-        if (t.name === "forget") tool.irreversible = true;
-        // These two only read; a background review does not count them as saving anything.
-        if (t.name === "recall" || t.name === "history") tool.readOnly = true;
+        if (t.annotations?.destructiveHint === true) tool.irreversible = true;
+        else if (t.annotations?.destructiveHint === undefined && t.name === "forget") tool.irreversible = true;
+        if (t.annotations?.readOnlyHint === true) tool.readOnly = true;
+        else if (t.annotations?.readOnlyHint === undefined && (t.name === "recall" || t.name === "history")) tool.readOnly = true;
         return tool;
       });
+
+    const contextProvider: ContextProvider = {
+      scope: "prompt",
+      async blocks(query?: string): Promise<string[]> {
+        const out: string[] = [];
+        if (!briefServed) {
+          briefServed = true;
+          if (brief.block !== undefined) out.push(brief.block);
+        }
+        const q = query?.trim() ?? "";
+        if (q === "") return out;
+        if (directiveCapture && rememberTool) {
+          for (const d of extractDirectives(q)) {
+            if (rememberedDirectives.has(d)) continue;
+            rememberedDirectives.add(d);
+            try {
+              await callWithReconnect("remember", { text: d });
+            } catch (e) {
+              warn(`Memory: directive remember failed: ${errorMessage(e)}`);
+            }
+          }
+        }
+        if (autoRecall && recallTool) {
+          try {
+            const args: Record<string, unknown> = { query: q };
+            if (recallSupportsSkipServed && servedIds.size > 0) args.skip_served = [...servedIds];
+            const res = await callWithReconnect("recall", args);
+            if (!res.isError) {
+              const joined = res.texts.join("\n").trim();
+              if (!isEmptyRecall(joined)) {
+                for (const id of extractFactIds(joined)) servedIds.add(id);
+                out.push(`<ingatan-recall>\n${trimToBudget(joined, recallBudgetTokens)}\n</ingatan-recall>`);
+              }
+            }
+          } catch (e) {
+            warn(`Memory: auto-recall failed: ${errorMessage(e)}`);
+          }
+        }
+        return out;
+      },
+    };
 
     const pending = new Set<Promise<void>>();
     const track = (job: Promise<void>) => {
@@ -385,23 +525,46 @@ export function createIngatanProvider(
         if (!ok) warn(EPISODE_UNSUPPORTED_WARNING);
       }),
     );
+    // One `episode capture` at a time, in turn order: a prompt right after another must not start a
+    // second Python process or let episodes land swapped.
+    let captureChain: Promise<void> = Promise.resolve();
     const session: MemorySession = {
       label: brief.label,
       guidance: buildGuidance(conn.tools.map((t) => t.name)),
-      contextProvider: createBriefContextProvider(brief.block),
+      contextProvider,
       tools,
+      async flush(dropped: Message[], signal: AbortSignal) {
+        if (!rememberTool || dropped.length === 0) return;
+        const candidates: string[] = [];
+        for (const m of dropped) {
+          if (m.role !== "user") continue;
+          const text = m.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+          for (const d of extractDirectives(text)) {
+            if (!rememberedDirectives.has(d)) candidates.push(d);
+          }
+        }
+        for (const item of candidates.slice(0, 10)) {
+          if (signal.aborted) return;
+          rememberedDirectives.add(item);
+          try {
+            await callWithReconnect("remember", { text: item }, signal);
+          } catch (e) {
+            warn(`Memory: pre-compaction flush failed: ${errorMessage(e)}`);
+          }
+        }
+      },
       async onTurnEnd(snapshot: TurnSnapshot) {
         if (snapshot.stopReason !== "end_turn" || snapshot.userText.trim() === "") return;
-        track(
-          supported.then(async (ok) => {
-            if (!ok) return;
-            const r = await captureEpisode(
-              { runner, command, cwd: ctx.cwd, env },
-              { userText: snapshot.userText, assistantText: snapshot.assistantText, sessionId: snapshot.sessionId },
-            );
-            if (!r.ok) warn(`Memory: episode capture failed: ${r.error}`);
-          }),
-        );
+        const job = captureChain.then(async () => {
+          if (!(await supported)) return;
+          const r = await captureEpisode(
+            { runner, command, cwd: ctx.cwd, env },
+            { userText: snapshot.userText, assistantText: snapshot.assistantText, sessionId: snapshot.sessionId },
+          );
+          if (!r.ok) warn(`Memory: episode capture failed: ${r.error}`);
+        });
+        captureChain = job.catch(() => {});
+        track(job);
       },
       async stop() {
         if (pending.size > 0) {

@@ -44,8 +44,9 @@ describe("Agent resume", () => {
     await second.agent.prompt("two");
     const sent = second.llm.requests[0]!.messages;
     expect(sent).toHaveLength(replay.messages.length + 1);
-    // The outgoing copy ends with the prompt plus the ephemeral status line (usage was restored).
-    expect(textOfMessage(sent[sent.length - 1])).toStartWith("two\n[karsa status:");
+    // The message is the bare prompt; the ephemeral status line is the request trailer (usage was restored).
+    expect(textOfMessage(sent[sent.length - 1])).toBe("two");
+    expect(second.llm.requests[0]!.trailer).toStartWith("[karsa status:");
   });
 
   test("no context blocks again and onSessionStart is not called again", async () => {

@@ -247,6 +247,47 @@ describe("parseSessionLog", () => {
     expect(parseSessionLog("not json\n").ok).toBe(false);
   });
 
+  test("compaction/run preserves keepRecent below 4 (e.g. from keepRecentTokens) and collects tool/result outputPaths", () => {
+    const msgs = [
+      env("user/message", 1, { text: "one" }),
+      env("assistant/message", 2, { message: { role: "assistant", content: [{ type: "tool_call", id: "c1", name: "bash", args: {} }], stopReason: "tool_use" }, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, cost: 0 }),
+      env("tool/result", 3, { toolCallId: "c1", isError: false, content: [{ type: "text", text: "big" }], outputPath: "/tmp/out/c1.txt" }),
+      env("user/message", 4, { text: "two" }),
+      env("assistant/message", 5, { message: { role: "assistant", content: [{ type: "text", text: "hi" }], stopReason: "end_turn" }, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, cost: 0 }),
+      env("compaction/run", 6, { summary: "sum", keepRecent: 2, droppedMessages: 3 }),
+    ];
+    const r = replaySession(lines(header, ...msgs));
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    // Summary + last 2 messages (user "two", assistant "hi"). Clamping >= 4 would wrongly keep 20.
+    expect(r.replay.messages).toHaveLength(3);
+    expect(r.replay.messages[1]).toEqual({ role: "user", content: [{ type: "text", text: "two" }] });
+    expect(r.replay.outputPaths).toEqual({ c1: "/tmp/out/c1.txt" });
+  });
+
+  test("tolerant mode skips a corrupt middle line, lists it, and keeps it in validText; strict stays an error", () => {
+    const good1 = env("user/message", 1, { text: "first" });
+    const good2 = env("user/message", 2, { text: "second" });
+    const text = lines(header, good1) + "{this line is corrupt\n" + lines(good2);
+    expect(parseSessionLog(text).ok).toBe(false); // strict is the default
+    expect(replaySession(text).ok).toBe(false);
+    const r = parseSessionLog(text, { tolerant: true });
+    expect(r.ok && r.log.entries.map((e) => e.seq)).toEqual([1, 2]);
+    expect(r.ok && r.log.skippedLines).toEqual([3]);
+    expect(r.ok && r.log.validText).toBe(text); // nothing deleted
+    const replay = replaySession(text, { tolerant: true });
+    expect(replay.ok && replay.replay.messages).toHaveLength(2);
+    expect(replay.ok && replay.replay.lastSeq).toBe(2);
+    // An intact log reports nothing skipped; a bad header is still fatal in tolerant mode.
+    const intact = parseSessionLog(lines(header, good1), { tolerant: true });
+    expect(intact.ok && intact.log.skippedLines).toEqual([]);
+    expect(parseSessionLog("not json\n" + lines(good1), { tolerant: true }).ok).toBe(false);
+    // A torn tail is still just a torn tail.
+    const torn = parseSessionLog(text + '{"type":"assis', { tolerant: true });
+    expect(torn.ok && torn.log.tornTail).toBe(true);
+    expect(torn.ok && torn.log.skippedLines).toEqual([3]);
+  });
+
   test("CRLF line endings and blank lines are fine", () => {
     const text = lines(header, env("user/message", 1, { text: "hi" })).replace(/\n/g, "\r\n") + "\r\n";
     const r = parseSessionLog(text);

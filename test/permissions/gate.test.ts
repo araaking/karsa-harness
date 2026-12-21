@@ -610,6 +610,27 @@ describe("skill deletes ask every time", () => {
     expect(await classify({ store }, manageCall("delete"))).toBe("ask");
   });
 
+  // import_url writes remote instructions into a persistent skill: confirmed one call at a time, like a delete.
+  test("import_url offers only once/reject, and --allow-all does not cover it (an explicit tool allow does)", async () => {
+    const { asked } = await verdictOf({}, manageCall("import_url", "https://example.com/SKILL.md"));
+    expect(asked?.options.map((o) => o.id)).toEqual(["allow_once", "reject_once"]);
+    expect(await classify({ allowAll: true }, manageCall("import_url", "https://example.com/SKILL.md"))).toBe("ask");
+    expect(await classify({ allow: ["skill_manage"] }, manageCall("import_url", "https://example.com/SKILL.md"))).toBe("allow");
+  });
+
+  test("neither a saved whole-tool rule nor a session grant from a patch covers import_url", async () => {
+    const store = createMemoryRuleStore([{ kind: "tool", tool: "skill_manage" }]);
+    expect(await classify({ store }, manageCall("import_url", "https://example.com/SKILL.md"))).toBe("ask");
+
+    const { ask, requests } = answering(select("allow_session"));
+    const { gate } = makeGate({ mode: "interactive", ask });
+    await gate(manageCall("patch", "foo", "p1"), signal);
+    await gate(manageCall("patch", "bar", "p2"), signal);
+    expect(requests).toHaveLength(1);
+    await gate(manageCall("import_url", "https://example.com/SKILL.md", "i1"), signal);
+    expect(requests).toHaveLength(2);
+  });
+
   test("symlinked folder escape and config rule matching search tools are caught by resolved target", async () => {
     const { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
@@ -648,5 +669,167 @@ describe("skill deletes ask every time", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("protected targets: .git and Karsa's data folder (BUG-25)", () => {
+  const gitConfig = `${CWD}/.git/config`;
+  const hook = `${CWD}/.git/hooks/pre-commit`;
+  const protectedFiles = [gitConfig, hook, `${CWD}/sub/.git/config`, "/work/proj/.git/info/exclude", `${CWD}/.karsa/permissions.json`];
+
+  /** An interactive gate answering `answer` to every prompt. */
+  function answered(answer: string, s: GateSetup = {}) {
+    const { ask, requests } = answering(select(answer));
+    return { ...makeGate({ ...s, mode: "interactive", ask }), requests };
+  }
+
+  test.each(protectedFiles)("a write session grant does not cover %s, but does cover ordinary files", async (file) => {
+    const { gate, requests } = answered("allow_session");
+    await gate(fileCall("write", `${CWD}/notes.txt`, "c0"), signal); // the user grants write for the session
+    expect(requests).toHaveLength(1);
+    expect(await gate(fileCall("write", `${CWD}/other.txt`, "c1"), signal)).toEqual({ decision: "allow", source: "rule" });
+    expect(requests).toHaveLength(1);
+    await gate(fileCall("write", file, "c2"), signal);
+    expect(requests).toHaveLength(2); // asked
+    await gate(fileCall("edit", file, "c3"), signal);
+    expect(requests).toHaveLength(3);
+  });
+
+  test("the request for a protected write offers neither a session grant nor an \"always in this folder\" rule", async () => {
+    const { asked } = await verdictOf({}, fileCall("write", gitConfig));
+    expect(asked?.options.map((o) => o.id)).toEqual(["allow_once", "reject_once"]);
+    const ordinary = await verdictOf({}, fileCall("write", `${CWD}/notes.txt`));
+    expect(ordinary.asked?.options.map((o) => o.id)).toEqual(["allow_once", "allow_always", "allow_session", "reject_once"]);
+  });
+
+  test("a saved \"always write in this folder\" rule does not cover .git; the same rule covers notes.txt", async () => {
+    const store = createMemoryRuleStore([
+      { kind: "tool_in_cwd", tool: "write", cwd: CWD },
+      { kind: "tool_in_cwd", tool: "edit", cwd: CWD },
+    ]);
+    expect(await classify({ store }, fileCall("write", `${CWD}/notes.txt`))).toBe("allow");
+    expect(await classify({ store }, fileCall("write", gitConfig))).toBe("ask");
+    expect(await classify({ store }, fileCall("edit", hook))).toBe("ask");
+    expect(await classify({ store }, fileCall("write", `${CWD}/.karsa/x.json`))).toBe("ask");
+  });
+
+  test("--allow-all still asks for protected writes; ordinary writes and .env reads behave as before", async () => {
+    expect(await classify({ allowAll: true }, fileCall("write", gitConfig))).toBe("ask");
+    expect(await classify({ allowAll: true }, fileCall("write", hook))).toBe("ask");
+    expect(await classify({ allowAll: true }, fileCall("write", `${CWD}/notes.txt`))).toBe("allow");
+    expect(await classify({ allowAll: true }, fileCall("write", "/etc/x"))).toBe("allow");
+    expect(await classify({}, bash("cat .env"))).toBe("ask");
+  });
+
+  test("an explicit config allow rule still wins", async () => {
+    const rules: Rule[] = [{ action: "write", resource: `${CWD}/.git/*`, effect: "allow" }];
+    expect(await classify({ rules, allowAll: true }, fileCall("write", gitConfig))).toBe("allow");
+    expect(await classify({ rules }, fileCall("write", gitConfig))).toBe("allow");
+  });
+
+  test("--allow write (an explicit flag) still wins, like a config rule", async () => {
+    expect(await classify({ allow: ["write"] }, fileCall("write", gitConfig))).toBe("allow");
+  });
+
+  test("unattended: a protected write is denied even with --allow-all", async () => {
+    const { gate } = makeGate({ allowAll: true, mode: "unattended" });
+    expect((await gate(fileCall("write", gitConfig), signal)).decision).toBe("deny");
+    expect((await gate(fileCall("write", `${CWD}/notes.txt`), signal)).decision).toBe("allow");
+  });
+
+  test("`..` and mixed spellings do not hide .git", async () => {
+    expect(await classify({ allowAll: true }, fileCall("write", `${CWD}/src/../.git/config`))).toBe("ask");
+    expect(await classify({ allowAll: true }, fileCall("write", ".git/config"))).toBe("ask");
+    expect(await classify({ allowAll: true }, fileCall("write", `${CWD}/.GIT/config`))).toBe("ask");
+  });
+
+  test("a symlink into .git does not hide it", async () => {
+    const { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "karsa-prot-")));
+    try {
+      const work = join(root, "work");
+      mkdirSync(join(work, ".git"), { recursive: true });
+      symlinkSync(join(work, ".git"), join(work, "innocent"), "junction");
+      const verdict = await classify({ cwd: work, platform: process.platform, allowAll: true }, fileCall("write", join(work, "innocent", "config")));
+      expect(verdict).toBe("ask");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("policy level: repoConfigTouched switches the built-in git allow and saved git prefixes off, nothing else", async () => {
+    const { evaluate, sessionGrantApplies } = await import("../../src/permissions/policy");
+    const ctx = {
+      cwd: CWD, platform: "linux" as const, rules: [], allow: [], allowAll: false, saved: [],
+      irreversibleTools: new Set(["forget"]), defaultAllowTools: new Set(["note"]), knownTools: KNOWN,
+    };
+    expect(evaluate(bash("git status"), ctx)).toEqual({ kind: "allow", step: "builtin" });
+    expect(evaluate(bash("git status"), { ...ctx, repoConfigTouched: true })).toEqual({ kind: "ask" });
+    expect(evaluate(bash("ls"), { ...ctx, repoConfigTouched: true })).toEqual({ kind: "allow", step: "builtin" });
+    const saved = [{ kind: "bash_prefix" as const, prefix: "git status" }];
+    expect(evaluate(bash("git status"), { ...ctx, saved })).toEqual({ kind: "allow", step: "saved" });
+    expect(evaluate(bash("git status"), { ...ctx, saved, repoConfigTouched: true })).toEqual({ kind: "ask" });
+    // the grant check on its own
+    const grantCtx = { irreversibleTools: new Set<string>(), cwd: CWD, platform: "linux" as const };
+    expect(sessionGrantApplies(fileCall("write", gitConfig), grantCtx)).toBe(false);
+    expect(sessionGrantApplies(fileCall("edit", `${CWD}/a.ts`), grantCtx)).toBe(true);
+    expect(sessionGrantApplies(fileCall("write", gitConfig), { irreversibleTools: new Set<string>() })).toBe(false);
+  });
+
+  describe("once the session let something write into .git, the git allows are off", () => {
+    const GIT_COMMANDS = ["git status", "git diff", "git log --oneline", "git show HEAD"];
+
+    test.each(GIT_COMMANDS)("%s is allowed in a fresh session", async (cmd) => {
+      expect(await classify({}, bash(cmd))).toBe("allow");
+    });
+
+    test.each(GIT_COMMANDS)("%s asks after an approved write to .git/config", async (cmd) => {
+      const { gate, requests } = answered("allow_once");
+      await gate(fileCall("write", gitConfig, "w1"), signal); // the user said yes, once
+      expect(requests).toHaveLength(1);
+      await gate(bash(cmd, "b1"), signal);
+      expect(requests).toHaveLength(2); // the built-in allow is gone
+      expect(requests[1]?.tool).toBe("bash");
+    });
+
+    test("a write allowed by an explicit rule disables it too; non-git read-only commands stay allowed", async () => {
+      const { gate, requests } = answered("reject_once", { rules: [{ action: "write", resource: "*", effect: "allow" }] });
+      expect(await gate(fileCall("write", hook, "w1"), signal)).toEqual({ decision: "allow", source: "rule" });
+      expect(requests).toHaveLength(0);
+      await gate(bash("git status", "b1"), signal);
+      expect(requests).toHaveLength(1);
+      expect(await gate(bash("ls -la", "b2"), signal)).toEqual({ decision: "allow", source: "rule" });
+      expect(await gate(bash("cat README.md", "b3"), signal)).toEqual({ decision: "allow", source: "rule" });
+      expect(requests).toHaveLength(1);
+    });
+
+    test("so does an approved `git config` or a command that names .git", async () => {
+      for (const touch of ["git config core.fsmonitor ./x.sh", "echo x >> .git/config", "cp hook.sh .git/hooks/pre-commit"]) {
+        const { gate, requests } = answered("allow_once");
+        await gate(bash(touch, "t1"), signal);
+        const before = requests.length;
+        await gate(bash("git status", "t2"), signal);
+        expect(requests.length).toBe(before + 1);
+      }
+    });
+
+    test("a saved `git status` prefix no longer applies either, and a rejected write changes nothing", async () => {
+      const store = createMemoryRuleStore([{ kind: "bash_prefix", prefix: "git status" }]);
+      const rejected = answered("reject_once", { store });
+      await rejected.gate(fileCall("write", gitConfig, "w1"), signal); // rejected: nothing was written
+      expect(await rejected.gate(bash("git status", "b1"), signal)).toEqual({ decision: "allow", source: "rule" });
+      const approved = answered("allow_once", { store });
+      await approved.gate(fileCall("write", gitConfig, "w2"), signal);
+      await approved.gate(bash("git status", "b2"), signal);
+      expect(approved.requests).toHaveLength(2);
+    });
+
+    test("it is per session: a new gate starts clean", async () => {
+      const first = answered("allow_once");
+      await first.gate(fileCall("write", gitConfig, "w1"), signal);
+      expect(await classify({}, bash("git status"))).toBe("allow");
+    });
   });
 });

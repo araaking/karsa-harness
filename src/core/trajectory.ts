@@ -21,68 +21,159 @@ export interface ShareGptEntry {
 
 export const REDACTED = "[REDACTED]";
 
+// ---------------------------------------------------------------------------------------------
+// Secret redaction. Every pattern here is linear-time on adversarial input: no lazy unbounded
+// prefixes, every quantifier that can fail after scanning is bounded, and token-shaped patterns
+// start only at a run boundary (a lookbehind) so a long run cannot be rescanned from every offset.
+// ---------------------------------------------------------------------------------------------
+
+/** Words that make a key/variable name look like it carries a secret. */
+const SECRET_WORD =
+  /(?:api[_-]?key|access[_-]?key|account[_-]?key|shared[_-]?access[_-]?(?:key|signature)|token|secrets?|passwords?|passwd|passphrase|credentials?|private[_-]?key)/gi;
+/** Whole-name shapes: `*_pass`, `*_pwd`, `Authorization`, `Cookie` / `Set-Cookie`. */
+const SECRET_SEGMENT = /(?:^|[_-])pwd(?:$|[_-])|[_-]pass$|(?:^|[_-])authorization$|(?:^|[_-])cookies?$/i;
+
 /**
- * Masks secrets in exported text: PEM blocks, bearer/basic credentials in URLs, well-known API
- * key shapes (sk-…, AKIA…, ghp_…, xoxb-…, AIza…, hf_…), JWTs, `key = value` assignments whose
- * name looks secret, and long hex blobs. Deliberately conservative about ordinary prose: a
- * truncated value is replaced, the surrounding text is kept. This is a sharing safeguard, not
- * a guarantee — review an export before publishing it.
+ * Does this key/name look like it carries a secret? (Shared by the text rules and redactDeep.)
+ * A keyword followed by a lowercase letter is a different word (`tokenizer`, `secretary`,
+ * `max_tokens`), so it does not count.
  */
-/** Does this key/name look like it carries a secret? (Shared by the text patterns and redactDeep.) */
 function looksSecretName(name: string): boolean {
-  return /(?:api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?token|token|secret|password|passwd|pwd|credential|private[_-]?key)/i.test(
-    name,
-  );
+  if (name.length > 128 || name === "PWD") return false;
+  for (const m of name.matchAll(SECRET_WORD)) {
+    const next = name[(m.index ?? 0) + m[0].length];
+    if (next === undefined || !/[a-z]/.test(next)) return true;
+  }
+  return SECRET_SEGMENT.test(name);
 }
 
+/** `ENV_STYLE_KEY=value`: an all-caps name that contains KEY/SECRET/TOKEN/PASSWORD. */
+function looksSecretEnvName(name: string): boolean {
+  return /^[A-Z0-9_-]+$/.test(name) && /(?:KEY|SECRET|PASSWORD|PASSPHRASE|TOKEN(?!S(?:$|[_-])))/.test(name);
+}
+
+// `name [:=] ` where the name may be quoted (JSON `"password": …`, also JSON-escaped `\"password\":`).
+const ASSIGN_HEAD = /(?<![\w.-])\\?["']?([\w.-]{1,128})\\?["']?[ \t]{0,8}([:=])[ \t]{0,8}/g;
+// The value after it: quoted (spaces allowed), unterminated quote (to end of line), or bare.
+const ASSIGN_VALUE = /\\?"[^"\r\n]{0,8192}"|\\?'[^'\r\n]{0,8192}'|\\?["'][^\r\n]{0,8192}|(?![=>])[^\s,;"'\]]{1,8192}/y;
+
+/** Masks the value of every `name = value` / `"name": "value"` whose name looks secret. */
+function redactAssignments(text: string): string {
+  ASSIGN_HEAD.lastIndex = 0;
+  let out = "";
+  let last = 0;
+  for (let m = ASSIGN_HEAD.exec(text); m !== null; m = ASSIGN_HEAD.exec(text)) {
+    const name = m[1] ?? "";
+    if (!looksSecretName(name) && !(m[2] === "=" && looksSecretEnvName(name))) continue;
+    const valueStart = m.index + m[0].length;
+    if (text.startsWith(REDACTED, valueStart)) continue; // already masked (idempotence)
+    ASSIGN_VALUE.lastIndex = valueStart;
+    const v = ASSIGN_VALUE.exec(text);
+    if (v === null) continue;
+    out += text.slice(last, valueStart) + REDACTED;
+    last = valueStart + v[0].length;
+    ASSIGN_HEAD.lastIndex = last;
+  }
+  return out + text.slice(last);
+}
+
+/**
+ * Masks secrets in exported text: PEM blocks, credentials in URLs and URL queries, well-known
+ * vendor key shapes (sk-…, AKIA…, ghp_…, glpat-…, sk_live_…, npm_…, SG.…, ya29.…, xoxb-…, AIza…,
+ * hf_…, Slack webhooks, Telegram bot tokens), JWTs, Authorization / Cookie headers, `curl -u`,
+ * `key = value` assignments whose name looks secret (quoted or not), and long hex blobs.
+ * Deliberately conservative about ordinary prose: a truncated value is replaced, the surrounding
+ * text is kept. This is a sharing safeguard, not a guarantee — review an export before publishing.
+ * Linear-time: safe to run on any tool output.
+ */
 export function redactSecrets(text: string): string {
   let out = text;
   // PEM blocks; a truncated PEM (BEGIN without END — exactly what cut-off tool output looks like)
   // masks everything from BEGIN to the end of the text as well.
-  out = out.replace(/-----BEGIN [^-]+-----[\s\S]*?(?:-----END [^-]+-----|$)/g, REDACTED);
+  out = out.replace(/-----BEGIN [^-\r\n]{1,60}-----[\s\S]*?(?:-----END [^-\r\n]{1,60}-----|$)/g, REDACTED);
   // scheme://user:password@host and scheme://token@host
-  out = out.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+(?::[^/\s@]+)?@/gi, `$1${REDACTED}@`);
-  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, `Bearer ${REDACTED}`);
-  out = out.replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, `Basic ${REDACTED}`);
-  out = out.replace(/\b(?:sk|rk|pk)-(?:proj-)?[A-Za-z0-9_-]{8,}/g, REDACTED);
+  out = out.replace(
+    /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,30}:\/\/)[^/\s:@]{1,256}(?::[^/\s@]{1,256})?@/gi,
+    `$1${REDACTED}@`,
+  );
+  // Webhook URLs carry the secret in the path.
+  out = out.replace(/\bhooks\.slack\.com\/(services|workflows|triggers)\/[A-Za-z0-9/_-]{8,512}/g, `hooks.slack.com/$1/${REDACTED}`);
+  out = out.replace(/\bdiscord(?:app)?\.com\/api\/webhooks\/\d{5,25}\/[A-Za-z0-9_-]{20,512}/g, `discord.com/api/webhooks/${REDACTED}`);
+  // Headers: the whole value, scheme included.
+  out = out.replace(
+    /\b((?:proxy-)?authorization["']?[ \t]{0,8}[:=][ \t]{0,8}["']?)[^\r\n"']+/gi,
+    `$1${REDACTED}`,
+  );
+  out = out.replace(/\b((?:set-)?cookie[ \t]{0,8}:[ \t]{0,8})[^\r\n]+/gi, `$1${REDACTED}`);
+  // curl -u user:pass / --user user:pass
+  out = out.replace(
+    /(\bcurl\b[^\n]{0,300}?\s(?:-u|--user)(?:[ \t]+|=))("[^"\n]*"|'[^'\n]*'|\S+)/g,
+    (all, head: string, cred: string) => (cred.includes(":") ? `${head}${REDACTED}` : all),
+  );
+  out = out.replace(/\bBearer[ \t]{1,20}[A-Za-z0-9._~+/=-]{8,2048}/gi, `Bearer ${REDACTED}`);
+  // `Basic <base64>`: prose like "Basic information" has no digit, symbol or inner capital.
+  out = out.replace(/\bBasic[ \t]{1,20}([A-Za-z0-9+/=]{8,2048})/gi, (all, cred: string) =>
+    /[0-9+/=]|.[A-Z]/.test(cred) ? `Basic ${REDACTED}` : all,
+  );
+  // URL query parameters that carry credentials: ?key=…, &access_token=…, &sig=…
+  out = out.replace(
+    /([?&](?:x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|sig|signature|key|apikey|[\w-]{0,40}(?:token|secret|password|passwd|api[_-]?key))=)(?!\[REDACTED\])[^&\s#"'<>)\]]{1,2048}/gi,
+    `$1${REDACTED}`,
+  );
+  // Vendor key shapes.
+  out = out.replace(/\b(?:sk|rk|pk)-(?:proj-)?[A-Za-z0-9_-]{8,1024}/g, REDACTED);
+  out = out.replace(/(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,1024}/g, REDACTED);
+  out = out.replace(/(?<![A-Za-z0-9])whsec_[A-Za-z0-9]{16,1024}/g, REDACTED);
   out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, REDACTED);
-  out = out.replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, REDACTED);
-  out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, REDACTED);
-  out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, REDACTED);
-  out = out.replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, REDACTED);
-  out = out.replace(/\bhf_[A-Za-z0-9]{20,}\b/g, REDACTED);
-  // JWT: three base64url segments, header starting with eyJ
-  out = out.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, REDACTED);
+  out = out.replace(/\bgh[pousr]_[A-Za-z0-9]{20,1024}\b/g, REDACTED);
+  out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{20,1024}\b/g, REDACTED);
+  out = out.replace(/(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,1024}/g, REDACTED);
+  out = out.replace(/(?<![A-Za-z0-9])npm_[A-Za-z0-9]{30,1024}/g, REDACTED);
+  out = out.replace(/(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,256}\.[A-Za-z0-9_-]{16,256}/g, REDACTED);
+  out = out.replace(/(?<![A-Za-z0-9])ya29\.[A-Za-z0-9_-]{20,1024}/g, REDACTED);
+  out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,1024}\b/g, REDACTED);
+  out = out.replace(/\bAIza[A-Za-z0-9_-]{20,1024}\b/g, REDACTED);
+  out = out.replace(/\bhf_[A-Za-z0-9]{20,1024}\b/g, REDACTED);
+  // Telegram bot token: <8-10 digits>:<~35 chars>
+  out = out.replace(/(?<!\d)\d{8,10}:[A-Za-z0-9_-]{30,50}(?![A-Za-z0-9_-])/g, REDACTED);
+  // JWT: three base64url segments, header starting with eyJ (the signature may be empty: alg none)
+  out = out.replace(
+    /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{0,4096}/g,
+    REDACTED,
+  );
   // Long opaque blobs (64+ hex chars: hashes are 40, keys-as-hex are longer).
-  out = out.replace(/\b[0-9a-fA-F]{64,}\b/g, REDACTED);
-  // name [=:] value where the name looks secret. The name may be QUOTED (JSON: `"password": "…"`)
-  // and may carry a prefix (`my_password`, `aws_secret_access_key`: `_` is a word char, so no `\b`
-  // anchor before the secret-looking part). The value may be quoted or bare.
-  out = out.replace(
-    /((?:["']?[\w-]*?(?:api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?token|token|secret|password|passwd|pwd|credential|private[_-]?key)[\w-]*["']?)\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;"'\]]+)/gi,
-    `$1${REDACTED}`,
-  );
-  // ENV_STYLE_KEY=value (spaces around `=` allowed, value may be quoted)
-  out = out.replace(
-    /\b([A-Za-z][\w-]*(?:KEY|SECRET|TOKEN|PASSWORD)[\w-]*\s*=\s*)("[^"]*"|'[^']*'|[^\s"']+)/g,
-    `$1${REDACTED}`,
-  );
-  return out;
+  out = out.replace(/(?<![A-Za-z0-9])[0-9a-fA-F]{64,}(?![A-Za-z0-9])/g, REDACTED);
+  // name [=:] value where the name looks secret (quoted or bare, with any prefix: `my_password`).
+  return redactAssignments(out);
 }
 
-function redactDeep(value: unknown): unknown {
-  if (typeof value === "string") return redactSecrets(value);
-  if (Array.isArray(value)) return value.map(redactDeep);
+const MAX_DEPTH = 100;
+
+function redactValue(value: unknown, forced: boolean, depth: number): unknown {
+  if (depth > MAX_DEPTH) return REDACTED;
+  if (typeof value === "string") return forced ? (value === "" ? value : REDACTED) : redactSecrets(value);
+  if (typeof value === "number") return forced ? REDACTED : value;
+  if (Array.isArray(value)) return value.map((v) => redactValue(v, forced, depth + 1));
   if (typeof value === "object" && value !== null) {
+    if (ArrayBuffer.isView(value)) return value;
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      // A secret-looking KEY redacts its whole string value — this is the JSON tool-args shape
+      // A secret-looking KEY masks everything under it — the JSON tool-args shape
       // (`{password: "hunter2"}`) where the bare value alone carries no recognizable pattern.
-      out[k] = typeof v === "string" && v !== "" && looksSecretName(k) ? REDACTED : redactDeep(v);
+      out[k] = redactValue(v, forced || looksSecretName(k), depth + 1);
     }
     return out;
   }
   return value;
+}
+
+/**
+ * Masks secrets in a structured value (tool-call args, message objects) BEFORE it is serialised:
+ * every string goes through {@link redactSecrets}, and the value under a secret-named key
+ * (`password`, `token`, `api_key`, `authorization`, `cookie`, …) is masked whole. Returns a copy.
+ */
+export function redactDeep<T>(value: T): T {
+  return redactValue(value, false, 0) as T;
 }
 
 export interface TrajectoryOptions {
@@ -102,11 +193,17 @@ function isoOf(ms: number): string {
   return Number.isNaN(d.getTime()) ? "" : d.toISOString();
 }
 
-function toolResponse(message: Extract<Message, { role: "tool" }>, names: Map<string, string>): string {
+function toolResponse(
+  message: Extract<Message, { role: "tool" }>,
+  names: Map<string, string>,
+  mask: (text: string) => string,
+): string {
+  // Mask the text BEFORE it goes into the JSON envelope: once serialised, quotes and newlines are
+  // escaped (`\"password\": \"x\"`) and the assignment patterns no longer see the raw shape.
   const body: Record<string, unknown> = {
     tool_call_id: message.toolCallId,
     name: names.get(message.toolCallId) ?? "",
-    content: textOf(message.content, "\n"),
+    content: mask(textOf(message.content, "\n")),
   };
   if (message.isError) body.is_error = true;
   return `<tool_response>${JSON.stringify(body)}</tool_response>`;
@@ -115,13 +212,18 @@ function toolResponse(message: Extract<Message, { role: "tool" }>, names: Map<st
 /**
  * ShareGPT view: `system` (when the log recorded it), `human` (context blocks and text, as the
  * model saw them), `gpt` (text plus `<tool_call>` blocks) and `tool` (consecutive results merged,
- * one `<tool_response>` each). Opaque provider blocks such as thinking are dropped.
+ * one `<tool_response>` each). Opaque provider blocks such as thinking are dropped. Secrets are
+ * masked per piece (text, tool-call args as a structure, tool output) before anything is
+ * serialised, never over the finished JSON.
  */
 export function toShareGpt(replay: ReplayResult, opts: TrajectoryOptions = {}): ShareGptEntry {
+  const redact = opts.redact ?? true;
+  const mask = (text: string): string => (redact ? redactSecrets(text) : text);
+  const maskArgs = (args: unknown): unknown => (redact ? redactDeep(args) : args);
   const conversations: ShareGptTurn[] = [];
   const names = new Map<string, string>();
   if (typeof replay.header.system === "string" && replay.header.system !== "") {
-    conversations.push({ from: "system", value: replay.header.system });
+    conversations.push({ from: "system", value: mask(replay.header.system) });
   }
 
   let toolBatch: string[] = [];
@@ -132,31 +234,28 @@ export function toShareGpt(replay: ReplayResult, opts: TrajectoryOptions = {}): 
 
   for (const m of replay.messages) {
     if (m.role === "tool") {
-      toolBatch.push(toolResponse(m, names));
+      toolBatch.push(toolResponse(m, names, mask));
       continue;
     }
     flushTools();
     if (m.role === "user") {
-      conversations.push({ from: "human", value: textOf(m.content, "\n\n") });
+      conversations.push({ from: "human", value: mask(textOf(m.content, "\n\n")) });
       continue;
     }
     const parts: string[] = [];
     const text = textOf(m.content, "");
-    if (text !== "") parts.push(text);
+    if (text !== "") parts.push(mask(text));
     for (const c of m.content) {
       if (c.type !== "tool_call") continue;
       names.set(c.id, c.name);
-      parts.push(`<tool_call>${JSON.stringify({ name: c.name, arguments: c.args })}</tool_call>`);
+      parts.push(`<tool_call>${JSON.stringify({ name: c.name, arguments: maskArgs(c.args) })}</tool_call>`);
     }
     conversations.push({ from: "gpt", value: parts.join("\n") });
   }
   flushTools();
 
-  const redact = opts.redact ?? true;
   return {
-    conversations: redact
-      ? conversations.map((t) => ({ from: t.from, value: redactSecrets(t.value) }))
-      : conversations,
+    conversations,
     model: replay.header.model,
     session_id: replay.header.id,
     completed: replay.lastReason === "end_turn",

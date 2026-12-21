@@ -23,6 +23,12 @@ describe("runVerifyCommand (real shell)", () => {
     expect(bad.output).toContain("oops");
   }, 30_000);
 
+  test("the verify command sees the same filtered environment as the bash tool", async () => {
+    const baseEnv = { ...process.env, KARSA_V_TOKEN: "t", KARSA_V_DATABASE_URL: "d", KARSA_V_COOKIE: "c", KARSA_V_PLAIN: "ok" };
+    const run = await runVerifyCommand('echo "[$KARSA_V_TOKEN$KARSA_V_DATABASE_URL$KARSA_V_COOKIE] $KARSA_V_PLAIN"', tmp.dir, { baseEnv });
+    expect(run.output).toContain("[] ok");
+  }, 30_000);
+
   test("times out instead of hanging", async () => {
     const run = await runVerifyCommand("sleep 10", tmp.dir, { timeoutS: 1 });
     expect(run.timedOut).toBe(true);

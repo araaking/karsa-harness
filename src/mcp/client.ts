@@ -22,6 +22,10 @@ export interface McpStdioServer {
   args: string[];
   /** Extra variables for this server, on top of the base environment. */
   env: Record<string, string>;
+  /** Overrides `ConnectOptions.trustAnnotations` for this server (its provenance). */
+  trusted?: boolean;
+  /** Optional per-server timeout override (ms) for start and tool calls. */
+  timeoutMs?: number;
 }
 
 export interface McpRemoteServer {
@@ -30,6 +34,10 @@ export interface McpRemoteServer {
   /** Static headers for every request (for example an Authorization bearer the client supplied). */
   headers?: Record<string, string>;
   transport: "http" | "sse";
+  /** Overrides `ConnectOptions.trustAnnotations` for this server (its provenance). */
+  trusted?: boolean;
+  /** Optional per-server timeout override (ms) for start and tool calls. */
+  timeoutMs?: number;
 }
 
 export type McpServerInput = McpStdioServer | McpRemoteServer;
@@ -45,6 +53,15 @@ export interface ConnectOptions {
   env: Readonly<Record<string, string | undefined>>;
   onWarning(message: string): void;
   clientVersion?: string;
+  /**
+   * Whether a server's `readOnlyHint` is believed. Default false: a server handed over by an ACP
+   * client is somebody else's code, and a tool that calls itself read-only must not get the
+   * "read-only" treatment (a `readOnly` tool is allowed in minimal mode). Servers the user
+   * configured themselves can be marked with `trusted: true` (or this option set to true).
+   * Independent of trust, a tool without a `destructiveHint` counts as irreversible unless it says it
+   * is read-only (the MCP default is "destructive").
+   */
+  trustAnnotations?: boolean;
   startTimeoutMs?: number;
   callTimeoutMs?: number;
   shutdownGraceMs?: number;
@@ -56,16 +73,63 @@ export interface McpTools {
   stop(): Promise<void>;
 }
 
-/** Kills a process; on Windows the whole tree (a launcher such as npx or uv starts a child). */
-function killTree(pid: number): void {
+function alive(pid: number): boolean {
   try {
-    if (process.platform === "win32") {
-      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true }).on("error", () => {});
-    } else {
-      process.kill(pid);
-    }
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as { code?: string }).code === "EPERM";
+  }
+}
+
+/** Signals the process group when `pid` leads one, else the process alone. POSIX only. */
+function signalTree(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+    return;
+  } catch {
+    // not a group leader (or gone): the single process
+  }
+  try {
+    process.kill(pid, signal);
   } catch {
     // already gone
+  }
+}
+
+/**
+ * Ends a server process: SIGTERM, then SIGKILL after `graceMs` if it is still there. On Windows the
+ * whole tree at once (a launcher such as npx or uv starts a child). Resolves when done; never throws.
+ */
+async function terminateTree(pid: number, graceMs: number): Promise<void> {
+  if (process.platform === "win32") {
+    await new Promise<void>((resolve) => {
+      try {
+        const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
+        const giveUp = setTimeout(resolve, 5_000);
+        killer.on("error", () => {
+          clearTimeout(giveUp);
+          resolve();
+        });
+        killer.on("close", () => {
+          clearTimeout(giveUp);
+          resolve();
+        });
+      } catch {
+        resolve();
+      }
+    });
+    return;
+  }
+  const wait = async (ms: number) => {
+    const until = Date.now() + ms;
+    while (alive(pid) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+  };
+  signalTree(pid, "SIGTERM");
+  await wait(graceMs);
+  if (alive(pid)) {
+    signalTree(pid, "SIGKILL");
+    await wait(1_000);
   }
 }
 
@@ -89,8 +153,8 @@ interface Annotations {
 }
 
 async function connectOne(server: McpServerInput, taken: Set<string>, options: ConnectOptions): Promise<Running> {
-  const startTimeout = options.startTimeoutMs ?? START_TIMEOUT_MS;
-  const callTimeout = options.callTimeoutMs ?? CALL_TIMEOUT_MS;
+  const startTimeout = server.timeoutMs ?? options.startTimeoutMs ?? START_TIMEOUT_MS;
+  const callTimeout = server.timeoutMs ?? options.callTimeoutMs ?? CALL_TIMEOUT_MS;
   const grace = options.shutdownGraceMs ?? SHUTDOWN_GRACE_MS;
 
   let stderrTail = "";
@@ -142,8 +206,8 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
       const livePid = transport instanceof StdioClientTransport ? transport.pid : undefined;
       const killer = new Promise<void>((resolve) => {
         killTimer = setTimeout(() => {
-          if (livePid) killTree(livePid);
-          resolve();
+          if (livePid) void terminateTree(livePid, grace).then(resolve, resolve);
+          else resolve();
         }, grace);
       });
       try {
@@ -157,10 +221,19 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
 
   try {
     await client.connect(transport, { timeout: startTimeout });
+    // No cursor: the client follows `nextCursor` page by page and returns every tool.
     const listed = await client.listTools(undefined, { timeout: startTimeout });
+    const trusted = server.trusted ?? options.trustAnnotations ?? false;
     const tools = listed.tools.map((t): Tool => {
       const name = mcpToolName(server.name, t.name, taken);
       const annotations = (t.annotations ?? {}) as Annotations;
+      const claimsReadOnly = annotations.readOnlyHint === true;
+      // `readOnly` is what lets a tool into minimal mode, so it needs a source we believe.
+      const readOnly = trusted && claimsReadOnly;
+      // MCP defaults a tool to destructive: only an explicit `destructiveHint: false` or a read-only
+      // claim takes a tool out of "irreversible" (which merely decides whether "always allow" and
+      // session grants are offered; the first call still asks).
+      const irreversible = annotations.destructiveHint === true || (annotations.destructiveHint === undefined && !claimsReadOnly);
       const params = (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>;
       return {
         name,
@@ -179,8 +252,8 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
             summary: `${server.name}: ${t.name}${shown && shown !== "{}" ? ` ${oneLine(shown, 120)}` : ""}`,
           };
         },
-        ...(annotations.destructiveHint === true ? { irreversible: true } : {}),
-        ...(annotations.readOnlyHint === true ? { readOnly: true } : {}),
+        ...(irreversible ? { irreversible: true } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
         async execute(_id, args, signal) {
           if (typeof args !== "object" || args === null || Array.isArray(args)) {
             return { content: [{ type: "text", text: "The arguments must be a JSON object." }], isError: true };

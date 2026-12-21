@@ -182,4 +182,28 @@ describe("Agent compactNow with an injected summarizer", () => {
     expect(replayed.replay.usage.input).toBe(h.agent.usage.input);
     expect(replayed.replay.usage.output).toBe(h.agent.usage.output);
   });
+
+  test("prices compaction usage with the summarizer's returned model when set", async () => {
+    const pricedModels: string[] = [];
+    const long = "word ".repeat(160);
+    const h = makeAgent([textReply(long), textReply(long), textReply(long)], {
+      compactWith: async () => ({
+        summary: "## Goal\nCheaper summary",
+        usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0 },
+        model: "cheap-model",
+      }),
+      limits: { compaction: { keepRecent: 4 } },
+      costOf: (m) => {
+        pricedModels.push(m);
+        return m === "cheap-model" ? 0.01 : 1.0;
+      },
+    });
+    await h.agent.prompt("first");
+    await h.agent.prompt("second");
+    await h.agent.prompt("third");
+    const before = h.agent.cost ?? 0;
+    expect(await h.agent.compactNow()).toBe(true);
+    expect(pricedModels).toContain("cheap-model");
+    expect((h.agent.cost ?? 0) - before).toBeCloseTo(0.01, 6);
+  });
 });

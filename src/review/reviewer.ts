@@ -262,9 +262,13 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     const history = digestHistory(options.source.messages, options.tail ?? DIGEST_TAIL);
     const cur: Current = { kind: runKind, run: undefined, done: Promise.resolve(), cancelled: false };
     current = cur;
-    cur.done = execute(runKind, kind, history, cur, consumed).finally(() => {
-      if (current === cur) current = undefined;
-    });
+    // `execute` guards its own work, but bookkeeping after the guarded block can still throw
+    // (a malformed usage object, for one); nothing may escape as an unhandled rejection.
+    cur.done = execute(runKind, kind, history, cur, consumed)
+      .catch(internalError)
+      .finally(() => {
+        if (current === cur) current = undefined;
+      });
     return cur;
   }
 

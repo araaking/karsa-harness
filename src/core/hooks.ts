@@ -49,6 +49,11 @@ export interface Hooks {
    */
   afterToolCall?(call: ToolCallInfo, result: ToolResult, signal?: AbortSignal): Promise<ToolResult>;
   /**
+   * Optional: called before compaction drops older messages (e.g. to flush durable facts to memory).
+   * Must be time-bounded by the caller; throwing never blocks compaction.
+   */
+  beforeCompaction?(dropped: Message[], signal: AbortSignal): Promise<void>;
+  /**
    * Fires ONCE PER `prompt()` call, after `agent_end` is emitted, for EVERY stop reason
    * (the snapshot carries `stopReason`; consumers decide what to do with it). Note this is
    * unrelated to the `turn_start` / `turn_end` events, which delimit one model call.
@@ -56,9 +61,13 @@ export interface Hooks {
   onTurnEnd(snapshot: TurnSnapshot): Promise<void>;
 }
 
-/** Supplies tagged blocks that are prepended to the FIRST user message of a session. */
+/**
+ * Supplies tagged blocks prepended to user messages. `session` (default) runs once on the first
+ * prompt; `prompt` runs on every prompt and receives the user's own text.
+ */
 export interface ContextProvider {
-  blocks(): Promise<string[]>;
+  scope?: "session" | "prompt";
+  blocks(query?: string): Promise<string[]>;
 }
 
 export interface PermissionRequest {
@@ -73,3 +82,21 @@ export interface PermissionRequest {
 export type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
 
 export type AskPermission = (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionOutcome>;
+
+export interface AskUserOption {
+  id: string;
+  label: string;
+}
+
+export interface AskUserRequest {
+  question: string;
+  options?: AskUserOption[];
+  allowFreeText?: boolean;
+}
+
+export type AskUserAnswer =
+  | { kind: "option"; id: string }
+  | { kind: "text"; text: string }
+  | { kind: "cancelled" };
+
+export type AskUser = (req: AskUserRequest, signal: AbortSignal) => Promise<AskUserAnswer>;

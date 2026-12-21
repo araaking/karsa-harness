@@ -50,6 +50,14 @@ function str(v: unknown): string | undefined {
 
 /** One readable line for a non-2xx response: status, provider error type and provider message. */
 export async function describeHttpError(res: Response, secrets: readonly string[]): Promise<string> {
+  return (await describeHttpErrorInfo(res, secrets)).text;
+}
+
+/** Like `describeHttpError`, also returning the provider's own error type/code. */
+export async function describeHttpErrorInfo(
+  res: Response,
+  secrets: readonly string[],
+): Promise<{ text: string; type?: string }> {
   let raw = "";
   try {
     raw = (await res.text()).trim();
@@ -76,7 +84,7 @@ export async function describeHttpError(res: Response, secrets: readonly string[
   }
   if (message === undefined && raw.length > 0) message = raw.length > 300 ? `${raw.slice(0, 300)}...` : raw;
   const head = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${kind ? ` (${kind})` : ""}`;
-  return redact(message ? `${head}: ${message}` : head, secrets);
+  return { text: redact(message ? `${head}: ${message}` : head, secrets), ...(kind !== undefined ? { type: kind } : {}) };
 }
 
 /** Parses accumulated tool-call argument JSON. Empty text means "no arguments". */

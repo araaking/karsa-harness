@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFileRuleStore, createMemoryRuleStore } from "../../src/permissions";
@@ -33,6 +33,16 @@ describe("file rule store", () => {
       { kind: "tool", tool: "mystery" },
       { kind: "tool_in_cwd", tool: "write", cwd: "/work/proj" },
     ]);
+  });
+
+  test.skipIf(process.platform === "win32")("the file is private to the owner (0600), also when it replaces a looser one", () => {
+    const file = fresh();
+    const store = createFileRuleStore(file);
+    store.add({ kind: "tool", tool: "note" });
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    chmodSync(file, 0o644);
+    store.add({ kind: "tool", tool: "other" });
+    expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 
   test("corrupt JSON is treated as empty and reported once", () => {

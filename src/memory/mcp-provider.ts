@@ -12,13 +12,15 @@
 //   context_tool = "brief"              # optional: called once per session for the context block
 //   tool_prefix = "memory"              # optional tool name prefix (default "memory")
 //
-// Its tools are exposed as `<prefix>__<tool>`. Annotations are honoured the same way as for
-// client-supplied MCP servers: `readOnlyHint` marks a tool read-only, `destructiveHint` marks
-// it irreversible (never allowed by default, never offered to a background review).
+// Its tools are exposed as `<prefix>__<tool>`. Annotations follow the MCP defaults: `readOnlyHint`
+// marks a tool read-only; a tool is irreversible (never allowed by default, never offered to a
+// background review) when `destructiveHint` is true, or when it has no `destructiveHint` and is not
+// read-only.
 
 import { spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { filterSecretEnv } from "../core/secret-env";
 import type { Tool } from "../core/types";
 import type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "./types";
 
@@ -75,11 +77,38 @@ function toolName(prefix: string, raw: string, taken: Set<string>): string {
   return name;
 }
 
-/** Kills a process; on Windows the whole tree, because a launcher may start a child. Resolves when the kill is done. */
-function killTree(pid: number): Promise<void> {
-  return new Promise((resolve) => {
-    try {
-      if (process.platform === "win32") {
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as { code?: string }).code === "EPERM";
+  }
+}
+
+/** Signals the process group when `pid` leads one, else the process alone. POSIX only. */
+function signalTree(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+    return;
+  } catch {
+    // not a group leader (or gone): the single process
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // already gone
+  }
+}
+
+/**
+ * Ends a server process: SIGTERM, then SIGKILL after `graceMs` if it is still there. On Windows the
+ * whole tree is killed at once, because a launcher may start a child. Resolves when it is done.
+ */
+function terminateTree(pid: number, graceMs: number): Promise<void> {
+  if (process.platform === "win32") {
+    return new Promise((resolve) => {
+      try {
         const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
         const giveUp = setTimeout(() => {
           killer.kill();
@@ -93,14 +122,23 @@ function killTree(pid: number): Promise<void> {
           clearTimeout(giveUp);
           resolve();
         });
-      } else {
-        process.kill(pid);
-        resolve();
+      } catch {
+        resolve(); // already gone
       }
-    } catch {
-      resolve(); // already gone
+    });
+  }
+  return (async () => {
+    signalTree(pid, "SIGTERM");
+    const wait = async (ms: number) => {
+      const until = Date.now() + ms;
+      while (alive(pid) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+    };
+    await wait(graceMs);
+    if (alive(pid)) {
+      signalTree(pid, "SIGKILL");
+      await wait(1_000);
     }
-  });
+  })();
 }
 
 interface ListedTool {
@@ -117,20 +155,15 @@ interface Connection {
   close(): Promise<void>;
 }
 
-const SECRET_ENV_NAME = /(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE[_-]?KEY|\bAUTH\b)/i;
-
 /**
  * The server's environment: Karsa's own process env MINUS secret-shaped variables (LLM API keys,
- * web/telegram tokens, …). A configured third-party memory server must never inherit the keys
- * Karsa itself runs on. Variables the user names explicitly in `[memory.mcp] env` are added
- * afterwards on purpose — those are the operator's deliberate choice for this server.
+ * web/telegram tokens, database URLs, …; the shared filter in `core/secret-env`). A configured
+ * third-party memory server must never inherit the keys Karsa itself runs on. Variables the user
+ * names explicitly in `[memory.mcp] env` are added afterwards on purpose — those are the
+ * operator's deliberate choice for this server.
  */
 function childEnv(extra: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined && !SECRET_ENV_NAME.test(k)) out[k] = v;
-  }
-  return { ...out, ...extra };
+  return { ...filterSecretEnv(process.env), ...extra };
 }
 
 async function connect(settings: Required<Pick<GenericSettings, "command">> & GenericSettings, cwd: string): Promise<Connection> {
@@ -153,8 +186,9 @@ async function connect(settings: Required<Pick<GenericSettings, "command">> & Ge
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       const killer = new Promise<void>((resolve) => {
         killTimer = setTimeout(() => {
-          // Awaited: a fire-and-forget taskkill races process exit and can orphan the server tree.
-          if (pid) void killTree(pid).then(resolve, resolve);
+          // SIGTERM, then SIGKILL after a grace period; awaited, because a fire-and-forget kill
+          // races process exit and can orphan the server (tree).
+          if (pid) void terminateTree(pid, SHUTDOWN_GRACE_MS).then(resolve, resolve);
           else resolve();
         }, SHUTDOWN_GRACE_MS);
       });
@@ -168,15 +202,19 @@ async function connect(settings: Required<Pick<GenericSettings, "command">> & Ge
   };
   try {
     await client.connect(transport, { timeout: START_TIMEOUT_MS });
+    // No cursor: the client follows `nextCursor` page by page and returns every tool.
     const listed = await client.listTools(undefined, { timeout: START_TIMEOUT_MS });
     const tools: ListedTool[] = listed.tools.map((t) => {
       const ann = (t.annotations ?? {}) as { readOnlyHint?: unknown; destructiveHint?: unknown };
+      const readOnly = ann.readOnlyHint === true;
       return {
         name: t.name,
         description: t.description ?? "",
         inputSchema: (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
-        readOnly: ann.readOnlyHint === true,
-        destructive: ann.destructiveHint === true,
+        readOnly,
+        // MCP defaults a tool to destructive unless it says otherwise: only an explicit
+        // `destructiveHint: false` or a read-only claim is not irreversible.
+        destructive: ann.destructiveHint === true || (ann.destructiveHint === undefined && !readOnly),
       };
     });
     return {

@@ -1,30 +1,18 @@
-import { spawn } from "node:child_process";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { buildChildEnv } from "./cli-runner";
+import { terminateTree } from "./proc";
 
 export const START_TIMEOUT_MS = 30_000;
 export const CALL_TIMEOUT_MS = 60_000;
 export const SHUTDOWN_GRACE_MS = 2_000;
 export const STDERR_TAIL_CHARS = 2_000;
 
-/** Kills a process; on Windows the whole tree, because the launcher starts a Python child. */
-function killTree(pid: number): void {
-  try {
-    if (process.platform === "win32") {
-      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true }).on("error", () => {});
-    } else {
-      process.kill(pid);
-    }
-  } catch {
-    // already gone
-  }
-}
-
 export interface McpToolInfo {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
 }
 
 export interface McpCallResult {
@@ -73,8 +61,9 @@ export async function connectMcp(options: McpConnectOptions): Promise<McpConnect
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       const killer = new Promise<void>((resolve) => {
         killTimer = setTimeout(() => {
-          if (pid) killTree(pid);
-          resolve();
+          // SIGTERM, then SIGKILL after a grace period (the whole tree on Windows).
+          if (pid) void terminateTree(pid, SHUTDOWN_GRACE_MS).then(resolve, resolve);
+          else resolve();
         }, SHUTDOWN_GRACE_MS);
       });
       try {
@@ -89,11 +78,22 @@ export async function connectMcp(options: McpConnectOptions): Promise<McpConnect
   try {
     await client.connect(transport, { timeout: startTimeout });
     const listed = await client.listTools(undefined, { timeout: startTimeout });
-    const tools: McpToolInfo[] = listed.tools.map((t) => ({
-      name: t.name,
-      description: t.description ?? "",
-      inputSchema: (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
-    }));
+    const tools: McpToolInfo[] = listed.tools.map((t) => {
+      const ann = t.annotations as { readOnlyHint?: unknown; destructiveHint?: unknown } | undefined;
+      const annotations =
+        ann && (typeof ann.readOnlyHint === "boolean" || typeof ann.destructiveHint === "boolean")
+          ? {
+              ...(typeof ann.readOnlyHint === "boolean" ? { readOnlyHint: ann.readOnlyHint } : {}),
+              ...(typeof ann.destructiveHint === "boolean" ? { destructiveHint: ann.destructiveHint } : {}),
+            }
+          : undefined;
+      return {
+        name: t.name,
+        description: t.description ?? "",
+        inputSchema: (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
+        ...(annotations ? { annotations } : {}),
+      };
+    });
     return {
       tools,
       async callTool(name, args, signal) {

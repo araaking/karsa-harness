@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { isWslLauncher, resolveShell, ShellNotFoundError } from "../../src/tools/shell";
+import { isShFallback, isWslLauncher, resolveShell, SH_FALLBACK_WARNING, ShellNotFoundError } from "../../src/tools/shell";
 
 const GIT_BASH = "C:\\Program Files\\Git\\bin\\bash.exe";
 const winEnv = {
@@ -85,6 +85,49 @@ describe("resolveShell on other platforms", () => {
 
   test("fails when there is no shell", () => {
     expect(() => resolveShell(posix([]))).toThrow(/No shell found/);
+  });
+});
+
+describe("bash.shell as a bare name (BUG-41)", () => {
+  const posix = (existing: string[], which: Record<string, string> = {}) => ({
+    platform: "linux",
+    env: {},
+    exists: (p: string) => existing.includes(p),
+    which: (n: string) => which[n],
+  });
+
+  test("a bare name is resolved on PATH, not relative to the working folder", () => {
+    expect(resolveShell({ ...posix(["/usr/bin/zsh"], { zsh: "/usr/bin/zsh" }), shellPath: "zsh" })).toBe("/usr/bin/zsh");
+  });
+
+  test("a bare name that is not on PATH is an actionable error", () => {
+    expect(() => resolveShell({ ...posix([], {}), shellPath: "zsh" })).toThrow(/not found on PATH: zsh/);
+  });
+
+  test("a path is still checked as a path", () => {
+    expect(() => resolveShell({ ...posix([]), shellPath: "/opt/zsh" })).toThrow(/Configured shell not found: \/opt\/zsh/);
+    expect(resolveShell({ ...posix(["/opt/zsh"]), shellPath: "/opt/zsh" })).toBe("/opt/zsh");
+  });
+
+  test("on Windows a bare name also goes through PATH, and a WSL launcher found that way is refused", () => {
+    const wsl = "C:\\Windows\\System32\\bash.exe";
+    const win = { platform: "win32", env: {}, exists: (p: string) => p === wsl, which: (n: string) => (n === "bash" ? wsl : undefined) };
+    expect(() => resolveShell({ ...win, shellPath: "bash" })).toThrow(/WSL/);
+  });
+
+  test("falling back to /bin/sh warns; finding bash does not", () => {
+    const warnings: string[] = [];
+    expect(resolveShell({ ...posix(["/bin/sh"]), onWarn: (m) => warnings.push(m) })).toBe("/bin/sh");
+    expect(warnings).toEqual([SH_FALLBACK_WARNING]);
+    resolveShell({ ...posix(["/bin/bash", "/bin/sh"]), onWarn: (m) => warnings.push(m) });
+    expect(warnings).toHaveLength(1);
+  });
+
+  test("isShFallback", () => {
+    expect(isShFallback("/bin/sh")).toBe(true);
+    expect(isShFallback("/usr/bin/sh")).toBe(true);
+    expect(isShFallback("/bin/bash")).toBe(false);
+    expect(isShFallback("C:\\Program Files\\Git\\bin\\bash.exe")).toBe(false);
   });
 });
 

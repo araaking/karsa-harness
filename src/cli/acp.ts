@@ -24,20 +24,23 @@ import {
 } from "../acp";
 import { connectMcpServers, type McpServerInput } from "../mcp";
 import { resolveHome, type SessionModeName } from "../config";
-import { conversationItems, type Tool } from "../core";
+import { conversationItems, createFileStateStore, hashContent, type FileStateStore, type Tool } from "../core";
 import { truncateMiddle } from "../tools";
 import { capDiffText, looksBinary } from "../tools/util";
 import { deleteCheckpoints } from "./checkpoints";
-import { startReviewer } from "./review";
 import { EXIT_REVIEW_NOTICE } from "./chat";
 import { errorMessage, type CliDeps, type InStream } from "./deps";
+import { imageByteLimitForConfig } from "./llm";
 import {
   findSessionFolder,
   findStoredSessionDirAnywhere,
   listStoredSessions,
   readStoredConversation,
+  readStoredTitle,
+  saveStoredTitle,
 } from "./acp-store";
-import { loadCliConfig, openSession, resolveApiKey, secretEnvNames, shellBaseEnv, type LoadedConfig } from "./session";
+import { loadCliConfig, resolveApiKey, secretEnvNames, shellBaseEnv, type LoadedConfig } from "./session";
+import { createSessionHost, type SessionHost as KarsaSessionHost } from "./session-host";
 import { loadSessionForResume } from "./session-store";
 
 export const ACP_HELP = `Usage: karsa acp [options]
@@ -176,6 +179,7 @@ export async function acpCommand(args: string[], deps: CliDeps): Promise<number>
     agentInfo: { name: "karsa", title: "Karsa", version: pkg.version },
     redact,
     onDiagnostic: (m) => stderr(`acp: ${m}\n`),
+    ...(loaded ? { maxImageBytes: imageByteLimitForConfig(loaded.config) } : {}),
   });
   try {
     await server.run();
@@ -223,7 +227,7 @@ const okResult = (text: string, details?: unknown) => ({
 });
 
 /** A `read` tool backed by the ACP client's file system instead of the local disk. */
-function clientReadTool(fs: ClientFs, cwd: string): Tool {
+function clientReadTool(fs: ClientFs, cwd: string, fileState?: FileStateStore): Tool {
   const schema = Type.Object({
     path: Type.String({ minLength: 1, description: "File to read (absolute, or relative to the working directory)." }),
     offset: Type.Optional(Type.Integer({ minimum: 1, description: "1-based line number to start from." })),
@@ -251,6 +255,8 @@ function clientReadTool(fs: ClientFs, cwd: string): Tool {
       } catch (e) {
         return errResult(`Cannot read ${abs}: ${errorMessage(e)}`);
       }
+      // The model has now seen the client's text: a local edit of the same content counts as fresh.
+      fileState?.recordRead(abs, { mtimeMs: 0, size: Buffer.byteLength(content, "utf8") }, hashContent(content));
       const lines = content.split("\n");
       if (lines[lines.length - 1] === "") lines.pop();
       const offset = typeof p.offset === "number" && p.offset >= 1 ? Math.floor(p.offset) : 1;
@@ -269,7 +275,7 @@ function clientReadTool(fs: ClientFs, cwd: string): Tool {
 }
 
 /** A `write` tool backed by the ACP client's file system. */
-function clientWriteTool(fs: ClientFs, cwd: string): Tool {
+function clientWriteTool(fs: ClientFs, cwd: string, fileState?: FileStateStore): Tool {
   const schema = Type.Object({
     path: Type.String({ minLength: 1, description: "File to write (absolute, or relative to the working directory)." }),
     content: Type.String({ description: "The complete file content." }),
@@ -312,6 +318,8 @@ function clientWriteTool(fs: ClientFs, cwd: string): Tool {
       } catch (e) {
         return errResult(`Cannot write ${abs}: ${errorMessage(e)}`);
       }
+      // Client writes are never blocked by the store; they only record what the file now holds.
+      fileState?.recordWrite(abs, { mtimeMs: 0, size: Buffer.byteLength(content, "utf8") }, hashContent(content));
       const newCapped = capDiffText(content);
       const oldCapped = previousText !== undefined ? capDiffText(previousText) : undefined;
       const diff =
@@ -408,7 +416,7 @@ function clientBashTool(
         const isError = raced.kind !== "exit" || exitCode !== 0;
         return {
           content: [{ type: "text" as const, text }],
-          details: { exitCode, durationS, truncated: body.truncated, timedOut: raced.kind === "timeout" },
+          details: { exitCode, durationS, truncated: body.truncated, timedOut: raced.kind === "timeout", terminalId: id },
           ...(isError ? { isError: true } : {}),
         };
       } finally {
@@ -454,49 +462,51 @@ function createHost(ctx: HostContext): SessionHost {
     });
     // When the client advertised its fs/terminal, those tools run over ACP instead of locally.
     const toolOverrides: Tool[] = [];
-    if (params.clientFs?.canRead) toolOverrides.push(clientReadTool(params.clientFs, params.cwd));
-    if (params.clientFs?.canWrite) toolOverrides.push(clientWriteTool(params.clientFs, params.cwd));
+    const fileState = createFileStateStore();
+    if (params.clientFs?.canRead) toolOverrides.push(clientReadTool(params.clientFs, params.cwd, fileState));
+    if (params.clientFs?.canWrite) toolOverrides.push(clientWriteTool(params.clientFs, params.cwd, fileState));
     if (params.clientTerminal) {
       toolOverrides.push(clientBashTool(params.clientTerminal, params.cwd, loaded.config.bash));
     }
-    let session: Awaited<ReturnType<typeof openSession>>;
+    let host: KarsaSessionHost;
     try {
-      session = await openSession({
-        mode: "interactive",
+      host = await createSessionHost({
         deps,
         loaded,
-        allow: [],
-        allowAll: false,
-        ...(ctx.model !== undefined ? { model: ctx.model } : {}),
-        ask: params.ask,
-        onWarning: warn,
-        cwd: params.cwd,
-        extraTools: mcp.tools,
-        gateObserver: params.onGateDecision,
-        ...(toolOverrides.length > 0 ? { toolOverrides } : {}),
-        ...(params.clientFs?.canWrite ? { clientDelegatedFs: true } : {}),
-        ...(params.additionalDirectories !== undefined
-          ? { additionalCwds: params.additionalDirectories }
-          : {}),
-        ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
-        ...(params.onPlan !== undefined ? { onPlan: params.onPlan } : {}),
-        ...(stored ? { resume: stored } : {}),
+        session: {
+          mode: "interactive",
+          allow: [],
+          allowAll: false,
+          ...(ctx.model !== undefined ? { model: ctx.model } : {}),
+          cwd: params.cwd,
+          extraTools: mcp.tools,
+          gateObserver: params.onGateDecision,
+          ...(toolOverrides.length > 0 ? { toolOverrides } : {}),
+          fileState,
+          ...(params.clientFs?.canWrite ? { clientDelegatedFs: true } : {}),
+          ...(params.additionalDirectories !== undefined
+            ? { additionalCwds: params.additionalDirectories }
+            : {}),
+          ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
+          ...(params.onPlan !== undefined ? { onPlan: params.onPlan } : {}),
+          ...(stored ? { resume: stored } : {}),
+        },
+        // The ACP server subscribes to the agent itself, so no `emit`. Review notices never go
+        // to the protocol stream.
+        transport: {
+          ask: params.ask,
+          ...(params.askUser ? { askUser: params.askUser } : {}),
+          notice: (line) => ctx.stderr(`${line}\n`),
+          warn,
+        },
+        features: { checkpoints: false, review: true, steering: true },
       });
     } catch (e) {
       await mcp.stop();
       throw e;
     }
-
-    const reviewer = await startReviewer({
-      agent: session.agent,
-      kit: session.reviewKit,
-      config: loaded.config.review,
-      // Review notices never go to the protocol stream.
-      notice: (line) => ctx.stderr(`${line}\n`),
-    }).catch((e) => {
-      warn(`the background review could not start: ${errorMessage(e)}`);
-      return undefined;
-    });
+    const { session } = host;
+    let currentTitle = stored ? await readStoredTitle(stored.dir) : undefined;
 
     let closed: Promise<void> | undefined;
     const hostSession: HostSession = {
@@ -511,12 +521,25 @@ function createHost(ctx: HostContext): SessionHost {
       get model() {
         return session.agent.model;
       },
+      get title() {
+        return currentTitle;
+      },
       availableModels: [
         { modelId: loaded.config.llm.model },
         ...Object.keys(loaded.config.pricing)
           .filter((m) => m !== loaded.config.llm.model)
           .map((modelId) => ({ modelId })),
       ],
+      availableCommands: host.commands.list().map((c) => ({
+        name: c.name,
+        description: c.description || `/${c.name}`,
+        ...(c.argumentHint !== undefined ? { input: { hint: c.argumentHint } } : {}),
+      })),
+      setTitle: async (title) => {
+        currentTitle = title;
+        await saveStoredTitle(session.dir, title).catch((e) => warn(`could not save session title: ${errorMessage(e)}`));
+      },
+      expandCommand: (name, args) => host.runCommand(name, args),
       setMode: (mode) => session.setMode(mode as SessionModeName),
       setModel: (modelId) => {
         session.agent.setModel(modelId, session.windowOf(modelId));
@@ -533,19 +556,8 @@ function createHost(ctx: HostContext): SessionHost {
         closed ??= (async () => {
           const mcpStopped = mcp.stop();
           try {
-            const review = loaded.config.review;
-            if (reviewer && review.onExit && review.exitTimeoutS > 0) {
-              await reviewer.finish({
-                timeoutMs: review.exitTimeoutS * 1000,
-                skip: ctx.skip,
-                onWait: () => ctx.stderr(`${EXIT_REVIEW_NOTICE}\n`),
-              });
-            }
-          } catch (e) {
-            warn(`the session review failed: ${errorMessage(e)}`);
+            await host.close({ skip: ctx.skip, onWait: () => ctx.stderr(`${EXIT_REVIEW_NOTICE}\n`) });
           } finally {
-            reviewer?.dispose();
-            await session.stop();
             await mcpStopped;
           }
         })();

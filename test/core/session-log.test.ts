@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFileSink, createMemorySink, type SessionEntry, type SessionSink } from "../../src/core";
@@ -183,5 +183,18 @@ describe("sinks", () => {
     await sink.append({ type: "turn/end", seq: 1, time: 2, data: { reason: "end_turn" } });
     const lines = (await readFile(path, "utf8")).trimEnd().split("\n");
     expect(lines).toHaveLength(2);
+  });
+
+  // File modes are POSIX only; on Windows Node ignores them.
+  test.skipIf(process.platform === "win32")("createFileSink creates the log 0600 and its new folders 0700", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "karsa-log-test-"));
+    dirs.push(dir);
+    const path = join(dir, "sessions", "sess0001", "session.jsonl");
+    const sink = createFileSink(path);
+    await sink.append({ type: "session", version: 1, id: "a", createdAt: 1, cwd: "/", model: "m" });
+    await sink.append({ type: "turn/end", seq: 1, time: 2, data: { reason: "end_turn" } });
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    expect((await stat(join(dir, "sessions", "sess0001"))).mode & 0o777).toBe(0o700);
+    expect((await stat(join(dir, "sessions"))).mode & 0o777).toBe(0o700);
   });
 });

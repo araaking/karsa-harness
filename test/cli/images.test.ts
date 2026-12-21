@@ -5,7 +5,7 @@ import { parseImageLine } from "../../src/cli/chat";
 import { replaySession, type SessionEntry } from "../../src/core";
 import { makeAgent } from "../support/agent-helpers";
 import { textReply } from "../support/fake-llm";
-import { makeHarness, makeSandbox, scriptedStdin, writeTestConfig, type Sandbox } from "./helpers";
+import { configToml, makeHarness, makeSandbox, scriptedStdin, writeTestConfig, type Sandbox } from "./helpers";
 
 describe("adapter wire forms for images", () => {
   test("openai-compat sends a data URL part; text-only users keep the string form", async () => {
@@ -101,5 +101,67 @@ describe("chat image input", () => {
     expect(await runCli(["chat"], h.deps)).toBe(0);
     expect(h.out.text()).toContain("Could not send the image nope.png");
     expect(h.llm.calls).toBe(1);
+  });
+});
+
+describe("chat image validation (BUG-32)", () => {
+  let sb: Sandbox;
+  beforeEach(async () => {
+    sb = await makeSandbox();
+  });
+  afterEach(async () => {
+    await sb.cleanup();
+  });
+
+  const PNG_HEAD = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  const JPEG_HEAD = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+
+  test("a 6 MB png is refused for the anthropic provider before the agent is called", async () => {
+    await Bun.write(join(sb.home, "config.toml"), configToml().replace('provider = "openai-compat"', 'provider = "anthropic"'));
+    await Bun.write(join(sb.cwd, "big.png"), Buffer.concat([Buffer.from(PNG_HEAD), Buffer.alloc(6 * 1024 * 1024)]));
+    const h = makeHarness(sb, { turns: [textReply("never")], stdin: scriptedStdin(["image:big.png", "/exit"]) });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("Could not send the image big.png");
+    expect(h.out.text()).toMatch(/limited to 5 MB|limit is 5\.0 MB/);
+    expect(h.llm.calls).toBe(0);
+  });
+
+  test("the same 6 MB png is fine for a non-anthropic provider", async () => {
+    await writeTestConfig(sb);
+    await Bun.write(join(sb.cwd, "big.png"), Buffer.concat([Buffer.from(PNG_HEAD), Buffer.alloc(6 * 1024 * 1024)]));
+    const h = makeHarness(sb, { turns: [textReply("seen")], stdin: scriptedStdin(["image:big.png", "/exit"]) });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    expect(h.llm.calls).toBe(1);
+  });
+
+  test("a .png that is really a JPEG is sent with the right media type", async () => {
+    await writeTestConfig(sb);
+    const jpeg = Buffer.from(JPEG_HEAD);
+    await Bun.write(join(sb.cwd, "photo.png"), jpeg);
+    const h = makeHarness(sb, { turns: [textReply("ok")], stdin: scriptedStdin(["image:photo.png", "/exit"]) });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    const sent = h.llm.requests[0]!.messages[0]!;
+    expect(sent.content).toContainEqual({ type: "image", data: jpeg.toString("base64"), mediaType: "image/jpeg" });
+  });
+
+  test("a .png that is not an image (HTML, HEIC, SVG) is refused and nothing enters the history", async () => {
+    await writeTestConfig(sb);
+    await Bun.write(join(sb.cwd, "fake.png"), "<html><body>login page</body></html>");
+    const h = makeHarness(sb, { turns: [textReply("ok")], stdin: scriptedStdin(["image:fake.png", "hello", "/exit"]) });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("Could not send the image fake.png");
+    expect(h.llm.calls).toBe(1); // only "hello" reached the model
+    expect(JSON.stringify(h.llm.requests[0]!.messages)).not.toContain("image");
+  });
+});
+
+describe("image size limit for the configured provider chain", () => {
+  test("anthropic as primary or as any fallback means 5 MB; otherwise 20 MB", async () => {
+    const { imageByteLimitForConfig } = await import("../../src/cli/llm");
+    const llm = (provider: string, fallbacks: { provider: string }[] = []) =>
+      ({ llm: { provider, model: "m", apiKeyEnv: "K", fallbacks } }) as unknown as Parameters<typeof imageByteLimitForConfig>[0];
+    expect(imageByteLimitForConfig(llm("anthropic"))).toBe(5 * 1024 * 1024);
+    expect(imageByteLimitForConfig(llm("openai-compat"))).toBe(20 * 1024 * 1024);
+    expect(imageByteLimitForConfig(llm("openai-compat", [{ provider: "anthropic" }]))).toBe(5 * 1024 * 1024);
   });
 });

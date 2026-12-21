@@ -1,5 +1,5 @@
 // A tiny stdio MCP server for tests (newline-delimited JSON-RPC), written by hand: no server package
-// is installed. Run with `bun test/mcp/fake-server.ts [--fail-start | --hang-init | --list-error]`.
+// is installed. Run with `bun test/mcp/fake-server.ts [--fail-start | --hang-init | --list-error | --paginate]`.
 // It only reads stdin and writes stdout; it touches nothing on disk.
 
 const args = process.argv.slice(2);
@@ -66,6 +66,14 @@ function handle(msg: any): void {
   if (msg.method === "tools/list") {
     if (args.includes("--list-error")) {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "tools/list is broken" } });
+      return;
+    }
+    if (args.includes("--paginate")) {
+      // Pages of two tools: the cursor is the index of the first tool of the page.
+      const start = msg.params?.cursor === undefined ? 0 : Number(msg.params.cursor);
+      const page = tools.slice(start, start + 2);
+      const next = start + 2 < tools.length ? String(start + 2) : undefined;
+      reply(msg.id, { tools: page, ...(next !== undefined ? { nextCursor: next } : {}) });
       return;
     }
     reply(msg.id, { tools });

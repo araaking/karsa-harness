@@ -235,9 +235,9 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[limits] max_turns` | `50` | Panggilan model per prompt pengguna |
 | `[limits] max_cost_usd` | tak diset | Berhenti saat biaya tercapai (> 0) |
 | `[limits] parallel_tools` | `false` | Tool satu turn berjalan bersamaan (izin tetap berurutan) |
-| `[bash] shell` | auto (Git Bash di Windows) | Path shell |
-| `[bash] timeout_s` / `max_timeout_s` | `120` / `600` | Timeout default / maksimum per perintah |
-| `[bash] env_passthrough` | `[]` | Env yang dipertahankan walau tampak rahasia |
+| `[bash] shell` | auto (Git Bash di Windows) | Path shell, atau nama saja (`zsh`) yang dicari di PATH |
+| `[bash] timeout_s` / `max_timeout_s` | `120` / `600` | Timeout default / maksimum per perintah (semua `*_timeout_s` maks. `86400`) |
+| `[bash] env_passthrough` | `[]` | Env yang dipertahankan walau tampak rahasia (yang disaring: nama berisi KEY, SECRET, TOKEN, PASSWORD, PASSWD, CREDENTIAL, COOKIE, DATABASE_URL, PRIVATE, atau kata AUTH) |
 | `[memory] provider` | `"ingatan"` | `"ingatan"`, `"mcp"`, atau `"none"` |
 | `[memory.ingatan] command` / `env` | `"ingatan"` / — | Executable & env ekstra program ingatan |
 | `[memory.mcp] command`/`args`/`env` | command wajib | Server memori MCP generik |
@@ -292,6 +292,8 @@ Setup interaktif menawarkan preset (Anthropic, OpenRouter, OpenAI, DeepSeek, Oll
 karsa setup --yes --memory none --provider openai-compat --model <id> --base-url <url> --key-env MY_API_KEY
 ```
 
+Menjalankan setup lagi hanya mengubah kunci yang dijawab (`[llm]` dan `[memory]`); bagian lain config tetap utuh, termasuk `[[llm.fallback]]` selama provider tidak berganti. File lama disimpan sebagai `config.toml.bak`. Config yang tidak valid tidak akan ditimpa kecuali dengan `--force`.
+
 <a id="id-pemakaian"></a>
 
 ### Pemakaian
@@ -307,15 +309,17 @@ karsa run -p "..." --json               # stream event JSON
 karsa run -p "..." --allow "npm test"   # izinkan prefix perintah ini
 ```
 
-`karsa run` bersifat unattended: yang seharusnya bertanya akan ditolak dan model diberi tahu. Di dalam chat: `/sessions`, `/compact`, `/undo`, `/help`. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
+`karsa run` bersifat unattended: yang seharusnya bertanya akan ditolak dan model diberi tahu. Di dalam chat: `/sessions`, `/compact`, `/undo`, `/help`. `/undo` yang diulang mundur satu checkpoint lagi; file yang di-gitignore dan file rahasia tidak ikut dipulihkan. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
 
 #### Izin
 
 > **Ini guard kenyamanan, BUKAN sandbox.** Karsa membaca teks perintah untuk memutuskan izin; perintah yang tampak aman bisa tetap berbahaya. Jangan jalankan di mesin/folder yang kesalahan di dalamnya katastrofik; untuk itu pakai container/VM.
 
-Urutan keputusan (yang cocok pertama menang): **deny keras** (perintah katastropik seperti `rm -rf /`, `mkfs`, fork bomb — selalu ditolak, bahkan oleh `--allow-all`; bentuk download-and-run `curl … | sh` dan redirect ke berkas rahasia juga diblok pemindai shell) → aturan deny → aturan allow & flag → “selalu” tersimpan per proyek → grant sesi (in-memory) → allow bawaan (baca di dalam proyek, daftar perintah read-only kecil, `skill_view`, tool memori non-destruktif) → **tanya**. Berkas rahasia tidak pernah ikut allow bawaan.
+Urutan keputusan (yang cocok pertama menang): **deny keras** (perintah katastropik seperti `rm -rf /`, `mkfs`, fork bomb — selalu ditolak, bahkan oleh `--allow-all`; bentuk download-and-run `curl … | sh` dan redirect ke berkas rahasia juga diblok pemindai shell) → aturan deny → aturan allow & flag → “selalu” tersimpan per proyek → grant sesi (in-memory) → allow bawaan (baca di dalam proyek, daftar perintah read-only kecil, `skill_view`, tool memori non-destruktif) → **tanya**. Berkas rahasia tidak pernah ikut allow bawaan. Daftar read-only bawaan sengaja sempit: `grep -r`, `rg` tanpa file eksplisit, glob, `git show rev:.env`, dan `tail -f` tetap bertanya.
 
-Di chat, pilihan dijawab dengan `y` (sekali), `a` (selalu), `s` (sesi ini), `n` (tolak) — hanya huruf yang ditawarkan yang berlaku. `--allow-all` melewati pertanyaan kecuali deny keras dan tool irreversible.
+Penulisan ke folder `.git` mana pun (dan folder data Karsa) selalu bertanya: tidak tertutup grant sesi, “selalu di folder ini”, maupun `--allow-all`; hanya aturan allow eksplisit di config atau `--allow write` yang bisa. Setelah sebuah sesi menulis ke `.git/` atau menjalankan `git config`, allow git bawaan dimatikan untuk sisa sesi itu (config repo seperti `core.fsmonitor` bisa menjalankan program saat `git status`). `skill_manage` `delete` dan `import_url` juga dikonfirmasi satu per satu.
+
+Di chat, pilihan dijawab dengan `y` (sekali), `a` (selalu), `s` (sesi ini), `n` (tolak) — hanya huruf yang ditawarkan yang berlaku. `--allow-all` melewati pertanyaan kecuali deny keras, tool irreversible, penulisan ke `.git/`, serta `skill_manage` delete/import_url. SIGTERM/SIGHUP menghentikan sesi dengan rapi (proses dipaksa keluar 10 detik kemudian bila belum selesai).
 
 #### Memori
 
@@ -330,7 +334,7 @@ Catatan ingatan: Karsa mengidentifikasi diri sebagai agent `karsa`. `karsa setup
 
 #### Skills
 
-Skill adalah folder berisi `SKILL.md` (nama + deskripsi wajib satu baris; nama folder = nama skill). Model hanya melihat indeks nama/deskripsi, lalu memuat isi penuh dengan `skill_view` saat relevan — prompt tetap kecil. Lokasi (prioritas tertinggi dulu): `<proyek>/.agents/skills/<nama>/` (hanya dibaca), lalu `~/.karsa/skills/<nama>/`. Tool: `skill_view`, `skills_list`, `skill_manage` (create/patch/write_file/delete/import_url — delete selalu bertanya, tidak pernah tertutup `--allow-all`). Kondisi opsional `platforms:`/`tools:` menyembunyikan skill yang tidak berlaku.
+Skill adalah folder berisi `SKILL.md` (nama + deskripsi wajib; deskripsi boleh YAML block scalar `>`/`|`; nama folder = nama skill). Model hanya melihat indeks nama/deskripsi, lalu memuat isi penuh dengan `skill_view` saat relevan — prompt tetap kecil. Lokasi (prioritas tertinggi dulu): `<proyek>/.agents/skills/<nama>/` (hanya dibaca), lalu `~/.karsa/skills/<nama>/`. Tool: `skill_view`, `skills_list`, `skill_manage` (create/patch/write_file/delete/import_url — delete dan import_url selalu bertanya, tidak pernah tertutup `--allow-all`; `import_url` hanya mengambil host http(s) publik dan tidak tersedia untuk review latar belakang). Kondisi opsional `platforms:`/`tools:` menyembunyikan skill yang tidak berlaku.
 
 > Skill adalah instruksi yang akan diikuti model di sesi berikutnya — perlakukan skill dari repo asing (dan skill tulisan review) seperti kode yang tidak kamu tulis.
 
@@ -351,7 +355,7 @@ karsa trajectory export last            # ShareGPT (default), satu baris JSON
 karsa trajectory export <id> --format messages --out t.jsonl
 ```
 
-Resume membangun ulang percakapan dari log (perbaikan otomatis untuk log terpotong di tengah tool call), melanjutkan usage/biaya, dan tidak menambahkan blok konteks dua kali. Ekspor trajectory menyamarkan rahasia secara default (`--no-redact` untuk melewatinya) dan tidak mengubah log.
+Resume membangun ulang percakapan dari log (perbaikan otomatis untuk log terpotong di tengah tool call), melanjutkan usage/biaya, dan tidak menambahkan blok konteks dua kali. Ekspor trajectory menyamarkan rahasia secara default, termasuk di dalam JSON argumen dan hasil tool (`--no-redact` untuk melewatinya), dan tidak mengubah log; file `--out` hanya bisa dibaca pemiliknya (POSIX). Log dengan baris rusak di tengah tetap bisa di-resume: baris itu dilewati dengan peringatan.
 
 #### ACP (`karsa acp`)
 
@@ -380,7 +384,7 @@ karsa serve --port 9000 --host 0.0.0.0 --token rahasia   # token wajib untuk non
 karsa telegram                   # long polling, tanpa webhook
 ```
 
-Web UI: daftar sesi, chat SSE streaming, izin sebagai tombol; bind loopback menolak `Host`/`Origin` non-loopback, token dibandingkan timing-safe. Telegram: satu sesi per chat yang diizinkan, izin dijawab dari chat (`y`/`a`/`s`/`n`), perintah `/new` `/sessions` `/resume` `/compact` `/cancel` `/help`; grup wajib pengirimnya ada di `allowed_user_ids`.
+Web UI: daftar sesi, chat SSE streaming, izin sebagai tombol; bind loopback menolak `Host`/`Origin` non-loopback, token dibandingkan timing-safe; pertanyaan izin tanpa browser yang terhubung ditolak setelah 5 menit; resume hanya menerima id sesi, bukan path. Telegram: satu sesi per chat yang diizinkan, izin dijawab dari chat (`y`/`a`/`s`/`n`), perintah `/new` `/sessions` `/resume` `/compact` `/cancel` `/help`; grup wajib pengirimnya ada di `allowed_user_ids`.
 
 #### Berkas di disk
 
@@ -652,9 +656,9 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[limits] max_turns` | `50` | Model calls per user prompt |
 | `[limits] max_cost_usd` | unset | Stop when reached (> 0) |
 | `[limits] parallel_tools` | `false` | Run one turn's approved calls concurrently (asks stay sequential) |
-| `[bash] shell` | auto (Git Bash on Windows) | Shell path |
-| `[bash] timeout_s` / `max_timeout_s` | `120` / `600` | Default / maximum per-command timeout |
-| `[bash] env_passthrough` | `[]` | Env vars kept even though they look secret |
+| `[bash] shell` | auto (Git Bash on Windows) | Shell path, or a bare name (`zsh`) looked up on PATH |
+| `[bash] timeout_s` / `max_timeout_s` | `120` / `600` | Default / maximum per-command timeout (every `*_timeout_s` is at most `86400`) |
+| `[bash] env_passthrough` | `[]` | Env vars kept even though they look secret (filtered: names containing KEY, SECRET, TOKEN, PASSWORD, PASSWD, CREDENTIAL, COOKIE, DATABASE_URL, PRIVATE, or the word AUTH) |
 | `[memory] provider` | `"ingatan"` | `"ingatan"`, `"mcp"`, or `"none"` |
 | `[memory.ingatan] command` / `env` | `"ingatan"` / — | Ingatan executable & extra env |
 | `[memory.mcp] command`/`args`/`env` | command required | Generic MCP memory server |
@@ -709,6 +713,8 @@ Interactive setup offers presets (Anthropic, OpenRouter, OpenAI, DeepSeek, local
 karsa setup --yes --memory none --provider openai-compat --model <id> --base-url <url> --key-env MY_API_KEY
 ```
 
+Running setup again changes only the answered keys (`[llm]` and `[memory]`); the rest of the config is kept, including `[[llm.fallback]]` while the provider stays the same. The previous file is saved as `config.toml.bak`. An invalid config is never overwritten unless you pass `--force`.
+
 <a id="en-usage"></a>
 
 ### Usage
@@ -724,15 +730,17 @@ karsa run -p "..." --json               # JSON event stream
 karsa run -p "..." --allow "npm test"   # allow this command prefix
 ```
 
-`karsa run` cannot ask, so anything that would ask is denied and the model is told. Inside chat: `/sessions`, `/compact`, `/undo`, `/help`. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
+`karsa run` cannot ask, so anything that would ask is denied and the model is told. Inside chat: `/sessions`, `/compact`, `/undo`, `/help`. Repeating `/undo` goes one checkpoint further back; gitignored and secret files are not restored. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
 
 #### Permissions
 
 > **This is a convenience guard, NOT a sandbox.** Karsa reads command text to decide; a harmless-looking command can still do harm. Do not run it where a mistake would be a disaster — use a container or VM for untrusted models.
 
-Decision order (first match wins): **hard deny** (catastrophic commands such as `rm -rf /`, `mkfs`, fork bombs — always refused, even with `--allow-all`; download-and-run shapes like `curl … | sh` and redirects onto secret files are blocked by the shell scan too) → deny rules → allow rules & flags → saved “always” answers per project → session grants (in-memory) → built-in allows (reads inside the project, a small read-only command list, `skill_view`, non-destructive memory tools) → **ask**. Secret-looking files never ride on built-in allows.
+Decision order (first match wins): **hard deny** (catastrophic commands such as `rm -rf /`, `mkfs`, fork bombs — always refused, even with `--allow-all`; download-and-run shapes like `curl … | sh` and redirects onto secret files are blocked by the shell scan too) → deny rules → allow rules & flags → saved “always” answers per project → session grants (in-memory) → built-in allows (reads inside the project, a small read-only command list, `skill_view`, non-destructive memory tools) → **ask**. Secret-looking files never ride on built-in allows. The built-in read-only list is deliberately narrow: `grep -r`, `rg` without explicit files, globs, `git show rev:.env` and `tail -f` still ask.
 
-In chat, answers are `y` (once), `a` (always), `s` (this session), `n` (reject) — only the offered letters apply. `--allow-all` skips questions except hard denies and irreversible tools.
+Writes into any `.git` folder (and Karsa's data folder) always ask: no session grant, “always in this folder” rule or `--allow-all` covers them; only an explicit config allow rule or `--allow write` does. Once a session has written into `.git/` or run `git config`, the built-in git allows are off for the rest of that session (repo config such as `core.fsmonitor` can run programs on `git status`). `skill_manage` `delete` and `import_url` are confirmed one call at a time too.
+
+In chat, answers are `y` (once), `a` (always), `s` (this session), `n` (reject) — only the offered letters apply. `--allow-all` skips questions except hard denies, irreversible tools, writes into `.git/`, and `skill_manage` delete/import_url. SIGTERM/SIGHUP stop a session cleanly (the process is forced to exit 10 s later if it has not ended).
 
 #### Memory
 
@@ -747,7 +755,7 @@ Ingatan notes: Karsa identifies itself as agent `karsa`. `karsa setup` may write
 
 #### Skills
 
-A skill is a folder with a `SKILL.md` (required one-line `name` and `description`; folder name must equal the skill name). The model sees only a name/description index and loads the full text with `skill_view` when relevant — keeping the prompt small. Locations (highest priority first): `<project>/.agents/skills/<name>/` (read-only), then `~/.karsa/skills/<name>/`. Tools: `skill_view`, `skills_list`, `skill_manage` (create/patch/write_file/delete/import_url — delete always asks and is never covered by `--allow-all`). Optional `platforms:`/`tools:` conditions hide inapplicable skills.
+A skill is a folder with a `SKILL.md` (required `name` and `description`; the description may be a YAML block scalar `>`/`|`; folder name must equal the skill name). The model sees only a name/description index and loads the full text with `skill_view` when relevant — keeping the prompt small. Locations (highest priority first): `<project>/.agents/skills/<name>/` (read-only), then `~/.karsa/skills/<name>/`. Tools: `skill_view`, `skills_list`, `skill_manage` (create/patch/write_file/delete/import_url — delete and import_url always ask and are never covered by `--allow-all`; `import_url` only fetches public http(s) hosts and is not available to the background review). Optional `platforms:`/`tools:` conditions hide inapplicable skills.
 
 > A skill is an instruction the model will follow in later sessions — treat skills from foreign repositories (and review-written ones) like code you did not write.
 
@@ -768,7 +776,7 @@ karsa trajectory export last            # ShareGPT (default), one JSON line
 karsa trajectory export <id> --format messages --out t.jsonl
 ```
 
-Resume rebuilds the conversation from the log (repairing a log cut off mid-tool-call), carries usage/cost forward, and does not re-add context blocks. Trajectory export masks secrets by default (`--no-redact` to skip) and never modifies the log.
+Resume rebuilds the conversation from the log (repairing a log cut off mid-tool-call), carries usage/cost forward, and does not re-add context blocks. Trajectory export masks secrets by default, including inside tool arguments and results (`--no-redact` to skip), and never modifies the log; `--out` files are owner-only (POSIX). A log with a corrupt line in the middle still resumes: the line is skipped with a warning.
 
 #### ACP (`karsa acp`)
 
@@ -797,7 +805,7 @@ karsa serve --port 9000 --host 0.0.0.0 --token secret   # token required for non
 karsa telegram                   # long polling, no webhook
 ```
 
-Web UI: session list, SSE-streamed chat, permission buttons; loopback binds reject non-loopback `Host`/`Origin`, tokens are compared in constant time. Telegram: one session per allowed chat, permissions answered from chat (`y`/`a`/`s`/`n`), commands `/new` `/sessions` `/resume` `/compact` `/cancel` `/help`; groups additionally require the sender in `allowed_user_ids`.
+Web UI: session list, SSE-streamed chat, permission buttons; loopback binds reject non-loopback `Host`/`Origin`, tokens are compared in constant time; a permission question with no browser connected is denied after 5 minutes; resume accepts session ids only, never paths. Telegram: one session per allowed chat, permissions answered from chat (`y`/`a`/`s`/`n`), commands `/new` `/sessions` `/resume` `/compact` `/cancel` `/help`; groups additionally require the sender in `allowed_user_ids`.
 
 #### Files on disk
 

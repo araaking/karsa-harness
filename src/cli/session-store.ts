@@ -17,6 +17,8 @@ export interface StoredSession {
   tornTail: boolean;
   /** The valid part of the log text, for repairing a torn tail. */
   validText: string;
+  /** 1-based numbers of corrupt middle lines that were skipped (a damaged session still opens); empty when intact. */
+  skippedLines: number[];
 }
 
 async function folderNames(root: string): Promise<string[]> {
@@ -62,15 +64,23 @@ export async function resolveSessionRef(
   return { dir: dirname(abs), logPath: abs };
 }
 
-/** Reads and replays one session log. Does not change it. */
-export async function readStoredSession(dir: string, logPath: string): Promise<StoredSession> {
+/**
+ * Reads and replays one session log. Does not change it. User-facing loads are TOLERANT by default:
+ * a corrupt line in the middle of the log is skipped (and listed in `skippedLines`) instead of making
+ * the whole session unreadable; pass `{ strict: true }` to fail on it.
+ */
+export async function readStoredSession(
+  dir: string,
+  logPath: string,
+  opts: { strict?: boolean } = {},
+): Promise<StoredSession> {
   let text: string;
   try {
     text = await readFile(logPath, "utf8");
   } catch (e) {
     throw new CliError(`Cannot read the session log ${logPath}: ${errorMessage(e)}`);
   }
-  const parsed = replaySession(text);
+  const parsed = replaySession(text, { tolerant: opts.strict !== true });
   if (!parsed.ok) throw new CliError(`${logPath}: ${parsed.error}`);
   return {
     dir,
@@ -79,6 +89,7 @@ export async function readStoredSession(dir: string, logPath: string): Promise<S
     entries: parsed.log.entries,
     tornTail: parsed.log.tornTail,
     validText: parsed.log.validText,
+    skippedLines: parsed.log.skippedLines,
   };
 }
 
@@ -219,10 +230,11 @@ export async function branchStoredSession(
   const dir = sessionDir(home, header.cwd, opts.newId, opts.nowMs);
   const logPath = sessionLogPath(dir);
   try {
-    await mkdir(dir, { recursive: true });
+    // Private like the logs the session sink writes: folder 0700, log 0600 (POSIX; ignored on Windows).
+    await mkdir(dir, { recursive: true, mode: 0o700 });
     const text = `${[JSON.stringify(header), ...entries.map((e) => JSON.stringify(e))].join("\n")}\n`;
     // `wx`: a (timestamp, id) collision must fail loudly instead of overwriting an existing log.
-    await writeFile(logPath, text, { encoding: "utf8", flag: "wx" });
+    await writeFile(logPath, text, { encoding: "utf8", flag: "wx", mode: 0o600 });
   } catch (e) {
     throw new CliError(`Cannot create the branch in ${dir}: ${errorMessage(e)}`);
   }

@@ -173,6 +173,44 @@ describe("digestHistory", () => {
     expect(digestHistory(m)).toEqual(m);
   });
 
+  test("BUG-39: tool-call arguments are cut, images become [image], thinking is dropped; the input is untouched", () => {
+    const bigArgs = { path: "a.txt", content: "x".repeat(50_000) };
+    const image = { type: "image" as const, data: "A".repeat(2_000_000), mediaType: "image/png" };
+    const m: Message[] = [
+      { role: "user", content: [{ type: "text", text: "look" }, image] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", text: "secret reasoning ".repeat(500) },
+          { type: "tool_call", id: "w", name: "write", args: bigArgs },
+        ],
+      },
+      { role: "tool", toolCallId: "w", content: [{ type: "text", text: "ok" }, image], isError: false },
+      asstMsg("done"),
+    ];
+    const before = JSON.stringify(m);
+    const d = digestHistory(m);
+    expect(JSON.stringify(m)).toBe(before); // never mutated
+    const json = JSON.stringify(d);
+    expect(json.length).toBeLessThan(6000);
+    expect(json).not.toContain("AAAAAAAAAA");
+    expect(json).toContain("[image]");
+    expect(json).not.toContain("secret reasoning");
+    const call = (d[1] as { content: { type: string; args?: { content?: string; path?: string } }[] }).content.find(
+      (c) => c.type === "tool_call",
+    )!;
+    expect(call.args?.path).toBe("a.txt");
+    expect(call.args?.content!.length).toBeLessThan(2200);
+    expectValid(d);
+  });
+
+  test("an assistant message that held only thinking keeps a placeholder so the roles stay valid", () => {
+    const m: Message[] = [userMsg("q"), { role: "assistant", content: [{ type: "thinking", text: "hmm" }] }, userMsg("next")];
+    const d = digestHistory(m);
+    expect(JSON.stringify(d)).not.toContain("hmm");
+    expect(d.map((x) => x.role)).toEqual(["user", "assistant", "user"]);
+  });
+
   test("the summary of a very long session is capped and keeps the most recent lines", () => {
     const m: Message[] = [];
     for (let i = 0; i < 500; i++) m.push(userMsg(`prompt number ${i} ${"z".repeat(250)}`), asstMsg(`answer ${i}`));

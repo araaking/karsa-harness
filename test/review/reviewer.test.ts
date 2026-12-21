@@ -247,6 +247,38 @@ describe("reviewer: outcome and log", () => {
     expect(rig.runs).toHaveLength(1);
   });
 
+  test("BUG-23: an execute() that throws outside its guarded block is reported, not an unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const rig = makeRig({ memoryInterval: 1 }, (a) => {
+        // Read after the guarded block (totals bookkeeping): throws there.
+        a.autoFinish = { stopReason: "end_turn" };
+        Object.defineProperty(a, "usage", {
+          get: () =>
+            new Proxy(
+              {},
+              {
+                get() {
+                  throw new Error("usage exploded");
+                },
+              },
+            ),
+        });
+      });
+      const r = createReviewer(rig.options);
+      await rig.source.prompt();
+      await flush();
+      await flush();
+      expect(rig.errors.map((e) => (e as Error).message)).toContain("usage exploded");
+      expect(r.running).toBe(false); // the slot is released, the next review can start
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   test("a prompt that rejects is an error outcome", async () => {
     const rig = makeRig({ memoryInterval: 1 }, (a) => {
       a.prompt = async () => {

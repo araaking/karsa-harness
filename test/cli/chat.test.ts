@@ -52,6 +52,35 @@ describe("karsa chat", () => {
     expect(h.llm.calls).toBe(0);
   });
 
+  test("slash parsing (BUG-42): only known commands are intercepted; paths and prose go to the model", async () => {
+    const h = makeHarness(sb, {
+      turns: [textReply("a"), textReply("b")],
+      stdin: scriptedStdin(["/tmp/x is broken", "/etc/hosts has a typo", "/UNDO 2", "/compact please", "/foo bar", "/exit"]),
+    });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    // Prose that merely starts with a path reaches the model unchanged.
+    expect(h.llm.requests[0]!.messages.at(-1)!.content.at(-1)).toEqual({ type: "text", text: "/tmp/x is broken" });
+    expect(h.llm.requests[1]!.messages.at(-1)!.content.at(-1)).toEqual({ type: "text", text: "/etc/hosts has a typo" });
+    // A known command with arguments and an unknown word are answered locally, never sent.
+    expect(h.llm.calls).toBe(2);
+    expect(h.out.text()).toContain("/undo takes no arguments");
+    expect(h.out.text()).toContain("/compact takes no arguments");
+    expect(h.out.text()).toContain("Unknown command /foo");
+  });
+
+  test.skipIf(process.platform === "win32")("an unknown one-word /name that is an existing path is sent as text", async () => {
+    const h = makeHarness(sb, { turns: [textReply("ok")], stdin: scriptedStdin(["/tmp", "/exit"]) });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    expect(h.llm.calls).toBe(1);
+    expect(h.out.text()).not.toContain("Unknown command");
+  });
+
+  test("commands are case-insensitive", async () => {
+    const h = makeHarness(sb, { turns: [], stdin: scriptedStdin(["/HELP", "/Exit"]) });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("Commands:");
+  });
+
   test("end of input leaves with exit 0", async () => {
     const h = makeHarness(sb, { turns: [textReply("x")], stdin: scriptedStdin(["hi"]) });
     expect(await runCli(["chat"], h.deps)).toBe(0);

@@ -9,6 +9,8 @@ import { repairMessages } from "../core";
 export const DIGEST_TAIL = 24;
 /** A tool result in the kept tail is cut to this many characters per text part. */
 export const MAX_RESULT_CHARS = 2000;
+/** A tool call's arguments in the kept tail are cut to this many characters (per string; as a whole JSON, see `capArgs`). */
+export const MAX_ARGS_CHARS = 2000;
 /** Total size of the summary of the older turns (the most recent lines are kept). */
 export const MAX_SUMMARY_CHARS = 6000;
 
@@ -62,28 +64,80 @@ function summaryText(older: readonly Message[], maxChars: number): string {
   return [HEADER, ...note, ...kept].join("\n");
 }
 
-/** A copy of the message whose tool-result text is cut; the original is never changed. */
-function capResult(m: Message, maxChars: number): Message {
-  if (m.role !== "tool") return m;
+function capStrings(v: unknown, max: number, depth = 0): unknown {
+  if (typeof v === "string") return v.length > max ? `${v.slice(0, max)}[... ${v.length - max} chars cut for the review]` : v;
+  if (depth > 8 || typeof v !== "object" || v === null) return v;
+  if (Array.isArray(v)) return v.map((x) => capStrings(x, max, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v)) out[k] = capStrings(x, max, depth + 1);
+  return out;
+}
+
+/** Tool-call arguments with every string cut and, if the JSON is still large, replaced by a short excerpt. */
+function capArgs(args: unknown, max: number): unknown {
+  let json: string;
+  try {
+    json = JSON.stringify(args) ?? "";
+  } catch {
+    return {};
+  }
+  if (json.length <= max) return args;
+  const capped = capStrings(args, max);
+  let cappedJson = "";
+  try {
+    cappedJson = JSON.stringify(capped) ?? "";
+  } catch {
+    cappedJson = "";
+  }
+  if (cappedJson !== "" && cappedJson.length <= max * 2) return capped;
+  return { _truncated_for_review: `${json.slice(0, max)}[... ${json.length - max} chars cut]` };
+}
+
+/**
+ * A copy of the message bounded for the review: tool-result text cut, tool-call arguments cut,
+ * images replaced by `[image]` (the review model may be text-only and a base64 image can be
+ * megabytes), thinking and provider-opaque blocks dropped. The original is never changed.
+ */
+function capMessage(m: Message, maxResultChars: number, maxArgsChars: number): Message {
   let changed = false;
-  const content = m.content.map((c): Content => {
-    if (c.type !== "text" || c.text.length <= maxChars) return c;
-    changed = true;
-    return { ...c, text: `${c.text.slice(0, maxChars)}\n[... ${c.text.length - maxChars} chars cut for the review]` };
-  });
-  return changed ? { ...m, content } : m;
+  const content: Content[] = [];
+  for (const c of m.content) {
+    if (c.type === "image") {
+      changed = true;
+      content.push({ type: "text", text: "[image]" });
+    } else if (c.type === "thinking" || c.type === "opaque") {
+      changed = true;
+    } else if (c.type === "tool_call") {
+      const args = capArgs(c.args, maxArgsChars);
+      if (args !== c.args) {
+        changed = true;
+        content.push({ ...c, args });
+      } else content.push(c);
+    } else if (m.role === "tool" && c.type === "text" && c.text.length > maxResultChars) {
+      changed = true;
+      content.push({
+        ...c,
+        text: `${c.text.slice(0, maxResultChars)}\n[... ${c.text.length - maxResultChars} chars cut for the review]`,
+      });
+    } else content.push(c);
+  }
+  if (!changed) return m;
+  if (content.length === 0) content.push({ type: "text", text: "(no text)" });
+  return { ...m, content } as Message;
 }
 
 export interface DigestOptions {
   tail?: number;
   maxResultChars?: number;
+  /** Cut for tool-call arguments in the kept tail (default {@link MAX_ARGS_CHARS}). */
+  maxArgsChars?: number;
   maxSummaryChars?: number;
 }
 
 /**
  * The last `tail` messages verbatim, moved back only while they would start on a tool result (so
  * the run starts at the assistant message that made the calls), with each tool result cut to
- * `maxResultChars`. Everything older becomes one summary: an extra text part of the first kept
+ * `maxResultChars`, tool-call arguments cut, images replaced by `[image]` and thinking dropped. Everything older becomes one summary: an extra text part of the first kept
  * message when that is a user message, otherwise a user message of its own placed first. So the
  * history starts with a user message and never has two user messages in a row. The result goes
  * through the same repair as a replayed log. The input is never modified.
@@ -94,7 +148,9 @@ export function digestHistory(messages: readonly Message[], options: DigestOptio
   let start = Math.max(0, messages.length - tail);
   while (start > 0 && messages[start]?.role === "tool") start--;
 
-  const kept = messages.slice(start).map((m) => capResult(m, o.maxResultChars ?? MAX_RESULT_CHARS));
+  const kept = messages
+    .slice(start)
+    .map((m) => capMessage(m, o.maxResultChars ?? MAX_RESULT_CHARS, o.maxArgsChars ?? MAX_ARGS_CHARS));
   const older = messages.slice(0, start);
   if (older.length > 0) {
     const text = summaryText(older, o.maxSummaryChars ?? MAX_SUMMARY_CHARS);

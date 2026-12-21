@@ -221,8 +221,37 @@ export async function searchStoredSessions(
   query: string,
   opts: { cwd?: string; limit?: number; maxScan?: number } = {},
 ): Promise<SessionSearchHit[]> {
+  return (await searchStoredSessionsDetailed(home, query, opts)).hits;
+}
+
+/** What a search covered, so "no match" is never silently "not looked at". */
+export interface SearchCoverage {
+  /** Session logs actually scanned. */
+  searched: number;
+  /** Session logs found (scanned + skipped). */
+  total: number;
+  /** Logs skipped because they are larger than `maxLogBytes`. */
+  skippedLarge: number;
+  /** Older logs not scanned because only the newest `maxScan` are. */
+  skippedBeyondLimit: number;
+  maxLogBytes: number;
+  maxScan: number;
+}
+
+/** Default number of newest sessions a search scans; a `--cwd` search scans more (it is already narrow). */
+export const DEFAULT_SEARCH_SCAN = 200;
+export const NARROW_SEARCH_SCAN = 1000;
+
+export async function searchStoredSessionsDetailed(
+  home: string,
+  query: string,
+  opts: { cwd?: string; limit?: number; maxScan?: number; maxLogBytes?: number } = {},
+): Promise<{ hits: SessionSearchHit[]; coverage: SearchCoverage }> {
+  const maxLogBytes = opts.maxLogBytes ?? MAX_SEARCH_LOG_BYTES;
+  const maxScan = opts.maxScan ?? (opts.cwd !== undefined ? NARROW_SEARCH_SCAN : DEFAULT_SEARCH_SCAN);
+  const coverage: SearchCoverage = { searched: 0, total: 0, skippedLarge: 0, skippedBeyondLimit: 0, maxLogBytes, maxScan };
   const terms = [...new Set(query.toLowerCase().split(/\s+/).filter((t) => t !== ""))];
-  if (terms.length === 0) return [];
+  if (terms.length === 0) return { hits: [], coverage };
   const roots =
     opts.cwd !== undefined
       ? [sessionsRoot(home, opts.cwd)]
@@ -237,8 +266,11 @@ export async function searchStoredSessions(
       const dir = join(root, name);
       try {
         const info = await stat(sessionLogPath(dir));
-        if (info.size <= MAX_SEARCH_LOG_BYTES) {
+        coverage.total++;
+        if (info.size <= maxLogBytes) {
           found.push({ dir, id: parsed.id, mtimeMs: info.mtimeMs, size: info.size });
+        } else {
+          coverage.skippedLarge++;
         }
       } catch {
         // not a session folder
@@ -247,7 +279,9 @@ export async function searchStoredSessions(
   }
   found.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const hits: (SessionSearchHit & { distinctHits: number })[] = [];
-  for (const f of found.slice(0, opts.maxScan ?? 200)) {
+  coverage.skippedBeyondLimit = Math.max(0, found.length - maxScan);
+  for (const f of found.slice(0, maxScan)) {
+    coverage.searched++;
     const res = await scanLogForTerms(sessionLogPath(f.dir), terms).catch(() => undefined);
     if (!res) continue;
     hits.push({
@@ -265,7 +299,20 @@ export async function searchStoredSessions(
       b.score - a.score ||
       (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0),
   );
-  return hits.slice(0, opts.limit ?? 20).map(({ distinctHits: _d, ...rest }) => rest);
+  return { hits: hits.slice(0, opts.limit ?? 20).map(({ distinctHits: _d, ...rest }) => rest), coverage };
+}
+
+/** One line for stderr when a search did not cover every stored session; `undefined` when it did. */
+export function describeCoverage(c: SearchCoverage): string | undefined {
+  if (c.skippedLarge === 0 && c.skippedBeyondLimit === 0) return undefined;
+  const parts: string[] = [];
+  if (c.skippedLarge > 0) {
+    parts.push(`${c.skippedLarge} log${c.skippedLarge === 1 ? "" : "s"} larger than ${Math.round(c.maxLogBytes / (1024 * 1024))} MB`);
+  }
+  if (c.skippedBeyondLimit > 0) {
+    parts.push(`${c.skippedBeyondLimit} older than the newest ${c.maxScan}`);
+  }
+  return `searched ${c.searched} of ${c.total} sessions (skipped ${parts.join(", ")}); narrow the search with --cwd to cover more`;
 }
 
 export async function sessionsCommand(args: string[], deps: CliDeps): Promise<number> {
@@ -320,7 +367,12 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
   const dir = values.cwd !== undefined ? (isAbsolute(values.cwd) ? values.cwd : resolve(deps.cwd, values.cwd)) : undefined;
   if (values.search !== undefined) {
     if (values.search.trim() === "") throw new CliError("--search needs a non-empty query.", 2);
-    const hits = await searchStoredSessions(home, values.search, { ...(dir !== undefined ? { cwd: dir } : {}), limit });
+    const { hits, coverage } = await searchStoredSessionsDetailed(home, values.search, {
+      ...(dir !== undefined ? { cwd: dir } : {}),
+      limit,
+    });
+    const note = describeCoverage(coverage);
+    if (note !== undefined) void deps.stderr.write(`${note}\n`);
     if (hits.length === 0) out(`No sessions match "${values.search}".`);
     for (const h of hits) {
       out(`${h.sessionId}  ${h.updatedAt}  ${h.cwd}  (${h.score} hit${h.score === 1 ? "" : "s"})`);

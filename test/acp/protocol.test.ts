@@ -28,6 +28,8 @@ function code(fn: () => unknown): number | undefined {
   return undefined;
 }
 
+const PNG_B64 = "iVBORw0KGgo="; // the 8-byte PNG signature
+
 describe("params", () => {
   test("asParams accepts absent/null/object and rejects the rest", () => {
     expect(asParams(undefined)).toEqual({});
@@ -98,12 +100,26 @@ describe("prompt content", () => {
     ]);
     expect(text).toBe('look\n<resource uri="file:///a&quot;b&lt;c&gt;.txt">\nline1\nx <\\/resource> y\n</resource>');
   });
-  test("an image block becomes an image part; audio, binary resources and unknown blocks are refused", () => {
-    expect(promptToParts([{ type: "text", text: "look" }, { type: "image", data: "AAAA", mimeType: "image/png" }])).toEqual([
-      { type: "text", text: "look" },
-      { type: "image", data: "AAAA", mediaType: "image/png" },
+  test("image blocks are validated: real media type from the bytes; svg, junk and oversized data are refused", () => {
+    // The client says jpeg, the bytes say png: the model gets the truth.
+    expect(promptToParts([{ type: "image", data: PNG_B64, mimeType: "image/jpeg" }])).toEqual([
+      { type: "image", data: PNG_B64, mediaType: "image/png" },
     ]);
-    expect(promptToText([{ type: "image", data: "AAAA", mimeType: "image/png" }])).toBe("[image]");
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>').toString("base64");
+    expect(() => promptToParts([{ type: "image", data: svg, mimeType: "image/svg+xml" }])).toThrow(/SVG/);
+    expect(() => promptToParts([{ type: "image", data: "!!not base64!!", mimeType: "image/png" }])).toThrow(/base64/);
+    expect(() => promptToParts([{ type: "image", data: `data:image/png;base64,${PNG_B64}`, mimeType: "image/png" }])).toThrow(/data: URL/);
+    const big = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(6 * 1024 * 1024)]).toString("base64");
+    expect(() => promptToParts([{ type: "image", data: big, mimeType: "image/png" }])).toThrow(/limit is 5\.0 MB/);
+    // The wiring layer can raise the limit for a provider that accepts more.
+    expect(promptToParts([{ type: "image", data: big, mimeType: "image/png" }], { maxImageBytes: 20 * 1024 * 1024 })).toHaveLength(1);
+  });
+  test("an image block becomes an image part; audio, binary resources and unknown blocks are refused", () => {
+    expect(promptToParts([{ type: "text", text: "look" }, { type: "image", data: PNG_B64, mimeType: "image/png" }])).toEqual([
+      { type: "text", text: "look" },
+      { type: "image", data: PNG_B64, mediaType: "image/png" },
+    ]);
+    expect(promptToText([{ type: "image", data: PNG_B64, mimeType: "image/png" }])).toBe("[image]");
     for (const block of [
       { type: "audio", data: "AAAA", mimeType: "audio/wav" },
       { type: "resource", resource: { uri: "file:///x.bin", blob: "AAAA" } },

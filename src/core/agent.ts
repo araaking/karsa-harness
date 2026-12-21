@@ -50,6 +50,7 @@ export interface AgentOptions {
     lastSeq: number;
     headerWritten?: boolean;
     usage?: { usage: Usage; cost: number | undefined; lastCall?: Usage; calls: number };
+    outputPaths?: Record<string, string>;
   };
 }
 
@@ -79,6 +80,7 @@ export class Agent {
   private currentContextWindow: number | undefined;
   private parallelTools: boolean;
   private readonly compactionSettings: CompactionSettings;
+  private readonly outputPaths = new Map<string, string>();
   private steeringQueue: string[] = [];
   private followUpQueue: { input: PromptInput; resolve: (r: PromptResult) => void; reject: (e: unknown) => void }[] = [];
 
@@ -102,6 +104,9 @@ export class Agent {
       this.history.push(...resume.messages);
       this.started = resume.messages.length > 0;
       if (resume.usage) this.tracker.restore(resume.usage);
+      if (resume.outputPaths) {
+        for (const [id, p] of Object.entries(resume.outputPaths)) this.outputPaths.set(id, p);
+      }
     }
   }
 
@@ -208,16 +213,25 @@ export class Agent {
         signal: ctl.signal,
         ...(this.opts.compactWith ? { compactWith: this.opts.compactWith } : {}),
         ...(this.opts.costOf ? { costOf: this.opts.costOf } : {}),
-        recordUsage: (u, c) => this.tracker.record(u, c),
+        // The summarizer's call says nothing about the window: totals only, `lastCall` stays untouched.
+        recordUsage: (u, c) => this.tracker.addExternal(u, c),
         internalError: (e) => this.internalError(e),
         requireFit: false,
       });
       if (!outcome) return false;
+      if (this.opts.hooks?.beforeCompaction) {
+        const dropped = this.history.slice(0, outcome.droppedMessages);
+        try {
+          await this.opts.hooks.beforeCompaction(dropped, ctl.signal);
+        } catch (err) {
+          this.internalError(err);
+        }
+      }
       this.history.splice(0, this.history.length, ...outcome.messages);
       this.tracker.clearLastCall();
       await this.append("compaction/run", {
         summary: outcome.summary,
-        keepRecent: settings.keepRecent,
+        keepRecent: outcome.keepRecent,
         droppedMessages: outcome.droppedMessages,
         via: outcome.via,
         ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
@@ -227,7 +241,23 @@ export class Agent {
       return true;
     } finally {
       if (this.controller === ctl) this.controller = undefined;
+      this.settleFollowUpsAfterCompaction(ctl);
     }
+  }
+
+  /**
+   * A `followUp()` made while `compactNow()` held the controller sits in the queue, which only a
+   * prompt cycle drains. Once the compaction is over: after a cancel they settle as cancelled runs,
+   * otherwise the first starts as a normal prompt (which then drains the rest), never left pending.
+   */
+  private settleFollowUpsAfterCompaction(ctl: AbortController): void {
+    if (this.controller !== undefined || this.followUpQueue.length === 0) return;
+    if (ctl.signal.aborted) {
+      for (const next of this.followUpQueue.splice(0)) next.resolve({ stopReason: "cancelled" });
+      return;
+    }
+    const first = this.followUpQueue.shift()!;
+    this.promptInput(first.input).then(first.resolve, first.reject);
   }
 
   prompt(text: string): Promise<PromptResult> {
@@ -291,6 +321,18 @@ export class Agent {
     return this.steeringQueue.length;
   }
 
+  /** How many follow-up prompts are queued. */
+  get pendingFollowUps(): number {
+    return this.followUpQueue.length;
+  }
+
+  /** Cancels every queued follow-up prompt (resolves each with `cancelled`) and returns how many were cleared. */
+  clearFollowUps(): number {
+    const dropped = this.followUpQueue.splice(0);
+    for (const item of dropped) item.resolve({ stopReason: "cancelled" });
+    return dropped.length;
+  }
+
   /**
    * Queues a follow-up prompt. While a prompt is running, the follow-up starts as a fresh
    * prompt cycle (its own `agent_start`/`agent_end` and `onTurnEnd`) right after the current
@@ -323,20 +365,20 @@ export class Agent {
     let outcome: LoopOutcome;
     try {
       const contextBlocks: string[] = [];
-      if (firstPrompt) {
-        if (hooks.onSessionStart) {
-          try {
-            await hooks.onSessionStart();
-          } catch (err) {
-            this.internalError(err);
-          }
+      if (firstPrompt && hooks.onSessionStart) {
+        try {
+          await hooks.onSessionStart();
+        } catch (err) {
+          this.internalError(err);
         }
-        for (const provider of this.opts.contextProviders ?? []) {
-          try {
-            contextBlocks.push(...(await provider.blocks()));
-          } catch (err) {
-            this.internalError(err);
-          }
+      }
+      for (const provider of this.opts.contextProviders ?? []) {
+        const perPrompt = provider.scope === "prompt";
+        if (!firstPrompt && !perPrompt) continue;
+        try {
+          contextBlocks.push(...(await provider.blocks(perPrompt ? input.text : undefined)));
+        } catch (err) {
+          this.internalError(err);
         }
       }
 
@@ -368,6 +410,8 @@ export class Agent {
           ...(this.currentContextWindow !== undefined ? { contextWindow: this.currentContextWindow } : {}),
           compaction: this.compactionSettings,
           parallelTools: this.parallelTools,
+          ...(this.opts.limits?.prune !== undefined ? { prune: this.opts.limits.prune } : {}),
+          ...(this.opts.limits?.loopGuard !== undefined ? { loopGuard: this.opts.limits.loopGuard } : {}),
         },
         hooks,
         messages: this.history,
@@ -381,6 +425,10 @@ export class Agent {
         internalError: (err) => this.internalError(err),
         takeSteering: () => this.steeringQueue.splice(0),
         hasSteering: () => this.steeringQueue.length > 0,
+        spillPath: (id) => this.outputPaths.get(id),
+        recordSpillPath: (id, p) => {
+          this.outputPaths.set(id, p);
+        },
         ...(this.opts.compactWith ? { compactWith: this.opts.compactWith } : {}),
       };
       outcome = await runLoop(env);

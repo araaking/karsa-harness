@@ -108,6 +108,20 @@ describe("review tools and gate", () => {
     expect(await gate2({ id: "2", name: "fake_forget", args: {}, describe: { action: "fake_forget", resource: "", summary: "s" } }, signal)).toMatchObject({ decision: "deny" });
   });
 
+  test("BUG-05: the unattended gate denies skill_manage import_url in every review kind; create and patch still pass", async () => {
+    const kit = kitFor(await memoryTools());
+    const signal = new AbortController().signal;
+    const describe = { action: "skill_manage", resource: "x", summary: "s" };
+    for (const kind of ["combined", "memory", "skill", "curate"] as const) {
+      const gate = reviewGate(kit, reviewTools(kit, kind), kind);
+      const imp = await gate({ id: "1", name: "skill_manage", args: { action: "import_url", url: "https://example.com/SKILL.md" }, describe }, signal);
+      expect(imp).toMatchObject({ decision: "deny", source: "unattended" });
+      expect((imp as { reason: string }).reason).toContain("import_url");
+      expect(await gate({ id: "2", name: "skill_manage", args: { action: "create", name: "x" }, describe }, signal)).toMatchObject({ decision: "allow" });
+      expect(await gate({ id: "3", name: "skill_manage", args: { action: "patch", name: "x" }, describe }, signal)).toMatchObject({ decision: "allow" });
+    }
+  });
+
   test("deny rules of the config still apply to a review", async () => {
     const kit = { ...kitFor(await memoryTools()), rules: [{ action: "skill_manage", resource: "*", effect: "deny" as const }] };
     const gate = reviewGate(kit, reviewTools(kit, "skill"));

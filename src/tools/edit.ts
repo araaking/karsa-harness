@@ -1,159 +1,48 @@
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { Type } from "@sinclair/typebox";
+import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe";
+import { hashContent, type FileStateStore } from "../core/file-state";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
-import { capDiffText, errnoCode, errorMessage, errorResult, looksBinary, resolvePath, textResult, validate } from "./util";
+import { matchEdit, replacementFor, toLF, type Tier } from "./edit-match";
+import {
+  capDiffText,
+  errnoCode,
+  errorMessage,
+  errorResult,
+  fileStateProblem,
+  looksBinary,
+  recordOwnWrite,
+  resolvePath,
+  StaleFileError,
+  staleGuard,
+  textResult,
+  validate,
+} from "./util";
 
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 const pairSchema = Type.Object({
-  oldText: Type.String({ description: "Exact text to replace. Must occur exactly once." }),
+  oldText: Type.String({ description: "Text to replace. Must match exactly once (unless replaceAll)." }),
   newText: Type.String({ description: "Replacement text." }),
 });
 
 const schema = Type.Object({
   path: Type.String({ minLength: 1, description: "File to edit (absolute, or relative to the working directory)." }),
-  oldText: Type.Optional(Type.String({ description: "Exact text to replace (single-edit form)." })),
+  oldText: Type.Optional(Type.String({ description: "Text to replace (single-edit form)." })),
   newText: Type.Optional(Type.String({ description: "Replacement text (single-edit form)." })),
   edits: Type.Optional(
     Type.Array(pairSchema, {
       description: "Several replacements in one call, matched against the original file, all-or-nothing.",
     }),
   ),
+  replaceAll: Type.Optional(
+    Type.Boolean({ description: "Replace every occurrence (exact, line-ending or typographic matches only) instead of requiring one." }),
+  ),
 });
 
 interface EditPair {
   oldText: string;
   newText: string;
-}
-
-/** Counts occurrences, overlapping ones included, so ambiguity is never hidden. */
-function countMatches(haystack: string, needle: string): number {
-  let count = 0;
-  let from = 0;
-  for (;;) {
-    const i = haystack.indexOf(needle, from);
-    if (i === -1) return count;
-    count++;
-    from = i + 1;
-  }
-}
-
-function lineCount(text: string): number {
-  return text === "" ? 0 : text.split("\n").length;
-}
-
-function toLFWithMap(s: string): { lf: string; toOrig: number[] } {
-  let lf = "";
-  const toOrig: number[] = [];
-  for (let i = 0; i < s.length; i++) {
-    toOrig.push(i);
-    if (s[i] === "\r" && s[i + 1] === "\n") {
-      lf += "\n";
-      i++;
-    } else {
-      lf += s[i]!;
-    }
-  }
-  toOrig.push(s.length);
-  return { lf, toOrig };
-}
-
-interface RangeHit {
-  start: number;
-  end: number;
-  replacement: string;
-  fuzzy: boolean;
-}
-
-function reindentLines(newLines: string[], oldIndent: string, actIndent: string): string {
-  if (actIndent === oldIndent) return newLines.join("\n");
-  if (actIndent.startsWith(oldIndent)) {
-    const extra = actIndent.slice(oldIndent.length);
-    return newLines.map((l) => (l.trim() === "" ? l : extra + l)).join("\n");
-  }
-  if (oldIndent.startsWith(actIndent)) {
-    const drop = oldIndent.length - actIndent.length;
-    const dropPrefix = oldIndent.slice(0, drop);
-    return newLines
-      .map((l) => {
-        if (l.trim() === "") return l;
-        if (l.startsWith(dropPrefix)) return l.slice(drop);
-        return l.replace(/^[ \t]+/, (ws) => ws.slice(Math.min(drop, ws.length)));
-      })
-      .join("\n");
-  }
-  // Tab vs spaces (or mixed indent styles): swap the leading block indent to the file's style.
-  return newLines
-    .map((l) => {
-      if (l.trim() === "") return l;
-      if (oldIndent !== "" && l.startsWith(oldIndent)) return actIndent + l.slice(oldIndent.length);
-      return l;
-    })
-    .join("\n");
-}
-
-/**
- * Indent-insensitive fallback: find the oldText as a line sequence whose lines match ignoring
- * leading whitespace. Only a UNIQUE match is used (never a guess), and the replacement is
- * re-indented to match the matched block's indentation (handling extra indent, over-indent, and
- * tab/space differences without inserting extra blank lines).
- */
-function fuzzyRange(contentLF: string, oldLF: string, newLF: string): { hit?: RangeHit; matches: number } {
-  const rawOld = oldLF.split("\n");
-  let lo = 0;
-  let hi = rawOld.length;
-  while (lo < hi && rawOld[lo]!.trim() === "") lo++;
-  while (hi > lo && rawOld[hi - 1]!.trim() === "") hi--;
-  const oldLines = rawOld.slice(lo, hi);
-  if (oldLines.length === 0) return { matches: 0 };
-  const lines = contentLF.split("\n");
-  const starts: number[] = [];
-  let pos = 0;
-  for (const l of lines) {
-    starts.push(pos);
-    pos += l.length + 1;
-  }
-  const trimmed = oldLines.map((l) => l.trimStart());
-  const hits: number[] = [];
-  for (let i = 0; i + oldLines.length <= lines.length; i++) {
-    let ok = true;
-    for (let j = 0; j < oldLines.length; j++) {
-      if (lines[i + j]!.trimStart() !== trimmed[j]) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) hits.push(i);
-  }
-  if (hits.length !== 1) return { matches: hits.length };
-  const i = hits[0]!;
-  const oldIndent = oldLines[0]!.match(/^[ \t]*/)?.[0] ?? "";
-  const actIndent = lines[i]!.match(/^[ \t]*/)?.[0] ?? "";
-
-  // Strip the same count of leading/trailing blank lines that were trimmed from oldLines,
-  // so `oldText: "  a();\n", newText: "  b();\n"` does not insert an extra blank line.
-  const newLines = newLF.split("\n");
-  let trimLead = lo;
-  while (trimLead > 0 && newLines.length > 0 && newLines[0]!.trim() === "") {
-    newLines.shift();
-    trimLead--;
-  }
-  let trimTrail = rawOld.length - hi;
-  while (trimTrail > 0 && newLines.length > 0 && newLines[newLines.length - 1]!.trim() === "") {
-    newLines.pop();
-    trimTrail--;
-  }
-
-  const replacement = reindentLines(newLines, oldIndent, actIndent);
-  return {
-    matches: 1,
-    hit: {
-      start: starts[i]!,
-      end: starts[i + oldLines.length - 1]! + lines[i + oldLines.length - 1]!.length,
-      replacement,
-      fuzzy: true,
-    },
-  };
 }
 
 function validatePairs(v: { oldText?: string; newText?: string; edits?: EditPair[] }): { ok: true; pairs: EditPair[] } | { ok: false; error: string } {
@@ -172,12 +61,250 @@ function validatePairs(v: { oldText?: string; newText?: string; edits?: EditPair
   return { ok: true, pairs: [{ oldText: v.oldText, newText: v.newText }] };
 }
 
-export function createEditTool(options: { cwd: string }): Tool {
+function lineCount(text: string): number {
+  return text === "" ? 0 : text.split("\n").length;
+}
+
+const TIER_LABEL: Record<Tier, string> = {
+  exact: "exact",
+  lf: "line-ending-insensitive",
+  typographic: "typographic",
+  "trailing-ws": "trailing-whitespace-insensitive",
+  indent: "indent-insensitive",
+};
+
+function lineList(lines: number[]): string {
+  const shown = lines.slice(0, 8).join(", ");
+  return lines.length > 8 ? `${shown}, ...` : shown;
+}
+
+/** A few lines around the first edit of the updated file, so the model can check the result without a `read`. */
+function contextSnippet(updated: string, startLine: number, addedLines: number): string {
+  const lines = updated.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+  const total = lines.length;
+  const first = Math.max(1, startLine - 3);
+  const last = Math.min(total, startLine + Math.max(addedLines, 1) - 1 + 3, first + 11);
+  const body: string[] = [];
+  for (let n = first; n <= last; n++) body.push(`${n}: ${lines[n - 1]!.slice(0, 200)}`);
+  return `Context after the edit (lines ${first}-${last} of ${total}):\n${body.join("\n")}`;
+}
+
+interface Range {
+  start: number;
+  end: number;
+  tier: Tier;
+  startLine: number;
+  diffOld: string;
+  diffNew: string;
+  pair: number;
+}
+
+/** The read-modify-write of one edit; callers hold the path lock so parallel edits to a file both land. */
+async function applyEdit(
+  abs: string,
+  pairs: EditPair[],
+  isMulti: boolean,
+  replaceAll: boolean,
+  fileState: FileStateStore | undefined,
+): Promise<ToolResult> {
+  let raw: Buffer;
+  let fileStat: { mtimeMs: number; size: number };
+  try {
+    const s = await stat(abs);
+    if (s.isDirectory()) return errorResult(`${abs} is a directory, not a file.`);
+    if (s.size > MAX_FILE_BYTES) return errorResult(`${abs} is too large to edit (${s.size} bytes; limit ${MAX_FILE_BYTES}).`);
+    raw = await readFile(abs);
+    fileStat = s;
+  } catch (e) {
+    if (errnoCode(e) === "ENOENT") return errorResult(`File not found: ${abs}`);
+    return errorResult(`Cannot read ${abs}: ${errorMessage(e)}`);
+  }
+  if (looksBinary(raw)) return errorResult(`${abs} looks like a binary file; edit only handles text.`);
+
+  // Strict decode: a Latin-1 / Shift-JIS file would otherwise be rewritten with U+FFFD in place of its bytes.
+  const decoded = decodeUtf8Strict(raw);
+  if (!decoded.ok) {
+    return errorResult(`${abs} is not valid UTF-8; edit refuses to rewrite it (use bash for binary-safe changes).`);
+  }
+  if (fileState) {
+    const status = fileState.check(abs, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, hash: hashContent(raw) });
+    const problem = fileStateProblem(status, abs, "edit");
+    if (problem) return errorResult(problem, { reason: "file_state", status });
+  }
+  const content = decoded.text;
+  const bom = decoded.bom;
+
+  const crlfCount = (content.match(/\r\n/g) ?? []).length;
+  const lfOnlyCount = (content.match(/(?<!\r)\n/g) ?? []).length;
+  const crlf = crlfCount > lfOnlyCount;
+  /**
+   * Whether text replacing content[start, end) is written with CRLF: the region's own endings win, a
+   * single-line region takes the ending of the line it sits on, and only an undecided case (a tie, or
+   * a last line without an ending) falls back to the file majority. So an LF-only region inside a
+   * CRLF-majority file keeps LF instead of gaining CRLF.
+   */
+  const crlfAt = (start: number, end: number): boolean => {
+    const region = content.slice(start, end);
+    const c = (region.match(/\r\n/g) ?? []).length;
+    const l = (region.match(/(?<!\r)\n/g) ?? []).length;
+    if (c + l > 0) return c === l ? crlf : c > l;
+    const nl = content.indexOf("\n", end);
+    if (nl !== -1) return nl > 0 && content[nl - 1] === "\r";
+    return crlf;
+  };
+  const fromLFAt = (s: string, start: number, end: number) => (crlfAt(start, end) ? s.replace(/\n/g, "\r\n") : s);
+  const stripBom = (p: EditPair): EditPair =>
+    bom
+      ? {
+          oldText: p.oldText.startsWith("\uFEFF") ? p.oldText.slice(1) : p.oldText,
+          newText: p.newText.startsWith("\uFEFF") ? p.newText.slice(1) : p.newText,
+        }
+      : p;
+
+  // Every pair is matched against the ORIGINAL content; offsets are original offsets, so the lines
+  // that are not edited keep their bytes (mixed line endings included).
+  const cleanPairs = pairs.map(stripBom);
+  const ranges: Range[] = [];
+  for (const [i, pair] of cleanPairs.entries()) {
+    const prefix = isMulti ? `Edit ${i + 1}: ` : "";
+    const suffix = isMulti ? " Nothing was written." : "";
+    const results = matchEdit(content, pair.oldText, { replaceAll });
+    const first = results[0]!;
+    if (!first.ok) {
+      if (first.reason === "not_found") {
+        return errorResult(
+          `${prefix}oldText was not found in ${abs} (0 matches; tried exact, line-ending, typographic, trailing-whitespace and indent-insensitive matching). Check wording and whitespace.${suffix}`,
+          {
+            matches: 0,
+            ...(isMulti ? { editIndex: i } : {}),
+            reason: "not_found",
+            ...(first.hint !== undefined ? { hint: first.hint, hintLines: first.hintLines } : {}),
+          },
+        );
+      }
+      const n = first.lines.length;
+      const where = `lines ${lineList(first.lines)}`;
+      const msg =
+        first.tier === "exact"
+          ? `${prefix}oldText matches ${n} places in ${abs} (${where}); it must match exactly once. Add surrounding context to make it unique, or pass replaceAll.${suffix}`
+          : first.tier === "lf" || first.tier === "typographic"
+            ? `${prefix}oldText matches ${n} places in ${abs} (${where}; ignoring ${first.tier === "lf" ? "line-ending" : "typographic"} differences); it must match exactly once. Add surrounding context to make it unique, or pass replaceAll.${suffix}`
+            : `${prefix}oldText was not found exactly in ${abs}, and the ${TIER_LABEL[first.tier]} search found ${n} candidates (${where}); it must match exactly once. Add surrounding context to make it unique.${suffix}`;
+      return errorResult(msg, { matches: n, ...(isMulti ? { editIndex: i } : {}), reason: "ambiguous", lines: first.lines });
+    }
+    for (const m of results) {
+      if (!m.ok) continue;
+      ranges.push({
+        start: m.start,
+        end: m.end,
+        tier: m.tier,
+        startLine: m.startLine,
+        diffOld: content.slice(m.start, m.end),
+        diffNew: fromLFAt(replacementFor(pair.newText, m), m.start, m.end),
+        pair: i,
+      });
+    }
+  }
+  const sorted = [...ranges].sort((a, b) => a.start - b.start);
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i]!.start < sorted[i - 1]!.end) {
+      return errorResult(`Edits overlap in ${abs} (edit at character ${sorted[i]!.start}); nothing was written.`);
+    }
+  }
+  let updated = content;
+  for (const r of [...sorted].reverse()) {
+    updated = updated.slice(0, r.start) + r.diffNew + updated.slice(r.end);
+  }
+  const finalText = (bom ? "\uFEFF" : "") + updated;
+  try {
+    await atomicWriteFile(abs, finalText, fileState ? { beforeRename: staleGuard(abs, fileState, "edit") } : {});
+  } catch (e) {
+    if (e instanceof StaleFileError) return errorResult(e.message, { reason: "file_state", status: "stale" });
+    return errorResult(`Cannot write ${abs}: ${errorMessage(e)}`);
+  }
+  if (fileState) await recordOwnWrite(fileState, abs, finalText);
+
+  const fuzzyTier = (t: Tier) => (t === "indent" ? { fuzzy: "indent" as const } : {});
+  const tierNote = (tiers: Tier[]): string => {
+    const odd = [...new Set(tiers.filter((t) => t !== "exact" && t !== "lf"))];
+    return odd.length === 0 ? "" : ` (${odd.map((t) => TIER_LABEL[t]).join(", ")} match)`;
+  };
+  const diffs = sorted.map((r) => {
+    const o = capDiffText(r.diffOld);
+    const nw = capDiffText(r.diffNew);
+    return { path: abs, oldText: o.text, newText: nw.text, truncated: o.truncated || nw.truncated };
+  });
+  const applied = sorted.map((r) => ({
+    startLine: r.startLine,
+    removedLines: lineCount(toLF(r.diffOld)),
+    addedLines: lineCount(toLF(r.diffNew)),
+    tier: r.tier,
+    ...fuzzyTier(r.tier),
+  }));
+  const firstRange = sorted[0]!;
+  const snippet = contextSnippet(updated, firstRange.startLine, applied[0]!.addedLines);
+  const anyIndent = sorted.some((r) => r.tier === "indent");
+
+  if (!isMulti) {
+    const removedLines = applied.reduce((n, a) => n + a.removedLines, 0);
+    const addedLines = applied.reduce((n, a) => n + a.addedLines, 0);
+    const removedChars = sorted.reduce((n, r) => n + r.diffOld.length, 0);
+    const addedChars = sorted.reduce((n, r) => n + r.diffNew.length, 0);
+    const note = tierNote(sorted.map((r) => r.tier));
+    const head =
+      sorted.length === 1
+        ? `Edited ${abs}: replaced ${removedLines} line(s) with ${addedLines} line(s) at line ${firstRange.startLine}${note}.`
+        : `Edited ${abs}: replaced ${sorted.length} occurrences (lines ${lineList(sorted.map((r) => r.startLine))})${note}.`;
+    return textResult(`${head}\n${snippet}`, {
+      path: abs,
+      startLine: firstRange.startLine,
+      removedLines,
+      addedLines,
+      removedChars,
+      addedChars,
+      lineEnding: crlf ? "crlf" : "lf",
+      tier: firstRange.tier,
+      ...(sorted.length > 1 ? { replacements: sorted.length } : {}),
+      ...(anyIndent ? { fuzzy: "indent" as const } : {}),
+      diff: diffs[0],
+      ...(sorted.length > 1 ? { diffs } : {}),
+    });
+  }
+  return textResult(
+    `Edited ${abs}: applied ${cleanPairs.length} replacements${sorted.length > cleanPairs.length ? ` (${sorted.length} occurrences)` : ""}${tierNote(sorted.map((r) => r.tier))}. Nothing else changed.\n${snippet}`,
+    {
+      path: abs,
+      editsApplied: cleanPairs.length,
+      applied,
+      lineEnding: crlf ? "crlf" : "lf",
+      ...(anyIndent ? { fuzzy: "indent" as const } : {}),
+      diffs,
+      diff: diffs[0],
+    },
+  );
+}
+
+/** Enriches a match failure with what helps the model recover; the count is consecutive failures on that path. */
+function withFailureHelp(r: ToolResult, failures: number): ToolResult {
+  const d = r.details as { reason?: string; hint?: string; hintLines?: number[] } | undefined;
+  if (!r.isError || !d || (d.reason !== "not_found" && d.reason !== "ambiguous")) return r;
+  const first = r.content[0];
+  if (!first || first.type !== "text") return r;
+  let text = first.text;
+  if (failures >= 2 && d.hint) text += `\nClosest lines in the file:\n${d.hint}`;
+  else if (d.hintLines && d.hintLines.length > 0) text += `\nClosest lines: ${d.hintLines.join(", ")}.`;
+  if (failures >= 4) text += `\nThis is failure ${failures} on this file in a row: read it again, or rewrite it with write.`;
+  return { ...r, content: [{ type: "text", text }, ...r.content.slice(1)] };
+}
+
+export function createEditTool(options: { cwd: string; fileState?: FileStateStore }): Tool {
+  const failures = new Map<string, number>();
   return {
     name: "edit",
     description:
-      "Replace text in a file. oldText must match exactly once (include context; an indent-only miss is retried fuzzily). " +
-      "Or pass edits[] for several all-or-nothing replacements matched against the original file. Line endings are preserved.",
+      "Replace text in a file. oldText must match exactly once; if not found it is retried, strictest first, ignoring line endings, " +
+      "curly quotes/dashes, trailing whitespace, then indentation (the first tier that hits decides; several hits are an error). " +
+      "replaceAll replaces every exact occurrence. Or pass edits[] for several all-or-nothing replacements matched against the original file. Line endings are preserved.",
     parameters: schema,
     describe(params): ToolDescription {
       const v = validate("edit", schema, params);
@@ -200,208 +327,18 @@ export function createEditTool(options: { cwd: string }): Tool {
       }
       const abs = resolvePath(options.cwd, v.value.path);
 
-      let raw: Buffer;
-      try {
-        const s = await stat(abs);
-        if (s.isDirectory()) return errorResult(`${abs} is a directory, not a file.`);
-        if (s.size > MAX_FILE_BYTES) return errorResult(`${abs} is too large to edit (${s.size} bytes; limit ${MAX_FILE_BYTES}).`);
-        raw = await readFile(abs);
-      } catch (e) {
-        if (errnoCode(e) === "ENOENT") return errorResult(`File not found: ${abs}`);
-        return errorResult(`Cannot read ${abs}: ${errorMessage(e)}`);
-      }
-      if (looksBinary(raw)) return errorResult(`${abs} looks like a binary file; edit only handles text.`);
-
-      let content = raw.toString("utf8");
-      const bom = content.startsWith("\uFEFF");
-      if (bom) content = content.slice(1);
-
-      const crlfCount = (content.match(/\r\n/g) ?? []).length;
-      const lfOnlyCount = (content.match(/(?<!\r)\n/g) ?? []).length;
-      const crlf = crlfCount > lfOnlyCount;
-      const adapt = (s: string) => {
-        const lf = s.replace(/\r\n/g, "\n");
-        return crlf ? lf.replace(/\n/g, "\r\n") : lf;
-      };
-      const toLF = (s: string) => s.replace(/\r\n/g, "\n");
-      const fromLF = (s: string) => (crlf ? s.replace(/\n/g, "\r\n") : s);
-      const stripBom = (p: EditPair): EditPair =>
-        bom
-          ? {
-              oldText: p.oldText.startsWith("\uFEFF") ? p.oldText.slice(1) : p.oldText,
-              newText: p.newText.startsWith("\uFEFF") ? p.newText.slice(1) : p.newText,
-            }
-          : p;
-
-      const isMulti = v.value.edits !== undefined;
-      let updated: string;
-      let reportContent = content;
-      let fuzzyUsed = false;
-
-      if (!isMulti) {
-        const { oldText, newText } = stripBom(pairs[0]!);
-        let legacyStart = 0;
-        let diffOld = oldText;
-        let diffNew = newText;
-        const matched = countMatches(content, oldText);
-        if (matched === 1) {
-          legacyStart = content.indexOf(oldText);
-          diffNew = adapt(newText);
-          updated = content.slice(0, legacyStart) + diffNew + content.slice(legacyStart + oldText.length);
-          reportContent = content;
-        } else if (matched > 1) {
-          return errorResult(
-            `oldText matches ${matched} places in ${abs}; it must match exactly once. Add surrounding context to make it unique.`,
-            { matches: matched },
-          );
-        } else {
-          const { lf: lfContent, toOrig } = toLFWithMap(content);
-          const lfOld = toLF(oldText);
-          const lfNew = toLF(newText);
-          const n = countMatches(lfContent, lfOld);
-          if (n === 1) {
-            legacyStart = lfContent.indexOf(lfOld);
-            const origStart = toOrig[legacyStart]!;
-            const origEnd = toOrig[legacyStart + lfOld.length]!;
-            diffOld = content.slice(origStart, origEnd);
-            diffNew = fromLF(lfNew);
-            updated = content.slice(0, origStart) + diffNew + content.slice(origEnd);
-            reportContent = lfContent;
-          } else if (n > 1) {
-            return errorResult(
-              `oldText matches ${n} places in ${abs} (ignoring line-ending differences); it must match exactly once. Add surrounding context to make it unique.`,
-              { matches: n },
-            );
-          } else {
-            const fz = fuzzyRange(lfContent, lfOld, lfNew);
-            if (!fz.hit) {
-              return errorResult(
-                `oldText was not found in ${abs} (0 matches; indent-insensitive search found ${fz.matches}). Check whitespace and exact wording.`,
-                { matches: 0 },
-              );
-            }
-            fuzzyUsed = true;
-            legacyStart = fz.hit.start;
-            const origStart = toOrig[fz.hit.start]!;
-            const origEnd = toOrig[fz.hit.end]!;
-            diffOld = content.slice(origStart, origEnd);
-            diffNew = fromLF(fz.hit.replacement);
-            updated = content.slice(0, origStart) + diffNew + content.slice(origEnd);
-            reportContent = lfContent;
-          }
-        }
-        const startOffset = legacyStart;
-        try {
-          await writeFile(abs, (bom ? "\uFEFF" : "") + updated, "utf8");
-        } catch (e) {
-          return errorResult(`Cannot write ${abs}: ${errorMessage(e)}`);
-        }
-        const startLine = reportContent.slice(0, startOffset).split("\n").length;
-        const removedLines = lineCount(toLF(diffOld));
-        const addedLines = lineCount(toLF(diffNew));
-        const o = capDiffText(diffOld);
-        const nw = capDiffText(diffNew);
-        return textResult(
-          `Edited ${abs}: replaced ${removedLines} line(s) with ${addedLines} line(s) at line ${startLine}${fuzzyUsed ? " (indent-insensitive match)" : ""}.`,
-          {
-            path: abs,
-            startLine,
-            removedLines,
-            addedLines,
-            removedChars: diffOld.length,
-            addedChars: diffNew.length,
-            lineEnding: crlf ? "crlf" : "lf",
-            ...(fuzzyUsed ? { fuzzy: "indent" as const } : {}),
-            diff: { path: abs, oldText: o.text, newText: nw.text, truncated: o.truncated || nw.truncated },
-          },
-        );
-      }
-
-      // Multi-edit: every pair matched against the ORIGINAL (LF-normalised) content, then applied
-      // back via original offsets so untouched lines preserve mixed line endings verbatim.
-      const cleanPairs = pairs.map(stripBom);
-      const { lf: lfContent, toOrig } = toLFWithMap(content);
-      const ranges: (RangeHit & { pair: EditPair; diffOld: string; diffNew: string })[] = [];
-      for (const [i, pair] of cleanPairs.entries()) {
-        const lfOld = toLF(pair.oldText);
-        const lfNew = toLF(pair.newText);
-        const n = countMatches(lfContent, lfOld);
-        if (n === 1) {
-          const start = lfContent.indexOf(lfOld);
-          const end = start + lfOld.length;
-          ranges.push({
-            start,
-            end,
-            replacement: lfNew,
-            fuzzy: false,
-            pair,
-            diffOld: content.slice(toOrig[start]!, toOrig[end]!),
-            diffNew: fromLF(lfNew),
-          });
-        } else if (n > 1) {
-          return errorResult(
-            `Edit ${i + 1}: oldText matches ${n} places in ${abs}; each edit must match exactly once. Nothing was written.`,
-            { matches: n, editIndex: i },
-          );
-        } else {
-          const fz = fuzzyRange(lfContent, lfOld, lfNew);
-          if (!fz.hit) {
-            return errorResult(
-              `Edit ${i + 1}: oldText was not found in ${abs} (0 matches; indent-insensitive search found ${fz.matches}). Nothing was written.`,
-              { matches: 0, editIndex: i },
-            );
-          }
-          ranges.push({
-            ...fz.hit,
-            pair,
-            diffOld: content.slice(toOrig[fz.hit.start]!, toOrig[fz.hit.end]!),
-            diffNew: fromLF(fz.hit.replacement),
-          });
-        }
-      }
-      const sorted = [...ranges].sort((a, b) => a.start - b.start);
-      for (let i = 1; i < sorted.length; i++) {
-        if (sorted[i]!.start < sorted[i - 1]!.end) {
-          return errorResult(`Edits overlap in ${abs} (edit at character ${sorted[i]!.start}); nothing was written.`);
-        }
-      }
-      updated = content;
-      for (const r of [...ranges].sort((a, b) => b.start - a.start)) {
-        const origStart = toOrig[r.start]!;
-        const origEnd = toOrig[r.end]!;
-        updated = updated.slice(0, origStart) + r.diffNew + updated.slice(origEnd);
-      }
-      try {
-        await writeFile(abs, (bom ? "\uFEFF" : "") + updated, "utf8");
-      } catch (e) {
-        return errorResult(`Cannot write ${abs}: ${errorMessage(e)}`);
-      }
-      fuzzyUsed = ranges.some((r) => r.fuzzy);
-      const applied = ranges
-        .map((r) => ({
-          startLine: lfContent.slice(0, r.start).split("\n").length,
-          removedLines: lineCount(toLF(r.diffOld)),
-          addedLines: lineCount(toLF(r.diffNew)),
-          ...(r.fuzzy ? { fuzzy: "indent" as const } : {}),
-        }))
-        .sort((a, b) => a.startLine - b.startLine);
-      const diffs = ranges.map((r) => {
-        const o = capDiffText(r.diffOld);
-        const nw = capDiffText(r.diffNew);
-        return { path: abs, oldText: o.text, newText: nw.text, truncated: o.truncated || nw.truncated };
-      });
-      return textResult(
-        `Edited ${abs}: applied ${cleanPairs.length} replacements${fuzzyUsed ? " (some indent-insensitive)" : ""}. Nothing else changed.`,
-        {
-          path: abs,
-          editsApplied: cleanPairs.length,
-          applied,
-          lineEnding: crlf ? "crlf" : "lf",
-          ...(fuzzyUsed ? { fuzzy: "indent" as const } : {}),
-          diffs,
-          diff: diffs[0],
-        },
+      const result = await withPathLock(abs, () =>
+        applyEdit(abs, pairs, v.value.edits !== undefined, v.value.replaceAll === true, options.fileState),
       );
+      const reason = (result.details as { reason?: string } | undefined)?.reason;
+      if (!result.isError) {
+        failures.delete(abs);
+        return result;
+      }
+      if (reason !== "not_found" && reason !== "ambiguous") return result;
+      const n = (failures.get(abs) ?? 0) + 1;
+      failures.set(abs, n);
+      return withFailureHelp(result, n);
     },
   };
 }

@@ -90,7 +90,12 @@ export function setFolderTrusted(home: string, folder: string, trusted: boolean,
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify({ version: 1, folders: [...folders].sort() }, null, 2) + "\n", "utf8");
+    // Owner-only on POSIX (no-op on Windows): the list shows which folders the user trusts.
+    writeFileSync(
+      tmp,
+      JSON.stringify({ version: 1, folders: [...folders].sort() }, null, 2) + "\n",
+      process.platform === "win32" ? "utf8" : { encoding: "utf8", mode: 0o600 },
+    );
     renameSync(tmp, file);
   } catch (e) {
     try {

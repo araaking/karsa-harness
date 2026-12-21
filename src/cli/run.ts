@@ -4,7 +4,8 @@ import { parseArgs } from "node:util";
 import type { AgentEvent, PromptResult } from "../core";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { createRenderer } from "./render";
-import { loadCliConfig, openSession, parseSessionMode } from "./session";
+import { loadCliConfig, parseSessionMode } from "./session";
+import { createSessionHost } from "./session-host";
 
 export const RUN_HELP = `Usage: karsa run -p "<prompt>" [options]
 
@@ -64,19 +65,30 @@ export async function runCommand(args: string[], deps: CliDeps): Promise<number>
   const warn = (m: string) => void deps.stderr.write(`warning: ${m}\n`);
 
   const loaded = await loadCliConfig(deps);
-  const session = await openSession({
-    mode: "unattended",
+  let renderer: ReturnType<typeof createRenderer> | undefined;
+  const host = await createSessionHost({
     deps,
     loaded,
-    allow: values.allow ?? [],
-    allowAll: values["allow-all"] === true,
-    ...(values.model !== undefined ? { model: values.model } : {}),
-    ...(parseSessionMode(values.mode) !== undefined ? { sessionMode: parseSessionMode(values.mode) } : {}),
-    onWarning: warn,
+    session: {
+      mode: "unattended",
+      allow: values.allow ?? [],
+      allowAll: values["allow-all"] === true,
+      ...(values.model !== undefined ? { model: values.model } : {}),
+      ...(parseSessionMode(values.mode) !== undefined ? { sessionMode: parseSessionMode(values.mode) } : {}),
+    },
+    transport: {
+      notice: warn,
+      warn,
+      emit: (event) => {
+        renderer?.listener(event);
+        if (json) void deps.stdout.write(`${toJsonLine(event)}\n`);
+      },
+    },
+    features: { checkpoints: false, review: false, steering: false },
   });
-
+  const { session } = host;
   const { agent } = session;
-  const renderer = createRenderer({
+  renderer = createRenderer({
     info: deps.stderr,
     color: deps.stderr.isTTY === true && deps.env.NO_COLOR === undefined,
     describe: session.describe,
@@ -88,8 +100,6 @@ export async function runCommand(args: string[], deps: CliDeps): Promise<number>
     showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,
     now: deps.now,
   });
-  agent.subscribe(renderer.listener);
-  if (json) agent.subscribe((event) => void deps.stdout.write(`${toJsonLine(event)}\n`));
 
   const unsubscribe = deps.interrupts?.(() => agent.abort());
   let result: PromptResult;
@@ -99,7 +109,7 @@ export async function runCommand(args: string[], deps: CliDeps): Promise<number>
     throw new CliError(errorMessage(e));
   } finally {
     unsubscribe?.();
-    await session.stop();
+    await host.close();
   }
 
   if (!json) {

@@ -1,8 +1,10 @@
-import { open, stat } from "node:fs/promises";
+import { chmod, mkdir, open, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { Type } from "@sinclair/typebox";
+import { hashContent, type FileStateStore } from "../core/file-state";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { MAX_BYTES, MAX_LINES, byteLength, sliceBytesStart, splitLines } from "./truncate";
-import { errnoCode, errorMessage, errorResult, looksBinary, resolvePath, textResult, validate } from "./util";
+import { errnoCode, errorMessage, errorResult, looksBinary, resolvePath, safeFileName, textResult, validate } from "./util";
 
 const schema = Type.Object({
   path: Type.String({ minLength: 1, description: "File to read (absolute, or relative to the working directory)." }),
@@ -13,7 +15,7 @@ const schema = Type.Object({
 /** Files larger than this are refused rather than loaded whole. */
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
-export function createReadTool(options: { cwd: string }): Tool {
+export function createReadTool(options: { cwd: string; outputsDir?: string; fileState?: FileStateStore }): Tool {
   return {
     name: "read",
     readOnly: true,
@@ -27,15 +29,17 @@ export function createReadTool(options: { cwd: string }): Tool {
       const resource = v.ok ? resolvePath(options.cwd, raw) : raw;
       return { action: "read", resource, summary: `Read ${resource}` };
     },
-    async execute(_id, params): Promise<ToolResult> {
+    async execute(toolCallId, params): Promise<ToolResult> {
       const v = validate("read", schema, params);
       if (!v.ok) return errorResult(v.error);
       const { path, offset = 1, limit } = v.value;
       const abs = resolvePath(options.cwd, path);
 
       let size: number;
+      let mtimeMs = 0;
       try {
         const s = await stat(abs);
+        mtimeMs = s.mtimeMs;
         if (s.isDirectory()) return errorResult(`${abs} is a directory, not a file.`);
         size = s.size;
       } catch (e) {
@@ -65,6 +69,8 @@ export function createReadTool(options: { cwd: string }): Tool {
         return errorResult(`Cannot read ${abs}: ${errorMessage(e)}`);
       }
       if (looksBinary(buf)) return errorResult(`${abs} looks like a binary file; read only handles text.`);
+      // What the model is about to see: remember it, so edit/write can tell whether the file moved on since.
+      options.fileState?.recordRead(abs, { mtimeMs, size: buf.length }, hashContent(buf));
 
       const lines = splitLines(buf.toString("utf8"));
       const total = lines.length;
@@ -77,10 +83,12 @@ export function createReadTool(options: { cwd: string }): Tool {
       const out: string[] = [];
       let bytes = 0;
       let cutLine = false;
+      let cutByCap = false;
       for (let i = offset - 1; i < total && out.length < maxLines; i++) {
         const line = lines[i]!;
         const cost = byteLength(line) + 1;
         if (bytes + cost > MAX_BYTES) {
+          cutByCap = true;
           if (out.length === 0) {
             out.push(sliceBytesStart(line, MAX_BYTES));
             cutLine = true;
@@ -90,14 +98,37 @@ export function createReadTool(options: { cwd: string }): Tool {
         out.push(line);
         bytes += cost;
       }
+      if (!cutByCap && out.length >= maxLines && offset - 1 + out.length < total && maxLines === MAX_LINES) cutByCap = true;
       const first = offset;
       const last = offset + out.length - 1;
       let text = out.join("\n");
       const complete = first === 1 && last === total && !cutLine;
-      if (!complete) {
-        text += `\n[showing lines ${first}-${last} of ${total}; use offset/limit to read more]`;
+      // Cut by the line/byte caps (not by the caller's own limit): keep the whole file reachable, as bash does.
+      let spillPath: string | undefined;
+      if (cutByCap && options.outputsDir) {
+        const target = join(options.outputsDir, `${safeFileName(toolCallId)}.txt`);
+        try {
+          await mkdir(options.outputsDir, { recursive: true, mode: 0o700 });
+          await writeFile(target, buf, { mode: 0o600 });
+          if (process.platform !== "win32") await chmod(target, 0o600).catch(() => {});
+          spillPath = target;
+        } catch {
+          // best effort: the offset/limit hint still works
+        }
       }
-      return textResult(text, { path: abs, firstLine: first, lastLine: last, totalLines: total, truncated: !complete });
+      if (!complete) {
+        text += spillPath
+          ? `\n[showing lines ${first}-${last} of ${total}; full file: ${spillPath}; use offset/limit to read more]`
+          : `\n[showing lines ${first}-${last} of ${total}; use offset/limit to read more]`;
+      }
+      return textResult(text, {
+        path: abs,
+        firstLine: first,
+        lastLine: last,
+        totalLines: total,
+        truncated: !complete,
+        ...(spillPath ? { outputPath: spillPath } : {}),
+      });
     },
   };
 }

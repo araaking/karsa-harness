@@ -71,7 +71,7 @@ describe("acp: initialize", () => {
         loadSession: true,
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
         mcpCapabilities: { http: true, sse: true },
-        sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {} },
+        sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {}, title: {} },
       },
       agentInfo: { name: "karsa", title: "Karsa", version: expect.any(String) },
       authMethods: [],
@@ -125,6 +125,7 @@ describe("acp: a prompt with a permission question", () => {
     expect(readFileSync(join(sb.cwd, "out.txt"), "utf8")).toBe("hello");
 
     expect(summarize(peer.updates(sessionId))).toEqual([
+      "available_commands_update",
       "tool_call:c1:pending",
       "usage_update",
       "tool_call_update:c1:-",
@@ -132,6 +133,7 @@ describe("acp: a prompt with a permission question", () => {
       "tool_call_update:c1:completed",
       "agent_message_chunk:All done.",
       "usage_update",
+      "session_info_update",
     ]);
 
     // the question comes AFTER the client knows the call, and BEFORE it is reported as running
@@ -534,7 +536,13 @@ describe("acp: sessions: load, resume, list, close", () => {
     const res = await peer.request("session/load", { sessionId: id, cwd: sb.cwd, mcpServers: [] });
     expect(res.result.modes.currentModeId).toBe("standard");
     const updates = peer.updates(id);
-    expect(updates.map((u) => u.sessionUpdate)).toEqual(["user_message_chunk", "tool_call", "agent_message_chunk", "usage_update"]);
+    expect(updates.map((u) => u.sessionUpdate)).toEqual([
+      "user_message_chunk",
+      "tool_call",
+      "agent_message_chunk",
+      "usage_update",
+      "available_commands_update",
+    ]);
     expect(updates[0]).toEqual({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "please create made.txt" } });
     expect(updates[1]).toMatchObject({ toolCallId: "c1", kind: "edit", status: "completed", rawInput: { path: "made.txt", content: "v1" } });
     expect(updates[2]).toEqual({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Created it." } });
@@ -550,9 +558,9 @@ describe("acp: sessions: load, resume, list, close", () => {
     expect(sent.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
     expect((sent[0] as any).content[0].text).toContain("<environment>"); // the first message keeps its context
     expect((sent[0] as any).content.at(-1).text).toBe("please create made.txt");
-    // The context blocks are not injected again; only the ephemeral per-turn status line rides along.
-    expect((sent[4] as any).content[0]).toEqual({ type: "text", text: "and now?" });
-    expect((sent[4] as any).content.at(-1).text).toContain("[karsa status:");
+    // The context blocks are not injected again; the ephemeral per-turn status line is the request trailer.
+    expect((sent[4] as any).content).toEqual([{ type: "text", text: "and now?" }]);
+    expect(h.llm.requests[0]!.trailer).toContain("[karsa status:");
     // the same log grew: same folder, same id
     const after = readFileSync(logOf(), "utf8");
     expect(after.length).toBeGreaterThan(sizeBefore);
@@ -565,7 +573,7 @@ describe("acp: sessions: load, resume, list, close", () => {
     const { peer, h } = await start({ turns: [textReply("Resumed.")] });
     const res = await peer.request("session/resume", { sessionId: id, cwd: sb.cwd, mcpServers: [] });
     expect(res.result.modes.currentModeId).toBe("standard");
-    expect(peer.updates()).toEqual([]);
+    expect(peer.updates().map((u) => u.sessionUpdate)).toEqual(["available_commands_update"]);
     expect((await prompt(peer, id, "continue")).result).toEqual({ stopReason: "end_turn" });
     expect(h.llm.requests[0]!.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
   });

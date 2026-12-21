@@ -1,7 +1,7 @@
-import { lstat, mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Type } from "@sinclair/typebox";
-import type { Tool, ToolDescription, ToolResult } from "../core";
+import { atomicWriteFile, decodeUtf8Strict, withPathLock, type Tool, type ToolDescription, type ToolResult } from "../core";
 import {
   checkSkillText,
   findSkill,
@@ -15,6 +15,7 @@ import {
 } from "./discover";
 import { parseFrontmatter } from "./frontmatter";
 import { isFile, isSymlink, readHead, resolveInSkill } from "./files";
+import { checkImportHost, createGuardedFetch, defaultLookup, type HostLookup, type ImportFetch } from "./netguard";
 import { errnoCode, errorMessage, errorResult, looksBinary, textResult, validate } from "./util";
 
 export interface SkillManageOptions {
@@ -23,11 +24,21 @@ export interface SkillManageOptions {
   /** The ONLY folder this tool writes to. */
   userRoot: string;
   onWarning: (message: string) => void;
-  /** Fetch override for `import_url` (tests). Default global `fetch`. */
-  fetch?: typeof fetch;
+  /**
+   * Fetch override for `import_url` (tests). Default: a GET over node:http(s) whose connection re-checks
+   * every resolved address (no DNS rebinding window between the check and the connect).
+   */
+  fetch?: typeof fetch | ImportFetch;
+  /** Host name resolver for the `import_url` address check (tests). Default: the system resolver. */
+  lookup?: HostLookup;
+  /** Skip the public-host check of `import_url` (tests with a local server only; never set by the CLI). */
+  allowPrivateHosts?: boolean;
   /** Session conditions (`platforms:`/`tools:`): mutating actions act on the skill the session actually sees. */
   condition?: DiscoverOptions;
 }
+
+/** Most redirects `import_url` follows (each hop is checked against the public-host rule). */
+const MAX_IMPORT_REDIRECTS = 5;
 
 /** Longest response `import_url` will read, in BYTES (enforced while streaming, not after buffering). */
 export const MAX_IMPORT_CHARS = 512 * 1024;
@@ -55,6 +66,16 @@ const schema = Type.Object({
 });
 
 class ImportTooLarge extends Error {}
+
+/** One-line excerpt of `text` for a permission prompt: whitespace collapsed, cut at `max` characters. */
+function snippet(text: string, max: number): string {
+  const t = text.replace(/\s+/g, " ").trim();
+  if (t.length <= max) return t;
+  let end = max;
+  const last = t.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return `${t.slice(0, end)}…`;
+}
 
 /** Reads a response body under a BYTE cap, aborting the stream the moment the cap is passed. */
 async function readCapped(response: Response): Promise<string> {
@@ -162,11 +183,14 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     const file = join(dir, SKILL_FILE);
     try {
       await mkdir(dir, { recursive: true });
-      await writeFile(file, content, { encoding: "utf8", flag: "wx" });
+      // Create-only: the check and the atomic write run under the path lock, so two creates of one name cannot both win.
+      const exists = await withPathLock(file, async () => {
+        if (await lstat(file).then(() => true, () => false)) return true;
+        await atomicWriteFile(file, content);
+        return false;
+      });
+      if (exists) return errorResult(`Skill "${name}" already exists. Use action "patch" to change it or "write_file" to add a file.`);
     } catch (e) {
-      if (errnoCode(e) === "EEXIST") {
-        return errorResult(`Skill "${name}" already exists. Use action "patch" to change it or "write_file" to add a file.`);
-      }
       return errorResult(`Cannot create the skill: ${errorMessage(e)}`);
     }
     return textResult(`Created skill "${name}" at ${file}.`, { action: "create", name, path: file });
@@ -189,22 +213,31 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     const head = await readHead(resolved.abs, MAX_SKILL_CONTENT_CHARS * 4);
     if (head.size > head.buf.length) return errorResult(`"${resolved.rel}" is too large to patch.`);
     if (looksBinary(head.buf)) return errorResult(`"${resolved.rel}" looks like a binary file; patch only handles text.`);
-    const content = (await readFile(resolved.abs)).toString("utf8");
-    const replaced = replaceOnce(content, oldText, newText);
-    if (!replaced.ok) return errorResult(`${replaced.error} (${resolved.rel} in skill "${name}")`);
-    if (resolved.rel === SKILL_FILE) {
-      if (replaced.updated.length > MAX_SKILL_CONTENT_CHARS) {
-        return errorResult(`The patched SKILL.md would be ${replaced.updated.length} characters; the limit is ${MAX_SKILL_CONTENT_CHARS}.`);
+    const abs = resolved.abs;
+    // Read-modify-write under the path lock so two patches to one file both land.
+    return withPathLock(abs, async () => {
+      const raw = await readFile(abs);
+      const decoded = decodeUtf8Strict(raw);
+      if (!decoded.ok) {
+        return errorResult(`"${resolved.rel}" in skill "${name}" is not valid UTF-8; patch refuses to rewrite it.`);
       }
-      const check = checkSkillText(replaced.updated, name);
-      if (!check.ok) return errorResult(`The patch would leave SKILL.md invalid, so nothing was written: ${check.error}`);
-    }
-    try {
-      await writeFile(resolved.abs, replaced.updated, "utf8");
-    } catch (e) {
-      return errorResult(`Cannot write ${resolved.abs}: ${errorMessage(e)}`);
-    }
-    return textResult(`Patched ${resolved.rel} in skill "${name}".`, { action: "patch", name, path: resolved.abs });
+      const bom = decoded.bom ? "\uFEFF" : "";
+      const replaced = replaceOnce(decoded.text, oldText, newText);
+      if (!replaced.ok) return errorResult(`${replaced.error} (${resolved.rel} in skill "${name}")`);
+      if (resolved.rel === SKILL_FILE) {
+        if (replaced.updated.length > MAX_SKILL_CONTENT_CHARS) {
+          return errorResult(`The patched SKILL.md would be ${replaced.updated.length} characters; the limit is ${MAX_SKILL_CONTENT_CHARS}.`);
+        }
+        const check = checkSkillText(bom + replaced.updated, name);
+        if (!check.ok) return errorResult(`The patch would leave SKILL.md invalid, so nothing was written: ${check.error}`);
+      }
+      try {
+        await atomicWriteFile(abs, bom + replaced.updated);
+      } catch (e) {
+        return errorResult(`Cannot write ${abs}: ${errorMessage(e)}`);
+      }
+      return textResult(`Patched ${resolved.rel} in skill "${name}".`, { action: "patch", name, path: abs });
+    });
   }
 
   async function writeSupportFile(name: string, filePath: string | undefined, content: string | undefined): Promise<ToolResult> {
@@ -228,7 +261,7 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
       const again = await resolveInSkill(skill.dir, filePath);
       if (!again.ok) return errorResult(again.error);
       if (await isSymlink(resolved.abs)) return errorResult(`"${resolved.rel}" is a symbolic link; Karsa will not write through it.`);
-      await writeFile(resolved.abs, content, "utf8");
+      await withPathLock(resolved.abs, () => atomicWriteFile(resolved.abs, content));
     } catch (e) {
       return errorResult(`Cannot write ${resolved.rel}: ${errorMessage(e)}`);
     }
@@ -271,12 +304,38 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return errorResult(`Only http(s) URLs can be imported (got ${parsed.protocol}).`);
     }
-    const doFetch = options.fetch ?? globalThis.fetch;
+    const lookup = options.lookup ?? defaultLookup;
+    const doFetch: ImportFetch =
+      (options.fetch as ImportFetch | undefined) ??
+      createGuardedFetch({ lookup, ...(options.allowPrivateHosts === true ? { allowPrivateHosts: true } : {}) });
     let response: Response;
-    try {
-      response = await doFetch(parsed, { signal, redirect: "follow" });
-    } catch (e) {
-      return errorResult(`Cannot fetch ${url}: ${errorMessage(e)}`);
+    let current = parsed;
+    // Redirects are followed by hand so EVERY hop is checked: a public host must not bounce the
+    // fetch to 169.254.169.254 or a loopback service.
+    for (let hop = 0; ; hop++) {
+      if (options.allowPrivateHosts !== true) {
+        const refused = await checkImportHost(current, lookup);
+        if (refused !== undefined) return errorResult(refused);
+      }
+      try {
+        response = await doFetch(current, { signal, redirect: "manual" });
+      } catch (e) {
+        return errorResult(`Cannot fetch ${url}: ${errorMessage(e)}`);
+      }
+      const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+      if (location === null) break;
+      await (response as { body?: ReadableStream | null }).body?.cancel().catch(() => {});
+      if (hop >= MAX_IMPORT_REDIRECTS) return errorResult(`Fetching ${url} was redirected more than ${MAX_IMPORT_REDIRECTS} times. Nothing was imported.`);
+      let next: URL;
+      try {
+        next = new URL(location, current);
+      } catch {
+        return errorResult(`The fetch of ${url} redirected somewhere invalid. Nothing was imported.`);
+      }
+      if (next.protocol !== "http:" && next.protocol !== "https:") {
+        return errorResult(`The fetch of ${url} redirected to a non-http(s) URL (${next.protocol}). Nothing was imported.`);
+      }
+      current = next;
     }
     if (!response.ok) return errorResult(`Fetching ${url} failed with HTTP ${response.status}.`);
     // A redirect may not smuggle the import to a non-http(s) scheme.
@@ -328,12 +387,29 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
         action?: unknown;
         name?: unknown;
         file_path?: unknown;
+        content?: unknown;
+        old_text?: unknown;
+        new_text?: unknown;
+        url?: unknown;
       };
       const action = typeof p.action === "string" ? p.action : "?";
       const name = typeof p.name === "string" ? p.name : "?";
       const file = typeof p.file_path === "string" && p.file_path !== "" ? p.file_path : undefined;
+      // What the user approves must show what will happen: the URL for an import, the content for a
+      // write, the old and the new text for a patch (the model never shows them in the prompt itself).
+      if (action === "import_url") {
+        const url = typeof p.url === "string" && p.url.trim() !== "" ? snippet(p.url, 300) : "?";
+        return { action: "skill_manage", resource: url, summary: `Skill import_url: ${url}` };
+      }
       const resource = file ? `${name}/${file}` : name;
-      return { action: "skill_manage", resource, summary: `Skill ${action}: ${resource}` };
+      let detail = "";
+      if ((action === "create" || action === "write_file") && typeof p.content === "string") {
+        const size = action === "create" ? `${p.content.length} chars` : `${Buffer.byteLength(p.content, "utf8")} bytes`;
+        detail = ` (${size}): "${snippet(p.content, 120)}"`;
+      } else if (action === "patch" && typeof p.old_text === "string" && typeof p.new_text === "string") {
+        detail = `: replace "${snippet(p.old_text, 80)}" with "${snippet(p.new_text, 80)}"`;
+      }
+      return { action: "skill_manage", resource, summary: `Skill ${action}: ${resource}${detail}` };
     },
     async execute(_id, params, signal): Promise<ToolResult> {
       const v = validate("skill_manage", schema, params);

@@ -27,14 +27,28 @@ export class UsageTracker {
   private costSum = 0;
   private costKnown = true;
   private last: Usage | undefined;
+  private lastIsEstimate = false;
   private count = 0;
 
   record(usage: Usage, cost: number | undefined): void {
     this.total = addUsage(this.total, usage);
     this.last = { ...usage };
+    this.lastIsEstimate = false;
     this.count++;
     if (cost === undefined || !Number.isFinite(cost)) this.costKnown = false;
     else this.costSum += cost;
+  }
+
+  /**
+   * A model call whose provider reported no usage: `estimatedInput` (an estimate of the context the
+   * call used, never a measurement) becomes the "last call" for the context guard ONLY. The totals do
+   * not include it and the cost becomes unknown (never 0).
+   */
+  recordMissing(estimatedInput: number): void {
+    this.last = { input: Math.max(0, Math.ceil(estimatedInput)), output: 0, cacheRead: 0, cacheWrite: 0 };
+    this.lastIsEstimate = true;
+    this.count++;
+    this.costKnown = false;
   }
 
   /**
@@ -56,6 +70,7 @@ export class UsageTracker {
   restore(state: { usage: Usage; cost: number | undefined; lastCall?: Usage; calls: number }): void {
     this.total = { ...state.usage };
     this.last = state.lastCall ? { ...state.lastCall } : undefined;
+    this.lastIsEstimate = false;
     this.count = state.calls;
     if (state.cost === undefined) {
       this.costKnown = false;
@@ -80,6 +95,11 @@ export class UsageTracker {
     return this.last ? { ...this.last } : undefined;
   }
 
+  /** Whether `lastCall` is an estimate (the provider sent no usage for that call). */
+  get lastCallEstimated(): boolean {
+    return this.last !== undefined && this.lastIsEstimate;
+  }
+
   get calls(): number {
     return this.count;
   }
@@ -91,5 +111,6 @@ export class UsageTracker {
    */
   clearLastCall(): void {
     this.last = undefined;
+    this.lastIsEstimate = false;
   }
 }

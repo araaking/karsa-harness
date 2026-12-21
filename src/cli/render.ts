@@ -177,6 +177,11 @@ export function createRenderer(opts: RenderOptions): Renderer {
         line(dim(`Compacted the earlier conversation (dropped ${event.droppedMessages} messages).`));
         break;
       }
+      case "images_removed": {
+        breakLine();
+        line(dim(`The provider rejected an image; ${event.removed} image(s) in this conversation were replaced by a note and the request was retried.`));
+        break;
+      }
       case "tool_execution_start": {
         breakLine();
         const summary = opts.describe(event.toolName, event.args);

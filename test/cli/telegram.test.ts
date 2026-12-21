@@ -3,6 +3,7 @@ import { runCli } from "../../src/cli/cli";
 import {
   createTelegramHandler,
   parseTelegramAnswer,
+  pollUpdates,
   splitTelegramText,
   type TelegramApiLike,
   type TelegramSessionLike,
@@ -237,5 +238,40 @@ describe("karsa telegram command", () => {
     const h = makeHarness(sb, { env: { TG_TOKEN_X: undefined } });
     expect(await runCli(["telegram"], h.deps)).toBe(1);
     expect(h.err.text()).toContain("TG_TOKEN_X");
+  });
+});
+
+describe("telegram hardening (P0-7)", () => {
+  test("BUG-20: a getUpdates that hangs is aborted client-side after the timeout", async () => {
+    let seen: AbortSignal | undefined;
+    const api: TelegramApiLike = {
+      request(_method, _payload, signal) {
+        seen = signal;
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    };
+    const outer = new AbortController();
+    const t0 = Date.now();
+    await expect(pollUpdates(api, 0, outer.signal, 50)).rejects.toThrow("aborted");
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(outer.signal.aborted).toBe(false); // the bot itself keeps running
+    expect(seen?.aborted).toBe(true);
+  });
+
+  test("the default client timeout leaves headroom over the 30 s server long-poll", async () => {
+    const { GET_UPDATES_TIMEOUT_MS } = await import("../../src/cli/telegram");
+    expect(GET_UPDATES_TIMEOUT_MS).toBe(45_000);
+  });
+
+  test("/resume refuses a file path", async () => {
+    const api = new FakeApi();
+    const f = fakeFactory([textReply("x")]);
+    const hnd = handler(api, f);
+    await hnd.handle(msg(42, "/resume /etc/passwd"));
+    await hnd.handle(msg(42, "/resume ../x/session.jsonl"));
+    expect(api.texts()).toContain("not a file path");
+    expect(f.made).toHaveLength(0);
   });
 });

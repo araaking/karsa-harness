@@ -233,13 +233,13 @@ describe("openai-compat: streaming", () => {
   test("a stream that ends without finish_reason is an error, not a silent success", async () => {
     const r = sseResponse(['data: {"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}]}\n\n']);
     const events = await collect(client([() => r]).client);
-    expect(events.at(-1)).toEqual({ type: "error", error: "Stream ended before the model finished" });
+    expect(events.at(-1)).toEqual({ type: "error", error: "Stream ended before the model finished", kind: "network" });
   });
 
   test("an in-stream provider error becomes one error event", async () => {
     const r = sseResponse(['data: {"error":{"message":"server overloaded","type":"server_error"}}\n\n']);
     const events = await collect(client([() => r]).client);
-    expect(events).toEqual([{ type: "error", error: "Provider error: server overloaded" }]);
+    expect(events).toEqual([{ type: "error", error: "Provider error: server overloaded", kind: "server" }]);
   });
 });
 
@@ -392,6 +392,16 @@ describe("openai-compat: request", () => {
   });
 });
 
+describe("openai-compat: trailer", () => {
+  test("the trailer is appended to the last message of the outgoing request only", async () => {
+    const { client: c, calls } = client([fx("openai-text.sse")]);
+    await collect(c, { ...REQUEST, trailer: "[karsa status: turn 2/50]" });
+    const msgs = calls[0]!.body.messages;
+    expect(msgs.at(-1).content).toBe("hi\n\n[karsa status: turn 2/50]");
+    expect(REQUEST.messages[0]!.content).toEqual([{ type: "text", text: "hi" }]);
+  });
+});
+
 describe("openai-compat: errors, retry, abort", () => {
   test("HTTP 401 gives one error event without the key, and is not retried", async () => {
     const body = { error: { message: `Incorrect API key provided: ${KEY}`, type: "invalid_request_error" } };
@@ -427,7 +437,7 @@ describe("openai-compat: errors, retry, abort", () => {
     const events = await collect(c);
     expect(calls).toHaveLength(5);
     expect(delays).toHaveLength(4);
-    expect(events).toEqual([{ type: "error", error: "HTTP 503: unavailable" }]);
+    expect(events).toEqual([{ type: "error", error: "HTTP 503: unavailable", kind: "overloaded", status: 503 }]);
   });
 
   test("network failure on every attempt: error event, key not leaked", async () => {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { createFileStateStore, hashContent } from "../../src/core/file-state";
 import { createReadTool } from "../../src/tools/read";
 import { makeTmp, textOf } from "./helpers";
 
@@ -89,5 +90,35 @@ describe("read", () => {
     expect(d.action).toBe("read");
     expect(d.resource).toBe(join(tmp.dir, "y.txt"));
     expect(d.summary).toContain(d.resource);
+  });
+
+  test("P1-6: a read cut by the caps spills the whole file to outputs/<callId>.txt and names it", async () => {
+    await writeFile(join(tmp.dir, "big.txt"), numbered(2500));
+    const outputsDir = join(tmp.dir, "outputs");
+    const r = await createReadTool({ cwd: tmp.dir, outputsDir }).execute("call/1", { path: "big.txt" });
+    const spill = join(outputsDir, "call_1.txt");
+    expect(textOf(r)).toContain(`full file: ${spill}`);
+    expect(r.details).toMatchObject({ truncated: true, outputPath: spill });
+    expect(await readFile(spill, "utf8")).toBe(numbered(2500));
+  });
+
+  test("P1-6: no spill for a complete read or a caller-chosen limit", async () => {
+    await writeFile(join(tmp.dir, "s.txt"), numbered(100));
+    const outputsDir = join(tmp.dir, "outputs");
+    const tool = createReadTool({ cwd: tmp.dir, outputsDir });
+    await tool.execute("a", { path: "s.txt" });
+    const r = await tool.execute("b", { path: "s.txt", offset: 10, limit: 3 });
+    expect(textOf(r)).not.toContain("full file");
+    expect(await readdir(tmp.dir)).not.toContain("outputs");
+  });
+
+  test("P1-5: read records the file in the store", async () => {
+    const fileState = createFileStateStore();
+    await writeFile(join(tmp.dir, "r.txt"), "abc\n");
+    const p = join(tmp.dir, "r.txt");
+    expect(fileState.check(p, { mtimeMs: 0, size: 0, hash: hashContent("abc\n") })).toBe("unread");
+    await createReadTool({ cwd: tmp.dir, fileState }).execute("1", { path: "r.txt" });
+    expect(fileState.check(p, { mtimeMs: 0, size: 0, hash: hashContent("abc\n") })).toBe("fresh");
+    expect(fileState.check(p, { mtimeMs: 0, size: 0, hash: hashContent("abd\n") })).toBe("stale");
   });
 });

@@ -5,13 +5,16 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, isAbsolute, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { formatListedSession, listStoredSessions } from "./acp-store";
+import { sniffImageBytes, type AskPermission, type AskUser } from "../core";
+import { imageByteLimitForConfig } from "./llm";
+import { formatRegistryHelp, parseSlashInput } from "./commands";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { createTerminalAsk } from "./ask";
 import { createLineReader } from "./io";
 import { createNotices } from "./notices";
 import { createRenderer } from "./render";
-import { startReviewer } from "./review";
-import { loadCliConfig, openSession, parseSessionMode } from "./session";
+import { createSessionHost, type SessionHost } from "./session-host";
+import { loadCliConfig, parseSessionMode } from "./session";
 import {
   branchStoredSession,
   loadSessionForChat,
@@ -44,7 +47,10 @@ In the chat:
   /sessions             List this folder's sessions
   /compact              Compact the earlier conversation into a summary, freeing the window
   /checkpoints          List workspace checkpoints (taken automatically at each prompt)
-  /undo                 Restore the workspace to before the last prompt
+  /undo                 Restore the workspace to before the last prompt; repeat it to go
+                        further back (gitignored and secret files are not restored)
+  /plan [on|off]        Toggle read-only plan mode (mutating tools are blocked)
+  /queue <text>         Queue a follow-up prompt (or /dequeue to cancel queued follow-ups)
   image:<path>          Send an image file (png, jpg, gif, webp) to the model, optionally
                         followed by a caption: image:shot.png what changed here?
   /exit, /quit          Leave
@@ -59,10 +65,13 @@ export const CHAT_COMMANDS_HELP = `Commands:
   /sessions    List this folder's sessions (resume one with: karsa chat --resume <id>)
   /compact     Compact the earlier conversation into a summary, freeing the context window
   /checkpoints List workspace checkpoints (automatic at each prompt)
-  /undo        Restore the workspace files to before the last prompt
+  /undo        Restore the workspace files to before the last prompt (repeat to go further
+               back; gitignored and secret files are not restored)
+  /plan        Toggle read-only plan mode (/plan on|off|status)
+  /queue <msg> Queue a follow-up prompt (/dequeue clears queued follow-ups)
   /exit        Leave the chat (also /quit, or Ctrl+C at the prompt)
 Ctrl+C while the model is working stops that turn.
-Anything else you type is sent to the model.`;
+Anything else you type is sent to the model (while running in a terminal, lines you type steer the turn).`;
 
 const CHAT_OPTIONS = {
   allow: { type: "string", multiple: true },
@@ -104,8 +113,34 @@ export function parseImageLine(line: string): { path: string; caption?: string }
   return undefined;
 }
 
+/** The chat's built-in slash commands (lower case). */
+export const CHAT_COMMAND_NAMES: ReadonlySet<string> = new Set([
+  "exit",
+  "quit",
+  "help",
+  "compact",
+  "undo",
+  "checkpoints",
+  "sessions",
+  "plan",
+  "queue",
+  "dequeue",
+]);
+
+/** Re-export of the shared slash-line parser. */
+export const parseSlashLine = parseSlashInput;
+
 export const EXIT_REVIEW_NOTICE =
   "Reviewing the session to save what is worth keeping... press Ctrl+C to skip";
+
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await stat(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function chatCommand(args: string[], deps: CliDeps): Promise<number> {
   const { values } = parseArgs({ args, options: CHAT_OPTIONS, allowPositionals: false, strict: true });
@@ -141,33 +176,225 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     resume = await loadSessionForChat(loaded.home, deps.cwd, values.resume);
   }
 
+  if (resume && resume.skippedLines.length > 0) {
+    const lines = resume.skippedLines.slice(0, 5).map((n) => `line ${n}`).join(", ");
+    warn(
+      `skipped ${resume.skippedLines.length} corrupt line(s) in the session log (${lines}${resume.skippedLines.length > 5 ? ", ..." : ""}); the rest was loaded, nothing was deleted.`,
+    );
+  }
+
   const reader = createLineReader(deps.stdin, deps.stdout);
   let renderer: ReturnType<typeof createRenderer> | undefined;
-  const ask = createTerminalAsk({ reader, out: deps.stdout, breakLine: () => renderer?.breakLine() });
+  const rawAsk = createTerminalAsk({ reader, out: deps.stdout, breakLine: () => renderer?.breakLine() });
+  let steerPause: (() => void) | undefined;
+  let steerResume: (() => void) | undefined;
+  const ask: AskPermission = async (req, signal) => {
+    steerPause?.();
+    try {
+      return await rawAsk(req, signal);
+    } finally {
+      steerResume?.();
+    }
+  };
+  const askUser: AskUser = async (req, signal) => {
+    steerPause?.();
+    try {
+      renderer?.breakLine();
+      out(`Question: ${req.question}`);
+      const options = req.options ?? [];
+      options.forEach((o, i) => out(`  ${i + 1}) ${o.label}`));
+      const allowFree = req.allowFreeText !== false;
+      const hint =
+        options.length > 0
+          ? `Answer (1-${options.length}${allowFree ? " or text" : ""}, empty to cancel): `
+          : "Answer (empty to cancel): ";
+      const line = await reader.readLine(hint, signal);
+      if (line === undefined || signal.aborted) return { kind: "cancelled" };
+      const t = line.trim();
+      if (t === "") return { kind: "cancelled" };
+      if (/^\d+$/.test(t)) {
+        const idx = Number(t) - 1;
+        if (options[idx]) return { kind: "option", id: options[idx]!.id };
+      }
+      const byId = options.find((o) => o.id.toLowerCase() === t.toLowerCase());
+      if (byId) return { kind: "option", id: byId.id };
+      if (!allowFree) return { kind: "cancelled" };
+      return { kind: "text", text: t };
+    } finally {
+      steerResume?.();
+    }
+  };
 
-  let session: Awaited<ReturnType<typeof openSession>>;
+  // Background review notices never interleave with a turn being rendered.
+  let notices: ReturnType<typeof createNotices> | undefined;
+  let host: SessionHost;
   try {
-    session = await openSession({
-      mode: "interactive",
+    host = await createSessionHost({
       deps,
       loaded,
-      allow: values.allow ?? [],
-      allowAll: values["allow-all"] === true,
-      ...(values.model !== undefined ? { model: values.model } : {}),
-      ...(parseSessionMode(values.mode) !== undefined ? { sessionMode: parseSessionMode(values.mode) } : {}),
-      ask,
-      onWarning: warn,
-      // A session resumed from another folder runs in its own folder (tools, memory, rules).
-      ...(resume?.replay.header.cwd ? { cwd: resume.replay.header.cwd } : {}),
-      ...(resume ? { resume } : {}),
-      checkpoints: true,
+      session: {
+        mode: "interactive",
+        allow: values.allow ?? [],
+        allowAll: values["allow-all"] === true,
+        ...(values.model !== undefined ? { model: values.model } : {}),
+        ...(parseSessionMode(values.mode) !== undefined ? { sessionMode: parseSessionMode(values.mode) } : {}),
+        // A session resumed from another folder runs in its own folder (tools, memory, rules).
+        ...(resume?.replay.header.cwd ? { cwd: resume.replay.header.cwd } : {}),
+        ...(resume ? { resume } : {}),
+      },
+      transport: {
+        ask,
+        askUser,
+        notice: (line) => notices?.push(line),
+        warn,
+        emit: (event) => renderer?.listener(event),
+      },
+      features: { checkpoints: true, review: true, steering: true },
     });
   } catch (e) {
     reader.close();
     throw e;
   }
+  const { session } = host;
 
   const { agent } = session;
+  const noArgs = (name: string, fn: () => { handled: true; output?: string; exit?: boolean } | Promise<{ handled: true; output?: string; exit?: boolean }>) =>
+    (cmdArgs: string) =>
+      cmdArgs !== ""
+        ? { handled: true, output: `/${name} takes no arguments (got "${cmdArgs}"). Type /help for the list.` }
+        : fn();
+  const sessionCwd = resume?.replay.header.cwd || deps.cwd;
+  host.commands.register("exit", noArgs("exit", () => ({ handled: true, exit: true })), { description: "Leave the chat", builtin: true });
+  host.commands.register("quit", noArgs("quit", () => ({ handled: true, exit: true })), { description: "Leave the chat", builtin: true });
+  host.commands.register(
+    "help",
+    noArgs("help", () => {
+      const extra = host.commands.list().filter((c) => !CHAT_COMMAND_NAMES.has(c.name));
+      const customBlock = extra.length > 0 ? `\nCustom commands:\n${formatRegistryHelp(extra)}` : "";
+      return { handled: true, output: `${CHAT_COMMANDS_HELP}${customBlock}` };
+    }),
+    { description: "Show this help", builtin: true },
+  );
+  host.commands.register(
+    "compact",
+    noArgs("compact", async () => {
+      const done = await agent.compactNow();
+      return {
+        handled: true,
+        output: done ? "Conversation compacted." : "Nothing to compact (compaction is off, or the history is already short).",
+      };
+    }),
+    { description: "Compact the earlier conversation", builtin: true },
+  );
+  host.commands.register(
+    "undo",
+    noArgs("undo", async () => {
+      try {
+        const r = await session.undo();
+        return {
+          handled: true,
+          output:
+            `Undid to checkpoint "${r.label}" (${r.ref.slice(0, 8)}); removed ${r.removedUntracked} untracked file(s).` +
+            (r.safetyRef ? ` A safety checkpoint of the undone state was kept (${r.safetyRef.slice(0, 8)}).` : ""),
+        };
+      } catch (e) {
+        return { handled: true, output: `Undo failed: ${errorMessage(e)}` };
+      }
+    }),
+    { description: "Restore workspace to before the last prompt", builtin: true },
+  );
+  host.commands.register(
+    "checkpoints",
+    noArgs("checkpoints", async () => {
+      const list = await session.listCheckpoints();
+      if (list.length === 0) return { handled: true, output: "No checkpoints yet for this session." };
+      return { handled: true, output: list.map((c, i) => `${i + 1}. ${c.ref.slice(0, 8)}  ${c.label}`).join("\n") };
+    }),
+    { description: "List workspace checkpoints", builtin: true },
+  );
+  host.commands.register(
+    "sessions",
+    noArgs("sessions", async () => {
+      const page = await listStoredSessions(loaded.home, { cwd: sessionCwd, offset: 0, limit: 50 });
+      if (page.sessions.length === 0) return { handled: true, output: "No sessions for this folder yet." };
+      return {
+        handled: true,
+        output: `${page.sessions.map(formatListedSession).join("\n")}\nResume one with: karsa chat --resume <id>`,
+      };
+    }),
+    { description: "List this folder's sessions", builtin: true },
+  );
+  host.commands.register(
+    "dequeue",
+    noArgs("dequeue", () => {
+      const n = agent.clearFollowUps();
+      return { handled: true, output: n === 0 ? "No queued follow-ups." : `Cleared ${n} queued follow-up(s).` };
+    }),
+    { description: "Cancel queued follow-up prompts", builtin: true },
+  );
+  host.commands.register(
+    "queue",
+    async (cmdArgs) => {
+      if (cmdArgs === "") return { handled: true, output: "Usage: /queue <message>" };
+      void host.followUp(cmdArgs).catch((e) => warn(`queued follow-up failed: ${errorMessage(e)}`));
+      return { handled: true, output: "(follow-up queued)" };
+    },
+    { description: "Queue a follow-up prompt", argumentHint: "<text>", builtin: true },
+  );
+
+  // Live steering while a turn runs on an interactive terminal (never on piped stdin, where
+  // buffered lines like "/exit" belong to the main prompt loop).
+  const runTurnWithSteering = async (start: () => Promise<unknown>): Promise<void> => {
+    if (deps.stdin.isTTY !== true) {
+      await start();
+      return;
+    }
+    let active = true;
+    let paused = 0;
+    let steerCtl: AbortController | undefined;
+    const pump = () => {
+      if (!active || paused > 0 || steerCtl !== undefined || leaving) return;
+      const ctl = new AbortController();
+      steerCtl = ctl;
+      void reader.readLine("", ctl.signal).then((typed) => {
+        if (steerCtl === ctl) steerCtl = undefined;
+        if (typed === undefined || ctl.signal.aborted || !active) return;
+        const trimmed = typed.trim();
+        if (trimmed !== "") {
+          const s = parseSlashInput(trimmed);
+          if (s?.name === "queue" && s.args !== "") {
+            void host.followUp(s.args).catch((e) => warn(`queued follow-up failed: ${errorMessage(e)}`));
+            reader.print("(follow-up queued)", deps.stdout);
+          } else if (s?.name === "dequeue") {
+            const n = agent.clearFollowUps();
+            reader.print(n === 0 ? "No queued follow-ups." : `Cleared ${n} queued follow-up(s).`, deps.stdout);
+          } else {
+            host.steer(trimmed);
+            reader.print("(steer queued)", deps.stdout);
+          }
+        }
+        pump();
+      });
+    };
+    steerPause = () => {
+      paused++;
+      steerCtl?.abort();
+      steerCtl = undefined;
+    };
+    steerResume = () => {
+      paused = Math.max(0, paused - 1);
+      pump();
+    };
+    pump();
+    try {
+      await start();
+    } finally {
+      active = false;
+      steerCtl?.abort();
+      steerPause = undefined;
+      steerResume = undefined;
+    }
+  };
   renderer = createRenderer({
     text: deps.stdout,
     info: deps.stdout,
@@ -181,26 +408,23 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,
     now: deps.now,
   });
-  agent.subscribe(renderer.listener);
-
-  // Background review notices never interleave with a turn being rendered.
-  const notices = createNotices({
+  notices = createNotices({
     isBusy: () => agent.running,
     emit: (line) => reader.print(line, deps.stderr),
   });
-  const reviewer = await startReviewer({
-    agent,
-    kit: session.reviewKit,
-    config: loaded.config.review,
-    notice: (line) => notices.push(line),
-  }).catch((e) => {
-    warn(`the background review could not start: ${errorMessage(e)}`);
-    return undefined;
-  });
+  const noticeQueue = notices;
 
   let leaving = false;
   let exitCode = 0;
-  const onInterrupt = () => {
+  const onInterrupt = (signal?: NodeJS.Signals) => {
+    if (signal === "SIGTERM" || signal === "SIGHUP") {
+      // A service stop or a closed terminal: leave (after stopping a running turn), not just cancel it.
+      if (agent.running) agent.abort();
+      leaving = true;
+      exitCode = signal === "SIGTERM" ? 143 : 129;
+      reader.close();
+      return;
+    }
     if (agent.running) {
       agent.abort();
     } else {
@@ -219,87 +443,68 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
   let failure: unknown;
   try {
     while (!leaving) {
-      notices.flush();
+      noticeQueue.flush();
       const line = await reader.readLine("> ");
       if (line === undefined) break;
       const text = line.trim();
       if (text === "") continue;
-      if (text === "/exit" || text === "/quit") break;
-      if (text === "/help") {
-        out(CHAT_COMMANDS_HELP);
-        continue;
-      }
-      if (text === "/compact") {
-        const done = await agent.compactNow();
-        out(
-          done
-            ? "Conversation compacted."
-            : "Nothing to compact (compaction is off, or the history is already short).",
-        );
-        continue;
-      }
-      if (text === "/undo") {
-        try {
-          const r = await session.undo();
+      // Only registered commands are intercepted; an unknown `/word` gets a hint unless it is an existing path.
+      const slash = parseSlashInput(text);
+      let promptText = text;
+      if (slash !== undefined) {
+        if (host.commands.has(slash.name)) {
+          const res = await host.runCommand(slash.name, slash.args);
+          if (res.output !== undefined && res.output !== "") out(res.output);
+          if (res.exit) break;
+          if (res.prompt === undefined) continue;
+          promptText = res.prompt;
+        } else if (!(await pathExists(`/${slash.raw}`))) {
           out(
-            `Undid to checkpoint "${r.label}" (${r.ref.slice(0, 8)}); removed ${r.removedUntracked} untracked file(s).` +
-              (r.safetyRef ? ` A safety checkpoint of the undone state was kept (${r.safetyRef.slice(0, 8)}).` : ""),
+            `Unknown command /${slash.raw}. Type /help for the list. (To send a line that starts with / as plain text, begin it with another word.)`,
           );
-        } catch (e) {
-          out(`Undo failed: ${errorMessage(e)}`);
+          continue;
         }
-        continue;
       }
-      if (text === "/checkpoints") {
-        const list = await session.listCheckpoints();
-        if (list.length === 0) out("No checkpoints yet for this session.");
-        list.forEach((c, i) => out(`${i + 1}. ${c.ref.slice(0, 8)}  ${c.label}`));
-        continue;
-      }
-      if (text === "/sessions") {
-        const sessionCwd = resume?.replay.header.cwd || deps.cwd;
-        const page = await listStoredSessions(loaded.home, { cwd: sessionCwd, offset: 0, limit: 50 });
-        if (page.sessions.length === 0) out("No sessions for this folder yet.");
-        for (const s of page.sessions) out(formatListedSession(s));
-        if (page.sessions.length > 0) out("Resume one with: karsa chat --resume <id>");
-        continue;
-      }
-      if (/^[/][A-Za-z]+$/.test(text)) {
-        out(`Unknown command ${text}. Type /help for the list.`);
-        continue;
-      }
-      const image = parseImageLine(text);
+      const image = parseImageLine(promptText);
       if (image !== undefined) {
-        const mediaType = IMAGE_MEDIA[extname(image.path).toLowerCase()]!;
+        // The size limit is the strictest of the primary and fallback providers (Anthropic: 5 MB).
+        const maxBytes = imageByteLimitForConfig(loaded.config);
         // Relative image paths belong to the SESSION's folder (a resumed session runs in its own
         // header cwd), not to wherever this chat process happened to be launched.
-        const sessionCwd = resume?.replay.header.cwd || deps.cwd;
         const filePath = isAbsolute(image.path) ? image.path : resolve(sessionCwd, image.path);
         try {
           const info = await stat(filePath);
           if (!info.isFile()) throw new Error("not a file");
-          if (info.size > 20 * 1024 * 1024) throw new Error(`the file is ${info.size} bytes; images are limited to 20 MB`);
+          if (info.size > maxBytes) {
+            throw new Error(`the file is ${(info.size / (1024 * 1024)).toFixed(1)} MB; images are limited to ${maxBytes / (1024 * 1024)} MB`);
+          }
           const data = await readFile(filePath);
-          await agent.promptContent([
-            { type: "image", data: data.toString("base64"), mediaType },
-            { type: "text", text: image.caption ?? "What is in this image?" },
-          ]);
+          // The media type comes from the file's own bytes, not from its extension; a bad image is
+          // refused here, before it can enter the history (where every later prompt would resend it).
+          const checked = sniffImageBytes(data, maxBytes);
+          if ("error" in checked) throw new Error(checked.error);
+          await runTurnWithSteering(() =>
+            agent.promptContent([
+              { type: "image", data: data.toString("base64"), mediaType: checked.mediaType },
+              { type: "text", text: image.caption ?? "What is in this image?" },
+            ]),
+          );
         } catch (e) {
           if (e instanceof CliError) throw e;
           out(`Could not send the image ${image.path}: ${errorMessage(e)}`);
           continue;
         }
         out("");
-        notices.flush();
+        noticeQueue.flush();
         continue;
       }
       try {
-        await agent.prompt(text);
+        await runTurnWithSteering(() => agent.prompt(promptText));
       } catch (e) {
         throw new CliError(errorMessage(e));
       }
       out("");
-      notices.flush();
+      noticeQueue.flush();
     }
   } catch (e) {
     failure = e;
@@ -309,26 +514,19 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     reader.close();
   }
 
+  // The last review before the session ends; a second Ctrl+C skips it.
+  const skip = new AbortController();
+  const offSkip = deps.interrupts?.(() => skip.abort());
   try {
-    if (failure === undefined && reviewer && loaded.config.review.onExit && loaded.config.review.exitTimeoutS > 0) {
-      // The last review before the session ends; a second Ctrl+C skips it.
-      const skip = new AbortController();
-      const offSkip = deps.interrupts?.(() => skip.abort());
-      try {
-        await reviewer.finish({
-          timeoutMs: loaded.config.review.exitTimeoutS * 1000,
-          skip: skip.signal,
-          onWait: () => void deps.stderr.write(`${EXIT_REVIEW_NOTICE}\n`),
-        });
-      } finally {
-        offSkip?.();
-      }
-      notices.flush();
-    }
+    await host.close({
+      skipReview: failure !== undefined,
+      skip: skip.signal,
+      onWait: () => void deps.stderr.write(`${EXIT_REVIEW_NOTICE}\n`),
+    });
   } finally {
-    reviewer?.dispose();
-    await session.stop();
+    offSkip?.();
   }
+  noticeQueue.flush();
   if (failure !== undefined) throw failure;
   if (leaving) out("");
   return exitCode;

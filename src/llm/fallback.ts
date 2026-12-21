@@ -3,7 +3,7 @@
 // problem (restarting silently would duplicate output). Each client entry may pin its own
 // model (the primary's entry leaves the request model untouched, so live model switches work).
 
-import type { LlmClient, LlmRequest, StreamEvent } from "./types";
+import type { LlmClient, LlmErrorKind, LlmRequest, StreamEvent } from "./types";
 
 export interface FallbackEntry {
   client: LlmClient;
@@ -20,22 +20,40 @@ const FATAL_PATTERNS: RegExp[] = [
   /model[^\n]{0,30}not (found|exist)|unknown model|no such model/i,
 ];
 
-/** Whether this error should NOT fall back (auth, refusal, bad request, context length, unknown model). */
+/** Whether this error should NOT fall back, judged by its text only (deprecated: use the structured `kind`). */
 export function isFatalLlmError(message: string): boolean {
   return FATAL_PATTERNS.some((re) => re.test(message));
 }
 
 export type LlmErrorClass = "fatal" | "fallback";
 
-export function classifyLlmError(message: string): LlmErrorClass {
-  return isFatalLlmError(message) ? "fatal" : "fallback";
+/** Kinds that end the chain: another provider cannot fix them (auth, bad request, overflow, refusal). */
+const FATAL_KINDS: ReadonlySet<LlmErrorKind> = new Set<LlmErrorKind>([
+  "auth",
+  "refusal",
+  "invalid_request",
+  "context_overflow",
+]);
+
+/**
+ * Classifies an error as `fatal` (surface it) or `fallback` (try the next provider). The structured
+ * `kind` decides when the adapter set one; the text regexes are only the fallback for errors without one.
+ */
+export function classifyLlmError(e: string | { error: string; kind?: LlmErrorKind; status?: number }): LlmErrorClass {
+  const err = typeof e === "string" ? { error: e } : e;
+  if (err.kind !== undefined && err.kind !== "other") return FATAL_KINDS.has(err.kind) ? "fatal" : "fallback";
+  return isFatalLlmError(err.error) ? "fatal" : "fallback";
 }
 
 export interface FallbackOptions {
-  /** Per-entry cooldown in ms after `failureThreshold` consecutive pre-content failures. Default 60_000. */
+  /** Cooldown in ms after `failureThreshold` consecutive pre-content failures of an unclassified kind, and the rate_limit/overloaded default. Default 60_000. */
   cooldownMs?: number;
   /** Consecutive pre-content failures before cooldown. Default 3. */
   failureThreshold?: number;
+  /** Cooldown after a network failure. Default 15_000. */
+  networkCooldownMs?: number;
+  /** An entry that is cooling down is probed at most this often when every entry is cooling. Default 30_000. */
+  probeIntervalMs?: number;
   /** Clock in ms (tests). Default Date.now. */
   now?: () => number;
 }
@@ -43,15 +61,33 @@ export interface FallbackOptions {
 interface EntryState {
   failures: number;
   cooldownUntil: number;
+  lastProbe: number;
 }
 
 export function createFallbackLlmClient(entries: readonly FallbackEntry[], opts: FallbackOptions = {}): LlmClient {
   const cooldownMs = opts.cooldownMs ?? 60_000;
   const threshold = opts.failureThreshold ?? 3;
   const now = opts.now ?? Date.now;
-  const states: EntryState[] = entries.map(() => ({ failures: 0, cooldownUntil: 0 }));
+  const networkCooldownMs = opts.networkCooldownMs ?? 15_000;
+  const probeMs = opts.probeIntervalMs ?? 30_000;
+  const states: EntryState[] = entries.map(() => ({ failures: 0, cooldownUntil: 0, lastProbe: Number.NEGATIVE_INFINITY }));
 
-  const recordFailure = (state: EntryState): void => {
+  // Cooldown per reason: a rate limit or overload cools the entry at once, for as long as the provider
+  // asked (`retry-after`) or the default; a network failure for a short while; anything else only
+  // after `failureThreshold` consecutive failures.
+  const recordFailure = (state: EntryState, ev?: StreamEvent): void => {
+    const kind = ev?.type === "error" ? ev.kind : undefined;
+    if (kind === "rate_limit" || kind === "overloaded") {
+      const asked = ev?.type === "error" ? ev.retryAfterMs : undefined;
+      state.cooldownUntil = now() + (asked !== undefined ? asked : cooldownMs);
+      state.failures = 0;
+      return;
+    }
+    if (kind === "network") {
+      state.cooldownUntil = now() + networkCooldownMs;
+      state.failures = 0;
+      return;
+    }
     state.failures++;
     if (state.failures >= threshold) {
       state.cooldownUntil = now() + cooldownMs;
@@ -63,22 +99,30 @@ export function createFallbackLlmClient(entries: readonly FallbackEntry[], opts:
     stream(request: LlmRequest, signal: AbortSignal): AsyncIterable<StreamEvent> {
       const gen = async function* (): AsyncGenerator<StreamEvent> {
         let lastError: string | undefined;
+        let lastEvent: StreamEvent | undefined;
         for (let i = 0; i < entries.length; i++) {
           if (signal.aborted) return;
           const entry = entries[i]!;
           const state = states[i]!;
           // Skip cooling entries while any other entry is available; if all are cooling, try anyway.
           const anyAvailable = states.some((s) => s.cooldownUntil <= now());
-          if (state.cooldownUntil > now() && anyAvailable) continue;
+          if (state.cooldownUntil > now()) {
+            if (anyAvailable) continue;
+            // Everything is cooling: probe each entry at most once per `probeMs`.
+            if (now() - state.lastProbe < probeMs) continue;
+          }
+          state.lastProbe = now();
           const attemptRequest: LlmRequest = entry.model !== undefined ? { ...request, model: entry.model } : request;
           let started = false;
           let sawDone = false;
           let preContentError: string | undefined;
+          let preContentEvent: StreamEvent | undefined;
           try {
             for await (const ev of entry.client.stream(attemptRequest, signal)) {
               if (ev.type === "error") {
                 if (!started) {
                   preContentError = ev.error;
+                  preContentEvent = ev;
                   break; // handle pre-content failure below
                 }
                 yield ev;
@@ -106,14 +150,19 @@ export function createFallbackLlmClient(entries: readonly FallbackEntry[], opts:
           if (sawDone || started) return;
           const failure = preContentError ?? "the provider stream ended without a response";
           lastError = failure;
-          if (preContentError !== undefined && isFatalLlmError(preContentError)) {
-            yield { type: "error", error: preContentError };
+          lastEvent = preContentEvent;
+          // Context overflow is never a reason to switch provider (another one would overflow too, or
+          // silently truncate): it ends the chain, with its structured `kind` intact for the loop.
+          const overflow = preContentEvent?.type === "error" && preContentEvent.kind === "context_overflow";
+          if (preContentError !== undefined && (overflow || classifyLlmError(preContentEvent?.type === "error" ? preContentEvent : { error: preContentError }) === "fatal")) {
+            yield preContentEvent ?? { type: "error", error: preContentError };
             return;
           }
-          recordFailure(state);
+          recordFailure(state, preContentEvent);
         }
         if (!signal.aborted) {
-          yield { type: "error", error: lastError ?? "all providers failed" };
+          // Keep the last error's structure (kind/status/retry-after) so the loop can still act on it.
+          yield lastEvent?.type === "error" ? lastEvent : { type: "error", error: lastError ?? "all providers failed" };
         }
       };
       return gen();

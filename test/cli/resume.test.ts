@@ -29,6 +29,27 @@ async function firstSession(): Promise<string> {
   return names[0]!;
 }
 
+describe("karsa chat --resume with a corrupt line in the middle (BUG-14)", () => {
+  test("the session still opens, the damage is reported, and nothing is deleted", async () => {
+    const name = await firstSession();
+    const path = join(sessionsRoot(sb.home, sb.cwd), name, "session.jsonl");
+    const original = await readFile(path, "utf8");
+    const ls = original.split("\n").filter((l) => l !== "");
+    ls.splice(2, 0, "{corrupt middle line"); // header, first entry, CORRUPT, rest
+    await writeFile(path, ls.join("\n") + "\n", "utf8");
+
+    const h = makeHarness(sb, { turns: [textReply("second answer")], stdin: scriptedStdin(["two", "/exit"]) });
+    expect(await runCli(["chat", "--resume", "last"], h.deps)).toBe(0);
+    expect(h.err.text()).toContain("skipped");
+    expect(h.err.text()).toContain("line 3");
+    expect(h.out.text()).toContain("second answer");
+    expect(h.llm.requests[0]!.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    // The corrupt line is still in the file (only new entries were appended).
+    const after = await readFile(path, "utf8");
+    expect(after.startsWith(ls.join("\n") + "\n")).toBe(true);
+  });
+});
+
 describe("karsa chat --resume", () => {
   test("continues the same session: history is sent, the same log grows, one header, seq goes on, no new folder", async () => {
     const name = await firstSession();

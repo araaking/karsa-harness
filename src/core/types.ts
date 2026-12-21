@@ -1,5 +1,6 @@
 import type { Content, JsonSchema } from "../llm/types";
 import type { CompactionSettings } from "./compaction";
+import type { PruneSettings } from "./prune";
 
 export type { JsonSchema };
 
@@ -62,6 +63,17 @@ export interface AgentLimits {
   compaction?: Partial<CompactionSettings>;
   /** Run one turn's tool calls concurrently (asks still stay sequential). Default false. */
   parallelTools?: boolean;
+  /**
+   * Pruning of old tool output from each outgoing request (the history itself is never changed).
+   * Partial settings merge over the defaults (on, protect 3 assistant turns, soft trim 4000 chars,
+   * stubs from 50% of the window, 8000-token steps). `{ enabled: false }` turns it off.
+   */
+  prune?: Partial<PruneSettings>;
+  /**
+   * Loop detection (repeats, A-B cycles, failure spirals). `advisory` (default) only adds reminders to
+   * tool results; `strict` also ends the prompt (`max_turn_requests`, detail `loop_detected`).
+   */
+  loopGuard?: "advisory" | "strict";
 }
 
 export interface PromptResult {

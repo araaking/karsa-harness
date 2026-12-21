@@ -1,3 +1,4 @@
+import { redactSecrets } from "../../core";
 import type { CliRunner } from "./cli-runner";
 
 export interface EpisodeInput {
@@ -18,7 +19,10 @@ export interface EpisodeDeps {
   timeoutMs?: number;
 }
 
-/** Runs `episode capture`. Failures are returned as values, never thrown. */
+/**
+ * Runs `episode capture`. Failures are returned as values, never thrown. The turn text is
+ * redacted first: what is captured becomes long-term memory that outlives the session.
+ */
 export async function captureEpisode(deps: EpisodeDeps, input: EpisodeInput): Promise<EpisodeResult> {
   try {
     const res = await deps.runner(
@@ -29,8 +33,8 @@ export async function captureEpisode(deps: EpisodeDeps, input: EpisodeInput): Pr
         env: deps.env,
         timeoutMs: deps.timeoutMs ?? 30_000,
         stdin: JSON.stringify({
-          user_text: input.userText,
-          assistant_text: input.assistantText,
+          user_text: redactSecrets(input.userText),
+          assistant_text: redactSecrets(input.assistantText),
           session_id: input.sessionId,
         }),
       },

@@ -12,13 +12,14 @@
 import { stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import type { AskPermission, Message, PermissionOutcome, PermissionRequest, PromptResult } from "../core";
+import type { AskPermission, AskUser, AskUserAnswer, AskUserRequest, Message, PermissionOutcome, PermissionRequest, PromptResult } from "../core";
+import { parseSlashInput } from "./commands";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { explainStop } from "./render";
 import { listStoredSessions, formatListedSession } from "./acp-store";
-import { startReviewer } from "./review";
-import { loadCliConfig, openSession } from "./session";
-import { loadSessionForChat } from "./session-store";
+import { loadCliConfig } from "./session";
+import { createSessionHost, type CommandResult } from "./session-host";
+import { loadSessionForChat, looksLikePath } from "./session-store";
 
 export const TELEGRAM_HELP = `Usage: karsa telegram
 
@@ -50,8 +51,12 @@ export interface TelegramSessionLike {
     prompt(text: string): Promise<PromptResult>;
     abort(): void;
     readonly messages: readonly Message[];
+    readonly running?: boolean;
+    steer?(text: string): void;
+    followUp?(text: string): Promise<PromptResult>;
     compactNow?(): Promise<boolean>;
   };
+  runCommand?(name: string, args: string): Promise<CommandResult>;
   close(): Promise<void>;
 }
 
@@ -60,9 +65,15 @@ interface PendingAsk {
   resolve(outcome: PermissionOutcome): void;
 }
 
+interface PendingAskUser {
+  request: AskUserRequest;
+  resolve(answer: AskUserAnswer): void;
+}
+
 export interface TelegramHandler {
   handle(update: unknown): Promise<void>;
   askFor(chatId: number): AskPermission;
+  askUserFor(chatId: number): AskUser;
   sendText(chatId: number, text: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -164,11 +175,12 @@ function lastAssistantText(messages: readonly Message[]): string {
 }
 
 const HELP_TEXT =
-  "Karsa bot. Commands:\n/new start a new session\n/sessions list sessions\n/resume <id> continue one\n/compact compact the conversation\n/cancel stop the current turn\n/help this list\nAnything else is a prompt. Permission questions: reply with a number or y/a/s/n.";
+  "Karsa bot. Commands:\n/new start a new session\n/sessions list sessions\n/resume <id> continue one\n/compact compact the conversation\n/plan [on|off] toggle read-only plan mode\n/queue <text> queue a follow-up while running\n/cancel stop the current turn\n/help this list\nAnything else is a prompt (while running, steers the turn). Permission questions: reply with a number or y/a/s/n.";
 
 export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHandler {
   const sessions = new Map<number, TelegramSessionLike>();
   const pending = new Map<number, PendingAsk>();
+  const pendingAskUser = new Map<number, PendingAskUser>();
   const chains = new Map<number, Promise<void>>();
   const report = (m: string): void => {
     try {
@@ -202,6 +214,31 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
       await sendText(chatId, `Permission needed: ${req.summary}\nReply with a number, or y/a/s/n:\n${lines}`).catch(
         (e) => report(`could not send the permission question: ${errorMessage(e)}`),
       );
+      return promise;
+    };
+  }
+
+  function askUserFor(chatId: number): AskUser {
+    return async (req, signal) => {
+      const options = req.options ?? [];
+      const lines = options.map((o, i) => `${i + 1}) ${o.label}`).join("\n");
+      const promise = new Promise<AskUserAnswer>((resolve) => {
+        const previous = pendingAskUser.get(chatId);
+        previous?.resolve({ kind: "cancelled" });
+        pendingAskUser.set(chatId, { request: req, resolve });
+        signal.addEventListener(
+          "abort",
+          () => {
+            if (pendingAskUser.delete(chatId)) resolve({ kind: "cancelled" });
+          },
+          { once: true },
+        );
+      });
+      const body =
+        options.length > 0
+          ? `Question: ${req.question}\n${lines}\nReply with a number${req.allowFreeText !== false ? " or text" : ""}.`
+          : `Question: ${req.question}`;
+      await sendText(chatId, body).catch((e) => report(`could not send the question: ${errorMessage(e)}`));
       return promise;
     };
   }
@@ -258,6 +295,10 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
           await sendText(chatId, "Usage: /resume <session id or last>");
           return;
         }
+        if (looksLikePath(ref)) {
+          await sendText(chatId, "Could not resume: give a session id (or last), not a file path.");
+          return;
+        }
         try {
           const fresh = await openFor(chatId, ref);
           await sendText(chatId, `Resumed session ${fresh.sessionId}.`);
@@ -280,6 +321,28 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
         const done = await session.agent.compactNow();
         await sendText(chatId, done ? "Conversation compacted." : "Nothing to compact.");
         return;
+      }
+      const parsed = parseSlashInput(text);
+      if (parsed !== undefined) {
+        const session = await openFor(chatId);
+        if (session.runCommand) {
+          const res = await session.runCommand(parsed.name, parsed.args);
+          if (res.handled) {
+            if (res.output) await sendText(chatId, res.output).catch(() => {});
+            if (res.prompt === undefined) return;
+            const result = await session.agent.prompt(res.prompt);
+            const explanation = explainStop(result.stopReason, {
+              ...(result.detail !== undefined ? { detail: result.detail } : {}),
+              ...(result.error !== undefined ? { error: result.error } : {}),
+              maxTurns: opts.maxTurns,
+              ...(opts.maxCostUsd !== undefined ? { maxCostUsd: opts.maxCostUsd } : {}),
+            });
+            const finalText = lastAssistantText(session.agent.messages);
+            const reply = [finalText, explanation ?? ""].filter((s) => s !== "").join("\n");
+            if (reply.trim() !== "") await sendText(chatId, reply).catch(() => {});
+            return;
+          }
+        }
       }
       await sendText(chatId, `Unknown command ${cmd}. ${HELP_TEXT}`);
       return;
@@ -338,7 +401,7 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
       return;
     }
 
-    // Permission answers and /cancel act immediately, ahead of a running prompt.
+    // Permission answers, ask_user replies, /cancel, and live steering act immediately, ahead of a running prompt.
     const ask = pending.get(chatId);
     if (ask !== undefined) {
       const answer = parseTelegramAnswer(text, ask.options);
@@ -348,10 +411,43 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
         return;
       }
     }
+    const q = pendingAskUser.get(chatId);
+    if (q !== undefined) {
+      const t = text.trim();
+      if (t !== "") {
+        pendingAskUser.delete(chatId);
+        const options = q.request.options ?? [];
+        if (/^\d+$/.test(t) && options[Number(t) - 1]) {
+          q.resolve({ kind: "option", id: options[Number(t) - 1]!.id });
+        } else if (options.some((o) => o.id.toLowerCase() === t.toLowerCase())) {
+          q.resolve({ kind: "option", id: options.find((o) => o.id.toLowerCase() === t.toLowerCase())!.id });
+        } else if (q.request.allowFreeText !== false) {
+          q.resolve({ kind: "text", text: t });
+        } else {
+          q.resolve({ kind: "cancelled" });
+        }
+        return;
+      }
+    }
     if (text.trim() === "/cancel") {
       sessions.get(chatId)?.agent.abort();
       await sendText(chatId, "Cancelling…").catch(() => {});
       return;
+    }
+    const live = sessions.get(chatId);
+    if (live?.agent.running) {
+      const trimmed = text.trim();
+      const s = parseSlashInput(trimmed);
+      if (s?.name === "queue" && s.args !== "" && live.agent.followUp) {
+        void live.agent.followUp(s.args).catch((e) => report(`follow-up failed: ${errorMessage(e)}`));
+        await sendText(chatId, "(follow-up queued)").catch(() => {});
+        return;
+      }
+      if (trimmed !== "" && !trimmed.startsWith("/") && live.agent.steer) {
+        live.agent.steer(trimmed);
+        await sendText(chatId, "(steer queued)").catch(() => {});
+        return;
+      }
     }
 
     const prev = chains.get(chatId) ?? Promise.resolve();
@@ -367,10 +463,13 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
   return {
     handle,
     askFor,
+    askUserFor,
     sendText,
     async close() {
       for (const ask of pending.values()) ask.resolve({ outcome: "cancelled" });
       pending.clear();
+      for (const q of pendingAskUser.values()) q.resolve({ kind: "cancelled" });
+      pendingAskUser.clear();
       const all = [...sessions.values()];
       sessions.clear();
       await Promise.all(all.map((s) => s.close().catch(() => {})));
@@ -403,6 +502,19 @@ export function createTelegramApi(token: string, fetchFn: typeof fetch = fetch):
       return body?.result;
     },
   };
+}
+
+/** Client-side cap on one long-poll (the server side waits up to 30 s): a half-open TCP connection must not stall the bot. */
+export const GET_UPDATES_TIMEOUT_MS = 45_000;
+
+/** One `getUpdates` long-poll that is abandoned after `timeoutMs` even if the connection hangs silently. */
+export function pollUpdates(
+  api: TelegramApiLike,
+  offset: number,
+  signal: AbortSignal,
+  timeoutMs: number = GET_UPDATES_TIMEOUT_MS,
+): Promise<unknown> {
+  return api.request("getUpdates", { offset, timeout: 30 }, AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]));
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -448,43 +560,33 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
   const abortCtl = new AbortController();
   let handler!: TelegramHandler;
   const openSessionFor = async (chatId: number, resumeRef?: string): Promise<TelegramSessionLike> => {
+    if (resumeRef !== undefined && looksLikePath(resumeRef)) {
+      throw new CliError("resume takes a session id (or last), not a file path.");
+    }
     const resume = resumeRef !== undefined ? await loadSessionForChat(home, sessionCwd, resumeRef) : undefined;
-    const session = await openSession({
-      mode: "interactive",
+    const host = await createSessionHost({
       deps,
       loaded,
-      allow: [],
-      allowAll: false,
-      ask: handler.askFor(chatId),
-      onWarning: warn,
-      cwd: resume?.replay.header.cwd || sessionCwd,
-      ...(resume !== undefined ? { resume } : {}),
-    });
-    const reviewer = await startReviewer({
-      agent: session.agent,
-      kit: session.reviewKit,
-      config: loaded.config.review,
-      notice: (line) => void handler.sendText(chatId, line).catch(() => {}),
-    }).catch((e) => {
-      warn(`the background review could not start: ${errorMessage(e)}`);
-      return undefined;
+      session: {
+        mode: "interactive",
+        allow: [],
+        allowAll: false,
+        cwd: resume?.replay.header.cwd || sessionCwd,
+        ...(resume !== undefined ? { resume } : {}),
+      },
+      transport: {
+        ask: handler.askFor(chatId),
+        askUser: handler.askUserFor(chatId),
+        notice: (line) => void handler.sendText(chatId, line).catch(() => {}),
+        warn,
+      },
+      features: { checkpoints: false, review: true, steering: true },
     });
     return {
-      sessionId: session.sessionId,
-      agent: session.agent,
-      async close() {
-        try {
-          const review = loaded.config.review;
-          if (reviewer && review.onExit && review.exitTimeoutS > 0) {
-            await reviewer.finish({ timeoutMs: review.exitTimeoutS * 1000, skip: abortCtl.signal });
-          }
-        } catch (e) {
-          warn(`the session review failed: ${errorMessage(e)}`);
-        } finally {
-          reviewer?.dispose();
-          await session.stop();
-        }
-      },
+      sessionId: host.session.sessionId,
+      agent: host.session.agent,
+      runCommand: (name, cmdArgs) => host.runCommand(name, cmdArgs),
+      close: () => host.close({ skip: abortCtl.signal }),
     };
   };
   const api = createTelegramApi(token);
@@ -510,7 +612,7 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
     while (!abortCtl.signal.aborted) {
       let updates: unknown;
       try {
-        updates = await api.request("getUpdates", { offset, timeout: 30 }, abortCtl.signal);
+        updates = await pollUpdates(api, offset, abortCtl.signal);
         backoffMs = 2000; // a successful poll resets the failure backoff
       } catch (e) {
         if (abortCtl.signal.aborted) break;

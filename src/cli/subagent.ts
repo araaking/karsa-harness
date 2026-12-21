@@ -65,8 +65,12 @@ export function createSubagentTool(run: RunSubagent): Tool {
           : outcome.costUsd > 0
             ? `, $${outcome.costUsd.toFixed(4)}`
             : "";
-      const footer = `[subagent: ${outcome.modelCalls} model call${outcome.modelCalls === 1 ? "" : "s"}${cost}]`;
-      const isError = outcome.stopReason === "error" || outcome.stopReason === "cancelled";
+      // Anything but a normal finish (turn limit, token limit, cost cap, refusal, cancel, error)
+      // means the text is a partial note, not a final answer: flag it so the parent does not
+      // take it for a finished result.
+      const isError = outcome.stopReason !== "end_turn";
+      const stopped = isError ? `, stopped: ${outcome.stopReason}` : "";
+      const footer = `[subagent: ${outcome.modelCalls} model call${outcome.modelCalls === 1 ? "" : "s"}${cost}${stopped}]`;
       return {
         content: [{ type: "text", text: outcome.text !== "" ? `${outcome.text}\n${footer}` : footer }],
         details: { modelCalls: outcome.modelCalls, costUsd: outcome.costUsd, stopReason: outcome.stopReason },

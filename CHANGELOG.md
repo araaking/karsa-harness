@@ -7,6 +7,162 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added & Fixed — Phase 1 completion (2026-12-21)
+
+- Wired the remaining cross-lane config keys (`[limits] loop_guard`, `[compaction] prune`,
+  `[compaction] model`, `[compaction] fallback`, `[subagent] fallback`, `[review] fallback`),
+  priced compaction calls with the model that actually answered, preserved `keepRecent < 4` in
+  `compaction/run` replay, passed `tool/result` `outputPath` into `pruneForRequest` stubs (live
+  and resumed), and avoided a duplicate read in `write`.
+- **Memory engine (P1-7):** prompt-scoped `ContextProvider`, `beforeCompaction` flush hook (20 s
+  cap), auto-recall with token budget and `skip_served` ledger (when supported by server schema),
+  explicit directive capture, annotation-driven `readOnly`/`irreversible` flags, and single
+  reconnect retry on disconnect.
+- **MCP config (P1-8):** `[mcp]` / `[mcp.servers.<name>]` in user config and trust-gated
+  `<cwd>/.agents/mcp.toml` across all front-ends, per-server `timeout_s`, and `karsa doctor`
+  command checks.
+- **Commands (P1-9):** protected built-in command registry plus markdown slash commands in
+  `<home>/commands/*.md` and trusted `<cwd>/.agents/commands/*.md` (`$ARGUMENTS`, `${@}`,
+  `$1..$9`, no `!bash`) across chat, web (`GET /api/sessions/:id/commands`), Telegram, and ACP
+  (`available_commands_update`).
+- **`ask_user` and plan mode (P1-10):** `ask_user` tool wired across chat, web (SSE +
+  `POST /api/sessions/:id/ask_user`), Telegram, and ACP (`elicitation/create` with
+  `request_permission` fallback); `/plan [on|off|status]` enforces read-only gating ahead of
+  allow rules and `--allow-all`.
+- **Live steering UX (P1-11):** `Agent.pendingFollowUps` / `clearFollowUps()`, `/queue` and
+  `/dequeue` commands, concurrent terminal steering in TTY `chat` (paused during prompts),
+  web `POST /prompt` steering (`202 { mode: "steer" }`) while busy, and Telegram steering while
+  running.
+- **ACP polish (P1-13):** `sessionCapabilities.title`, `session/set_title` with sidecar
+  `title.txt`, auto-title + `session_info_update`, `available_commands_update`, and `terminal`
+  content items on delegated terminal tool results.
+
+### Fixed — Phase 0 hardening (2026-12-20)
+
+From the harness audit in `docs/audit/` (bug IDs refer to its register). No new dependencies,
+no new config keys except `karsa setup --force`.
+
+**Files and edits**
+- `edit` refuses a file that is not valid UTF-8 instead of rewriting it with U+FFFD in place of
+  its bytes; `skill_manage patch` has the same guard (BUG-01).
+- `edit`, `write` and `skill_manage` (create, patch, write_file) write atomically (temp file in
+  the same folder, fsync, rename; the file mode is kept on POSIX, symlinks are written through,
+  Windows retries a busy rename), so a crash never leaves a truncated file (BUG-21).
+- Parallel `edit`/`write` calls on the same file no longer overwrite each other: the
+  read-modify-write runs under a per-path lock (BUG-26). Each replaced region keeps its own line
+  endings in mixed-EOL files (BUG-22).
+
+**Bash and processes**
+- A runaway producer (`yes`, `docker logs -f`) no longer fills memory or disk: the full-output
+  file honours backpressure and stops at 64 MiB with an `[output truncated on disk]` marker
+  (BUG-04).
+- A call ends when the shell exits (plus a short drain), so `cmd &` returns at once; background
+  process groups are tracked and killed when their session stops (a closed ACP, web or Telegram
+  session leaves nothing running) and when Karsa exits, and a background child can keep writing to
+  its pipe without dying of a broken pipe (BUG-03).
+- `SIGTERM` and `SIGHUP` take the same stop path as Ctrl+C; `chat` leaves on them. If the process
+  has not ended 10 s later (or the signal repeats), background bash groups are killed and Karsa
+  exits with 143/129 (BUG-07).
+- One shared, wider secret filter for child environments (bash, verify, MCP servers, memory
+  servers, ingatan): names containing KEY, SECRET, TOKEN, PASSWORD, PASSWD, CREDENTIAL, COOKIE,
+  DATABASE_URL, PRIVATE, or the word AUTH. The ingatan child no longer inherits Karsa's API keys.
+- The ingatan CLI runner caps its output at 4 MiB per stream and kills the process tree on
+  timeout (BUG-44). MCP servers are stopped with SIGTERM then SIGKILL (BUG-18); `tools/list`
+  pagination has regression tests (BUG-17).
+- `bash.shell` accepts a bare name looked up on PATH; the `/bin/sh` fallback warns, also in
+  `karsa doctor` (BUG-41).
+
+**Permissions**
+- Writes into any `.git` folder (and Karsa's data folder) always ask: no session grant, no
+  "always in this folder" rule, not even `--allow-all` covers them; an explicit config `allow`
+  rule or `--allow write` still does. Once a session has written into `.git/` or run
+  `git config`, the built-in and saved git allows are off for that session, because repo config
+  such as `core.fsmonitor` or `diff.external` runs programs on `git status`/`git diff` (BUG-25).
+- The built-in read-only list no longer covers commands that can read secrets: `grep -r`, `rg`
+  without explicit files, `rg --hidden/-u/--no-ignore`, unquoted globs, `git show rev:.env`, and
+  `tail -f`/`watch`; these ask now (BUG-08).
+- The shell scan blocks download-and-run shapes (`sh -c "$(curl …)"`, `bash <(curl …)`,
+  `eval "$(curl …)"`, `curl … > f && sh f`) and pipes into more interpreters (`busybox`, `lua`,
+  `awk system()`, `source`, `$SHELL`, `xargs sh`) (BUG-09).
+- `skill_manage import_url` is confirmed one call at a time like a delete: no session grant,
+  saved rule or `--allow-all` covers it.
+- MCP tools without `destructiveHint` are treated as irreversible unless they claim
+  `readOnlyHint`, and `readOnlyHint` from servers an ACP client hands over is not trusted. Generic
+  `[memory.mcp]` servers should annotate their tools (`destructiveHint: false`), or their tools
+  ask every time.
+- The permissions file is written with mode 0600.
+
+**Prompt cache and context limits**
+- Anthropic prompt cache is read again: the per-turn status line travels as
+  `LlmRequest.trailer` and is rendered after an explicit `cache_control` breakpoint on the last
+  real block, so request N's cached prefix is the exact prefix of request N+1 (BUG-02).
+- Compaction near the window retries with a shorter kept tail (20 → 10 → 6 → 4) and then cuts
+  oversized tool results in that tail, instead of stopping with `context_limit` for good; the cut
+  is logged so replay stays exact (BUG-10).
+- A provider "context length exceeded" error is tagged `context_overflow`: the loop compacts
+  once and retries once, and a second failure stops with a clear message (BUG-27).
+- Servers that send no usage get a chars/4 estimate for the context guard (shown as
+  "estimated"); cost stays unknown, never $0 (BUG-12). Summarizer usage no longer overwrites the
+  last-call usage (BUG-15); a follow-up sent during `/compact` no longer hangs (BUG-16).
+
+**Images, sessions and chat**
+- Images are checked before they enter the history: type from magic bytes (png, jpeg, gif,
+  webp), 5 MB when Anthropic is the primary or a fallback provider and 20 MB otherwise, in chat and
+  ACP. If the provider still rejects an image (a text-only model, odd dimensions), the images in
+  the history are replaced by a note (logged as `history/strip-images`, so resume sees the same)
+  and the call is retried once, instead of every later prompt failing (BUG-32).
+- A session log with a corrupt line in the middle still resumes and lists: the line is skipped
+  with a warning and nothing is deleted (BUG-14). Branched sessions are owner-only on POSIX.
+- Chat only intercepts known slash commands: `/tmp/x is broken` goes to the model, `/undo 2`
+  gets a "takes no arguments" hint, an unknown `/word` gets a hint (BUG-42).
+
+**Secrets and privacy**
+- The default ShareGPT trajectory export no longer leaks JSON-shaped secrets: tool output and
+  arguments are redacted before serialisation, in both formats (BUG-30). Redaction is
+  linear-time (BUG-33) and covers more shapes: Google `ya29.`, GitLab `glpat-`, Stripe live and
+  webhook keys, npm, SendGrid, Slack/Discord webhooks, Telegram bot tokens, `Authorization:`,
+  `Cookie:`, `curl -u`, `*_PASS=`, Azure `AccountKey=`, URL `?key=`/`access_token=` (BUG-34).
+  Fewer false positives (`max_tokens`, `tokenizer`, `PWD=` are left alone).
+- Episodes sent to long-term memory are redacted first.
+- POSIX file modes: new session logs 0600 in 0700 folders, `trajectory export --out` files,
+  `config.toml` (now written via temp file + rename) and `trust.json` are 0600.
+
+**Checkpoints and `/undo`**
+- A size guard (20,000 files / 512 MB) turns checkpoints off for the session with one warning
+  instead of stalling the first prompt in a huge folder; the snapshot runs alongside the first
+  model call and the gate waits for it before any mutating tool (BUG-11).
+- Secret-looking files (`.env*`, keys, credential files) are excluded from the shadow repo, and a
+  stale `index.lock` is removed (BUG-11). Labels continue after `--resume`.
+- A repeated `/undo` walks one checkpoint further back instead of toggling (BUG-35), and reports
+  gitignored/secret paths it cannot restore (BUG-43).
+
+**Web, Telegram, subagents and review**
+- Web: clicking a stored session resumes it (BUG-06); a malformed `%` returns 400 (BUG-13); a
+  permission question with no browser connected is denied after 5 minutes (BUG-24); the
+  `?token=` form is compared in constant time; web and Telegram resume accept session ids only.
+- Telegram `getUpdates` aborts after 45 s so a half-open connection cannot stall the bot (BUG-20).
+- A subagent that stops for any reason other than `end_turn` returns an error result with
+  `stopped: <reason>` (BUG-19).
+- Review runs cannot cause an unhandled rejection (BUG-23); the review digest also caps
+  tool-call arguments and replaces images (BUG-39).
+- `karsa sessions --search` says how many sessions it skipped and why (BUG-40).
+
+**Setup and config**
+- `karsa setup` keeps the rest of the config and only changes the answered `[llm]`/`[memory]`
+  keys; LLM extras and `[[llm.fallback]]` survive while the provider stays the same. The old file
+  is saved as `config.toml.bak`, and an invalid config is not overwritten without `--force`
+  (BUG-31).
+- Every `*_timeout_s` is limited to 86400 s; larger values used to overflow `setTimeout` and fire
+  after ~1 ms (BUG-37).
+
+**Skills**
+- `skill_manage` permission prompts show what is approved (URL, content preview, old/new text);
+  `import_url` refuses loopback, private, link-local (cloud metadata) and multicast addresses on
+  every redirect hop, re-checked on the connection itself so DNS rebinding cannot slip past the
+  check, and the unattended review cannot use it (BUG-05).
+- Skill frontmatter understands YAML block scalars (`description: >`, `|`, `>-`, `|-`), so the
+  skills index no longer shows `>` (BUG-36).
+
 ### Added — Batch B & Hardening (2026-12-14)
 
 - **Multi-edit & fuzzy indent fallback (`edit`)**: `edits[]` applies multiple non-overlapping

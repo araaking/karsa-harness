@@ -81,10 +81,11 @@ export function createFileRuleStore(filePath: string, opts: { onError?: (err: Er
       const rules = load();
       if (rules.some((r) => sameRule(r, rule))) return;
       rules.push(rule);
-      mkdirSync(path.dirname(filePath), { recursive: true });
+      mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
       const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
       try {
-        writeFileSync(tmp, `${JSON.stringify({ version: 1, rules }, null, 2)}\n`, "utf8");
+        // Owner-only (POSIX; Windows ignores the mode): the rules say what runs without asking.
+        writeFileSync(tmp, `${JSON.stringify({ version: 1, rules }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
         renameSync(tmp, filePath);
       } catch (err) {
         rmSync(tmp, { force: true });

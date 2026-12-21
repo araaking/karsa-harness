@@ -48,9 +48,16 @@ export interface EntryDataMap {
     keepRecent: number;
     droppedMessages: number;
     via?: "llm" | "deterministic";
+    /** Set when oversized tool results in the kept tail were cut to this many chars (replay repeats the cut). */
+    tailTrimChars?: number;
     usage?: Usage;
     cost?: number;
   };
+  /**
+   * The provider rejected an image: every image block in the history up to here was replaced by
+   * `IMAGE_REMOVED_TEXT` (replay applies the same replacement), so the session does not keep failing.
+   */
+  "history/strip-images": { reason: string; removed: number };
 }
 
 /** Outcome of one background review run. */
@@ -100,6 +107,13 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/**
+ * A session log holds prompts, tool output and file contents: only the owner reads it. Modes apply
+ * to what is CREATED (POSIX; Node ignores them on Windows); an existing log keeps its mode.
+ */
+const FILE_MODE = 0o600;
+const DIR_MODE = 0o700;
+
 let lockTmpCounter = 0;
 
 /**
@@ -113,7 +127,7 @@ async function acquireWriterLock(path: string): Promise<void> {
     const tmpPath = `${lockPath}.${process.pid}.${++lockTmpCounter}.tmp`;
     let linked = false;
     try {
-      await writeFile(tmpPath, `${process.pid}\n`, "utf8");
+      await writeFile(tmpPath, `${process.pid}\n`, { encoding: "utf8", mode: FILE_MODE });
       try {
         await link(tmpPath, lockPath);
         linked = true;
@@ -122,7 +136,7 @@ async function acquireWriterLock(path: string): Promise<void> {
         if (code === "EEXIST") {
           // Handle below as existing lock.
         } else if (code === "EPERM" || code === "EXDEV" || code === "ENOSYS" || code === "EACCES") {
-          const fh = await open(lockPath, "wx");
+          const fh = await open(lockPath, "wx", FILE_MODE);
           try {
             await fh.writeFile(`${process.pid}\n`, "utf8");
           } finally {
@@ -216,7 +230,7 @@ export function createFileSink(path: string): SessionSink {
   let needsNewline = false;
   const ensureReady = async (): Promise<void> => {
     if (ready) return;
-    await mkdir(dirname(path), { recursive: true });
+    await mkdir(dirname(path), { recursive: true, mode: DIR_MODE });
     await acquireWriterLock(path);
     needsNewline = await repairTornTail(path);
     ready = true;
@@ -227,7 +241,7 @@ export function createFileSink(path: string): SessionSink {
       const prev = fileQueues.get(queueKey) ?? Promise.resolve();
       const task = prev.then(async () => {
         await ensureReady();
-        const fh = await open(path, "a");
+        const fh = await open(path, "a", FILE_MODE);
         try {
           if (needsNewline) {
             await fh.write("\n");

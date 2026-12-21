@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readFile, readdir } from "node:fs/promises";
+import { chmod, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { sessionsRoot } from "../../src/config";
@@ -99,6 +99,29 @@ describe("karsa trajectory export", () => {
     // Relative --out is relative to the working folder.
     await exportWith(["last", "--out", "rel.jsonl"]);
     expect(await Bun.file(join(sb.cwd, "rel.jsonl")).exists()).toBe(true);
+  });
+
+  test.skipIf(process.platform === "win32")("--out creates the file 0600, and tightens an existing looser file", async () => {
+    await makeSession();
+    const target = join(sb.root, "exports", "t.jsonl");
+    expect((await exportWith(["last", "--out", target])).code).toBe(0);
+    expect((await stat(target)).mode & 0o777).toBe(0o600);
+    await chmod(target, 0o644);
+    expect((await exportWith(["last", "--out", target])).code).toBe(0);
+    expect((await stat(target)).mode & 0o777).toBe(0o600);
+  });
+
+  test("a JSON/dotenv-shaped secret in a file the agent read does not reach the default export (either format)", async () => {
+    await writeFile(join(sb.cwd, "a.txt"), '{"db": {"password": "hunter2-prod"}, "api_key": "abcd1234efgh5678"}\nDATABASE_PASSWORD="s3cr3t pass"\n');
+    await makeSession();
+    for (const args of [["last"], ["last", "--format", "messages"]]) {
+      const r = await exportWith(args);
+      expect(r.code).toBe(0);
+      for (const leak of ["hunter2-prod", "abcd1234efgh5678", "s3cr3t"]) expect(r.out).not.toContain(leak);
+      expect(r.out).toContain("[REDACTED]");
+    }
+    const raw = await exportWith(["last", "--no-redact"]);
+    expect(raw.out).toContain("hunter2-prod");
   });
 
   test("works without a config file (it only reads the log)", async () => {

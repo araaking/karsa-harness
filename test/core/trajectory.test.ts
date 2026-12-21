@@ -191,6 +191,53 @@ describe("redactSecrets", () => {
   });
 });
 
+describe("BUG-30: JSON-shaped secrets in tool output are masked before serialisation", () => {
+  const configJson = '{\n  "db": {"password": "hunter2-prod", "host": "x"},\n  "api_key": "abcd1234efgh5678"\n}';
+  const dotenv = 'DATABASE_PASSWORD="s3cr3t pass"\nexport AWS_SECRET_ACCESS_KEY="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"';
+  const leaks = ["hunter2-prod", "abcd1234efgh5678", "s3cr3t pass", "s3cr3t", "wJalrXUtnFEMI/K7MDENG"];
+
+  async function sessionWithSecrets() {
+    return replayed(
+      [
+        toolCallTurn([{ id: "c1", name: "cat", args: { path: "config.json", env: { DB_PASS: "hunter2-prod" }, headers: { Authorization: "Bearer abcdefgh12345678" } } }]),
+        toolCallTurn([{ id: "c2", name: "cat", args: { path: ".env" } }]),
+        textReply("done"),
+      ],
+      { tools: [textTool("cat", (a: unknown) => ((a as { path?: string }).path === ".env" ? dotenv : configJson))] },
+    );
+  }
+
+  test("ShareGPT (the default) hides the values in <tool_response> and <tool_call>", async () => {
+    const replay = await sessionWithSecrets();
+    const e = toShareGpt(replay);
+    const all = JSON.stringify(e);
+    for (const leak of leaks) expect(all).not.toContain(leak);
+    expect(all).not.toContain("abcdefgh12345678");
+    const tool = e.conversations.filter((t) => t.from === "tool").map((t) => t.value).join("\n");
+    expect(tool).toContain("[REDACTED]");
+    // The envelope is still valid JSON per response, and unrelated content is untouched.
+    for (const line of tool.split("\n")) {
+      const body = JSON.parse(line.replace(/^<tool_response>/, "").replace(/<\/tool_response>$/, ""));
+      expect(body.name).toBe("cat");
+      expect(typeof body.content).toBe("string");
+    }
+    expect(tool).toContain("host");
+  });
+
+  test("the messages document hides them too", async () => {
+    const replay = await sessionWithSecrets();
+    const all = JSON.stringify(toMessagesDocument(replay));
+    for (const leak of leaks) expect(all).not.toContain(leak);
+    expect(all).not.toContain("abcdefgh12345678");
+  });
+
+  test("redact: false keeps the originals in both formats", async () => {
+    const replay = await sessionWithSecrets();
+    expect(JSON.stringify(toShareGpt(replay, { redact: false }))).toContain("hunter2-prod");
+    expect(JSON.stringify(toMessagesDocument(replay, { redact: false }))).toContain("hunter2-prod");
+  });
+});
+
 describe("toMessagesDocument", () => {
   test("carries the replayed messages and the session identity", async () => {
     const replay = await replayed([textReply("a")]);

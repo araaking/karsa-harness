@@ -45,6 +45,62 @@ describe("generic MCP memory provider", () => {
     }
   });
 
+  test("tools/list is followed across pages", async () => {
+    const cwd = await tempCwd();
+    const provider = createGenericMcpMemoryProvider({ ...SETTINGS, args: [...SETTINGS.args, "--paginate"] });
+    const session = await provider.start({ cwd, sessionId: "s1" });
+    try {
+      expect(session.tools.map((t) => t.name)).toEqual(["memory__recall", "memory__remember", "memory__wipe"]);
+    } finally {
+      await session.stop();
+    }
+  });
+
+  test("annotations: no destructiveHint means irreversible unless the tool is read-only", async () => {
+    const cwd = await tempCwd();
+    const session = await createGenericMcpMemoryProvider(SETTINGS).start({ cwd, sessionId: "s1" });
+    try {
+      const [recall, remember, wipe] = session.tools;
+      expect(recall!.readOnly).toBe(true);
+      expect(recall!.irreversible).toBeUndefined();
+      expect(remember!.readOnly).toBeUndefined();
+      expect(remember!.irreversible).toBe(true);
+      expect(wipe!.irreversible).toBe(true);
+    } finally {
+      await session.stop();
+    }
+  });
+
+  test("the server's child env has no API keys or tokens of Karsa, but does have the configured env", async () => {
+    const cwd = await tempCwd();
+    const old = { ...process.env };
+    process.env.KARSA_PROBE_API_KEY = "sk-not-real";
+    process.env.KARSA_PROBE_DATABASE_URL = "postgres://nope";
+    process.env.KARSA_PROBE_PLAIN = "visible";
+    try {
+      const probe = ["--probe", "KARSA_PROBE_API_KEY", "--probe", "KARSA_PROBE_DATABASE_URL", "--probe", "KARSA_PROBE_PLAIN", "--probe", "OPERATOR_TOKEN"];
+      const provider = createGenericMcpMemoryProvider({
+        ...SETTINGS,
+        args: [...SETTINGS.args, ...probe],
+        env: { OPERATOR_TOKEN: "chosen-by-operator" },
+      });
+      const session = await provider.start({ cwd, sessionId: "s1" });
+      try {
+        const [block] = await session.contextProvider!.blocks();
+        expect(block).toContain("KARSA_PROBE_API_KEY=<unset>");
+        expect(block).toContain("KARSA_PROBE_DATABASE_URL=<unset>");
+        expect(block).toContain("KARSA_PROBE_PLAIN=visible");
+        expect(block).toContain("OPERATOR_TOKEN=chosen-by-operator");
+      } finally {
+        await session.stop();
+      }
+    } finally {
+      for (const k of ["KARSA_PROBE_API_KEY", "KARSA_PROBE_DATABASE_URL", "KARSA_PROBE_PLAIN"]) {
+        if (old[k] === undefined) delete process.env[k];
+      }
+    }
+  });
+
   test("a custom tool_prefix renames the tools", async () => {
     const cwd = await tempCwd();
     const provider = createGenericMcpMemoryProvider({ ...SETTINGS, tool_prefix: "brain" });

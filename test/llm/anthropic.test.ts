@@ -155,7 +155,7 @@ describe("anthropic: streaming", () => {
       'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n',
     ]);
     const events = await collect(client([() => r]).client);
-    expect(events).toEqual([{ type: "error", error: "Provider error (overloaded_error): Overloaded" }]);
+    expect(events).toEqual([{ type: "error", error: "Provider error (overloaded_error): Overloaded", kind: "overloaded" }]);
   });
 
   test("a stream cut before message_stop is an error", async () => {
@@ -164,7 +164,7 @@ describe("anthropic: streaming", () => {
       'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
     ]);
     const events = await collect(client([() => r]).client);
-    expect(events).toEqual([{ type: "error", error: "Stream ended before the model finished" }]);
+    expect(events).toEqual([{ type: "error", error: "Stream ended before the model finished", kind: "network" }]);
   });
 });
 
@@ -249,6 +249,39 @@ describe("anthropic: request", () => {
     await collect(c, { ...request, system: "" });
     expect(calls[0]!.body.tools[1].cache_control).toEqual({ type: "ephemeral" });
     expect(calls[0]!.body.tools[0].cache_control).toBeUndefined();
+  });
+
+  test("trailer: explicit breakpoint on the last real block, trailer block after it, no top-level cache_control", async () => {
+    const { client: c, calls } = client([fx("anthropic-text.sse")]);
+    await collect(c, { ...REQUEST, trailer: "[karsa status: turn 2/50]" });
+    const body = calls[0]!.body;
+    expect("cache_control" in body).toBe(false);
+    expect(body.system[0].cache_control).toEqual({ type: "ephemeral" }); // the system breakpoint stays
+    const content = body.messages.at(-1).content;
+    expect(content).toEqual([
+      { type: "text", text: "hi", cache_control: { type: "ephemeral" } },
+      { type: "text", text: "\n[karsa status: turn 2/50]" },
+    ]);
+  });
+
+  test("trailer after a tool_result: the tool_result carries the breakpoint", async () => {
+    const { client: c, calls } = client([fx("anthropic-text.sse")]);
+    const messages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "go" }] },
+      { role: "assistant", content: [{ type: "tool_call", id: "t1", name: "read", args: {} }] },
+      { role: "tool", toolCallId: "t1", content: [{ type: "text", text: "data" }] },
+    ];
+    await collect(c, { ...REQUEST, messages, trailer: "T" });
+    const content = calls[0]!.body.messages.at(-1).content;
+    expect(content[0]).toEqual({ type: "tool_result", tool_use_id: "t1", content: "data", cache_control: { type: "ephemeral" } });
+    expect(content.at(-1)).toEqual({ type: "text", text: "\nT" });
+  });
+
+  test("trailer with autoCache off: trailer block only, no message breakpoint", async () => {
+    const { client: c, calls } = client([fx("anthropic-text.sse")], { autoCache: false });
+    await collect(c, { ...REQUEST, trailer: "T" });
+    expect(JSON.stringify(calls[0]!.body.messages)).not.toContain("cache_control");
+    expect(calls[0]!.body.messages.at(-1).content.at(-1)).toEqual({ type: "text", text: "\nT" });
   });
 
   test("maxTokens: sent when given, 64000 when undefined", async () => {
@@ -420,7 +453,7 @@ describe("anthropic: errors, retry, abort", () => {
     const events = await collect(c);
     expect(calls).toHaveLength(5);
     expect(delays).toHaveLength(4);
-    expect(events).toEqual([{ type: "error", error: "HTTP 500 (api_error): Internal server error" }]);
+    expect(events).toEqual([{ type: "error", error: "HTTP 500 (api_error): Internal server error", kind: "server", status: 500 }]);
   });
 
   test("a connection error in the middle of the stream is NOT retried", async () => {

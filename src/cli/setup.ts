@@ -1,6 +1,6 @@
 // `karsa setup`: memory provider, LLM settings, then `config.toml`.
 
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import {
@@ -18,6 +18,7 @@ import {
   resolveHome,
   stringifyConfig,
   writeConfig,
+  writeFileAtomic,
   type Config,
   type LlmConfig,
   type LlmProviderName,
@@ -29,7 +30,11 @@ import { createPrompter } from "./io";
 
 export const SETUP_HELP = `Usage: karsa setup [options]
 
-Chooses the memory provider, asks which model to use, and writes config.toml.
+Chooses the memory provider, asks which model to use, and writes config.toml. Everything
+else in an existing config (limits, bash, permissions, [compaction], [mode], [ui], [subagent],
+[telegram], [verify], pricing, skills, review and the LLM fallback chain) is kept as it is; only
+the answered keys change. The previous file is saved as config.toml.bak before it is replaced.
+An existing config that does not validate is never overwritten unless you pass --force.
 Interactively you pick a provider preset and then a model from the list the provider
 returns; typing is only a fallback (the custom preset, or a provider whose model list
 cannot be fetched). Anything you pass as a flag is not asked. Use --yes to accept
@@ -47,6 +52,8 @@ Options:
       --base-url <url>    API base URL (required for openai-compat)
       --key-env <NAME>    NAME of the environment variable that holds the API key
                           (never the key itself). Empty is allowed for a local server.
+      --force             Replace an existing config that is not valid (it is saved as
+                          config.toml.bak first; its values are not carried over)
   -h, --help              Show this help
 
 The API key is never stored. Set it in your environment before you run karsa chat.
@@ -62,6 +69,7 @@ const SETUP_OPTIONS = {
   model: { type: "string" },
   "base-url": { type: "string" },
   "key-env": { type: "string" },
+  force: { type: "boolean" },
   help: { type: "boolean", short: "h" },
 } as const;
 
@@ -151,9 +159,23 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
   try {
     await access(path);
     fileExists = true;
-    existing = await loadConfig(path, { defaultMemoryProvider: defaultMemoryProviderName });
-  } catch (e) {
-    if (fileExists) warn(`The existing config is not valid and its values are ignored: ${errorMessage(e)}`);
+  } catch {
+    fileExists = false;
+  }
+  if (fileExists) {
+    try {
+      existing = await loadConfig(path, { defaultMemoryProvider: defaultMemoryProviderName });
+    } catch (e) {
+      // An invalid config used to be treated as absent and silently overwritten, losing every
+      // setting in it. Refuse instead; --force replaces it (after saving config.toml.bak).
+      if (values.force !== true) {
+        throw new CliError(
+          `The existing config at ${path} is not valid, so setup will not overwrite it:\n  ${errorMessage(e)}\n` +
+            `Fix the file, or run \`karsa setup --force\` to replace it (a copy is saved as config.toml.bak).`,
+        );
+      }
+      warn(`The existing config is not valid and its values are not carried over (--force): ${errorMessage(e)}`);
+    }
   }
 
   const flags: Flags = {
@@ -210,6 +232,12 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
 
     // 3. Write the config.
     const config = buildConfig(existing, llm, memoryName, memorySettings);
+    if (existing !== undefined && existing.llm.provider !== llm.provider && Object.keys(pickExtras(existing.llm)).length > 0) {
+      warn(
+        `The provider changed from ${existing.llm.provider} to ${llm.provider}: the previous [[llm.fallback]] entries and provider-specific [llm] settings ` +
+          `(context window, max tokens, timeouts, ...) were not carried over. They are in config.toml.bak.`,
+      );
+    }
     try {
       parseConfig(stringifyConfig(config), { defaultMemoryProvider: defaultMemoryProviderName });
     } catch (e) {
@@ -222,12 +250,23 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
         return 0;
       }
     }
+    let backup: string | undefined;
+    if (fileExists) {
+      // Always keep the file being replaced, valid or not (--yes and --force included).
+      backup = `${path}.bak`;
+      try {
+        await writeFileAtomic(backup, await readFile(path, "utf8"));
+      } catch (e) {
+        throw new CliError(`Could not save the previous config as ${backup}: ${errorMessage(e)}\nThe config was left unchanged.`);
+      }
+    }
     try {
       await writeConfig(path, config);
     } catch (e) {
       throw new CliError(`Could not write ${path}: ${errorMessage(e)}`);
     }
     out(`Config written to ${path}.`);
+    if (backup !== undefined) out(`The previous config was saved as ${backup}.`);
     out("");
     out("Next steps:");
     out("  karsa doctor   check that everything is in place");
@@ -401,7 +440,13 @@ async function resolveLlm(
   return { provider, model: model.trim(), ...(baseUrl !== undefined ? { baseUrl: baseUrl.trim() } : {}), apiKeyEnv };
 }
 
-function buildConfig(
+/**
+ * The new config: the WHOLE existing config, with only the answered keys overridden (`[llm]`
+ * provider/model/base URL/key variable and `[memory]`). Every other section survives, and so do
+ * the optional `[llm]` keys and the `[[llm.fallback]]` chain, as long as the provider stays the
+ * same; a different provider starts with a clean `[llm]` (setup tells the user).
+ */
+export function buildConfig(
   existing: Config | undefined,
   answers: LlmAnswers,
   memoryName: string,
@@ -415,19 +460,20 @@ function buildConfig(
     apiKeyEnv: answers.apiKeyEnv,
     ...(answers.baseUrl !== undefined ? { baseUrl: answers.baseUrl } : {}),
   };
-  return {
+  const base: Config = existing ?? {
     llm,
-    limits: existing?.limits ?? { maxTurns: DEFAULT_MAX_TURNS },
-    bash: existing?.bash ?? { timeoutS: DEFAULT_TIMEOUT_S, maxTimeoutS: DEFAULT_MAX_TIMEOUT_S, envPassthrough: [] },
+    limits: { maxTurns: DEFAULT_MAX_TURNS },
+    bash: { timeoutS: DEFAULT_TIMEOUT_S, maxTimeoutS: DEFAULT_MAX_TIMEOUT_S, envPassthrough: [] },
     memory: { provider: memoryName, settings: memorySettings },
-    permissions: existing?.permissions ?? { rules: [] },
-    pricing: existing?.pricing ?? {},
-    skills: existing?.skills ?? { ...DEFAULT_SKILLS },
-    review: existing?.review ?? { ...DEFAULT_REVIEW },
+    permissions: { rules: [] },
+    pricing: {},
+    skills: { ...DEFAULT_SKILLS },
+    review: { ...DEFAULT_REVIEW },
   };
+  return { ...base, llm, memory: { provider: memoryName, settings: memorySettings } };
 }
 
-/** Optional LLM keys worth keeping when the provider does not change. */
+/** Optional LLM keys (and the fallback chain) worth keeping when the provider does not change. */
 function pickExtras(llm: LlmConfig): Partial<LlmConfig> {
   const { provider: _p, model: _m, baseUrl: _b, apiKeyEnv: _k, ...rest } = llm;
   return rest;

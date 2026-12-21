@@ -78,11 +78,168 @@ describe("per-turn status line", () => {
     expect(llm.calls).toBe(2);
     const firstTexts = llm.requests[0]!.messages.map((m) => textOfMessage(m)).join("\n");
     expect(firstTexts).not.toContain("[karsa status:");
-    const secondLast = llm.requests[1]!.messages[llm.requests[1]!.messages.length - 1]!;
-    expect(textOfMessage(secondLast)).toContain("[karsa status: turn 2/50");
-    expect(textOfMessage(secondLast)).toContain("context 1% used (10/1000 tokens)");
+    // The status line travels as the request trailer, never inside the messages (prompt-cache prefix).
+    expect(llm.requests[0]!.trailer).toBeUndefined();
+    expect(llm.requests[1]!.trailer).toContain("[karsa status: turn 2/50");
+    expect(llm.requests[1]!.trailer).toContain("context 1% used (10/1000 tokens)");
+    const secondTexts = llm.requests[1]!.messages.map((m) => textOfMessage(m)).join("\n");
+    expect(secondTexts).not.toContain("[karsa status:");
     // The stored history (and therefore the log/replay) never sees the line.
     const history = agent.messages.map((m) => textOfMessage(m)).join("\n");
     expect(history).not.toContain("[karsa status:");
+  });
+});
+
+// ---- Loop guard v2 (P1-3) ----
+import { createLoopGuard, DEFAULT_EXEMPT_TOOLS, DEFAULT_PROGRESS_TOOLS, type GuardVerdict } from "../../src/core";
+import type { ToolResult } from "../../src/core";
+
+const okR = (text = "ok"): ToolResult => ({ content: [{ type: "text", text }] });
+const errR = (text = "boom"): ToolResult => ({ content: [{ type: "text", text }], isError: true });
+const mk = (mode: "advisory" | "strict" = "advisory") =>
+  createLoopGuard({ mode, progressTools: DEFAULT_PROGRESS_TOOLS, exempt: DEFAULT_EXEMPT_TOOLS });
+const kinds = (vs: GuardVerdict[]) => vs.map((v) => v.kind);
+
+describe("loop guard v2: detectors (pure)", () => {
+  test("A-B-A-B-A-B (3 rounds) -> remind on the 6th call, nothing before", () => {
+    const g = mk();
+    const A = { name: "read", args: { path: "/a" } };
+    const B = { name: "grep", args: { pattern: "x" } };
+    const vs = [A, B, A, B, A, B].map((c) => g.observe(c, okR(`out ${c.name}`)));
+    expect(kinds(vs)).toEqual(["none", "none", "none", "none", "none", "remind"]);
+    expect((vs[5] as { text: string }).text).toContain("going in circles");
+  });
+
+  test("bash failing with slightly different args -> warning on the 3rd failure", () => {
+    const g = mk();
+    const vs = ["ls /x1", "ls /x12", "ls /x123"].map((cmd, i) => g.observe({ name: "bash", args: { command: `${cmd}a${"b".repeat(i)}` } }, errR(`no such file ${i}${"z".repeat(i)}`)));
+    expect(kinds(vs)).toEqual(["none", "none", "remind"]);
+    expect((vs[2] as { text: string }).text).toContain("failed 3 times in a row");
+  });
+
+  test("identical failure: warn at 2, strong at 5; a successful write in between resets", () => {
+    const g = mk();
+    const c = { name: "edit", args: { path: "/a", n: 1 } };
+    expect(kinds([g.observe(c, errR("no match")), g.observe(c, errR("no match"))])).toEqual(["none", "remind"]);
+    g.observe({ name: "write", args: { path: "/b" } }, okR()); // progress
+    expect(g.observe(c, errR("no match")).kind).toBe("none"); // counter was reset
+    const g2 = mk();
+    const vs = Array.from({ length: 5 }, () => g2.observe(c, errR("no match")));
+    expect((vs[4] as { text: string }).text).toContain("failed 5 times with the same error");
+  });
+
+  test("digits are normalised in failure fingerprints (ids, timestamps)", () => {
+    const g = mk();
+    const v1 = g.observe({ name: "read", args: { path: "/a", id: 11 } }, errR("not found at 100"));
+    const v2 = g.observe({ name: "read", args: { path: "/a", id: 22 } }, errR("not found at 200"));
+    expect(v1.kind).toBe("none");
+    expect(v2.kind).toBe("remind");
+  });
+
+  test("two identical read results >= 512 chars: the second becomes a stub naming tool and args", () => {
+    const g = mk();
+    const c = { name: "read", args: { path: "/big.txt" } };
+    const big = "x".repeat(600);
+    expect(g.observe(c, okR(big)).kind).toBe("none");
+    const v = g.observe(c, okR(big));
+    expect(v.kind).toBe("stub");
+    expect((v as { text: string }).text).toContain("read(");
+    expect((v as { text: string }).text).toContain("/big.txt");
+    // a changed result is not a stub; a mutation in between clears the memory
+    const g2 = mk();
+    g2.observe(c, okR(big));
+    g2.observe({ name: "edit", args: { path: "/big.txt" } }, okR());
+    expect(g2.observe(c, okR(big)).kind).toBe("none");
+  });
+
+  test("advisory never stops; strict stops a failure spiral at 8", () => {
+    const adv = mk("advisory");
+    const strict = mk("strict");
+    let last: GuardVerdict = { kind: "none" };
+    let stopAt = 0;
+    for (let i = 1; i <= 12; i++) {
+      const call = { name: "bash", args: { command: `try ${"x".repeat(i)}` } };
+      const result = errR(`error variant ${"q".repeat(i * 3)}`);
+      expect(adv.observe(call, result).kind).not.toBe("stop");
+      last = strict.observe(call, result);
+      if (last.kind === "stop" && stopAt === 0) stopAt = i;
+    }
+    expect(stopAt).toBe(8);
+  });
+
+  test("unknown-tool streak warns at 3; exempt tools are ignored; reset() forgets", () => {
+    const g = mk();
+    const unk = { content: [{ type: "text" as const, text: "Unknown tool: x" }], isError: true, details: { unknownTool: true } };
+    const vs = ["a", "b", "c"].map((n) => g.observe({ name: n, args: {} }, unk));
+    expect(vs[2]!.kind).toBe("remind");
+    expect((vs[2] as { text: string }).text).toContain("does not exist");
+    expect(g.observe({ name: "todo", args: {} }, errR()).kind).toBe("none");
+    g.reset();
+    expect(g.observe({ name: "d", args: {} }, unk).kind).toBe("none");
+  });
+});
+
+describe("loop guard v2: in the loop", () => {
+  test("strict: a failure spiral ends the prompt with max_turn_requests / loop_detected, every call answered", async () => {
+    const failing = textTool("flaky", () => {
+      throw new Error("always broken");
+    });
+    const turns = Array.from({ length: 12 }, (_, i) => toolCallTurn([{ id: `c${i}`, name: "flaky", args: { n: i * 1000 } }]));
+    const { agent } = makeAgent(turns, { tools: [failing], limits: { maxTurns: 50, loopGuard: "strict" } });
+    const r = await agent.prompt("go");
+    expect(r.stopReason).toBe("max_turn_requests");
+    expect(r.detail).toBe("loop_detected");
+    expect(agent.messages.filter((m) => m.role === "tool")).toHaveLength(8);
+    expect(toolTexts(agent).at(-1)).toContain("stopping this run");
+  });
+
+  test("advisory: the same spiral runs to the model's own end, only reminders", async () => {
+    const failing = textTool("flaky", () => {
+      throw new Error("always broken");
+    });
+    const turns = [
+      ...Array.from({ length: 10 }, (_, i) => toolCallTurn([{ id: `c${i}`, name: "flaky", args: { n: i * 1000 } }])),
+      textReply("giving up"),
+    ];
+    const { agent } = makeAgent(turns, { tools: [failing], limits: { maxTurns: 50 } });
+    const r = await agent.prompt("go");
+    expect(r.stopReason).toBe("end_turn");
+    expect(toolTexts(agent).some((t) => t.includes("[loop-guard:"))).toBe(true);
+  });
+
+  test("identical large read results: the 2nd is a stub in the history (and replay equals history)", async () => {
+    const big = "y".repeat(700);
+    const turns = [
+      toolCallTurn([{ id: "c1", name: "read", args: { path: "/f" } }]),
+      toolCallTurn([{ id: "c2", name: "read", args: { path: "/f" } }]),
+      textReply("done"),
+    ];
+    const { agent, sink } = makeAgent(turns, { tools: [textTool("read", () => big)] });
+    await agent.prompt("go");
+    const texts = toolTexts(agent);
+    expect(texts[0]).toBe(big);
+    expect(texts[1]).toContain("returned exactly the same 700 characters");
+    const { replaySession } = await import("../../src/core");
+    const parsed = replaySession(sink.entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.replay.messages).toEqual([...agent.messages]);
+  });
+
+  test("parallel path: identical calls of one turn are counted too", async () => {
+    const turns = [
+      toolCallTurn([
+        { id: "a1", name: "echo", args: { x: 1 } },
+        { id: "a2", name: "echo", args: { x: 1 } },
+        { id: "a3", name: "echo", args: { x: 1 } },
+      ]),
+      textReply("done"),
+    ];
+    const { agent } = makeAgent(turns, { tools: [textTool("echo", () => "ok")], limits: { maxTurns: 50, parallelTools: true } });
+    await agent.prompt("go");
+    const byId = new Map(agent.messages.filter((m) => m.role === "tool").map((m) => [(m as { toolCallId: string }).toolCallId, textOfMessage(m)]));
+    // Observed in completion order: exactly one of the three (the last to finish) carries the reminder.
+    const reminded = [...byId.values()].filter((t) => t.includes("3 times in a row"));
+    expect(reminded).toHaveLength(1);
+    expect([...byId.values()].filter((t) => t === "ok")).toHaveLength(2);
   });
 });

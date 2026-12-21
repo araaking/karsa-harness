@@ -34,6 +34,8 @@ export type AgentEvent =
       durationMs?: number;
     }
   /** The older history was replaced by a summary (automatic, or a manual `Agent.compactNow()`). */
-  | { type: "compaction"; droppedMessages: number; summary: string };
+  | { type: "compaction"; droppedMessages: number; summary: string }
+  /** The provider rejected an image: the history's images were replaced by a marker before one retry. */
+  | { type: "images_removed"; removed: number; reason: string };
 
 export type AgentListener = (event: AgentEvent) => void | Promise<void>;

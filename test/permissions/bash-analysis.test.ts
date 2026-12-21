@@ -49,9 +49,9 @@ describe("tokenize and prefix", () => {
 
 describe("read-only list", () => {
   test.each([
-    "ls", "ls -la src", "pwd", "cat README.md", "head -n 5 a.txt", "tail f", "wc -l a", "grep -rn foo src",
-    "rg foo", "which node", "git status", "git diff", "git diff HEAD~1", "git log --oneline -5", "git show HEAD",
-    "ls *.ts",
+    "ls", "ls -la src", "pwd", "cat README.md", "head -n 5 a.txt", "tail f", "wc -l a", "grep foo src/a.ts",
+    "rg foo src/a.ts", "which node", "git status", "git diff", "git diff HEAD~1", "git log --oneline -5", "git show HEAD",
+    "tail -n 5 x", "ls ./src",
   ])("allowed: %j", (cmd) => expect(isReadOnlyCommand(cmd)).toBe(true));
 
   test.each([
@@ -61,6 +61,46 @@ describe("read-only list", () => {
     "git statusx", "lsx", "cat --file=/etc/passwd", "cat \\.\\./x", "cat .[.]/x", "ls .*", "cat {.,.}./x", "cat $HOME/x",
     "cat \"../x\"", "echo hi", "cat 'unclosed",
   ])("asks: %j", (cmd) => expect(isReadOnlyCommand(cmd)).toBe(false));
+});
+
+// Table from the audit repro lists (perm1): each of these used to be a silent read of secrets or an endless command.
+describe("read-only list, hardened (BUG-08, tail -f)", () => {
+  test.each([
+    // recursion / directory search reaches .env and keys under the working folder
+    "grep -r KEY .", "grep -rn password .", "grep -R x .", "grep --recursive x .", "grep -nr x src", "grep -d recurse x .",
+    "grep --directories=recurse x .", "grep -ri x .", "grep -dRecurse x .",
+    // rg walks directories and hides files; these flags reveal everything
+    "rg foo", "rg foo .", "rg foo src", "rg foo src/", "rg --hidden KEY", "rg --hidden KEY a.ts", "rg -uu x", "rg -u x a.ts",
+    "rg --no-ignore x a.ts", "rg --no-ignore-vcs x a.ts", "rg --unrestricted x a.ts", "rg --files", "rg -e foo", "rg -g '*.ts' foo",
+    "rg -tts foo", "rg foo Makefile",
+    // globs expand to file names the text does not show
+    "cat id_*", "cat secrets*", "cat cred*", "cat server.k*", "cat .e?v", "ls *.ts", "cat a?.txt", "grep foo src/*.ts",
+    // objects out of history
+    "git show HEAD:.env", "git show :.env", "git show HEAD:config/.env", "git show :0:.env", "git log -p HEAD:server.key",
+    "git diff HEAD~1:id_rsa HEAD:id_rsa", "git show HEAD:.git/config", "git show HEAD:.karsa/permissions.json",
+    // never ends
+    "tail -f x", "tail -F x", "tail --follow x", "tail --follow=name x", "tail -fn5 x", "tail -n5 -f x", "tail --retry x",
+    "watch ls", "watch -n1 git status",
+  ])("asks: %j", (cmd) => expect(isReadOnlyCommand(cmd)).toBe(false));
+
+  test.each([
+    "cat README.md", "git status", "grep foo src/a.ts", "grep -n foo src/a.ts src/b.ts", "grep -in 'a.*b' src/a.ts",
+    "grep -e foo src/a.ts", "rg foo src/a.ts", "rg -n -i foo src/a.ts README.md", "rg -g '*.ts' foo src/a.ts", "rg -e foo a.ts",
+    "rg -A 3 foo a.ts", "rg --max-count=2 foo a.ts", "tail -n 5 x", "tail -c 100 x", "head -n 3 a.txt",
+    "git show HEAD:src/a.ts", "git show HEAD~2:README.md", "git diff HEAD~1 -- src/a.ts",
+    "git show HEAD", "git log --oneline",
+  ])("still allowed: %j", (cmd) => expect(isReadOnlyCommand(cmd)).toBe(true));
+
+  test("cat .env keeps asking", () => {
+    expect(isReadOnlyCommand("cat .env")).toBe(false);
+    expect(isReadOnlyCommand("cat ./.env.local")).toBe(false);
+  });
+
+  test("a quoted star is a literal pattern, an unquoted one is a glob", () => {
+    expect(isReadOnlyCommand(`grep "a*b" src/a.ts`)).toBe(true);
+    expect(isReadOnlyCommand(`grep 'a?b' src/a.ts`)).toBe(true);
+    expect(isReadOnlyCommand("grep a*b src/a.ts")).toBe(false);
+  });
 });
 
 describe("hard deny: fires", () => {

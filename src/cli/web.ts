@@ -9,14 +9,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import { resolveHome } from "../config";
-import type { AgentEvent, PermissionOutcome, PermissionRequest } from "../core";
+import type { AgentEvent, AskUser, AskUserAnswer, AskUserRequest, PermissionOutcome, PermissionRequest } from "../core";
+import { parseSlashInput } from "./commands";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { explainStop } from "./render";
 import { listStoredSessions } from "./acp-store";
-import type { Reviewer } from "../review";
-import { startReviewer } from "./review";
-import { loadCliConfig, openSession, type LoadedConfig, type Session } from "./session";
-import { loadSessionForChat } from "./session-store";
+import { loadCliConfig, type LoadedConfig, type Session } from "./session";
+import { createSessionHost, type SessionHost } from "./session-host";
+import { loadSessionForChat, looksLikePath } from "./session-store";
 
 export const SERVE_HELP = `Usage: karsa serve [options]
 
@@ -42,14 +42,27 @@ const SERVE_OPTIONS = {
 interface PendingAsk {
   resolve(outcome: PermissionOutcome): void;
   options: PermissionRequest["options"];
+  /** The question as sent, re-sent to a subscriber that connects while it is still open. */
+  request: PermissionRequest;
+  /** Armed while nobody is connected to answer; fires a deny. */
+  timer?: ReturnType<typeof setTimeout>;
 }
+
+interface PendingAskUser {
+  resolve(answer: AskUserAnswer): void;
+  request: AskUserRequest & { id: string };
+}
+
+/** A permission question nobody is connected to answer is denied after this long (ms). */
+export const DEFAULT_ASK_TIMEOUT_MS = 5 * 60_000;
 
 interface WebSession {
   id: string;
+  host: SessionHost;
   session: Session;
-  reviewer: Reviewer | undefined;
   subscribers: Set<ServerResponse>;
   pending: Map<string, PendingAsk>;
+  pendingAskUser: Map<string, PendingAskUser>;
   busy: boolean;
 }
 
@@ -82,7 +95,7 @@ const $=id=>document.getElementById(id);
 async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{"content-type":"application/json",...(token?{"x-karsa-token":token}:{})}});if(!r.ok)throw new Error(await r.text());return r.json();}
 function line(s,cls){const d=document.createElement("div");if(cls)d.className=cls;d.textContent=s;$("log").appendChild(d);$("log").scrollTop=1e9;}
 async function refresh(){const d=await api("/api/sessions");$("list").innerHTML="";for(const s of d.sessions){const b=document.createElement("button");b.textContent=s.sessionId+" "+(s.title||"");b.onclick=()=>open(s);$("list").appendChild(b);}}
-async function open(s){current=s.sessionId;if(es)es.close();es=new EventSource("/api/sessions/"+current+"/events"+(token?"?token="+encodeURIComponent(token):""));
+async function open(s,live){if(es){es.close();es=null;}let id=s.sessionId;if(!live){try{const d=await api("/api/sessions",{method:"POST",body:JSON.stringify({resumeId:id})});id=d.sessionId;}catch(e){line(String(e),"err");return;}}current=id;es=new EventSource("/api/sessions/"+encodeURIComponent(current)+"/events"+(token?"?token="+encodeURIComponent(token):""));
 es.addEventListener("agent",e=>{const ev=JSON.parse(e.data);onEvent(ev);});
 es.addEventListener("permission",e=>showPerm(JSON.parse(e.data)));
 es.addEventListener("notice",e=>line(e.data,"ev"));}
@@ -92,7 +105,7 @@ else if(ev.type==="tool_execution_end")line(ev.isError?"  error":"  ok","ev");
 else if(ev.type==="agent_end")line(ev.stopReason==="end_turn"?"":"["+ev.stopReason+"]","err");}
 function showPerm(req){const p=$("perm");p.style.display="block";p.textContent="Permission needed: "+req.summary+" ";
 for(const o of req.options){const b=document.createElement("button");b.textContent=o.name;b.onclick=async()=>{p.style.display="none";await api("/api/sessions/"+current+"/permission",{method:"POST",body:JSON.stringify({id:req.id,optionId:o.id})});};p.appendChild(b);}}
-$("newbtn").onclick=async()=>{const m=$("mode").value;const d=await api("/api/sessions",{method:"POST",body:JSON.stringify(m?{mode:m}:{})});await refresh();open({sessionId:d.sessionId});};
+$("newbtn").onclick=async()=>{const m=$("mode").value;const d=await api("/api/sessions",{method:"POST",body:JSON.stringify(m?{mode:m}:{})});await refresh();open({sessionId:d.sessionId},true);};
 $("cancel").onclick=async()=>{if(current)await api("/api/sessions/"+current+"/cancel",{method:"POST",body:"{}"});};
 $("bar").onsubmit=async e=>{e.preventDefault();if(!current){line("open a session first","err");return;}const t=$("text").value;$("text").value="";line("\\n> "+t);try{const r=await api("/api/sessions/"+current+"/prompt",{method:"POST",body:JSON.stringify({text:t})});if(r.stopReason!=="end_turn")line("stopped: "+r.stopReason,"err");}catch(err){line(String(err),"err");}};
 refresh().catch(e=>line(String(e),"err"));
@@ -132,6 +145,11 @@ export interface CreateWebServerOptions {
   /** Bind port (0 = ephemeral). Default 8787. */
   port?: number;
   onWarning?: (m: string) => void;
+  /**
+   * How long a permission question may wait with NO event-stream subscriber (browser tab closed)
+   * before it is denied. Default 5 minutes ({@link DEFAULT_ASK_TIMEOUT_MS}); 0 disables.
+   */
+  askTimeoutMs?: number;
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -160,6 +178,27 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
   const sessions = new Map<string, WebSession>();
   const warn = opts.onWarning ?? ((m: string) => void deps.stderr.write(`warning: ${m}\n`));
 
+  const askTimeoutMs = opts.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS;
+
+  /** Arms (no subscriber) or disarms (someone is listening) the deny timer of every open question. */
+  function syncAskTimers(ws: WebSession): void {
+    for (const [id, p] of ws.pending) {
+      if (ws.subscribers.size > 0) {
+        if (p.timer !== undefined) clearTimeout(p.timer);
+        delete p.timer;
+      } else if (p.timer === undefined && askTimeoutMs > 0) {
+        p.timer = setTimeout(() => {
+          if (ws.pending.get(id) === p) {
+            ws.pending.delete(id);
+            warn(`permission question ${id} had no connected browser for ${Math.round(askTimeoutMs / 1000)}s: denied`);
+            p.resolve({ outcome: "cancelled" });
+          }
+        }, askTimeoutMs);
+        p.timer.unref?.();
+      }
+    }
+  }
+
   function broadcast(ws: WebSession, event: string, data: unknown): void {
     const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of [...ws.subscribers]) {
@@ -185,7 +224,13 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
     let resume;
     let cwd = deps.cwd;
     if (resumeId !== undefined) {
+      // Ids only: a browser must not be able to point the server at an arbitrary file or folder.
+      if (looksLikePath(resumeId)) throw new CliError("resumeId must be a session id (or \"last\"), not a path.", 400);
+      const live = sessions.get(resumeId);
+      if (live !== undefined) return live;
       resume = await loadSessionForChat(home, deps.cwd, resumeId);
+      const liveById = sessions.get(resume.replay.header.id);
+      if (liveById !== undefined) return liveById;
       cwd = resume.replay.header.cwd || deps.cwd;
     } else if (typeof body.cwd === "string" && body.cwd !== "") {
       cwd = body.cwd;
@@ -200,63 +245,96 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
       if (!isDir) throw new CliError(`cwd is not an existing folder: ${cwd}`, 400);
     }
 
-    const ws: WebSession = {
-      id: "",
-      session: undefined as unknown as Session,
-      reviewer: undefined,
-      subscribers: new Set(),
-      pending: new Map(),
-      busy: false,
-    };
+    // The host is built before `ws` exists; its callbacks only run after `ws` is assigned.
+    let ws: WebSession | undefined;
     const ask = async (req: PermissionRequest, signal: AbortSignal): Promise<PermissionOutcome> => {
+      const target = ws;
+      if (target === undefined) return { outcome: "cancelled" };
       const id = req.id;
       const promise = new Promise<PermissionOutcome>((resolve) => {
-        ws.pending.set(id, { resolve, options: req.options });
+        const entry: PendingAsk = {
+          resolve: (outcome) => {
+            if (entry.timer !== undefined) clearTimeout(entry.timer);
+            resolve(outcome);
+          },
+          options: req.options,
+          request: req,
+        };
+        target.pending.set(id, entry);
         const onAbort = () => {
-          if (ws.pending.delete(id)) resolve({ outcome: "cancelled" });
+          if (target.pending.delete(id)) entry.resolve({ outcome: "cancelled" });
         };
         signal.addEventListener("abort", onAbort, { once: true });
       });
-      broadcast(ws, "permission", req);
+      broadcast(target, "permission", req);
+      syncAskTimers(target);
       return promise;
     };
 
-    const session = await openSession({
-      mode: "interactive",
+    const askUser: AskUser = async (req, signal) => {
+      const target = ws;
+      if (target === undefined) return { kind: "cancelled" };
+      const id = `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const payload = { id, ...req };
+      const promise = new Promise<AskUserAnswer>((resolve) => {
+        const entry: PendingAskUser = { resolve, request: payload };
+        target.pendingAskUser.set(id, entry);
+        signal.addEventListener(
+          "abort",
+          () => {
+            if (target.pendingAskUser.delete(id)) resolve({ kind: "cancelled" });
+          },
+          { once: true },
+        );
+      });
+      broadcast(target, "ask_user", payload);
+      return promise;
+    };
+
+    const showThinking = loaded.config.ui?.showThinking === true;
+    const host = await createSessionHost({
       deps,
       loaded,
-      allow: [],
-      allowAll: false,
-      ask,
-      onWarning: warn,
-      ...(mode !== undefined ? { sessionMode: mode } : {}),
-      ...(resume !== undefined ? { resume, cwd } : { cwd }),
+      session: {
+        mode: "interactive",
+        allow: [],
+        allowAll: false,
+        ...(mode !== undefined ? { sessionMode: mode } : {}),
+        ...(resume !== undefined ? { resume, cwd } : { cwd }),
+      },
+      transport: {
+        ask,
+        askUser,
+        notice: (line) => {
+          if (ws) broadcast(ws, "notice", line);
+        },
+        warn,
+        emit: (event: AgentEvent) => {
+          // Thinking deltas are private by default: never stream them unless opted in.
+          if (
+            !showThinking &&
+            event.type === "message_update" &&
+            (event.delta.type === "thinking_delta" || event.delta.type === "thinking_end")
+          ) {
+            return;
+          }
+          if (ws) broadcast(ws, "agent", event);
+        },
+      },
+      features: { checkpoints: false, review: true, steering: true },
     });
-    ws.session = session;
-    ws.id = session.sessionId;
-    const showThinking = loaded.config.ui?.showThinking === true;
-    session.agent.subscribe((event: AgentEvent) => {
-      // Thinking deltas are private by default: never stream them unless opted in.
-      if (
-        !showThinking &&
-        event.type === "message_update" &&
-        (event.delta.type === "thinking_delta" || event.delta.type === "thinking_end")
-      ) {
-        return;
-      }
-      broadcast(ws, "agent", event);
-    });
-    ws.reviewer = await startReviewer({
-      agent: session.agent,
-      kit: session.reviewKit,
-      config: loaded.config.review,
-      notice: (line) => broadcast(ws, "notice", line),
-    }).catch((e) => {
-      warn(`the background review could not start: ${errorMessage(e)}`);
-      return undefined;
-    });
-    sessions.set(ws.id, ws);
-    return ws;
+    const created: WebSession = {
+      id: host.session.sessionId,
+      host,
+      session: host.session,
+      subscribers: new Set(),
+      pending: new Map(),
+      pendingAskUser: new Map(),
+      busy: false,
+    };
+    ws = created;
+    sessions.set(created.id, created);
+    return created;
   }
 
   async function closeWebSession(ws: WebSession, skipReview = false): Promise<void> {
@@ -266,19 +344,11 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
     ws.session.agent.abort();
     for (const res of ws.subscribers) res.end();
     ws.subscribers.clear();
-    for (const pending of ws.pending.values()) pending.resolve({ outcome: "cancelled" });
+    for (const pending of [...ws.pending.values()]) pending.resolve({ outcome: "cancelled" });
     ws.pending.clear();
-    try {
-      const review = loaded.config.review;
-      if (!skipReview && ws.reviewer && review.onExit && review.exitTimeoutS > 0) {
-        await ws.reviewer.finish({ timeoutMs: review.exitTimeoutS * 1000 });
-      }
-    } catch (e) {
-      warn(`the session review failed: ${errorMessage(e)}`);
-    } finally {
-      ws.reviewer?.dispose();
-      await ws.session.stop();
-    }
+    for (const q of [...ws.pendingAskUser.values()]) q.resolve({ kind: "cancelled" });
+    ws.pendingAskUser.clear();
+    await ws.host.close({ skipReview });
   }
 
   /**
@@ -290,7 +360,8 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
     if (opts.token === undefined || opts.token === "") return true;
     const header = req.headers["x-karsa-token"];
     if (typeof header === "string" && tokenEquals(header, opts.token)) return true;
-    return allowQuery && url.searchParams.get("token") === opts.token;
+    const query = url.searchParams.get("token");
+    return allowQuery && query !== null && tokenEquals(query, opts.token);
   }
 
   function hostnameOf(value: string | undefined): string | undefined {
@@ -374,7 +445,13 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
         json(res, 405, { error: "method not allowed" });
         return;
       }
-      const id = decodeURIComponent(parts[2]!);
+      let id: string;
+      try {
+        id = decodeURIComponent(parts[2]!);
+      } catch {
+        json(res, 400, { error: "malformed session id in the URL" });
+        return;
+      }
       const ws = sessions.get(id);
       if (ws === undefined) {
         json(res, 404, { error: `no such web session: ${id}` });
@@ -394,6 +471,14 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
         res.write(": connected\n\n");
         ws.subscribers.add(res);
+        // A question asked while nobody was connected is shown to the newcomer.
+        for (const p of ws.pending.values()) {
+          res.write(`event: permission\ndata: ${JSON.stringify(p.request)}\n\n`);
+        }
+        for (const q of ws.pendingAskUser.values()) {
+          res.write(`event: ask_user\ndata: ${JSON.stringify(q.request)}\n\n`);
+        }
+        syncAskTimers(ws);
         const ping = setInterval(() => {
           try {
             res.write(": ping\n\n");
@@ -404,7 +489,12 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
         req.on("close", () => {
           clearInterval(ping);
           ws.subscribers.delete(res);
+          syncAskTimers(ws);
         });
+        return;
+      }
+      if (sub === "commands" && req.method === "GET") {
+        json(res, 200, { commands: ws.host.commands.list() });
         return;
       }
       if (sub === "prompt" && req.method === "POST") {
@@ -415,12 +505,23 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
           return;
         }
         if (ws.busy) {
-          json(res, 409, { error: "session is busy" });
+          ws.host.steer(text);
+          json(res, 202, { mode: "steer" });
           return;
+        }
+        let promptText = text;
+        const slash = parseSlashInput(text);
+        if (slash !== undefined && ws.host.commands.has(slash.name)) {
+          const cmdRes = await ws.host.runCommand(slash.name, slash.args);
+          if (cmdRes.handled && cmdRes.prompt === undefined) {
+            json(res, 200, { handled: true, output: cmdRes.output ?? "" });
+            return;
+          }
+          if (cmdRes.prompt !== undefined) promptText = cmdRes.prompt;
         }
         ws.busy = true;
         try {
-          const result = await ws.session.agent.prompt(text);
+          const result = await ws.session.agent.prompt(promptText);
           const explanation = explainStop(result.stopReason, {
             ...(result.detail !== undefined ? { detail: result.detail } : {}),
             ...(result.error !== undefined ? { error: result.error } : {}),
@@ -453,6 +554,27 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
         }
         ws.pending.delete(askId);
         pending.resolve({ outcome: "selected", optionId });
+        json(res, 200, { ok: true });
+        return;
+      }
+      if (sub === "ask_user" && req.method === "POST") {
+        const body = await readJson(req);
+        const askId = typeof body.id === "string" ? body.id : "";
+        const pending = ws.pendingAskUser.get(askId);
+        if (pending === undefined) {
+          json(res, 404, { error: `no pending question: ${askId}` });
+          return;
+        }
+        ws.pendingAskUser.delete(askId);
+        if (body.cancelled === true) {
+          pending.resolve({ kind: "cancelled" });
+        } else if (typeof body.optionId === "string" && body.optionId !== "") {
+          pending.resolve({ kind: "option", id: body.optionId });
+        } else if (typeof body.text === "string" && body.text.trim() !== "") {
+          pending.resolve({ kind: "text", text: body.text.trim() });
+        } else {
+          pending.resolve({ kind: "cancelled" });
+        }
         json(res, 200, { ok: true });
         return;
       }

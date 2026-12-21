@@ -223,6 +223,47 @@ describe("karsa run -p", () => {
     expect(h.err.text()).toMatch(/^> bash: Run: echo hi/m);
   });
 
+  test.skipIf(process.platform === "win32")("a background child started by bash is killed when the session stops", async () => {
+    let shell: string;
+    try {
+      shell = resolveShell();
+    } catch (e) {
+      if (e instanceof ShellNotFoundError) return;
+      throw e;
+    }
+    await writeTestConfig(sb, { extra: "" });
+    await Bun.write(join(sb.home, "config.toml"), (await Bun.file(join(sb.home, "config.toml")).text()) + `\n[bash]\nshell = ${JSON.stringify(shell)}\n`);
+    const h = makeHarness(sb, {
+      turns: [toolCallTurn([{ id: "call1", name: "bash", args: { command: "sleep 30 & echo pid=$!" } }]), textReply("done")],
+    });
+    expect(await runCli(["run", "-p", "go", "--allow-all"], h.deps)).toBe(0); // a compound command: no prefix allow covers it
+    const req = h.llm.requests[1]!;
+    const pid = Number(/pid=(\d+)/.exec(JSON.stringify(req.messages))?.[1]);
+    expect(pid).toBeGreaterThan(1);
+    // `karsa run` stopped its session on the way out: the `sleep 30` group is gone, not left running.
+    let dead = false;
+    for (let i = 0; i < 40 && !dead; i++) {
+      try {
+        process.kill(pid, 0);
+        await Bun.sleep(50);
+      } catch {
+        dead = true;
+      }
+    }
+    expect(dead).toBe(true);
+  }, 15000);
+
+  test("the session's file-state store refuses overwriting an existing file the model has not read", async () => {
+    await writeTestConfig(sb);
+    await Bun.write(join(sb.cwd, "keep.txt"), "the user's text\n");
+    const h = makeHarness(sb, {
+      turns: [toolCallTurn([{ id: "w1", name: "write", args: { path: "keep.txt", content: "clobbered\n" } }]), textReply("done")],
+    });
+    expect(await runCli(["run", "-p", "go", "--allow", "write"], h.deps)).toBe(0);
+    expect(await Bun.file(join(sb.cwd, "keep.txt")).text()).toBe("the user's text\n");
+    expect(JSON.stringify(h.llm.requests[1]!.messages)).toMatch(/read it first|has not been read|read the file/i);
+  });
+
   test("--model overrides the config", async () => {
     await writeTestConfig(sb);
     const h = makeHarness(sb, { turns: [textReply("ok")] });

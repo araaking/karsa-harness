@@ -1,12 +1,13 @@
 // `karsa doctor`: one line per check, `[pass|warn|FAIL|skip] name: detail`. Exit 1 when any check FAILs.
 
+import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { configPath, loadConfig, resolveHome, type Config } from "../config";
 import { estimateToolSpecsTokens } from "../core";
 import { defaultMemoryProviderName, type Check } from "../memory";
-import { createTools, resolveShell } from "../tools";
+import { createTools, isShFallback, resolveShell, SH_FALLBACK_WARNING } from "../tools";
 import { errorMessage, type CliDeps } from "./deps";
 import { loadModelRegistry, registryCacheExists } from "./registry";
 import { makeMemoryProvider } from "./session";
@@ -28,6 +29,16 @@ export function formatCheck(c: Check): string {
   // A multi-line detail (a check's continuation lines) is indented under its line.
   const [first = "", ...rest] = c.detail.split("\n");
   return [`[${LABEL[c.status]}] ${c.name}: ${first}`, ...rest.map((l) => `       ${l}`)].join("\n");
+}
+
+function commandAvailable(command: string, env: Readonly<Record<string, string | undefined>>): boolean {
+  if (isAbsolute(command) || command.includes("/") || command.includes("\\")) return existsSync(command);
+  const pathVal = env.PATH ?? env.Path ?? "";
+  for (const dir of pathVal.split(delimiter)) {
+    if (dir === "") continue;
+    if (existsSync(join(dir, command))) return true;
+  }
+  return false;
 }
 
 export async function doctorCommand(args: string[], deps: CliDeps): Promise<number> {
@@ -74,7 +85,8 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
       env: deps.env,
       ...(deps.platform ? { platform: deps.platform } : {}),
     });
-    add("shell", "pass", shell);
+    if (isShFallback(shell)) add("shell", "warn", `${shell}: ${SH_FALLBACK_WARNING}`);
+    else add("shell", "pass", shell);
   } catch (e) {
     add("shell", "fail", errorMessage(e));
   }
@@ -99,6 +111,28 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
         ? `${reg.size} models from models.dev (config and built-in tables still apply)`
         : "no cached models.dev catalog; built-in pricing/context tables only",
     );
+  }
+
+  if (config?.mcp) {
+    if (!config.mcp.enabled) {
+      add("mcp", "skip", "disabled ([mcp] enabled = false)");
+    } else {
+      const entries = Object.entries(config.mcp.servers);
+      if (entries.length === 0) add("mcp", "skip", "no servers configured");
+      for (const [name, s] of entries) {
+        if (s.enabled === false) {
+          add(`mcp/${name}`, "skip", "disabled");
+        } else if (s.url !== undefined) {
+          add(`mcp/${name}`, "pass", `${s.transport ?? "http"} ${s.url}`);
+        } else if (s.command !== undefined) {
+          add(
+            `mcp/${name}`,
+            commandAvailable(s.command, deps.env) ? "pass" : "warn",
+            commandAvailable(s.command, deps.env) ? `command ${s.command}` : `command "${s.command}" not found on PATH`,
+          );
+        }
+      }
+    }
   }
 
   if (!config) {

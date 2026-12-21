@@ -1,5 +1,6 @@
 import type { ContextProvider, TurnSnapshot } from "../core/hooks";
 import type { Tool } from "../core/types";
+import type { Message } from "../core";
 
 /** Everything a provider needs to talk to the user during setup. No direct terminal access. */
 export interface SetupIO {
@@ -36,6 +37,8 @@ export interface MemorySession {
   guidance: string;
   contextProvider?: ContextProvider;
   tools: Tool[];
+  /** Optional hook run before compaction drops older messages (time-bounded by the caller). */
+  flush?(dropped: Message[], signal: AbortSignal): Promise<void>;
   onTurnEnd(snapshot: TurnSnapshot): Promise<void>;
   stop(): Promise<void>;
 }

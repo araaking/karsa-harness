@@ -6,10 +6,20 @@
 // into the index/worktree without detaching HEAD, and untracked leftovers are removed.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { checkpointsDir } from "../config";
 import { findGitRoot } from "../prompt";
+
+/** Circuit-breaker and lock limits. Override per store through `CheckpointStore.limits` (tests). */
+export const CHECKPOINT_LIMITS = {
+  /** A worktree with more files than this is never snapshotted. */
+  maxFiles: 20_000,
+  /** ...nor one whose files add up to more than this many bytes. */
+  maxBytes: 512 * 1024 * 1024,
+  /** An `index.lock` older than this is considered abandoned by a killed git. */
+  staleLockMs: 15_000,
+} as const;
 
 export interface CheckpointStore {
   /** The shadow git dir. */
@@ -17,7 +27,24 @@ export interface CheckpointStore {
   /** The worktree being snapshotted (the session cwd). */
   cwd: string;
   sessionId: string;
+  /** Overrides for {@link CHECKPOINT_LIMITS} (and the per-command git timeout). */
+  limits?: Partial<{ maxFiles: number; maxBytes: number; staleLockMs: number; gitTimeoutMs: number }>;
+  /** Set once the guard disabled checkpoints for the rest of the session; holds the reason. */
+  disabled?: string;
 }
+
+export type GuardVerdict = { ok: true } | { ok: false; reason: string };
+
+/** Thrown once by `takeCheckpoint` when the guard disables checkpoints; later calls are silent no-ops. */
+export class CheckpointGuardError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = "CheckpointGuardError";
+  }
+}
+
+const limitOf = (store: CheckpointStore, key: "maxFiles" | "maxBytes" | "staleLockMs"): number =>
+  store.limits?.[key] ?? CHECKPOINT_LIMITS[key];
 
 export interface CheckpointInfo {
   ref: string;
@@ -28,6 +55,8 @@ export interface CheckpointInfo {
 export interface RestoreResult {
   /** The checkpoint that was restored. */
   target: CheckpointInfo;
+  /** Paths ignored by .gitignore / the secret list that exist in the worktree and were NOT restored (bounded). */
+  ignoredNotRestored: number;
   /** Safety checkpoint of the pre-restore state, when one was needed. */
   safetyRef?: string;
   /** Files removed by the restore (newly added or untracked leftovers). */
@@ -98,7 +127,17 @@ function cleanGitEnv(): Record<string, string | undefined> {
   return { ...env, ...GIT_ENV };
 }
 
-function runGit(store: CheckpointStore, args: string[], timeoutMs = 120_000): Promise<string> {
+function removeStaleLock(store: CheckpointStore): void {
+  const lock = join(store.gitDir, "index.lock");
+  try {
+    const age = Date.now() - statSync(lock).mtimeMs;
+    if (age > limitOf(store, "staleLockMs")) unlinkSync(lock);
+  } catch {
+    // no lock (the normal case), or it vanished meanwhile
+  }
+}
+
+function runGit(store: CheckpointStore, args: string[], timeoutMs = store.limits?.gitTimeoutMs ?? 120_000): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       "git",
@@ -114,6 +153,9 @@ function runGit(store: CheckpointStore, args: string[], timeoutMs = 120_000): Pr
     let err = "";
     const timer = setTimeout(() => {
       child.kill();
+      // A killed git can leave `index.lock` behind; once it is older than the stale limit the
+      // next checkpoint would fail forever, so clear it (after the child is really gone).
+      child.once("close", () => removeStaleLock(store));
       reject(new Error(`git ${args[0]} timed out`));
     }, timeoutMs);
     child.stdout?.on("data", (c: Buffer) => {
@@ -191,34 +233,182 @@ function ancestorGitignores(cwd: string): string[] {
   return patterns;
 }
 
+/**
+ * Secret-looking files never enter the shadow repo (it lives under the Karsa home and is not
+ * covered by the permission layer). Mirrors `isSecretPath` in `core/paths`; the `!` lines re-allow
+ * the harmless `.env.example` family.
+ */
+const SECRET_EXCLUDES = [
+  ".env",
+  ".env.*",
+  "!.env.example",
+  "!.env.sample",
+  "!.env.template",
+  "!.env.dist",
+  "*.pem",
+  "*.key",
+  "*.p12",
+  "*.pfx",
+  "*.jks",
+  "*.keystore",
+  "id_rsa*",
+  "id_dsa*",
+  "id_ecdsa*",
+  "id_ed25519*",
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
+  ".git-credentials",
+  "credentials",
+  "credentials.*",
+  "secrets.*",
+];
+
 async function ensureRepo(store: CheckpointStore): Promise<void> {
   if (repoReadyFor.has(store.gitDir) && existsSync(join(store.gitDir, "HEAD"))) return;
-  if (!existsSync(join(store.gitDir, "HEAD"))) {
+  const fresh = !existsSync(join(store.gitDir, "HEAD"));
+  if (fresh) {
     const parent = join(store.gitDir, "..");
     mkdirSync(parent, { recursive: true });
     await runGitInit(parent);
-    // Never snapshot the user's own .git directory into the shadow repo, and honour parent
-    // .gitignore rules when Karsa was launched inside a subfolder of a larger repo.
-    try {
-      const exclude = join(store.gitDir, "info", "exclude");
-      mkdirSync(join(store.gitDir, "info"), { recursive: true });
-      const current = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
-      const existing = new Set(current.split(/\r?\n/).map((l) => l.trim()));
-      const additions = [".git", ...ancestorGitignores(store.cwd)].filter((p) => !existing.has(p));
-      if (additions.length > 0) {
-        const sepPrefix = current === "" || current.endsWith("\n") ? "" : "\n";
-        writeFileSync(exclude, current + sepPrefix + additions.join("\n") + "\n", "utf8");
-      }
-    } catch {
-      // best effort
+  }
+  // Never snapshot the user's own .git directory or secret files into the shadow repo, and honour
+  // parent .gitignore rules when Karsa was launched inside a subfolder of a larger repo. Runs for
+  // pre-existing shadow repos too (once per process) so older sessions get the secret list.
+  try {
+    const exclude = join(store.gitDir, "info", "exclude");
+    mkdirSync(join(store.gitDir, "info"), { recursive: true });
+    const current = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+    const existing = new Set(current.split(/\r?\n/).map((l) => l.trim()));
+    const wanted = [".git", ...SECRET_EXCLUDES, ...(fresh ? ancestorGitignores(store.cwd) : [])];
+    const additions = wanted.filter((p) => !existing.has(p));
+    if (additions.length > 0) {
+      const sepPrefix = current === "" || current.endsWith("\n") ? "" : "\n";
+      writeFileSync(exclude, current + sepPrefix + additions.join("\n") + "\n", "utf8");
     }
+  } catch {
+    // best effort
   }
   repoReadyFor.add(store.gitDir);
 }
 
+/** Runs git and returns stdout as soon as `stop` says enough was read (the child is then killed). */
+function gitBounded(
+  store: CheckpointStore,
+  args: string[],
+  timeoutMs: number,
+  onChunk: (chunk: string) => boolean,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", [...GIT_FLAGS, "--git-dir", store.gitDir, "--work-tree", store.cwd, ...args], {
+      cwd: store.cwd,
+      env: cleanGitEnv(),
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let finished = false;
+    const done = (fn: () => void): void => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      done(() => reject(new Error(`git ${args[0]} timed out`)));
+    }, timeoutMs);
+    child.stdout?.on("data", (c: Buffer) => {
+      if (finished) return;
+      if (onChunk(c.toString("utf8"))) {
+        child.kill();
+        done(resolve);
+      }
+    });
+    child.on("error", (e) => done(() => reject(e)));
+    child.on("close", () => done(resolve));
+  });
+}
+
+/**
+ * Circuit breaker for `git add -A`: counts the files git would snapshot (tracked + untracked,
+ * after ignore rules and the secret list) and their size, stopping at the first limit crossed so a
+ * huge folder (`$HOME`, a monorepo without .gitignore) costs a bounded scan instead of minutes.
+ */
+export async function checkWorkspaceSize(store: CheckpointStore): Promise<GuardVerdict> {
+  await ensureRepo(store);
+  const maxFiles = limitOf(store, "maxFiles");
+  const maxBytes = limitOf(store, "maxBytes");
+  let files = 0;
+  let bytes = 0;
+  let rest = "";
+  let verdict: GuardVerdict = { ok: true };
+  const consume = (name: string): boolean => {
+    if (name === "") return false;
+    files++;
+    if (files > maxFiles) {
+      verdict = { ok: false, reason: `the workspace has more than ${maxFiles} files` };
+      return true;
+    }
+    try {
+      bytes += statSync(join(store.cwd, name)).size;
+    } catch {
+      // deleted meanwhile or a dangling link: counts as a file, not bytes
+    }
+    if (bytes > maxBytes) {
+      verdict = { ok: false, reason: `the workspace is larger than ${Math.round(maxBytes / (1024 * 1024))} MB` };
+      return true;
+    }
+    return false;
+  };
+  await gitBounded(store, ["ls-files", "-z", "-c", "-o", "--exclude-standard"], 60_000, (chunk) => {
+    const parts = (rest + chunk).split("\0");
+    rest = parts.pop() ?? "";
+    for (const name of parts) if (consume(name)) return true;
+    return false;
+  });
+  if (verdict.ok && rest !== "") consume(rest);
+  return verdict;
+}
+
+/** Counts paths that exist in the worktree but are ignored (never snapshotted, never restored), bounded. */
+async function countIgnored(store: CheckpointStore): Promise<number> {
+  let count = 0;
+  let rest = "";
+  const cap = 10_000;
+  const take = (name: string): boolean => {
+    if (name === "" || name === ".git/") return false;
+    count++;
+    return count >= cap;
+  };
+  try {
+    await gitBounded(
+      store,
+      ["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"],
+      15_000,
+      (chunk) => {
+        const parts = (rest + chunk).split("\0");
+        rest = parts.pop() ?? "";
+        for (const name of parts) if (take(name)) return true;
+        return false;
+      },
+    );
+    if (rest !== "") take(rest);
+  } catch {
+    // informational only
+  }
+  return count;
+}
+
 /** Snapshots the worktree when it changed since the last checkpoint. Returns the new ref. */
 export async function takeCheckpoint(store: CheckpointStore, label: string): Promise<string | undefined> {
+  if (store.disabled !== undefined) return undefined;
   await ensureRepo(store);
+  removeStaleLock(store);
+  const verdict = await checkWorkspaceSize(store);
+  if (!verdict.ok) {
+    store.disabled = `${verdict.reason}; checkpoints are disabled for the rest of this session`;
+    throw new CheckpointGuardError(store.disabled);
+  }
   const status = await runGit(store, ["status", "--porcelain"]);
   if (status.trim() === "") return undefined;
   await runGit(store, ["add", "-A"]);
@@ -276,17 +466,68 @@ export async function restoreCheckpoint(store: CheckpointStore, target: Checkpoi
     "-m",
     `undo to ${target.label} (${target.ref.slice(0, 8)})`,
   ]);
-  return { target, ...(safetyRef !== undefined ? { safetyRef } : {}), removedUntracked: removed };
+  // Remember where we went so the next /undo walks further back instead of toggling.
+  try {
+    await runGit(store, ["update-ref", UNDO_CURSOR_REF, target.ref]);
+  } catch {
+    // the cursor is an optimisation of the walk; a failure only degrades to the old target rule
+  }
+  const ignoredNotRestored = await countIgnored(store);
+  return {
+    target,
+    ...(safetyRef !== undefined ? { safetyRef } : {}),
+    removedUntracked: removed,
+    ignoredNotRestored,
+  };
+}
+
+/** Ref (inside the shadow repo) naming the checkpoint the last `/undo` restored. */
+export const UNDO_CURSOR_REF = "refs/karsa/undo-cursor";
+
+const isPromptLabel = (label: string): boolean => /^prompt \d+/.test(label);
+
+/** Checkpoints taken at prompt starts, newest first (restore bookkeeping commits are skipped). */
+export async function promptCheckpoints(store: CheckpointStore): Promise<CheckpointInfo[]> {
+  return (await listCheckpoints(store, 1000)).filter((c) => isPromptLabel(c.label));
+}
+
+/** Highest N among `prompt N` labels, so a resumed session keeps numbering without collisions. */
+export async function lastPromptNumber(store: CheckpointStore): Promise<number> {
+  let max = 0;
+  for (const c of await listCheckpoints(store, 10_000)) {
+    const m = /^prompt (\d+)/.exec(c.label);
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return max;
 }
 
 /**
- * The target for `/undo`: when the worktree has uncheckpointed changes (from the just-finished
- * prompt), undo back to the newest checkpoint (`list[0]`, taken right before that prompt);
- * when the worktree matches `list[0]` cleanly, step back to `list[1] ?? list[0]`.
+ * The target for `/undo`, or `undefined` when there is nothing earlier to go back to.
+ * - Uncheckpointed changes (the just-finished prompt): back to the newest prompt checkpoint.
+ * - Clean worktree right after an undo: the prompt checkpoint just older than the one restored
+ *   (`refs/karsa/undo-cursor`), skipping `pre-undo safety` / `undo to ...` commits, so repeated
+ *   /undo walks back instead of redoing.
+ * - Clean worktree otherwise: one step back from the newest prompt checkpoint.
+ * A prompt that changed no files creates no checkpoint, so it never shifts the target.
  */
 export async function undoTarget(store: CheckpointStore): Promise<CheckpointInfo | undefined> {
-  const list = await listCheckpoints(store);
-  if (list.length === 0) return undefined;
+  const all = await listCheckpoints(store, 1000);
+  const prompts = all.filter((c) => isPromptLabel(c.label));
+  if (prompts.length === 0) return undefined;
   const dirty = (await runGit(store, ["status", "--porcelain"])).trim() !== "";
-  return dirty ? list[0] : (list[1] ?? list[0]);
+  if (dirty) return prompts[0];
+  // The cursor is only meaningful while no prompt checkpoint was taken after the last undo.
+  const lastUndoIdx = all.findIndex((c) => c.label.startsWith("undo to "));
+  const promptSinceUndo = lastUndoIdx > 0 && all.slice(0, lastUndoIdx).some((c) => isPromptLabel(c.label));
+  if (lastUndoIdx >= 0 && !promptSinceUndo) {
+    let cursor = "";
+    try {
+      cursor = (await runGit(store, ["rev-parse", "--verify", "-q", UNDO_CURSOR_REF])).trim();
+    } catch {
+      cursor = "";
+    }
+    const at = prompts.findIndex((c) => c.ref === cursor);
+    if (at >= 0) return prompts[at + 1];
+  }
+  return prompts[1];
 }

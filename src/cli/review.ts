@@ -89,6 +89,19 @@ export function reviewGate(kit: ReviewKit, tools: readonly Tool[], kind?: Review
     ...(kit.platform ? { platform: kit.platform } : {}),
   });
   return async (call, signal) => {
+    if (call.name === SKILL_MANAGE) {
+      const args = (typeof call.args === "object" && call.args !== null ? call.args : {}) as Record<string, unknown>;
+      // Nobody is there to approve what a remote URL puts into a persistent skill, and a reviewer
+      // steered by injected tool output must not be able to fetch or install remote instructions.
+      // It can still create or patch a skill from the conversation it reviews.
+      if (args.action === "import_url") {
+        return {
+          decision: "deny",
+          source: "unattended",
+          reason: "a review never imports a skill from a URL (import_url needs a person to approve it); create or patch the skill from the conversation instead",
+        };
+      }
+    }
     if (kind !== "curate" && call.name === SKILL_MANAGE) {
       const args = (typeof call.args === "object" && call.args !== null ? call.args : {}) as Record<string, unknown>;
       if (args.action === "delete") {

@@ -2,6 +2,7 @@
 
 import type { Message, ToolCallContent, Usage } from "../llm/types";
 import { applyCompaction } from "./compaction";
+import { stripImageBlocks } from "./images";
 import { INTERRUPTED_TEXT } from "./loop";
 import type { Envelope, EntryType, SessionHeader } from "./session-log";
 import type { StopReason } from "./types";
@@ -15,8 +16,22 @@ export interface ParsedLog {
   entries: LogEnvelope[];
   /** The last line was cut off (a crash in the middle of a write) and is ignored. */
   tornTail: boolean;
-  /** The valid part of the text: the header and every whole line, each ending in a newline. */
+  /**
+   * The valid part of the text: the header and every whole line, each ending in a newline. In
+   * tolerant mode corrupt middle lines stay in it (only a torn tail is cut), so repairing a torn
+   * tail never deletes data.
+   */
   validText: string;
+  /** 1-based line numbers of corrupt middle lines that tolerant parsing skipped (always empty in strict mode). */
+  skippedLines: number[];
+}
+
+export interface ParseOptions {
+  /**
+   * Skip a corrupt line in the middle of the log instead of failing the whole parse. Default false
+   * (strict): tests and tools that must see a damaged log as an error keep that behaviour.
+   */
+  tolerant?: boolean;
 }
 
 export type ParseResult = { ok: true; log: ParsedLog } | { ok: false; error: string };
@@ -36,9 +51,10 @@ function asEnvelope(v: unknown): LogEnvelope | undefined {
 /**
  * Parses the JSONL text of a session log: the header, then envelopes. A last line that does not
  * parse is a torn write and is ignored (`tornTail`); a bad line anywhere else, a missing header
- * or an unknown `version` is an error.
+ * or an unknown `version` is an error, unless `tolerant` (then a bad middle line is skipped and listed
+ * in `skippedLines`; a bad header is still an error).
  */
-export function parseSessionLog(text: string): ParseResult {
+export function parseSessionLog(text: string, opts: ParseOptions = {}): ParseResult {
   const raw = text.split("\n");
   if (raw[raw.length - 1] === "") raw.pop();
   // Keep original line numbers for messages; skip blank lines.
@@ -68,6 +84,7 @@ export function parseSessionLog(text: string): ParseResult {
 
   const entries: LogEnvelope[] = [];
   const valid: string[] = [lines[0]!.text];
+  const skippedLines: number[] = [];
   let tornTail = false;
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i]!;
@@ -82,12 +99,17 @@ export function parseSessionLog(text: string): ParseResult {
         tornTail = true;
         break;
       }
+      if (opts.tolerant) {
+        skippedLines.push(line.n);
+        valid.push(line.text); // kept verbatim in validText: repairing a torn tail must not delete data
+        continue;
+      }
       return { ok: false, error: `Line ${line.n} of the session log is not a valid entry.` };
     }
     entries.push(env);
     valid.push(line.text);
   }
-  return { ok: true, log: { header, entries, tornTail, validText: `${valid.join("\n")}\n` } };
+  return { ok: true, log: { header, entries, tornTail, validText: `${valid.join("\n")}\n`, skippedLines } };
 }
 
 function synthetic(id: string): Message {
@@ -147,6 +169,8 @@ export interface ReplayResult {
   lastReason?: StopReason;
   /** Synthetic results added by the repair. */
   repaired: number;
+  /** Recorded spill-file paths keyed by `toolCallId` (for hard-cleared stubs after resume). */
+  outputPaths?: Record<string, string>;
 }
 
 type Data<K extends EntryType> = Envelope<K>["data"];
@@ -161,6 +185,7 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
   let lastCall: Usage | undefined;
   let calls = 0;
   let lastReason: StopReason | undefined;
+  const outputPaths: Record<string, string> = {};
 
   for (const e of entries) {
     if (e.seq > lastSeq) lastSeq = e.seq;
@@ -200,6 +225,7 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
         const d = e.data as unknown as Data<"tool/result">;
         if (typeof d.toolCallId !== "string" || !Array.isArray(d.content)) break;
         raw.push({ role: "tool", toolCallId: d.toolCallId, content: d.content, isError: d.isError === true });
+        if (typeof d.outputPath === "string" && d.outputPath !== "") outputPaths[d.toolCallId] = d.outputPath;
         break;
       }
       case "turn/end": {
@@ -210,8 +236,13 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
       case "compaction/run": {
         const d = e.data as unknown as Data<"compaction/run">;
         if (typeof d.summary === "string") {
-          const keep = typeof d.keepRecent === "number" && d.keepRecent >= 4 ? Math.floor(d.keepRecent) : 20;
-          const compacted = applyCompaction(raw, d.summary, keep);
+          const keep =
+            typeof d.keepRecent === "number" && Number.isFinite(d.keepRecent) && d.keepRecent >= 1
+              ? Math.floor(d.keepRecent)
+              : 20;
+          const trim = (e.data as { tailTrimChars?: unknown }).tailTrimChars;
+          const tailTrim = typeof trim === "number" && Number.isFinite(trim) && trim > 0 ? Math.floor(trim) : undefined;
+          const compacted = applyCompaction(raw, d.summary, keep, tailTrim);
           raw.splice(0, raw.length, ...compacted);
           // The token count that triggered the compaction no longer describes the window.
           lastCall = undefined;
@@ -227,6 +258,11 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
             else costKnown = false;
           }
         }
+        break;
+      }
+      case "history/strip-images": {
+        const stripped = stripImageBlocks(raw);
+        raw.splice(0, raw.length, ...stripped.messages);
         break;
       }
       default:
@@ -245,6 +281,7 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
     calls,
     ...(lastReason !== undefined ? { lastReason } : {}),
     repaired: fixed.repaired,
+    ...(Object.keys(outputPaths).length > 0 ? { outputPaths } : {}),
   };
 }
 
@@ -252,9 +289,9 @@ export type ReplayParse =
   | { ok: true; log: ParsedLog; replay: ReplayResult }
   | { ok: false; error: string };
 
-/** `parseSessionLog` followed by `replayEntries`. */
-export function replaySession(text: string): ReplayParse {
-  const parsed = parseSessionLog(text);
+/** `parseSessionLog` followed by `replayEntries`. Strict unless `opts.tolerant`. */
+export function replaySession(text: string, opts: ParseOptions = {}): ReplayParse {
+  const parsed = parseSessionLog(text, opts);
   if (!parsed.ok) return parsed;
   return { ok: true, log: parsed.log, replay: replayEntries(parsed.log.header, parsed.log.entries) };
 }

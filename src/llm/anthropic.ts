@@ -2,7 +2,9 @@
 //
 // Prompt caching: the system block carries an explicit breakpoint (tools render before system, so it
 // covers tools + system) and the request has top-level automatic caching, so the growing
-// conversation is read from cache on every step of a tool loop.
+// conversation is read from cache on every step of a tool loop. When the request carries an
+// ephemeral `trailer` (the status line) the top-level breakpoint is replaced by an explicit one on
+// the last real block, and the trailer is rendered AFTER it (see `withTrailer`).
 //
 // Thinking: this adapter never requests `thinking` blocks (current models think by default when
 // it is omitted), but when the model sends them they stream as `thinking_delta` events and are
@@ -13,7 +15,6 @@
 import {
   defaultFetch,
   defaultSleep,
-  describeHttpError,
   errorText,
   parseToolArgs,
   redact,
@@ -24,6 +25,7 @@ import {
 import { fetchWithRetry } from "./retry";
 import { parseSse } from "./sse";
 import { RequestGuard, type TimeoutOptions } from "./timeouts";
+import { errorEvent, httpErrorEvent, networkErrorEvent } from "./overflow";
 import type {
   AssistantMessage,
   Content,
@@ -133,6 +135,32 @@ export function toWireMessages(messages: Message[]): WireMessage[] {
   return out;
 }
 
+/** Block types that cannot carry `cache_control`. */
+const UNCACHEABLE = new Set(["thinking", "redacted_thinking"]);
+
+/**
+ * Appends the ephemeral trailer as a final text block of the last wire message. When caching is on,
+ * the last real (cacheable) block gets an explicit breakpoint first, so everything before the
+ * trailer is the cached prefix. Works on a copy; `messages` is not mutated.
+ */
+export function withTrailer(messages: WireMessage[], trailer: string | undefined, cache: boolean): WireMessage[] {
+  if (trailer === undefined || trailer === "" || messages.length === 0) return messages;
+  const out = messages.slice();
+  const last = out[out.length - 1]!;
+  const blocks = last.content.slice();
+  if (cache) {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i]!;
+      if (UNCACHEABLE.has(b.type)) continue;
+      blocks[i] = { ...b, cache_control: EPHEMERAL };
+      break;
+    }
+  }
+  blocks.push({ type: "text", text: `\n${trailer}` });
+  out[out.length - 1] = { ...last, content: blocks };
+  return out;
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -231,13 +259,17 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
   async function* run(request: LlmRequest, signal: AbortSignal, guard: RequestGuard): AsyncGenerator<StreamEvent, void, void> {
     {
       if (signal.aborted) return;
+      const hasTrailer = request.trailer !== undefined && request.trailer !== "";
       const body: Record<string, unknown> = {
         model: request.model,
         max_tokens: request.maxTokens ?? DEFAULT_MAX_TOKENS,
         stream: true,
-        messages: toWireMessages(request.messages),
+        messages: withTrailer(toWireMessages(request.messages), request.trailer, autoCache),
       };
-      if (autoCache) body.cache_control = EPHEMERAL;
+      // Without a trailer the top-level auto breakpoint lands on the last block, as before. With one,
+      // the breakpoint sits explicitly on the last REAL block (see `withTrailer`) and the trailer
+      // follows it, so the status line is never inside the cached prefix.
+      if (autoCache && !hasTrailer) body.cache_control = EPHEMERAL;
       if (request.system !== "") body.system = [{ type: "text", text: request.system, cache_control: EPHEMERAL }];
       if (request.tools.length > 0) {
         // Without a system block the tools are the last stable part of the prefix.
@@ -257,15 +289,15 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
         res = await fetchWithRetry(() => guard.send((s) => doFetch(url, { method: "POST", headers, body: payload, signal: s })), { signal, sleep });
       } catch (e) {
         if (signal.aborted) return;
-        yield { type: "error", error: redact(`Network error: ${errorText(e)}`, secrets) };
+        yield networkErrorEvent(redact(`Network error: ${errorText(e)}`, secrets));
         return;
       }
       if (!res.ok) {
-        yield { type: "error", error: await describeHttpError(res, secrets) };
+        yield await httpErrorEvent(res, secrets);
         return;
       }
       if (!res.body) {
-        yield { type: "error", error: "Empty response body" };
+        yield networkErrorEvent("Empty response body");
         return;
       }
 
@@ -274,6 +306,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
       let stop: string | null | undefined;
       let stopDetails: WireStopDetails | null | undefined;
       let stopped = false;
+      let sawUsage = false;
 
       try {
         const bodyStream = guard.watchBody(res.body);
@@ -289,6 +322,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
           const index = ev.index ?? 0;
           switch (type) {
             case "message_start":
+              if (ev.message?.usage) sawUsage = true;
               applyUsage(usage, ev.message?.usage);
               break;
             case "content_block_start": {
@@ -357,6 +391,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
             case "message_delta":
               if (ev.delta?.stop_reason !== undefined) stop = ev.delta.stop_reason;
               stopDetails = ev.delta?.stop_details ?? ev.stop_details ?? stopDetails;
+              if (ev.usage) sawUsage = true;
               applyUsage(usage, ev.usage);
               break;
             case "message_stop":
@@ -365,7 +400,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
             case "error": {
               const e = ev.error;
               const msg = `Provider error${e?.type ? ` (${e.type})` : ""}: ${e?.message ?? "unknown error"}`;
-              yield { type: "error", error: redact(msg, secrets) };
+              yield errorEvent(redact(msg, secrets), undefined, e?.type !== undefined ? { type: e.type } : {});
               return;
             }
             default: // ping and event types added later
@@ -375,19 +410,19 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
       } catch (e) {
         if (signal.aborted) return;
         if (guard.idleTimedOut) {
-          yield { type: "error", error: guard.idleMessage() };
+          yield networkErrorEvent(guard.idleMessage());
           return;
         }
-        yield { type: "error", error: redact(`Stream interrupted: ${errorText(e)}`, secrets) };
+        yield networkErrorEvent(redact(`Stream interrupted: ${errorText(e)}`, secrets));
         return;
       }
       if (signal.aborted) return;
       if (guard.idleTimedOut) {
-        yield { type: "error", error: guard.idleMessage() };
+        yield networkErrorEvent(guard.idleMessage());
         return;
       }
       if (!stopped && stop == null) {
-        yield { type: "error", error: "Stream ended before the model finished" };
+        yield networkErrorEvent("Stream ended before the model finished");
         return;
       }
 
@@ -428,7 +463,13 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
         const details: StopDetails = { category: stopDetails.category ?? null, explanation: stopDetails.explanation ?? null };
         message.stopDetails = details;
       }
-      yield { type: "done", message, usage: { ...usage }, stopReason };
+      yield {
+        type: "done",
+        message,
+        usage: { ...usage },
+        stopReason,
+        ...(sawUsage ? {} : { usageMissing: true }),
+      };
     }
   }
 
