@@ -110,6 +110,7 @@ const PRESETS: readonly ProviderPreset[] = [
   { name: "deepseek", provider: "openai-compat", baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY", hint: "DeepSeek" },
   { name: "ollama", provider: "openai-compat", baseUrl: "http://localhost:11434/v1", apiKeyEnv: "", hint: "Ollama on this machine (no key)" },
   { name: "lmstudio", provider: "openai-compat", baseUrl: "http://127.0.0.1:1234/v1", apiKeyEnv: "", hint: "LM Studio on this machine (no key)" },
+  { name: "vercel", provider: "openai-compat", baseUrl: "https://ai-gateway.vercel.sh/v1", apiKeyEnv: "AI_GATEWAY_API_KEY", hint: "Vercel AI Gateway (incl. Token Pass)" },
 ];
 
 const CUSTOM_PRESET_LABEL = "custom (type provider, base URL, and model yourself)";

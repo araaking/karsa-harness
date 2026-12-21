@@ -165,9 +165,9 @@ describe("karsa setup (interactive)", () => {
   });
 
   test("an openai-compat answer set, with an invalid key variable re-asked", async () => {
-    // The custom preset (row 7) keeps the typed-everything flow.
+    // The custom preset (row 8) keeps the typed-everything flow.
     const h = makeHarness(sb, {
-      stdin: scriptedStdin(["none", "7", "", "my-model", "http://localhost:1234/v1", "not a name!", KEY_NAME]),
+      stdin: scriptedStdin(["none", "8", "", "my-model", "http://localhost:1234/v1", "not a name!", KEY_NAME]),
     });
     expect(await runCli(["setup"], h.deps)).toBe(0);
     expect(h.out.text()).toContain("NAME of an environment variable");
@@ -233,6 +233,28 @@ describe("karsa setup (interactive)", () => {
       model: "openai/gpt-x",
       baseUrl: "https://openrouter.ai/api/v1",
       apiKeyEnv: "OPENROUTER_API_KEY",
+    });
+  });
+
+  test("the vercel preset configures AI Gateway (incl. Token Pass) with AI_GATEWAY_API_KEY", async () => {
+    const queries: { provider: string; baseUrl?: string; apiKey: string }[] = [];
+    const h = makeHarness(sb, {
+      stdin: scriptedStdin(["none", "7", "1"]),
+      env: { AI_GATEWAY_API_KEY: "vck_test" },
+      listModels: async (q) => {
+        queries.push(q);
+        return ["zai/glm-5.3", "moonshotai/kimi-k3"];
+      },
+    });
+    expect(await runCli(["setup"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("vercel — Vercel AI Gateway (incl. Token Pass)");
+    expect(queries).toEqual([{ provider: "openai-compat", baseUrl: "https://ai-gateway.vercel.sh/v1", apiKey: "vck_test" }]);
+    const config = await loadConfig(configPath(sb.home), OPTS);
+    expect(config.llm).toEqual({
+      provider: "openai-compat",
+      model: "zai/glm-5.3",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      apiKeyEnv: "AI_GATEWAY_API_KEY",
     });
   });
 
