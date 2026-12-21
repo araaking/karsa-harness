@@ -165,20 +165,26 @@ Cara paling mudah (install dependency, buat perintah `karsa` di `PATH`, lalu jal
 
 ```powershell
 # Windows (PowerShell)
-.\scripts\install.ps1 -Setup
+.\scripts\install.ps1
 ```
 
 ```bash
 # Linux / macOS
-sh scripts/install.sh --setup
+sh scripts/install.sh
 ```
+
+*(Tambahkan `-NoSetup` / `--no-setup` jika hanya ingin install tanpa menjalankan `karsa setup`; flag lama `-Setup` / `--setup` tetap diterima.)*
+
+Skrip installer otomatis menanam path absolut `bun` ke shim `karsa`:
+- **Windows:** menulis `karsa.cmd` + shim Git Bash `karsa` di `%USERPROFILE%\.bun\bin`, mengganti shim `karsa.exe`+`karsa.bunx` yang error `bun is not installed in %PATH%`, dan menambahkan `%USERPROFILE%\.bun\bin` ke User `PATH`.
+- **Linux / macOS:** menulis `~/.bun/bin/karsa` bila `karsa` belum tersedia di `PATH`, dan menampilkan perintah `export PATH=...` bila `~/.bun/bin` belum masuk `PATH` shell.
 
 Atau manual:
 
 ```powershell
 bun install
 bun run src/cli/main.ts <command>   # dari folder repo
-bun link                            # membuat perintah `karsa` di PATH (di Windows, jika belum muncul, pakai install.ps1)
+bun link                            # di Windows, `bun link` saja kadang tidak membuat shim; pakai install.ps1
 karsa <command>
 ```
 
@@ -199,6 +205,18 @@ model = "<model-id>"
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 ```
+
+Vercel AI Gateway (termasuk Token Pass — tersedia sebagai preset **`vercel`** di `karsa setup`):
+
+```toml
+[llm]
+provider = "openai-compat"
+model = "zai/glm-5.3"
+base_url = "https://ai-gateway.vercel.sh/v1"
+api_key_env = "AI_GATEWAY_API_KEY"
+```
+
+*(Opsional: tambahkan `[pricing."<model>"]` dengan `input`, `cache_read`, `output` jika model belum ada di tabel bawaan/registry `models.dev`. Untuk Token Pass-scoped key, `429` dianggap `rate_limit` sehingga bisa fallback ke `[[llm.fallback]]`, sedangkan `403` dianggap `auth` fatal dan langsung berhenti.)*
 
 Server lokal tanpa key — kosongkan nama variabelnya, header `authorization` tidak dikirim:
 
@@ -598,20 +616,26 @@ Easiest way (installs dependencies, ensures `karsa` is on `PATH`, then runs setu
 
 ```powershell
 # Windows (PowerShell)
-.\scripts\install.ps1 -Setup
+.\scripts\install.ps1
 ```
 
 ```bash
 # Linux / macOS
-sh scripts/install.sh --setup
+sh scripts/install.sh
 ```
+
+*(Pass `-NoSetup` / `--no-setup` to install without running `karsa setup`; the older `-Setup` / `--setup` flags are still accepted.)*
+
+The installer scripts embed the absolute path to `bun` inside the `karsa` shim:
+- **Windows:** writes `karsa.cmd` plus a POSIX `karsa` shim for Git Bash in `%USERPROFILE%\.bun\bin`, replaces a broken Bun-generated `karsa.exe`+`karsa.bunx` pair (the `bun is not installed in %PATH%` error), and adds `%USERPROFILE%\.bun\bin` to your User `PATH`.
+- **Linux / macOS:** writes `~/.bun/bin/karsa` if `karsa` is not yet on `PATH`, and prints an `export PATH=...` hint if `~/.bun/bin` is not in your shell's `PATH`.
 
 Or manually:
 
 ```powershell
 bun install
 bun run src/cli/main.ts <command>   # from the repo folder
-bun link                            # puts a `karsa` command on PATH (on Windows, use install.ps1 if no shim appears)
+bun link                            # on Windows, `bun link` alone may not create a shim; prefer install.ps1
 karsa <command>
 ```
 
@@ -632,6 +656,18 @@ model = "<model-id>"
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 ```
+
+Vercel AI Gateway (including Token Pass — available as the **`vercel`** preset in `karsa setup`):
+
+```toml
+[llm]
+provider = "openai-compat"
+model = "zai/glm-5.3"
+base_url = "https://ai-gateway.vercel.sh/v1"
+api_key_env = "AI_GATEWAY_API_KEY"
+```
+
+*(Optional: add `[pricing."<model>"]` with `input`, `cache_read`, and `output` if the model is not in the built-in table or `models.dev` registry. For Token Pass-scoped keys, `429` is classified as `rate_limit` and can fail over to `[[llm.fallback]]`, while `403` is classified as fatal `auth` and stops immediately.)*
 
 Local server with no key — leave the variable name empty; no `authorization` header is sent:
 

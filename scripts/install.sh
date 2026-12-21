@@ -1,17 +1,18 @@
 #!/usr/bin/env sh
-# Installs Karsa Harness on Linux/macOS and ensures `karsa` works from any folder.
+# Installs Karsa Harness on Linux/macOS, ensures `karsa` works from any folder, and runs `karsa setup`.
 # Usage (from the repo folder):
-#   sh scripts/install.sh
-#   sh scripts/install.sh --setup   # also runs `karsa setup` right away
+#   sh scripts/install.sh             # installs and runs `karsa setup`
+#   sh scripts/install.sh --no-setup  # install only (skip `karsa setup`)
 
 set -eu
 
-RUN_SETUP=0
+RUN_SETUP=1
 for arg in "$@"; do
   case "$arg" in
+    --no-setup) RUN_SETUP=0 ;;
     --setup) RUN_SETUP=1 ;;
     *)
-      printf 'Unknown argument: %s\nUsage: sh scripts/install.sh [--setup]\n' "$arg" >&2
+      printf 'Unknown argument: %s\nUsage: sh scripts/install.sh [--no-setup]\n' "$arg" >&2
       exit 2
       ;;
   esac

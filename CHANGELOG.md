@@ -7,6 +7,23 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added & Fixed — Installer & setup UX (2026-12-21)
+
+- Added cross-platform installer scripts (`scripts/install.ps1` for Windows PowerShell/CMD/Git Bash
+  and `scripts/install.sh` for Linux/macOS) that install dependencies, embed the resolved `bun`
+  binary path into a `karsa` wrapper shim, replace broken Bun-generated Windows
+  `karsa.exe`+`karsa.bunx` launchers (`error: bun is not installed in %PATH%`), add
+  `%USERPROFILE%\.bun\bin` to User `PATH` on Windows, and run `karsa setup` by default
+  (`-NoSetup` / `--no-setup` to skip; `-Setup` / `--setup` kept for compatibility).
+- Added the `vercel` preset (`https://ai-gateway.vercel.sh/v1`, `AI_GATEWAY_API_KEY`) to
+  `karsa setup` for Vercel AI Gateway including Token Pass (`18c8d29`).
+- Fixed `karsa setup` so switching between `openai-compat` presets uses the new preset's
+  `api_key_env` instead of carrying over the previous preset's env var name, and printed
+  copy-pasteable `setx`/`$env:` (Windows) or `export` (POSIX) commands when the API key env var is
+  unset.
+- Fixed the `cd karsa-harnes` typo and documented the new installer scripts and Vercel AI Gateway
+  configuration in `README.md` (ID and EN).
+
 ### Added & Fixed — Phase 1 completion (2026-12-21)
 
 - Wired the remaining cross-lane config keys (`[limits] loop_guard`, `[compaction] prune`,

@@ -1,11 +1,12 @@
-# Installs Karsa Harness on Windows and ensures the `karsa` command works from any folder.
+# Installs Karsa Harness on Windows, ensures `karsa` works from any folder, and runs `karsa setup`.
 # Usage (from the repo folder):
-#   .\scripts\install.ps1
-#   .\scripts\install.ps1 -Setup   # also runs `karsa setup` right away
+#   .\scripts\install.ps1            # installs and runs `karsa setup`
+#   .\scripts\install.ps1 -NoSetup   # install only (skip `karsa setup`)
 
 [CmdletBinding()]
 param(
-  [switch]$Setup
+  [switch]$NoSetup,
+  [switch]$Setup # kept for compatibility; setup now runs by default
 )
 
 $ErrorActionPreference = "Stop"
@@ -111,7 +112,7 @@ if (-not ($sessionEntries | Where-Object { $_.TrimEnd("\").ToLowerInvariant() -e
   $env:Path = "$bunBin;$env:Path"
 }
 
-if ($Setup) {
+if (-not $NoSetup) {
   & karsa setup
   exit $LASTEXITCODE
 }
