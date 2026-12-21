@@ -45,11 +45,10 @@ describe("karsa setup --yes", () => {
     );
     expect(code).toBe(0);
     expect(mem.calls.setup).toHaveLength(1);
-    expect(mem.calls.setup[0]!.opts).toEqual({
-      yes: true,
-      cwd: sb.cwd,
-      options: { business: "acme", agent: "bot", semantic: true },
-    });
+    // `env` is taken apart so that a failure never prints every variable of the process.
+    const { env, ...opts } = mem.calls.setup[0]!.opts;
+    expect(opts).toEqual({ yes: true, cwd: sb.cwd, options: { business: "acme", agent: "bot", semantic: true } });
+    expect(env?.KARSA_HOME).toBe(sb.home);
     expect((await loadConfig(configPath(sb.home), OPTS)).memory.provider).toBe("fake");
   });
 

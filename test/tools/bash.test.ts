@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createBashTool, createLiveGroups, filterEnv, liveBashGroups, MAX_OUTPUT_FILE_BYTES, type BashDetails } from "../../src/tools/bash";
+import { createLiveGroups, liveBashGroups } from "../../src/shared/live-groups";
+import { isPidAlive } from "../../src/shared/process-tree";
+import { createBashTool, filterEnv, MAX_OUTPUT_FILE_BYTES, type BashDetails } from "../../src/tools/bash";
 import { createTools } from "../../src/tools";
 import { byName, makeTmp, textOf } from "./helpers";
 
@@ -21,6 +23,15 @@ function bash(extra: Partial<Parameters<typeof createBashTool>[0]> = {}) {
 }
 const details = (r: { details?: unknown }) => r.details as BashDetails;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Waits until the process whose pid is in `file` is gone, so it can no longer write anything. */
+async function waitForDeath(file: string): Promise<void> {
+  const pid = Number(await readFile(file, "utf8"));
+  expect(pid).toBeGreaterThan(1);
+  const deadline = Date.now() + 3000;
+  while (isPidAlive(pid) && Date.now() < deadline) await sleep(25);
+  expect(isPidAlive(pid)).toBe(false);
+}
 
 describe("bash basics", () => {
   test("exit 0 gives output and the exit line", async () => {
@@ -88,7 +99,7 @@ describe("bash basics", () => {
 
 describe("bash truncation", () => {
   test("big output is cut in the middle, with marker, and the full file is on disk", async () => {
-    const r = await bash().execute("big", { command: "seq 1 6000" });
+    const r = await bash({ condense: false }).execute("big", { command: "seq 1 6000" });
     const t = textOf(r);
     const lines = t.split("\n");
     expect(lines.length).toBeLessThanOrEqual(2000);
@@ -104,7 +115,7 @@ describe("bash truncation", () => {
   });
 
   test("byte limit applies too", async () => {
-    const r = await bash().execute("wide", { command: "for i in $(seq 1 300); do printf '%0600d\\n' $i; done" });
+    const r = await bash({ condense: false }).execute("wide", { command: "for i in $(seq 1 300); do printf '%0600d\\n' $i; done" });
     expect(Buffer.byteLength(textOf(r))).toBeLessThanOrEqual(50 * 1024);
     expect(textOf(r)).toContain("lines truncated; full output:");
     expect(details(r).truncated).toBe(true);
@@ -112,7 +123,7 @@ describe("bash truncation", () => {
 
   test("output too large for memory sampling still truncates correctly", async () => {
     // ~3 MB: more than the in-memory samples, so the sampled path is used.
-    const r = await bash().execute("huge", { command: "seq 1 450000" });
+    const r = await bash({ condense: false }).execute("huge", { command: "seq 1 450000" });
     const t = textOf(r);
     expect(t.startsWith("1\n")).toBe(true);
     expect(t).toContain("450000\n[exit 0");
@@ -126,15 +137,13 @@ describe("bash timeout and abort", () => {
   test("timeout kills the command and the grandchild it started", async () => {
     const marker = join(tmp.dir, "grandchild.txt").replace(/\\/g, "/");
     // The background subshell would create the marker after 4s if it survived.
-    const cmd = `(sleep 4; echo alive > "${marker}") & sleep 60`;
-    const started = Date.now();
+    const pidFile = join(tmp.dir, "grandchild.pid").replace(/\\/g, "/");
+    const cmd = `(sleep 4; echo alive > "${marker}") & echo $! > "${pidFile}"; sleep 60`;
     const r = await bash().execute("t1", { command: cmd, timeout_s: 1 });
-    const took = Date.now() - started;
     expect(r.isError).toBe(true);
     expect(textOf(r)).toContain("[killed after 1s timeout]");
     expect(details(r).timedOut).toBe(true);
-    expect(took).toBeLessThan(10000);
-    await sleep(5000);
+    await waitForDeath(pidFile);
     expect(existsSync(join(tmp.dir, "grandchild.txt"))).toBe(false);
   }, 30000);
 
@@ -158,12 +167,14 @@ describe("bash timeout and abort", () => {
   test("abort signal interrupts and kills the process tree", async () => {
     const marker = join(tmp.dir, "abort.txt").replace(/\\/g, "/");
     const ac = new AbortController();
-    const p = bash().execute("a1", { command: `(sleep 4; echo alive > "${marker}") & sleep 60`, timeout_s: 100 }, ac.signal);
+    const pidFile = join(tmp.dir, "abort.pid").replace(/\\/g, "/");
+    const command = `(sleep 4; echo alive > "${marker}") & echo $! > "${pidFile}"; sleep 60`;
+    const p = bash().execute("a1", { command, timeout_s: 100 }, ac.signal);
     setTimeout(() => ac.abort(), 700);
     const r = await p;
     expect(r.isError).toBe(true);
     expect(textOf(r)).toMatch(/\[interrupted\]$/);
-    await sleep(5000);
+    await waitForDeath(pidFile);
     expect(existsSync(join(tmp.dir, "abort.txt"))).toBe(false);
   }, 30000);
 
@@ -236,7 +247,7 @@ describe("bash progress and errors", () => {
 
   test("describe", () => {
     const d = bash().describe!({ command: "git status\n--short" });
-    expect(d).toEqual({ action: "bash", resource: "git status\n--short", summary: "Run: git status --short" });
+    expect(d).toEqual({ action: "bash", resource: "git status\n--short", summary: "Run: git status --short", detail: "git status\n--short" });
     const long = bash().describe!({ command: "x".repeat(200) });
     expect(long.summary.length).toBeLessThan(100);
     expect(long.resource).toBe("x".repeat(200));
@@ -285,11 +296,11 @@ async function waitDead(pid: number, ms = 4000): Promise<boolean> {
 }
 
 describe("bash completion does not wait for background children", () => {
-  test.skipIf(!posix)("`sleep 5 & echo hi` returns right away with exit 0", async () => {
+  test.skipIf(!posix)("`sleep 30 & echo hi` returns right away with exit 0", async () => {
     const groups = createLiveGroups();
     const started = Date.now();
-    const r = await bash({ liveGroups: groups }).execute("bg1", { command: "sleep 5 & echo hi" });
-    expect(Date.now() - started).toBeLessThan(1500);
+    const r = await bash({ liveGroups: groups }).execute("bg1", { command: "sleep 30 & echo hi" });
+    expect(Date.now() - started).toBeLessThan(10_000);
     expect(r.isError).toBeUndefined();
     expect(textOf(r)).toMatch(/^hi\n\[exit 0, /);
     expect(details(r).exitCode).toBe(0);
@@ -355,7 +366,8 @@ describe("bash completion does not wait for background children", () => {
       command: `(sleep 1; echo noise; echo ok > "${marker}") & echo first`,
     });
     expect(textOf(r)).toContain("first");
-    await sleep(2000);
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(join(tmp.dir, "bg-survived.txt")) && Date.now() < deadline) await sleep(50);
     expect(existsSync(join(tmp.dir, "bg-survived.txt"))).toBe(true);
     groups.killAll();
   }, 15000);

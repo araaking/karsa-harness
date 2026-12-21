@@ -69,18 +69,13 @@ describe("Nudges", () => {
     expect(new Nudges(opts({ memoryInterval: 0, skillInterval: 0 })).available).toBe(false);
   });
 
-  test("rearm makes the kind due again; noteSaved resets one counter", () => {
-    const n = new Nudges(opts());
-    n.rearm("combined");
-    expect(n.dueKind()).toBe("combined");
+  test("noteSaved resets one counter", () => {
+    const n = new Nudges({ memoryInterval: 1, skillInterval: 1, memoryPossible: true, skillPossible: true });
+    n.promptEnded({ stopReason: "end_turn", toolIterations: 1 });
     n.noteSaved("memory");
-    expect(n.dueKind()).toBe("skill");
+    expect(n.due()).toEqual({ memory: false, skill: true });
     n.noteSaved("skill");
-    expect(n.dueKind()).toBeUndefined();
-    // rearm never turns on a kind that is off
-    const off = new Nudges(opts({ skillPossible: false }));
-    off.rearm("combined");
-    expect(off.dueKind()).toBe("memory");
+    expect(n.due()).toEqual({ memory: false, skill: false });
   });
 
   test("anyKind: every kind that is on", () => {

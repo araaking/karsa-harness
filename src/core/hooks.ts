@@ -40,6 +40,11 @@ export interface Hooks {
    * before any model/tool work — the moment to snapshot the workspace (checkpoints).
    */
   onPromptStart?(info: { sessionId: string }): Promise<void>;
+  /**
+   * Optional spending cap: called at the start of every `prompt()`. The returned check gets the cost
+   * of this prompt so far; a message from it refuses the prompt, or ends it before the next model call.
+   */
+  spendCheck?(): Promise<((promptCost: number) => string | undefined) | undefined>;
   /** Called before each tool call that passes validation. A denied call is never executed. */
   beforeToolCall(call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision>;
   /**
@@ -67,14 +72,21 @@ export interface Hooks {
  */
 export interface ContextProvider {
   scope?: "session" | "prompt";
-  blocks(query?: string): Promise<string[]>;
+  /** `signal` aborts when the user cancels the prompt; a slow provider must stop waiting then. */
+  blocks(query?: string, signal?: AbortSignal): Promise<string[]>;
 }
 
 export interface PermissionRequest {
   id: string;
   toolCallId: string;
   tool: string;
+  /** One short line; may be cut. Untrusted text: strip terminal controls before printing it. */
   summary: string;
+  /**
+   * The complete text of what will run or change (for bash the full command, newlines kept), set
+   * whenever `summary` does not show all of it. Front-ends must show it before they accept an approval.
+   */
+  detail?: string;
   /** `name` is the label shown to the user (mirrors ACP's permission option name). */
   options: { id: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" }[];
 }

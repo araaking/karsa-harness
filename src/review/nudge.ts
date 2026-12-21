@@ -86,12 +86,6 @@ export class Nudges {
     if (kind !== "memory") this.skill = 0;
   }
 
-  /** A review of this kind was cancelled before it finished: it is due again. */
-  rearm(kind: ReviewKind): void {
-    if (kind !== "skill" && kind !== "curate" && this.memoryOn) this.memory = Math.max(this.memory, this.opts.memoryInterval);
-    if (kind !== "memory" && this.skillOn) this.skill = Math.max(this.skill, this.opts.skillInterval);
-  }
-
   /** The main agent itself just saved to memory or to a skill, so that counter starts over. */
   noteSaved(which: "memory" | "skill"): void {
     if (which === "memory") this.memory = 0;

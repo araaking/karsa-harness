@@ -4,6 +4,8 @@
 // Every incoming request runs as its own task: a long `session/prompt` never blocks `session/cancel`
 // or the answer to a request we sent ourselves. Writes are serialised, one whole line at a time.
 
+import { errorMessage } from "../shared/errors";
+
 export const ErrorCode = {
   ParseError: -32700,
   InvalidRequest: -32600,
@@ -76,10 +78,6 @@ function isId(v: unknown): v is RequestId {
   return typeof v === "string" || (typeof v === "number" && Number.isFinite(v));
 }
 
-function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
 interface Pending {
   resolve(value: unknown): void;
   reject(err: unknown): void;
@@ -109,7 +107,7 @@ export function createConnection(options: ConnectionOptions): Connection {
       // a JSON string but split lines in some readers, so they are written as escapes.
       line = JSON.stringify(message).split(LINE_SEPARATOR).join("\\u2028").split(PARAGRAPH_SEPARATOR).join("\\u2029");
     } catch (err) {
-      diag(`could not serialise a message: ${messageOf(err)}`);
+      diag(`could not serialise a message: ${errorMessage(err)}`);
       const id = isObject(message) && isId(message.id) ? message.id : null;
       line = JSON.stringify({
         jsonrpc: "2.0",
@@ -118,7 +116,7 @@ export function createConnection(options: ConnectionOptions): Connection {
       });
     }
     const out = line;
-    const done = writing.then(() => options.write(out)).catch((err) => diag(`write failed: ${messageOf(err)}`));
+    const done = writing.then(() => options.write(out)).catch((err) => diag(`write failed: ${errorMessage(err)}`));
     writing = done;
     return done;
   }
@@ -146,7 +144,7 @@ export function createConnection(options: ConnectionOptions): Connection {
         await send({ jsonrpc: "2.0", id, result: result === undefined ? {} : result });
       } catch (err) {
         if (err instanceof RpcError) await errorResponse(id, err.code, err.message, err.data);
-        else await errorResponse(id, ErrorCode.InternalError, messageOf(err));
+        else await errorResponse(id, ErrorCode.InternalError, errorMessage(err));
       } finally {
         inflight.delete(id);
       }
@@ -163,10 +161,10 @@ export function createConnection(options: ConnectionOptions): Connection {
     try {
       const out = options.onNotification(method, params);
       if (out && typeof (out as Promise<void>).catch === "function") {
-        void (out as Promise<void>).catch((err) => diag(`notification ${method} failed: ${messageOf(err)}`));
+        void (out as Promise<void>).catch((err) => diag(`notification ${method} failed: ${errorMessage(err)}`));
       }
     } catch (err) {
-      diag(`notification ${method} failed: ${messageOf(err)}`);
+      diag(`notification ${method} failed: ${errorMessage(err)}`);
     }
   }
 
@@ -257,7 +255,7 @@ export function createConnection(options: ConnectionOptions): Connection {
       try {
         for await (const line of options.lines) handleLine(line);
       } catch (err) {
-        diag(`reading input failed: ${messageOf(err)}`);
+        diag(`reading input failed: ${errorMessage(err)}`);
       } finally {
         close();
       }

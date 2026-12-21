@@ -71,7 +71,6 @@ function defaultWhich(
 
 function windowsCandidates(
   env: Record<string, string | undefined>,
-  exists: (p: string) => boolean,
   which: (name: string) => string | undefined,
 ): string[] {
   const out: string[] = [];
@@ -130,7 +129,7 @@ export function resolveShell(options: ShellResolveOptions = {}): string {
   }
 
   if (platform === "win32") {
-    for (const candidate of windowsCandidates(env, exists, which)) {
+    for (const candidate of windowsCandidates(env, which)) {
       if (!isWslLauncher(candidate) && exists(candidate)) return candidate;
     }
     throw new ShellNotFoundError(NOT_FOUND_WINDOWS);

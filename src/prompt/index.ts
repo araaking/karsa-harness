@@ -3,5 +3,7 @@ export { createEnvironmentProvider, findGitRoot, type EnvironmentOptions } from 
 export {
   createProjectInstructionsProvider,
   findProjectInstructions,
+  INSTRUCTION_FILES,
   MAX_INSTRUCTIONS_CHARS,
 } from "./project-instructions";
+export { createPathRules, projectRulesDir, type PathRules, type PathRulesOptions } from "./path-rules";

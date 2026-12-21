@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { isProtectedPath } from "../../src/core/paths";
+import { isProtectedPath, isSecretPath } from "../../src/core/paths";
 
 describe("isProtectedPath", () => {
   test("any .git segment is protected", () => {
@@ -26,4 +26,20 @@ describe("isProtectedPath", () => {
     expect(isProtectedPath("/home/u/.data/x.json")).toBe(false);
     expect(isProtectedPath("src/a.ts", [".data"])).toBe(false);
   });
+});
+
+describe("wider secret files", () => {
+  test.each([
+    "prod.env", "production.env", ".env-production", ".env_local", ".envrc", ".pgpass", "terraform.tfvars", ".htpasswd",
+    "terraform.tfstate", "terraform.tfstate.backup", "/home/u/.kube/config", "/home/u/.docker/config.json", ".aws/credentials",
+  ])("%s is secret", (path) => {
+    expect(isSecretPath(path)).toBe(true);
+  });
+
+  test.each([".env.example", ".env-sample", "example.env", "env.ts", "prod.env.dist", "sample.tfvars", "src/config", ".docker/daemon.json", "config.json"])(
+    "%s stays readable",
+    (path) => {
+      expect(isSecretPath(path)).toBe(false);
+    },
+  );
 });

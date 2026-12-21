@@ -2,15 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildMainAgent } from "../../src/cli/session-agent";
-import { buildCompactionSummarizer, resolveCompactionLlm } from "../../src/cli/session-compaction";
-import { buildLlmChain, buildVariantLlmConfig } from "../../src/cli/session-llm";
-import { resolveReviewLlm } from "../../src/cli/session-review";
-import { buildSubagentRunner } from "../../src/cli/session-subagent";
-import { createToolsetBuilder, filterToolsForMode } from "../../src/cli/session-toolset";
-import { createCheckpointController } from "../../src/cli/session-checkpoints";
-import { createCommandRegistry } from "../../src/cli/session-commands";
-import { shellBaseEnv } from "../../src/cli/session-env";
+import { createEditBatches } from "../../src/cli/session/verify";
+import { createMemorySink } from "../../src/core";
+import { buildMainAgent } from "../../src/cli/session/session-agent";
+import { buildCompactionSummarizer, resolveCompactionLlm } from "../../src/cli/session/session-compaction";
+import { buildLlmChain, buildVariantLlmConfig } from "../../src/cli/session/session-llm";
+import { resolveReviewLlm } from "../../src/cli/session/session-review";
+import { buildSubagentRunner } from "../../src/cli/session/session-subagent";
+import { createToolsetBuilder, filterToolsForMode } from "../../src/cli/session/session-toolset";
+import { createCheckpointController } from "../../src/cli/session/session-checkpoints";
+import { createCommandRegistry } from "../../src/cli/session/session-commands";
+import { shellBaseEnv } from "../../src/cli/session/session-env";
 import type { Tool } from "../../src/core";
 import type { LlmClient } from "../../src/llm";
 import { FakeLlmClient, errorTurn, textReply, toolCallTurn } from "../support/fake-llm";
@@ -310,6 +312,7 @@ api_key_env = "FB_KEY"
       childTools: () => [],
       mode: () => "standard",
       gate: () => undefined,
+      batches: createEditBatches(),
       priceOverrides: {},
       now: () => 0,
       onWarning: () => {},
@@ -335,6 +338,7 @@ api_key_env = "FB_KEY"
       childTools: () => [],
       mode: () => "standard",
       gate: () => undefined,
+      batches: createEditBatches(),
       priceOverrides: {},
       now: () => 0,
       onWarning: () => {},
@@ -367,7 +371,7 @@ api_key_env = "FB_KEY"
         system: "sys",
         tools: [failingTool],
         sessionId: "s1",
-        dir,
+        sink: createMemorySink(),
         cwd: dir,
         config,
         contextWindow: 100_000,
@@ -402,7 +406,7 @@ api_key_env = "FB_KEY"
         system: "sys",
         tools: [bigTool],
         sessionId: "s2",
-        dir: join(dir, "s2"),
+        sink: createMemorySink(),
         cwd: dir,
         config,
         contextWindow: 100_000,
@@ -428,9 +432,9 @@ api_key_env = "FB_KEY"
 
   test("openSession stays a thin composition and web.ts has no Session cast", async () => {
     const root = new URL("../../src/cli/", import.meta.url);
-    const session = await Bun.file(new URL("session.ts", root)).text();
+    const session = await Bun.file(new URL("session/session.ts", root)).text();
     expect(session.split("\n").length).toBeLessThan(350);
-    const web = await Bun.file(new URL("web.ts", root)).text();
+    const web = await Bun.file(new URL("frontends/web/web.ts", root)).text();
     expect(web).not.toContain("as unknown as Session");
   });
 });

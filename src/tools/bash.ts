@@ -5,9 +5,14 @@ import { join } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { filterSecretEnv } from "../core/secret-env";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
+import { isGroupAlive, liveBashGroups, type LiveGroups } from "../shared/live-groups";
+import { killGroupNow } from "../shared/process-tree";
+import { stripTerminalControls } from "../shared/terminal-text";
+import { condenseOutput } from "./condense";
 import { resolveShell, ShellNotFoundError } from "./shell";
-import { MAX_BYTES, MAX_LINES, splitLines, truncateMiddle, truncateMiddleSampled } from "./truncate";
-import { errorMessage, errorResult, validate } from "./util";
+import { byteLength, MAX_BYTES, MAX_LINES, truncateMiddle, truncateMiddleSampled } from "./truncate";
+import { errorMessage } from "../shared/errors";
+import { errorResult, safeFileName, validate } from "./util";
 
 export interface BashToolOptions {
   cwd: string;
@@ -28,6 +33,8 @@ export interface BashToolOptions {
    * which is killed when the process exits and when `karsa` is stopped by SIGTERM/SIGHUP.
    */
   liveGroups?: LiveGroups;
+  /** Fold noisy output (progress rewrites, escape codes, repeated lines) before the model sees it. Default true. */
+  condense?: boolean;
 }
 
 export interface BashDetails {
@@ -48,6 +55,9 @@ const schema = Type.Object({
 const COMMAND_ENV = "KARSA_BASH_COMMAND";
 /** Windows limits one environment value to 32767 characters. */
 const MAX_WINDOWS_COMMAND = 30000;
+/** Longer commands are cut in the one-line summary; the full text goes along as `detail`. */
+const SUMMARY_CHARS = 80;
+const SUMMARY_HEAD_CHARS = 70;
 const UPDATE_INTERVAL_MS = 250;
 const KILL_GRACE_MS = 3000;
 /** In-memory sample kept from each end of the output; the full output lives on disk. */
@@ -72,72 +82,6 @@ export function filterEnv(
 ): Record<string, string> {
   return filterSecretEnv(base, passthrough);
 }
-
-// ---------------------------------------------------------------------------------------------
-// Live process groups
-// ---------------------------------------------------------------------------------------------
-
-/** Process groups started by bash calls that may still hold children (`cmd &`). POSIX only; a no-op on Windows. */
-export interface LiveGroups {
-  add(pid: number): void;
-  remove(pid: number): void;
-  /** SIGKILLs every registered group and forgets them. Safe to call from a `process.on("exit")` handler. */
-  killAll(): void;
-  readonly size: number;
-}
-
-function groupAlive(pid: number): boolean {
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch (e) {
-    return (e as { code?: string }).code === "EPERM";
-  }
-}
-
-/**
- * A registry of live bash process groups. `parent` makes it a per-session registry: every group is
- * also registered in the parent (so a process-exit kill still covers it), and `killAll` here ends only
- * this session's groups and takes them out of the parent too.
- */
-export function createLiveGroups(options: { killOnExit?: boolean; parent?: LiveGroups } = {}): LiveGroups {
-  const groups = new Set<number>();
-  let hooked = false;
-  const registry: LiveGroups = {
-    add(pid) {
-      if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 1) return;
-      for (const g of [...groups]) if (!groupAlive(g)) groups.delete(g); // a dead group's id may be reused
-      groups.add(pid);
-      options.parent?.add(pid);
-      if (options.killOnExit && !hooked) {
-        hooked = true;
-        process.on("exit", () => registry.killAll());
-      }
-    },
-    remove(pid) {
-      groups.delete(pid);
-      options.parent?.remove(pid);
-    },
-    killAll() {
-      for (const pid of groups) {
-        try {
-          process.kill(-pid, "SIGKILL");
-        } catch {
-          // already gone
-        }
-        options.parent?.remove(pid);
-      }
-      groups.clear();
-    },
-    get size() {
-      return groups.size;
-    },
-  };
-  return registry;
-}
-
-/** The process-wide registry used by every bash tool that is not given its own. */
-export const liveBashGroups: LiveGroups = createLiveGroups({ killOnExit: true });
 
 /** Keeps the first and last part of a stream in memory; counts everything. */
 class OutputSampler {
@@ -172,45 +116,22 @@ class OutputSampler {
     return this.newlines + (this.lastChar === "" || this.lastChar === "\n" ? 0 : 1);
   }
 
-  truncate(outputPath: string, maxLines: number, maxBytes: number) {
+  truncate(
+    outputPath: string,
+    maxLines: number,
+    maxBytes: number,
+    transform: (text: string, isEnd: boolean) => string,
+  ) {
     if (!this.dropped) {
-      return truncateMiddle(this.head + this.tail, outputPath, { maxLines, maxBytes });
+      return truncateMiddle(transform(this.head + this.tail, true), outputPath, { maxLines, maxBytes });
     }
     const headCut = this.head.slice(0, this.head.lastIndexOf("\n") + 1);
     const tailText = this.tail.slice(-SAMPLE_CAP);
     const tailCut = tailText.slice(tailText.indexOf("\n") + 1);
-    return truncateMiddleSampled(headCut, tailCut, this.lines, outputPath, { maxLines, maxBytes });
-  }
-}
-
-function safeFileName(id: string): string {
-  const cleaned = id.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
-  return cleaned === "" ? "call" : cleaned;
-}
-
-async function killTree(child: ChildProcess): Promise<void> {
-  const pid = child.pid;
-  if (pid === undefined) return;
-  if (process.platform === "win32") {
-    await new Promise<void>((done) => {
-      try {
-        const k = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { windowsHide: true, stdio: "ignore" });
-        k.on("error", () => {
-          try { child.kill(); } catch {}
-          done();
-        });
-        k.on("close", () => done());
-      } catch {
-        try { child.kill(); } catch {}
-        done();
-      }
+    return truncateMiddleSampled(transform(headCut, false), transform(tailCut, true), this.lines, outputPath, {
+      maxLines,
+      maxBytes,
     });
-    return;
-  }
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {
-    try { child.kill("SIGKILL"); } catch {}
   }
 }
 
@@ -229,9 +150,12 @@ export function createBashTool(options: BashToolOptions): Tool {
     describe(params): ToolDescription {
       const raw = (params as { command?: unknown } | null)?.command;
       const command = typeof raw === "string" ? raw : "";
-      const oneLine = command.replace(/\s+/g, " ").trim();
-      const shown = oneLine.length > 80 ? `${oneLine.slice(0, 77)}...` : oneLine;
-      return { action: "bash", resource: command, summary: `Run: ${shown}` };
+      const oneLine = stripTerminalControls(command.replace(/\s+/g, " ").trim());
+      const shown =
+        oneLine.length > SUMMARY_CHARS
+          ? `${oneLine.slice(0, SUMMARY_HEAD_CHARS)}… (+${oneLine.length - SUMMARY_HEAD_CHARS} more characters)`
+          : oneLine;
+      return { action: "bash", resource: command, summary: `Run: ${shown}`, ...(shown !== command ? { detail: command } : {}) };
     },
     async execute(toolCallId, params, signal, onUpdate): Promise<ToolResult> {
       const v = validate("bash", schema, params);
@@ -270,7 +194,17 @@ export function createBashTool(options: BashToolOptions): Tool {
       ): Promise<ToolResult> => {
         if (file && !file.destroyed) await new Promise<void>((done) => file.end(() => done()));
         // Room for the marker is reserved inside truncateMiddle; the status line is one more line.
-        const cut = sampler.truncate(outputPath, MAX_LINES - 1, MAX_BYTES - 128);
+        const failed = info.timedOut || info.interrupted || info.exitCode !== 0;
+        const note = `[output condensed; full output: ${outputPath}]`;
+        let condensed = false;
+        const transform = (text: string, isEnd: boolean): string => {
+          if (options.condense === false) return text;
+          const out = condenseOutput(text, { failed: failed && isEnd });
+          condensed ||= out.folded;
+          return out.text;
+        };
+        // One line each for the condense note and the status.
+        const cut = sampler.truncate(outputPath, MAX_LINES - 2, MAX_BYTES - 128 - byteLength(note), transform);
         const secs = info.durationS.toFixed(1);
         const status = info.timedOut
           ? `[killed after ${timeoutS}s timeout]`
@@ -279,6 +213,7 @@ export function createBashTool(options: BashToolOptions): Tool {
             : `[exit ${info.exitCode ?? "?"}, ${secs}s]`;
         let text = cut.text;
         if (text !== "" && !text.endsWith("\n")) text += "\n";
+        if (condensed) text += `${note}\n`;
         text += status;
         const details: BashDetails = {
           exitCode: info.exitCode,
@@ -287,8 +222,7 @@ export function createBashTool(options: BashToolOptions): Tool {
           truncated: cut.truncated,
           timedOut: info.timedOut,
         };
-        const isError = info.timedOut || info.interrupted || info.exitCode !== 0;
-        return { content: [{ type: "text", text }], details, ...(isError ? { isError: true } : {}) };
+        return { content: [{ type: "text", text }], details, ...(failed ? { isError: true } : {}) };
       };
 
       const sampler = new OutputSampler();
@@ -437,7 +371,7 @@ export function createBashTool(options: BashToolOptions): Tool {
           emit();
           let survivors = false;
           if (!win && groupPid !== undefined) {
-            survivors = groupAlive(groupPid);
+            survivors = isGroupAlive(groupPid);
             if (!survivors) groups.remove(groupPid);
           }
           for (const stream of [child.stdout, child.stderr]) {
@@ -457,7 +391,7 @@ export function createBashTool(options: BashToolOptions): Tool {
         };
 
         const stop = () => {
-          void killTree(child).then(() => {
+          void (child.pid === undefined ? Promise.resolve() : killGroupNow(child.pid)).then(() => {
             // 'close' normally follows; do not hang if a pipe is held open.
             graceTimer = setTimeout(() => finish(null), KILL_GRACE_MS);
           });

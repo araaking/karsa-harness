@@ -1,11 +1,13 @@
-import { chmod, mkdir, open, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, copyFile, mkdir, open, stat, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { hashContent, type FileStateStore } from "../core/file-state";
 import { MAX_IMAGE_BYTES_DEFAULT, sniffImageBytes, sniffImageKind } from "../core/images";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { MAX_BYTES, MAX_LINES, byteLength, sliceBytesStart, splitLines } from "./truncate";
-import { errnoCode, errorMessage, errorResult, looksBinary, resolvePath, safeFileName, textResult, validate } from "./util";
+import { errnoCode, errorMessage } from "../shared/errors";
+import { errorResult, looksBinary, resolvePath, safeFileName, textResult, validate } from "./util";
 
 const schema = Type.Object({
   path: Type.String({ minLength: 1, description: "File to read (absolute, or relative to the working directory)." }),
@@ -16,7 +18,81 @@ const schema = Type.Object({
 /** Files larger than this are refused rather than loaded whole. */
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
+/** Text files above this are read in chunks, keeping only the lines asked for. */
+const CHUNKED_BYTES = 1024 * 1024;
+const CHUNK_BYTES = 64 * 1024;
+
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+
+interface LineWindow {
+  /** Lines from `offset` on: as many as may be shown, at most one past the byte cap. */
+  lines: string[];
+  total: number;
+  bytes: number;
+  hash: string;
+}
+
+/**
+ * Reads the whole file in chunks (the hash and the line count need every byte) while holding only the
+ * lines to show. Returns undefined when the start looks binary.
+ */
+async function readWindow(abs: string, offset: number, maxLines: number): Promise<LineWindow | undefined> {
+  const hash = createHash("sha1");
+  const lines: string[] = [];
+  let kept = 0;
+  let total = 0;
+  let bytes = 0;
+  // The line being read, cut just past the byte cap: more of it could never be shown.
+  let parts: Buffer[] = [];
+  let partBytes = 0;
+  let unfinished = false;
+  const wanted = () => total + 1 >= offset && lines.length < maxLines && kept <= MAX_BYTES;
+  const take = (piece: Buffer) => {
+    const room = MAX_BYTES + 4 - partBytes;
+    if (!wanted() || room <= 0 || piece.length === 0) return;
+    // Copied: the chunk buffer is reused for the next read.
+    const cut = Buffer.from(piece.subarray(0, room));
+    parts.push(cut);
+    partBytes += cut.length;
+  };
+  const end = () => {
+    if (wanted()) {
+      const line = Buffer.concat(parts).toString("utf8");
+      lines.push(line);
+      kept += byteLength(line) + 1;
+    }
+    total++;
+    parts = [];
+    partBytes = 0;
+    unfinished = false;
+  };
+  const file = await open(abs, "r");
+  try {
+    const chunk = Buffer.alloc(CHUNK_BYTES);
+    for (;;) {
+      const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      const data = chunk.subarray(0, bytesRead);
+      if (bytes === 0 && looksBinary(data)) return undefined;
+      bytes += bytesRead;
+      hash.update(data);
+      let start = 0;
+      for (let nl = data.indexOf(10); nl !== -1; nl = data.indexOf(10, start)) {
+        take(data.subarray(start, nl));
+        end();
+        start = nl + 1;
+      }
+      if (start < data.length) {
+        take(data.subarray(start));
+        unfinished = true;
+      }
+    }
+  } finally {
+    await file.close();
+  }
+  if (unfinished) end();
+  return { lines, total, bytes, hash: hash.digest("hex") };
+}
 
 export function createReadTool(options: {
   cwd: string;
@@ -59,55 +135,62 @@ export function createReadTool(options: {
         return errorResult(`${abs} is too large to read (${size} bytes; limit ${MAX_FILE_BYTES}).`);
       }
 
-      let buf: Buffer;
+      const maxLines = Math.min(limit ?? MAX_LINES, MAX_LINES);
+      let seen: LineWindow | undefined;
+      let whole: Buffer | undefined;
       try {
-        const fh = await open(abs, "r");
-        try {
-          buf = Buffer.alloc(size);
-          let read = 0;
-          while (read < size) {
-            const r = await fh.read(buf, read, size - read, read);
-            if (r.bytesRead === 0) break;
-            read += r.bytesRead;
+        if (size > CHUNKED_BYTES && !IMAGE_EXTS.has(extname(abs).toLowerCase())) seen = await readWindow(abs, offset, maxLines);
+        if (!seen) {
+          const fh = await open(abs, "r");
+          try {
+            const all = Buffer.alloc(size);
+            let read = 0;
+            while (read < size) {
+              const r = await fh.read(all, read, size - read, read);
+              if (r.bytesRead === 0) break;
+              read += r.bytesRead;
+            }
+            whole = all.subarray(0, read);
+          } finally {
+            await fh.close();
           }
-          buf = buf.subarray(0, read);
-        } finally {
-          await fh.close();
         }
       } catch (e) {
         return errorResult(`Cannot read ${abs}: ${errorMessage(e)}`);
       }
-      if (looksBinary(buf) || IMAGE_EXTS.has(extname(abs).toLowerCase())) {
-        if (sniffImageKind(buf.subarray(0, 16)) !== undefined) {
-          const checked = sniffImageBytes(buf, maxImageBytes);
-          if ("error" in checked) return errorResult(`Cannot view image ${abs}: ${checked.error}`);
-          return {
-            content: [
-              { type: "text", text: `Image ${abs} (${checked.mediaType}, ${checked.bytes} bytes)` },
-              { type: "image", data: buf.toString("base64"), mediaType: checked.mediaType },
-            ],
-            details: { path: abs, mediaType: checked.mediaType, bytes: checked.bytes, image: true },
-          };
+      if (whole) {
+        const buf = whole;
+        if (looksBinary(buf) || IMAGE_EXTS.has(extname(abs).toLowerCase())) {
+          if (sniffImageKind(buf.subarray(0, 16)) !== undefined) {
+            const checked = sniffImageBytes(buf, maxImageBytes);
+            if ("error" in checked) return errorResult(`Cannot view image ${abs}: ${checked.error}`);
+            return {
+              content: [
+                { type: "text", text: `Image ${abs} (${checked.mediaType}, ${checked.bytes} bytes)` },
+                { type: "image", data: buf.toString("base64"), mediaType: checked.mediaType },
+              ],
+              details: { path: abs, mediaType: checked.mediaType, bytes: checked.bytes, image: true },
+            };
+          }
+          if (looksBinary(buf)) return errorResult(`${abs} looks like a binary file; read only handles text or png/jpg/gif/webp images.`);
         }
-        if (looksBinary(buf)) return errorResult(`${abs} looks like a binary file; read only handles text or png/jpg/gif/webp images.`);
+        const all = splitLines(buf.toString("utf8"));
+        seen = { lines: all.slice(offset - 1, offset - 1 + maxLines), total: all.length, bytes: buf.length, hash: hashContent(buf) };
       }
+      const { lines: window, total, bytes: fileBytes, hash } = seen!;
       // What the model is about to see: remember it, so edit/write can tell whether the file moved on since.
-      options.fileState?.recordRead(abs, { mtimeMs, size: buf.length }, hashContent(buf));
+      options.fileState?.recordRead(abs, { mtimeMs, size: fileBytes }, hash);
 
-      const lines = splitLines(buf.toString("utf8"));
-      const total = lines.length;
       if (total === 0) return textResult("[file is empty]", { path: abs, totalLines: 0 });
       if (offset > total) {
         return errorResult(`offset ${offset} is beyond the end of the file (${total} lines).`);
       }
 
-      const maxLines = Math.min(limit ?? MAX_LINES, MAX_LINES);
       const out: string[] = [];
       let bytes = 0;
       let cutLine = false;
       let cutByCap = false;
-      for (let i = offset - 1; i < total && out.length < maxLines; i++) {
-        const line = lines[i]!;
+      for (const line of window) {
         const cost = byteLength(line) + 1;
         if (bytes + cost > MAX_BYTES) {
           cutByCap = true;
@@ -131,7 +214,8 @@ export function createReadTool(options: {
         const target = join(options.outputsDir, `${safeFileName(toolCallId)}.txt`);
         try {
           await mkdir(options.outputsDir, { recursive: true, mode: 0o700 });
-          await writeFile(target, buf, { mode: 0o600 });
+          if (whole) await writeFile(target, whole, { mode: 0o600 });
+          else await copyFile(abs, target);
           if (process.platform !== "win32") await chmod(target, 0o600).catch(() => {});
           spillPath = target;
         } catch {

@@ -2,8 +2,8 @@
 
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
-import { parseFrontmatter } from "./frontmatter";
-import { errnoCode, errorMessage } from "./util";
+import { errnoCode, errorMessage } from "../shared/errors";
+import { parseFrontmatter } from "../shared/frontmatter";
 
 export const SKILL_FILE = "SKILL.md";
 export const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;

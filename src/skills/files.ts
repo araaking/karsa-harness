@@ -2,8 +2,8 @@
 
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative } from "node:path";
+import { errnoCode } from "../shared/errors";
 import { SKILL_FILE } from "./discover";
-import { errnoCode } from "./util";
 
 /** A supporting file shown by `skill_view`: at most this many bytes and lines. */
 export const MAX_VIEW_BYTES = 50 * 1024;

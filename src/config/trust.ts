@@ -4,42 +4,16 @@
 // a missing or unreadable file means "nothing trusted" on reads, while writes refuse to clobber
 // a corrupt store.
 
-import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import path, { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { atomicWriteFileSync } from "../shared/atomic-file";
+import { realExistingSync } from "../shared/real-path";
 import { trustPath } from "./paths";
 
+/** Symlinks are followed only for paths of the platform we run on. */
 function resolveRealForPlatform(folder: string, platform: string): string {
-  const api = platform === "win32" ? path.win32 : path.posix;
-  const lexical = api.resolve(folder);
-  if (platform !== process.platform) return lexical;
-
-  let current = lexical;
-  let tail: string[] = [];
-  for (let hops = 0; hops <= 32; hops++) {
-    try {
-      const st = lstatSync(current);
-      if (st.isSymbolicLink()) {
-        const dest = api.resolve(api.dirname(current), readlinkSync(current));
-        current = tail.length > 0 ? api.join(dest, ...tail) : dest;
-        tail = [];
-        continue;
-      }
-      const real = realpathSync(current);
-      return tail.length > 0 ? api.join(real, ...tail) : real;
-    } catch (e) {
-      const code = (e as { code?: unknown } | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        const parent = api.dirname(current);
-        if (parent === current) return tail.length > 0 ? api.join(current, ...tail) : current;
-        tail.unshift(api.basename(current));
-        current = parent;
-        continue;
-      }
-      return tail.length > 0 ? api.join(current, ...tail) : current;
-    }
-  }
-  return lexical;
+  const lexical = (platform === "win32" ? path.win32 : path.posix).resolve(folder);
+  return platform === process.platform ? (realExistingSync(lexical) ?? lexical) : lexical;
 }
 
 /** Canonical key for a trusted folder: resolved (via realpath on the host OS), slash-normalised, case-folded on Windows. */
@@ -87,25 +61,11 @@ export function setFolderTrusted(home: string, folder: string, trusted: boolean,
   const key = trustKey(folder, platform);
   if (trusted) folders.add(key);
   else folders.delete(key);
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  try {
-    // Owner-only on POSIX (no-op on Windows): the list shows which folders the user trusts.
-    writeFileSync(
-      tmp,
-      JSON.stringify({ version: 1, folders: [...folders].sort() }, null, 2) + "\n",
-      process.platform === "win32" ? "utf8" : { encoding: "utf8", mode: 0o600 },
-    );
-    renameSync(tmp, file);
-  } catch (e) {
-    try {
-      unlinkSync(tmp);
-    } catch {}
-    throw e;
-  }
+  // Owner-only: the list shows which folders the user trusts.
+  atomicWriteFileSync(file, `${JSON.stringify({ version: 1, folders: [...folders].sort() }, null, 2)}\n`, {
+    mode: 0o600,
+    forceMode: true,
+    dirMode: 0o700,
+  });
   return folders;
-}
-
-export function trustStoreExists(home: string): boolean {
-  return existsSync(trustPath(home));
 }

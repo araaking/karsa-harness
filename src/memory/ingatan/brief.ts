@@ -1,5 +1,3 @@
-import type { ContextProvider } from "../../core/hooks";
-
 /** Wraps the brief text for the first user message; an empty brief yields no block. */
 export function wrapBrief(text: string): string | undefined {
   const trimmed = text.trim();
@@ -31,12 +29,4 @@ export async function fetchBrief(call: CallFn): Promise<BriefResult> {
   const text = res.texts.join("\n");
   const id = parseBriefIdentity(text);
   return { block: wrapBrief(text), label: id ? `ingatan: ${id.business} / ${id.agent}` : undefined };
-}
-
-export function createBriefContextProvider(block: string | undefined): ContextProvider {
-  return {
-    async blocks() {
-      return block === undefined ? [] : [block];
-    },
-  };
 }

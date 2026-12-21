@@ -114,6 +114,7 @@ cwd = "/tmp/work"
         maxIterations: 5,
         onExit: false,
         exitTimeoutS: 12.5,
+        autoAcceptSkills: false,
         model: "rev-m",
         provider: "anthropic",
         apiKeyEnv: "REV_KEY",

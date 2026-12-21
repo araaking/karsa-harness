@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../../src/cli/cli";
-import { AcpPeer, tick, type Msg } from "../acp/helpers";
+import { AcpPeer, tick } from "../acp/helpers";
 import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
 import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 

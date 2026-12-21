@@ -833,3 +833,15 @@ describe("protected targets: .git and Karsa's data folder (BUG-25)", () => {
     });
   });
 });
+
+describe("permission request detail", () => {
+  test("the full text goes along with a cut summary", async () => {
+    const { ask, requests } = answering(select("reject_once"));
+    const { gate } = makeGate({ mode: "interactive", ask });
+    const call = bash("echo a\nmake deploy");
+    await gate({ ...call, describe: { ...call.describe!, detail: "echo a\nmake deploy" } }, signal);
+    await gate(bash("make"), signal);
+    expect(requests[0]?.detail).toBe("echo a\nmake deploy");
+    expect(requests[1]?.detail).toBeUndefined();
+  });
+});

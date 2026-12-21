@@ -8,7 +8,7 @@ function logText(entries: readonly SessionEntry[]): string {
 }
 
 /** Runs a first agent, then resumes a second one from what the first logged. */
-async function firstThenResume(opts: { onSessionStart?: () => void; blocks?: () => string[] } = {}) {
+async function firstThenResume() {
   const first = makeAgent([toolCallTurn([{ id: "a", name: "t", args: {} }], { usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 } }), textReply("done")], {
     tools: [textTool("t", () => "r")],
     costOf: () => 0.25,

@@ -1,6 +1,8 @@
+import { redactSecrets } from "../../core";
 import type { Tool, ToolResult } from "../../core/types";
 import type { ContextProvider, TurnSnapshot } from "../../core/hooks";
 import type { Message } from "../../core";
+import { errorMessage } from "../../shared/errors";
 import type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "../types";
 import { fetchBrief, parseBriefIdentity } from "./brief";
 import { runCli, type CliRunner } from "./cli-runner";
@@ -8,19 +10,6 @@ import { judgeDoctor, parseDoctorOutput } from "./doctor";
 import { captureEpisode } from "./episode";
 import { connectMcp, type McpConnection, type McpConnectOptions } from "./mcp";
 import { MIN_VERSION, isVersionSupported, parseVersion } from "./version";
-
-export interface IngatanSettings {
-  /** Executable name or path. Default "ingatan". */
-  command?: string;
-  /** Extra environment for every child process (tests pass the sandbox here). */
-  env?: Record<string, string>;
-  /** Automatically call `recall` before each prompt (default true). */
-  auto_recall?: boolean;
-  /** Token budget for auto-recalled context per prompt (default 1200). */
-  recall_budget_tokens?: number;
-  /** Automatically pass explicit directives ("remember:", "ingat ya:", "catat:") to `remember` (default true). */
-  directive_capture?: boolean;
-}
 
 /** Test seams; production code uses the defaults. */
 export interface IngatanDeps {
@@ -30,11 +19,16 @@ export interface IngatanDeps {
   cwd?: string;
   /** Receives background problems (for example a failed episode capture). */
   onWarning?: (message: string) => void;
+  /** How long a prompt waits for recalled facts. Default 3 s. */
+  recallTimeoutMs?: number;
 }
 
 export const TOOL_PREFIX = "ingatan_";
 export const REQUIRED_TOOLS = ["recall", "remember"] as const;
 const PENDING_WAIT_MS = 5_000;
+const RECALL_TIMEOUT_MS = 3_000;
+const DIRECTIVE_MAX_LINES = 3;
+const DIRECTIVE_MAX_CHARS = 400;
 
 export const EPISODE_UNSUPPORTED_WARNING =
   "the installed ingatan cannot record conversations; upgrade ingatan to enable it";
@@ -80,7 +74,7 @@ export function buildGuidance(serverToolNames: Iterable<string>): string {
 
 const DEFAULT_RECALL_BUDGET_TOKENS = 1_200;
 const FACT_ID_RE = /\bf_[0-9a-f]{8,16}\b/gi;
-const DIRECTIVE_RE = /^\s*(?:remember|note|ingat(?:\s+ya)?|catat)\s*:\s*(.+)|^\s*ingat\s+bahwa\s+(.+)/gim;
+const DIRECTIVE_RE = /^(?:(?:remember|note|ingat(?:\s+ya)?|catat)\s*:|ingat\s+bahwa\s)\s*(\S.*)$/i;
 const DISCONNECT_RE = /closed|epipe|econnreset|broken pipe|not connected|\beof\b|connection/i;
 
 function parseSettings(settings: Record<string, unknown>): {
@@ -113,13 +107,26 @@ function extractFactIds(text: string): string[] {
   return [...out];
 }
 
-function extractDirectives(text: string): string[] {
-  const out: string[] = [];
-  for (const m of text.matchAll(DIRECTIVE_RE)) {
-    const body = (m[1] ?? m[2] ?? "").trim();
-    if (body !== "") out.push(body);
-  }
-  return out;
+/**
+ * The fact a typed prompt asks to remember: only the first line, and only of a short prompt, so a
+ * pasted log or README never counts.
+ */
+function extractDirective(prompt: string): string | undefined {
+  const text = prompt.trim();
+  if (text.length > DIRECTIVE_MAX_CHARS) return undefined;
+  const lines = text.split(/\r?\n/);
+  if (lines.length > DIRECTIVE_MAX_LINES) return undefined;
+  return DIRECTIVE_RE.exec(lines[0]!)?.[1]?.trim();
+}
+
+/** `work`, but rejects as soon as `signal` aborts even when `work` ignores it. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function trimToBudget(text: string, maxTokens: number): string {
@@ -156,10 +163,6 @@ function formatDoctorLine(c: Check): string {
   return [`[${c.status}] ${c.name}${first ? `: ${first}` : ""}`, ...rest.map((l) => `       ${l}`)].join("\n");
 }
 
-function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
 export function createIngatanProvider(
   rawSettings: Record<string, unknown> = {},
   deps: IngatanDeps = {},
@@ -167,8 +170,15 @@ export function createIngatanProvider(
   const { command, env, autoRecall, recallBudgetTokens, directiveCapture } = parseSettings(rawSettings);
   const runner = deps.runner ?? runCli;
   const connect = deps.connect ?? connectMcp;
+  const recallTimeoutMs = deps.recallTimeoutMs ?? RECALL_TIMEOUT_MS;
 
-  const mcpOptions = (cwd: string): McpConnectOptions => ({ command, args: ["serve"], cwd, env });
+  const mcpOptions = (cwd: string, baseEnv?: StartContext["env"]): McpConnectOptions => ({
+    command,
+    args: ["serve"],
+    cwd,
+    env,
+    ...(baseEnv ? { baseEnv } : {}),
+  });
 
   /** Runs `<command> --version`; undefined when the command cannot be run. */
   async function detect(cwd: string): Promise<{ version: string | undefined; raw: string } | undefined> {
@@ -232,8 +242,13 @@ export function createIngatanProvider(
   }
 
   /** True when `episode capture` exists in the installed build. Capabilities, not version numbers. */
-  async function episodeSupported(cwd: string): Promise<boolean> {
-    const res = await runner(command, ["episode", "capture", "--help"], { cwd, env, timeoutMs: 60_000 });
+  async function episodeSupported(cwd: string, baseEnv?: StartContext["env"]): Promise<boolean> {
+    const res = await runner(command, ["episode", "capture", "--help"], {
+      cwd,
+      env,
+      timeoutMs: 60_000,
+      ...(baseEnv ? { baseEnv } : {}),
+    });
     return res.code === 0;
   }
 
@@ -394,14 +409,14 @@ export function createIngatanProvider(
 
   async function start(ctx: StartContext): Promise<MemorySession> {
     const warn = (m: string) => (ctx.onWarning ?? deps.onWarning)?.(m);
-    let conn = await connect(mcpOptions(ctx.cwd));
+    let conn = await connect(mcpOptions(ctx.cwd, ctx.env));
     let reconnecting: Promise<McpConnection> | undefined;
     let reconnectWarned = false;
     const reconnect = (): Promise<McpConnection> => {
       reconnecting ??= (async () => {
         const prev = conn;
         await prev.close().catch(() => {});
-        const next = await connect(mcpOptions(ctx.cwd));
+        const next = await connect(mcpOptions(ctx.cwd, ctx.env));
         conn = next;
         reconnectWarned = false;
         return next;
@@ -442,6 +457,7 @@ export function createIngatanProvider(
     const servedIds = new Set<string>(brief.block ? extractFactIds(brief.block) : []);
     const rememberedDirectives = new Set<string>();
     let briefServed = false;
+    let slowRecallWarned = false;
 
     const tools: Tool[] = conn.tools
       .filter((t) => t.name !== "brief")
@@ -472,59 +488,84 @@ export function createIngatanProvider(
         return tool;
       });
 
-    const contextProvider: ContextProvider = {
-      scope: "prompt",
-      async blocks(query?: string): Promise<string[]> {
-        const out: string[] = [];
-        if (!briefServed) {
-          briefServed = true;
-          if (brief.block !== undefined) out.push(brief.block);
-        }
-        const q = query?.trim() ?? "";
-        if (q === "") return out;
-        if (directiveCapture && rememberTool) {
-          for (const d of extractDirectives(q)) {
-            if (rememberedDirectives.has(d)) continue;
-            rememberedDirectives.add(d);
-            try {
-              await callWithReconnect("remember", { text: d });
-            } catch (e) {
-              warn(`Memory: directive remember failed: ${errorMessage(e)}`);
-            }
-          }
-        }
-        if (autoRecall && recallTool) {
-          try {
-            const args: Record<string, unknown> = { query: q };
-            if (recallSupportsSkipServed && servedIds.size > 0) args.skip_served = [...servedIds];
-            const res = await callWithReconnect("recall", args);
-            if (!res.isError) {
-              const joined = res.texts.join("\n").trim();
-              if (!isEmptyRecall(joined)) {
-                for (const id of extractFactIds(joined)) servedIds.add(id);
-                out.push(`<ingatan-recall>\n${trimToBudget(joined, recallBudgetTokens)}\n</ingatan-recall>`);
-              }
-            }
-          } catch (e) {
-            warn(`Memory: auto-recall failed: ${errorMessage(e)}`);
-          }
-        }
-        return out;
-      },
-    };
-
     const pending = new Set<Promise<void>>();
     const track = (job: Promise<void>) => {
       pending.add(job);
       void job.finally(() => pending.delete(job));
     };
-    // Probe capture support in the background; never delays start().
-    const supported: Promise<boolean> = episodeSupported(ctx.cwd).catch(() => false);
-    track(
-      supported.then((ok) => {
-        if (!ok) warn(EPISODE_UNSUPPORTED_WARNING);
-      }),
-    );
+
+    /** Saves a typed directive. Never throws; a text that holds a secret is not sent at all. */
+    async function saveDirective(text: string, signal?: AbortSignal): Promise<void> {
+      rememberedDirectives.add(text);
+      if (redactSecrets(text) !== text) {
+        warn("Memory: that was not saved because it looks like it holds a secret.");
+        return;
+      }
+      try {
+        const res = await callWithReconnect("remember", { text }, signal);
+        if (res.isError) throw new Error(res.texts.join("\n"));
+      } catch (e) {
+        warn(`Memory: directive remember failed: ${errorMessage(e)}`);
+      }
+    }
+
+    /** Recalled facts for a prompt, or nothing when they do not arrive in time or the prompt is cancelled. */
+    async function recall(query: string, signal?: AbortSignal): Promise<string | undefined> {
+      const args: Record<string, unknown> = { query };
+      if (recallSupportsSkipServed && servedIds.size > 0) args.skip_served = [...servedIds];
+      const budget = AbortSignal.timeout(recallTimeoutMs);
+      const stop = signal ? AbortSignal.any([signal, budget]) : budget;
+      try {
+        const res = await untilAborted(callWithReconnect("recall", args, stop), stop);
+        if (res.isError) return undefined;
+        const joined = res.texts.join("\n").trim();
+        if (isEmptyRecall(joined)) return undefined;
+        for (const id of extractFactIds(joined)) servedIds.add(id);
+        return `<ingatan-recall>\n${trimToBudget(joined, recallBudgetTokens)}\n</ingatan-recall>`;
+      } catch (e) {
+        if (signal?.aborted) return undefined;
+        if (!budget.aborted) warn(`Memory: auto-recall failed: ${errorMessage(e)}`);
+        else if (!slowRecallWarned) {
+          slowRecallWarned = true;
+          warn(`Memory: recall took longer than ${recallTimeoutMs / 1000} s; going on without recalled facts.`);
+        }
+        return undefined;
+      }
+    }
+
+    const contextProvider: ContextProvider = {
+      scope: "prompt",
+      async blocks(query?: string, signal?: AbortSignal): Promise<string[]> {
+        if (signal?.aborted) return [];
+        const out: string[] = [];
+        const serveBrief = !briefServed && brief.block !== undefined;
+        if (serveBrief) out.push(brief.block!);
+        briefServed = true;
+        const q = query?.trim() ?? "";
+        if (q === "") return out;
+        if (directiveCapture && rememberTool) {
+          const directive = extractDirective(q);
+          if (directive !== undefined && !rememberedDirectives.has(directive)) track(saveDirective(directive));
+        }
+        if (autoRecall && recallTool) {
+          const block = await recall(q, signal);
+          if (block !== undefined) out.push(block);
+        }
+        // A cancelled prompt drops these blocks, so the brief is still owed.
+        if (signal?.aborted && serveBrief) briefServed = false;
+        return out;
+      },
+    };
+
+    // Probed at the first capture, so a session that never records pays nothing.
+    let supported: Promise<boolean> | undefined;
+    const captureSupported = () =>
+      (supported ??= episodeSupported(ctx.cwd, ctx.env)
+        .catch(() => false)
+        .then((ok) => {
+          if (!ok) warn(EPISODE_UNSUPPORTED_WARNING);
+          return ok;
+        }));
     // One `episode capture` at a time, in turn order: a prompt right after another must not start a
     // second Python process or let episodes land swapped.
     let captureChain: Promise<void> = Promise.resolve();
@@ -534,31 +575,26 @@ export function createIngatanProvider(
       contextProvider,
       tools,
       async flush(dropped: Message[], signal: AbortSignal) {
-        if (!rememberTool || dropped.length === 0) return;
+        if (!rememberTool || !directiveCapture) return;
         const candidates: string[] = [];
         for (const m of dropped) {
           if (m.role !== "user") continue;
-          const text = m.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
-          for (const d of extractDirectives(text)) {
-            if (!rememberedDirectives.has(d)) candidates.push(d);
-          }
+          // The typed text is the last part; the parts before it are injected context blocks.
+          const typed = m.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).at(-1);
+          const directive = extractDirective(typed ?? "");
+          if (directive !== undefined && !rememberedDirectives.has(directive)) candidates.push(directive);
         }
         for (const item of candidates.slice(0, 10)) {
           if (signal.aborted) return;
-          rememberedDirectives.add(item);
-          try {
-            await callWithReconnect("remember", { text: item }, signal);
-          } catch (e) {
-            warn(`Memory: pre-compaction flush failed: ${errorMessage(e)}`);
-          }
+          await saveDirective(item, signal);
         }
       },
       async onTurnEnd(snapshot: TurnSnapshot) {
         if (snapshot.stopReason !== "end_turn" || snapshot.userText.trim() === "") return;
         const job = captureChain.then(async () => {
-          if (!(await supported)) return;
+          if (!(await captureSupported())) return;
           const r = await captureEpisode(
-            { runner, command, cwd: ctx.cwd, env },
+            { runner, command, cwd: ctx.cwd, env, ...(ctx.env ? { baseEnv: ctx.env } : {}) },
             { userText: snapshot.userText, assistantText: snapshot.assistantText, sessionId: snapshot.sessionId },
           );
           if (!r.ok) warn(`Memory: episode capture failed: ${r.error}`);

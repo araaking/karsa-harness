@@ -2,10 +2,128 @@
 
 All notable changes to Karsa Harness are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions follow the milestones in
-[docs/PLAN.md](docs/PLAN.md). The npm package version is still `0.0.0` (unpublished);
+[docs/PLAN.md](docs/PLAN.md). The package version is `0.5.0-dev` (private, unpublished);
 entries are keyed by commit until the first release.
 
 ## [Unreleased]
+
+### Fixed, Changed & Added — Whole-harness audit (2026-12-21)
+
+**Behaviour that changed (read this when you upgrade)**
+
+- Skill changes made by a background review are no longer used at once. They wait in
+  `<home>/skills-pending/` for `karsa skills pending | accept <name> | reject <name>`;
+  `[review] auto_accept_skills = true` restores the old behaviour.
+- `[review] base_url` that differs from the main one now requires its own `api_key_env` (`""` sends no
+  key), so the main provider's key can never go to another host.
+- Unknown keys and wrong types in `[memory.ingatan]` and `[memory.mcp]` are errors, like everywhere
+  else in the config (`memoryConfigOptions` in `src/memory/index.ts`).
+- `karsa serve` always needs a token. Without `--token` or `KARSA_WEB_TOKEN` a random one is made and
+  printed in the URL.
+- A session that is open in another process is refused at open, not at the first write.
+- Permission and trust prompts in the terminal need Enter; a digit only moves the cursor.
+- `auto` mode and `--allow-all` ask (and deny unattended) for a bash command that names a secret file.
+- Checkpoints older than 14 days, or beyond the newest 20 sessions, are deleted at session start.
+- `karsa run` exits with 3 when it stops at a limit and with 130 when it is interrupted (both were 1),
+  and `--json` ends with a `{"type":"result",…}` line after `agent_end`.
+- Markdown commands named `compact`, `diff` or `handoff` are skipped: those names are built in now.
+
+**Security**
+
+- Git commands in an untrusted folder ask when the repository's config can run programs (hooks,
+  `core.fsmonitor`, filters, aliases); command wrappers are unwrapped before the rules are applied
+  (`src/permissions/`). Saved "always" prefixes and session grants never cover secret files.
+- MCP: secrets of the environment are hidden from servers an ACP client hands over; `env:NAME` values
+  are read only from the user's own config; images and schemas are validated and size-capped; the
+  process tree of a launcher (`npx`, `uvx`) is killed on close.
+- Web UI: strict loopback `Host`/`Origin` check, JSON content type required, CSP and security headers,
+  constant-time token comparison.
+- Terminal control sequences are removed from model text, tool output, MCP names and skill names
+  before they are printed, also when a sequence is split over two stream chunks.
+- `import_url` refuses more IPv6 ranges and gives up after 60 s in total.
+- Memory instructions ("remember: …") are taken only from the first line of a short prompt, and text
+  that looks like a secret is not saved. Memories written by a review carry `[src:review]`.
+- Checkpoint repositories are owner-only, never store secret files, and never run the hooks or
+  filters of nested repositories.
+
+**Bugs**
+
+- `/undo`: going back twice and then prompting again restored the wrong state; files that were ignored
+  when they were made are no longer deleted by an undo of the `.gitignore` that ignored them; file
+  bytes are kept exactly (`src/cli/store/checkpoint*.ts`). Closing a session waits up to 2 s for a
+  snapshot that is still being written.
+- Compaction kept neither the first request nor an earlier summary; an automatic compaction could run
+  again on every call. It now aims below 60% of the window and waits for 10% growth.
+- Failed, cancelled and empty model calls are counted in the cost; sub-agents share one budget with
+  the parent instead of each getting the rest of it.
+- A message too large for the window is refused with a clear error before it is sent. Ctrl+C works
+  while memory or context is still loading.
+- Fallback cooldown errors name the reason; DeepSeek `reasoning_content` is replayed.
+- Chat: a multi-line paste stays one message, wide characters and emoji are edited and wrapped by
+  their real width, end of input cancels a prompt, SIGTERM/SIGHUP restore the terminal, close the
+  session and exit 143/129, and a crash restores the terminal and exits 1.
+- `/queue` while nothing runs is a normal turn. `/compact <what to keep>` steers the summary.
+- Telegram: one question at a time per chat, a late reply never answers an older question, 429 is
+  retried, and a slow turn shows "typing" and a status line.
+- ACP: `session/load` waits for a pending close, cancel works during slash expansion, input lines are
+  limited to 64 MB, permission questions show the whole command.
+- `karsa update` repeats an install that failed before; update and installers use
+  `bun install --production --frozen-lockfile`. `karsa mcp` keeps `config.toml.bak`.
+- `[verify]` runs once, after the last edit of a batch. Only one permission question or `ask_user`
+  is open at a time.
+- An oversized `AGENTS.md` keeps whole sections and lists the ones left out instead of being cut in
+  the middle.
+
+**Performance**
+
+- Start-up loads only what the command needs, which halves it: `karsa --version` 77 → 32 ms,
+  `karsa chat --help` 234 → 117 ms, and memory at start 59 → 40 MB (medians, from source, one Linux
+  machine). The MCP SDK loads when a server connects.
+  Closure tests in `test/architecture.test.ts` keep it that way.
+- Old tool output is pruned in steps of at least 16k tokens that line up with Anthropic cache
+  breakpoints, and old long tool arguments are shortened: 876k instead of 1,793k input units in a
+  simulated long session with a 200k window.
+- `bash` output is condensed before it goes to the model (equal lines, progress bars, numbered
+  noise; `[bash] condense`); the full text stays on disk and the last 40 lines of a
+  failed command are never folded.
+- The web UI streams deltas: 0.1 MB instead of 40.7 MB for a 20 KB answer. Slow browsers get
+  backpressure, idle sessions close after 15 minutes, at most 8 are live.
+- The session log is fsynced at prompts, turn ends, compactions and close instead of every entry.
+- `read` streams files over 1 MB in 64 KB chunks. The `models.dev` registry, the clipboard and memory
+  recall (3 s) no longer hold up a prompt; a background review starts after 25 s of quiet.
+
+**Added**
+
+- `karsa run` as a contract for scripts and CI: prompt from stdin (`-p -`), `--resume`, `--max-cost`,
+  `--max-turns`, a result line with usage, cost and denied calls, and documented exit codes.
+- Spending caps over all sessions (`[limits] max_cost_usd_per_day`, `max_cost_usd_per_month`) and the
+  ledger behind them (`<home>/spend/`), reviews and sub-agents included. `karsa stats [--days n]` reads it.
+- `/diff [all]` and a line after each turn that changed files; `/handoff [focus]` continues in a new
+  session from a brief. `/compact` now also works in the web UI, Telegram and ACP.
+- `[notify]`: terminal bell and/or a command when a long prompt ends or a question waits.
+- `karsa chat` shows its header and composer at once and connects memory and MCP behind it. A block
+  pasted while the model works is one message, and unsent text returns in the next composer.
+- Path-scoped project rules: `.agents/rules/*.md` with `paths:` globs, added once to the result of the
+  first `read`/`write`/`edit` of a matching file (`src/prompt/path-rules.ts`).
+- `CLAUDE.md` as a fallback for `AGENTS.md`, `@file.md` imports, `[instructions] files / max_chars`.
+- `karsa perm test [--mode m] [--permission m] [--allow x] "<command>"`: the permission decision and
+  its reason, without running anything (exit 0 allow, 3 ask, 4 deny).
+- `ask_user` in the web UI; `[mcp.servers.<name>] headers`; `karsa mcp add --env KEY`.
+- Chat: Alt+Enter / Ctrl+J for a new line, word keys, `e` to scroll a long command in a question.
+
+**Structure**
+
+- New leaf layer `src/shared/` for code that existed two to five times (atomic writes, process-tree
+  kill, terminal text, HTTP bodies, error text). `src/cli/chat.ts`, `session.ts`, `web.ts`,
+  `telegram.ts` and `src/config/load.ts` are split into small modules; import rules cover `import()`
+  and new folders.
+- `src/cli/` is split into `commands/`, `frontends/{chat,acp,web,telegram}/`, `session/`, `store/` and
+  `ui/`, and the architecture test keeps their direction. `acp-store.ts` is now `store/session-list.ts`,
+  `registry.ts` is `store/models-cache.ts`. Paths in older entries below are the old ones.
+- One slash pipeline for every front end (`host.dispatchLine()`, `session/host-commands.ts`).
+- The typecheck covers `scripts/` and rejects unused locals and parameters.
+- `package.json`: version `0.5.0-dev`, `private`, `engines.bun >= 1.4.5`, scripts `test:unit` and
+  `test:e2e`. No new dependencies. Added a CI workflow (`.github/workflows/ci.yml`).
 
 ### Changed & Added — Terminal UI redesign (2026-12-21)
 

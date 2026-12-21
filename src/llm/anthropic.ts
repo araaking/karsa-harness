@@ -12,20 +12,20 @@
 // a signed block can cause 400s in a tool loop). Unsigned thinking is dropped on the way out.
 // `redacted_thinking` and any future block types stay opaque and replay verbatim.
 
+import { errorMessage } from "../shared/errors";
 import {
   defaultFetch,
   defaultSleep,
-  errorText,
   parseToolArgs,
   redact,
   textOf,
   type FetchFn,
   type SleepFn,
 } from "./http";
-import { fetchWithRetry } from "./retry";
 import { parseSse } from "./sse";
-import { RequestGuard, type TimeoutOptions } from "./timeouts";
-import { errorEvent, httpErrorEvent, networkErrorEvent } from "./overflow";
+import { guardedClient, postStream } from "./stream-common";
+import type { RequestGuard, TimeoutOptions } from "./timeouts";
+import { errorEvent, networkErrorEvent } from "./overflow";
 import type {
   AssistantMessage,
   Content,
@@ -79,15 +79,18 @@ interface WireMessage {
  * results of one assistant turn in ONE user message). `tool_result` blocks go first in a user message.
  * Opaque blocks of this provider are replayed verbatim in place; those of other providers are skipped.
  */
-export function toWireMessages(messages: Message[]): WireMessage[] {
+export function toWireMessages(messages: Message[], anchors?: readonly number[]): WireMessage[] {
   const out: WireMessage[] = [];
+  let marked = false;
   const push = (role: WireMessage["role"], blocks: WireBlock[]): void => {
     if (blocks.length === 0) return;
+    if (marked) markLast(blocks);
     const last = out[out.length - 1];
     if (last && last.role === role) last.content.push(...blocks);
     else out.push({ role, content: [...blocks] });
   };
-  for (const m of messages) {
+  for (const [index, m] of messages.entries()) {
+    marked = anchors?.includes(index) === true;
     if (m.role === "tool") {
       const text = textOf(m.content);
       const block: WireBlock = { type: "tool_result", tool_use_id: m.toolCallId };
@@ -97,13 +100,13 @@ export function toWireMessages(messages: Message[]): WireMessage[] {
         // silently would also leave an image-only result with no content at all.
         const parts: WireBlock[] = [];
         for (const c of m.content) {
-          if (c.type === "text" && c.text !== "") parts.push({ type: "text", text: c.text });
+          if (c.type === "text" && c.text.trim() !== "") parts.push({ type: "text", text: c.text });
           else if (c.type === "image") {
             parts.push({ type: "image", source: { type: "base64", media_type: c.mediaType, data: c.data } });
           }
         }
         block.content = parts;
-      } else if (text !== "") {
+      } else if (text.trim() !== "") {
         block.content = text;
       }
       if (m.isError) block.is_error = true;
@@ -114,9 +117,9 @@ export function toWireMessages(messages: Message[]): WireMessage[] {
       const blocks: WireBlock[] = [];
       for (const c of m.content) {
         if (c.type === "text") {
-          if (c.text !== "") blocks.push({ type: "text", text: c.text });
+          if (c.text.trim() !== "") blocks.push({ type: "text", text: c.text });
         } else if (c.type === "tool_call") {
-          blocks.push({ type: "tool_use", id: c.id, name: c.name, input: c.args ?? {} });
+          blocks.push({ type: "tool_use", id: c.id, name: c.name, input: isRecord(c.args) ? c.args : {} });
         } else if (c.type === "thinking") {
           // Only signed thinking may be replayed; the API rejects unsigned blocks.
           if (c.signature !== undefined && c.signature !== "") {
@@ -140,6 +143,16 @@ export function toWireMessages(messages: Message[]): WireMessage[] {
 /** Block types that cannot carry `cache_control`. */
 const UNCACHEABLE = new Set(["thinking", "redacted_thinking"]);
 
+/** Puts a cache breakpoint on the last block that can carry one (on a copy: blocks may be history objects). */
+function markLast(blocks: WireBlock[]): void {
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i]!;
+    if (UNCACHEABLE.has(b.type)) continue;
+    blocks[i] = { ...b, cache_control: EPHEMERAL };
+    return;
+  }
+}
+
 /**
  * Appends the ephemeral trailer as a final text block of the last wire message. When caching is on,
  * the last real (cacheable) block gets an explicit breakpoint first, so everything before the
@@ -150,14 +163,7 @@ export function withTrailer(messages: WireMessage[], trailer: string | undefined
   const out = messages.slice();
   const last = out[out.length - 1]!;
   const blocks = last.content.slice();
-  if (cache) {
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      const b = blocks[i]!;
-      if (UNCACHEABLE.has(b.type)) continue;
-      blocks[i] = { ...b, cache_control: EPHEMERAL };
-      break;
-    }
-  }
+  if (cache) markLast(blocks);
   blocks.push({ type: "text", text: `\n${trailer}` });
   out[out.length - 1] = { ...last, content: blocks };
   return out;
@@ -170,7 +176,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 function userBlocks(content: Content[]): WireBlock[] {
   const blocks: WireBlock[] = [];
   for (const c of content) {
-    if (c.type === "text" && c.text !== "") blocks.push({ type: "text", text: c.text });
+    if (c.type === "text" && c.text.trim() !== "") blocks.push({ type: "text", text: c.text });
     else if (c.type === "image") {
       blocks.push({ type: "image", source: { type: "base64", media_type: c.mediaType, data: c.data } });
     }
@@ -266,7 +272,12 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
         model: request.model,
         max_tokens: request.maxTokens ?? DEFAULT_MAX_TOKENS,
         stream: true,
-        messages: withTrailer(toWireMessages(request.messages), request.trailer, autoCache),
+        // Four breakpoints at most: the system block, the two prune boundaries and the end.
+        messages: withTrailer(
+          toWireMessages(request.messages, autoCache ? request.cacheAnchors?.slice(-2) : undefined),
+          request.trailer,
+          autoCache,
+        ),
       };
       // Without a trailer the top-level auto breakpoint lands on the last block, as before. With one,
       // the breakpoint sits explicitly on the last REAL block (see `withTrailer`) and the trailer
@@ -287,22 +298,8 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
       };
       const payload = JSON.stringify(body);
 
-      let res: Response;
-      try {
-        res = await fetchWithRetry(() => guard.send((s) => doFetch(url, { method: "POST", headers, body: payload, signal: s })), { signal, sleep });
-      } catch (e) {
-        if (signal.aborted) return;
-        yield networkErrorEvent(redact(`Network error: ${errorText(e)}`, secrets));
-        return;
-      }
-      if (!res.ok) {
-        yield await httpErrorEvent(res, secrets);
-        return;
-      }
-      if (!res.body) {
-        yield networkErrorEvent("Empty response body");
-        return;
-      }
+      const responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      if (!responseBody) return;
 
       const blocks = new Map<number, Block>();
       const usage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -312,7 +309,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
       let sawUsage = false;
 
       try {
-        const bodyStream = guard.watchBody(res.body);
+        const bodyStream = guard.watchBody(responseBody);
         for await (const sse of parseSse(bodyStream, guard.signal)) {
           let ev: WireEvent;
           try {
@@ -327,6 +324,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
             case "message_start":
               if (ev.message?.usage) sawUsage = true;
               applyUsage(usage, ev.message?.usage);
+              if (sawUsage) request.onUsage?.({ ...usage });
               break;
             case "content_block_start": {
               const cb = ev.content_block;
@@ -396,6 +394,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
               stopDetails = ev.delta?.stop_details ?? ev.stop_details ?? stopDetails;
               if (ev.usage) sawUsage = true;
               applyUsage(usage, ev.usage);
+              if (sawUsage) request.onUsage?.({ ...usage });
               break;
             case "message_stop":
               stopped = true;
@@ -416,7 +415,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
           yield networkErrorEvent(guard.idleMessage());
           return;
         }
-        yield networkErrorEvent(redact(`Stream interrupted: ${errorText(e)}`, secrets));
+        yield networkErrorEvent(redact(`Stream interrupted: ${errorMessage(e)}`, secrets));
         return;
       }
       if (signal.aborted) return;
@@ -476,14 +475,5 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
     }
   }
 
-  return {
-    async *stream(request: LlmRequest, signal: AbortSignal): AsyncGenerator<StreamEvent, void, void> {
-      const guard = new RequestGuard(signal, options);
-      try {
-        yield* run(request, signal, guard);
-      } finally {
-        guard.dispose();
-      }
-    },
-  };
+  return guardedClient(options, run);
 }

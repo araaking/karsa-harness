@@ -21,16 +21,18 @@ export {
   sessionsRoot,
   skillsDir,
   skillsBackupsDir,
+  spendDir,
+  spendLogPath,
   type SessionPick,
 } from "./paths";
-export { isFolderTrusted, loadTrustedFolders, setFolderTrusted, trustKey, trustStoreExists } from "./trust";
+export { isFolderTrusted, loadTrustedFolders, setFolderTrusted, trustKey } from "./trust";
 export {
-  ConfigError,
-  ConfigNotFoundError,
   DEFAULT_MAX_TIMEOUT_S,
   DEFAULT_MAX_TURNS,
   DEFAULT_COMPACTION,
   DEFAULT_CURATOR_INTERVAL,
+  DEFAULT_INSTRUCTIONS,
+  DEFAULT_NOTIFY,
   DEFAULT_MODE,
   DEFAULT_REVIEW,
   DEFAULT_SKILLS,
@@ -41,23 +43,15 @@ export {
   FALLBACK_POLICIES,
   LOOP_GUARD_MODES,
   LLM_PROVIDERS,
-  MAX_TIMEOUT_S,
   MAX_TOKENS_PARAMS,
   MCP_TRANSPORTS,
   MODES,
   PERMISSION_MODES,
-  isEnvVarName,
-  loadConfig,
-  parseConfig,
-  parseMcpFile,
-  stringifyConfig,
-  toToml,
-  writeConfig,
-  writeFileAtomic,
   type CompactionConfig,
   type Config,
   type ConfigRule,
   type FallbackPolicy,
+  type InstructionsConfig,
   type LoopGuardMode,
   type LlmConfig,
   type LlmFallbackConfig,
@@ -66,14 +60,34 @@ export {
   type McpServerConfig,
   type McpTransport,
   type ModeConfig,
+  type NotifyConfig,
   type ParseOptions,
   type PermissionMode,
   type PriceEntry,
   type ReviewConfig,
   type SessionModeName,
+  type SettingType,
   type SkillsConfig,
   type SubagentConfig,
   type TelegramConfig,
   type UiConfig,
   type VerifyConfig,
-} from "./load";
+} from "./schema";
+export {
+  ConfigError,
+  ConfigNotFoundError,
+  MAX_TIMEOUT_S,
+  isEnvVarName,
+} from "./toml";
+export {
+  loadConfig,
+  parseConfig,
+} from "./parse";
+export {
+  parseMcpFile,
+} from "./parse-mcp";
+export {
+  stringifyConfig,
+  toToml,
+  writeConfig,
+} from "./write";

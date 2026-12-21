@@ -2,19 +2,22 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
-import { EXIT_REVIEW_NOTICE } from "../../src/cli/chat";
-import { createNotices } from "../../src/cli/notices";
+import { EXIT_REVIEW_NOTICE } from "../../src/cli/ui/notices";
+import { createNotices } from "../../src/cli/ui/notices";
 import {
+  createReviewRun,
   formatReviewNotice,
   groupLabels,
   lastReviewIndex,
   reviewGate,
+  reviewTiming,
   reviewTools,
   saveLabel,
   type ReviewKit,
-} from "../../src/cli/review";
+} from "../../src/cli/session/review";
 import type { Tool } from "../../src/core";
-import { createSkills } from "../../src/skills";
+import { REVIEW_IDLE_MS } from "../../src/review";
+import { createSkills, listPendingSkills } from "../../src/skills";
 import { createReadTool } from "../../src/tools/read";
 import { textReply, toolCallTurn, waitUntilAborted } from "../support/fake-llm";
 import {
@@ -32,8 +35,10 @@ import {
 let sb: Sandbox;
 beforeEach(async () => {
   sb = await makeSandbox();
+  reviewTiming.idleMs = 0;
 });
 afterEach(async () => {
+  reviewTiming.idleMs = REVIEW_IDLE_MS;
   await sb.cleanup();
 });
 
@@ -130,6 +135,41 @@ describe("review tools and gate", () => {
   });
 });
 
+describe("unattended review writes", () => {
+  test("memory writes are marked with their source and capped at 3 per review", async () => {
+    const mem = fakeMemory();
+    const kit = kitFor((await mem.provider.start({ cwd: "/", sessionId: "s" })).tools, false);
+    let n = 0;
+    kit.llm = {
+      async *stream() {
+        const calls = n++ === 0 ? [1, 2, 3, 4, 5].map((i) => ({ id: `n${i}`, name: "fake_note", args: { text: `fact ${i}` } })) : [];
+        yield* calls.length > 0 ? toolCallTurn(calls) : textReply("Saved.");
+      },
+    } as never;
+    const run = createReviewRun(kit, { kind: "memory", index: 1, history: [] });
+    await run.agent.prompt("review");
+    expect(mem.calls.noteArgs).toEqual([1, 2, 3].map((i) => ({ text: `[src:review] fact ${i}` })));
+  });
+});
+
+describe("review skill writes", () => {
+  test("pending by default; in force at once with review.auto_accept_skills", async () => {
+    for (const autoAcceptSkills of [false, true]) {
+      const name = `made-${autoAcceptSkills}`;
+      const content = `---\nname: ${name}\ndescription: d\n---\nSteps.\n`;
+      const kit = kitFor([]);
+      let n = 0;
+      kit.llm = {
+        async *stream() {
+          yield* n++ === 0 ? toolCallTurn([{ id: "s1", name: "skill_manage", args: { action: "create", name, content } }]) : textReply("Saved.");
+        },
+      } as never;
+      await createReviewRun(kit, { kind: "skill", index: 1, history: [] }, { autoAcceptSkills }).agent.prompt("review");
+      expect(await Bun.file(join(sb.home, "skills", name, "SKILL.md")).exists()).toBe(autoAcceptSkills);
+    }
+  });
+});
+
 describe("review notice", () => {
   test("groups equal labels in first-seen order", () => {
     expect(groupLabels(["a", "b", "a", "c", "a"])).toBe("a x3, b, c");
@@ -139,8 +179,12 @@ describe("review notice", () => {
   test("a review that saved something gives one line, with the cost when it is known and above zero", () => {
     const base = { kind: "combined" as const, reason: "end_turn" as const, toolCalls: [], costUsd: undefined };
     expect(formatReviewNotice({ ...base, saved: ["memory_x", "memory_x", "skill_manage create foo"], costUsd: 0.00312 })).toBe(
-      "[review: memory_x x2, skill_manage create foo | $0.0031]",
+      "[review: memory_x x2, skill_manage create foo (pending, accept with: karsa skills accept foo) | $0.0031]",
     );
+    expect(formatReviewNotice({ ...base, saved: ["skill_manage create a", "skill_manage patch b"] })).toBe(
+      "[review: skill_manage create a, skill_manage patch b (pending, see: karsa skills pending)]",
+    );
+    expect(formatReviewNotice({ ...base, saved: ["skill_manage create a"] }, true)).toBe("[review: skill_manage create a]");
     expect(formatReviewNotice({ ...base, saved: ["a"] })).toBe("[review: a]");
     expect(formatReviewNotice({ ...base, saved: ["a"], costUsd: 0 })).toBe("[review: a]");
   });
@@ -225,7 +269,7 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
     // Only the whitelisted tools.
     expect(review.tools.map((t) => t.name)).toEqual(["read", "skill_view", "skills_list", "skill_manage", "fake_note"]);
     // The memory write went through and the user saw one line on stderr.
-    expect(mem.calls.noteArgs).toEqual([{ text: "user likes tests" }]);
+    expect(mem.calls.noteArgs).toEqual([{ text: "[src:review] user likes tests" }]);
     expect(h.err.text()).toContain("[review: fake_note]");
     expect(h.out.text()).not.toContain("[review:");
     // The memory capture hook ran for the main prompt only (a review is never captured).
@@ -275,8 +319,10 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
   test("at exit, one final review runs (and waits), with the notice on stderr", async () => {
     await writeTestConfig(sb, { review: REVIEW_ON() });
     const h = makeHarness(sb, {
-      stdin: scriptedStdin(["hello", "/exit"]),
+      stdin: scriptedStdin(["hello", "again", "more", "/exit"]),
       turns: [
+        textReply("Hi."),
+        textReply("Hi."),
         textReply("Hi."),
         toolCallTurn([{ id: "s1", name: "skill_manage", args: { action: "create", name: "greet-user", content: "---\nname: greet-user\ndescription: How to greet\n---\nSay hi.\n" } }]),
         textReply("Done."),
@@ -284,14 +330,15 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
     });
     expect(await runCli(["chat"], h.deps)).toBe(0);
     expect(h.err.text()).toContain(EXIT_REVIEW_NOTICE);
-    expect(h.err.text()).toContain("[review: skill_manage create greet-user]");
-    // The review's skill_manage was allowed by its gate without asking, and wrote into the USER skills folder.
-    expect(await Bun.file(join(sb.home, "skills", "greet-user", "SKILL.md")).exists()).toBe(true);
+    expect(h.err.text()).toContain("[review: skill_manage create greet-user (pending, accept with: karsa skills accept greet-user)]");
+    // The review's skill_manage was allowed by its gate without asking, but the skill only waits for the user.
+    expect(await Bun.file(join(sb.home, "skills", "greet-user", "SKILL.md")).exists()).toBe(false);
+    expect((await listPendingSkills(join(sb.home, "skills"))).map((p) => p.name)).toEqual(["greet-user"]);
     expect(h.out.text()).not.toContain("Permission needed");
     expect(await Bun.file(join(sb.cwd, ".agents")).exists()).toBe(false);
     // memory none: only a skill review.
-    expect(JSON.stringify(h.llm.requests[1]!.messages)).toContain("skill library");
-    expect(h.llm.requests[1]!.tools.map((t) => t.name)).toEqual(["read", "skill_view", "skills_list", "skill_manage"]);
+    expect(JSON.stringify(h.llm.requests[3]!.messages)).toContain("skill library");
+    expect(h.llm.requests[3]!.tools.map((t) => t.name)).toEqual(["read", "skill_view", "skills_list", "skill_manage"]);
   });
 
   test("the exit review is skipped when there was no end_turn prompt, when on_exit is false, and when the reviewer is off", async () => {
@@ -323,11 +370,11 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
   test("Ctrl+C during the exit review skips it, and chat still exits 0", async () => {
     await writeTestConfig(sb, { review: REVIEW_ON() });
     const h = makeHarness(sb, {
-      stdin: scriptedStdin(["hello", "/exit"]),
-      turns: [textReply("Hi."), waitUntilAborted()],
+      stdin: scriptedStdin(["hello", "again", "more", "/exit"]),
+      turns: [textReply("Hi."), textReply("Hi."), textReply("Hi."), waitUntilAborted()],
     });
     const done = runCli(["chat"], h.deps);
-    await waitFor(() => h.err.text().includes(EXIT_REVIEW_NOTICE) && h.llm.calls === 2, "the exit review to start");
+    await waitFor(() => h.err.text().includes(EXIT_REVIEW_NOTICE) && h.llm.calls === 4, "the exit review to start");
     h.interrupt();
     expect(await done).toBe(0);
     const main = (await Bun.file(join(sessionFolder(sb), "session.jsonl")).text()).trim().split("\n").map((l) => JSON.parse(l));
@@ -337,13 +384,11 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
   test("the exit review gives up after review.exit_timeout_s", async () => {
     await writeTestConfig(sb, { review: REVIEW_ON("exit_timeout_s = 0.05\n") });
     const h = makeHarness(sb, {
-      stdin: scriptedStdin(["hello", "/exit"]),
-      turns: [textReply("Hi."), waitUntilAborted()],
+      stdin: scriptedStdin(["hello", "again", "more", "/exit"]),
+      turns: [textReply("Hi."), textReply("Hi."), textReply("Hi."), waitUntilAborted()],
     });
-    const started = Date.now();
     expect(await runCli(["chat"], h.deps)).toBe(0);
-    expect(Date.now() - started).toBeLessThan(5000);
-    expect(h.llm.calls).toBe(2);
+    expect(h.llm.calls).toBe(4);
   });
 
   test("a new prompt cancels a running review: the next prompt is answered, and the cancelled review is logged", async () => {

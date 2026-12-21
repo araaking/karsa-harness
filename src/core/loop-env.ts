@@ -1,0 +1,93 @@
+// What the parts of the agent loop share: its environment, its outcome and a few small helpers.
+
+import type { AssistantMessage, LlmClient, Message, Usage } from "../llm/types";
+import type { CompactionSettings, CompactionSummaryResult } from "./compaction";
+import type { AgentEvent } from "./events";
+import type { Hooks } from "./hooks";
+import type { LoopGuard } from "./loop-guard";
+import type { PruneSettings } from "./prune";
+import type { EntryDataMap, EntryType } from "./session-log";
+import type { StopReason, Tool, ToolResult } from "./types";
+import type { UsageTracker } from "./usage";
+
+export const INTERRUPTED_TEXT = "[interrupted by the user before this finished]";
+export const CONTEXT_LIMIT_FRACTION = 0.85;
+
+export const ABORTED = Symbol("aborted");
+
+export interface ResolvedLimits {
+  maxTurns: number;
+  maxCostUsd?: number;
+  contextWindow?: number;
+  compaction?: CompactionSettings;
+  parallelTools?: boolean;
+  /** Pruning of old tool output in the outgoing request (never the history). Absent = defaults (on). */
+  prune?: Partial<PruneSettings>;
+  /** `advisory` (default): reminders only. `strict`: a detected loop also ends the prompt. */
+  loopGuard?: "advisory" | "strict";
+}
+
+/** Everything the loop needs; the Agent builds one per `prompt()`. */
+export interface LoopEnv {
+  llm: LlmClient;
+  model: string;
+  system: string;
+  maxTokens?: number;
+  tools: Tool[];
+  limits: ResolvedLimits;
+  hooks: Partial<Hooks>;
+  /** Live message history; the loop appends to it. */
+  messages: Message[];
+  usage: UsageTracker;
+  /** The message that ends the prompt once its spending cap is reached (see `Hooks.spendCheck`). */
+  spendCheck?: () => string | undefined;
+  costOf?: (model: string, usage: Usage) => number | undefined;
+  now: () => number;
+  signal: AbortSignal;
+  /** Resolves (with a marker) when `signal` aborts. */
+  aborted: Promise<typeof ABORTED>;
+  emit(event: AgentEvent): Promise<void>;
+  log<K extends EntryType>(type: K, data: EntryDataMap[K]): Promise<void>;
+  internalError(err: unknown): void;
+  /** Takes the queued steering texts (see `Agent.steer`); empty when none. */
+  takeSteering?: () => string[];
+  /** Whether a steering text is queued (so an `end_turn` can still continue the prompt). */
+  hasSteering?: () => boolean;
+  /** Loop guard (repeat/cycle/failure-spiral detection); created by `runLoop`, lives one prompt. */
+  loopGuard?: LoopGuard;
+  /** Set when the loop guard (strict mode) decided the run must stop; `runTurn` ends the prompt on it. */
+  loopStop?: string;
+  /** Ephemeral per-turn status line for the model; set by `runLoop` before each model call. */
+  statusLine?: string;
+  /** History size (estimated tokens) after the last compaction; kept by the Agent across prompts. */
+  compaction: { mark?: number };
+  /** Optional LLM summarizer for structured compaction (injected by the wiring layer). */
+  compactWith?: (prompt: string, signal: AbortSignal) => Promise<CompactionSummaryResult | undefined>;
+  /** Looks up the spill file saved for a previous tool call (for hard-cleared stubs). */
+  spillPath?: (toolCallId: string) => string | undefined;
+  /** Records the spill file path emitted by a tool result (so later requests can name it). */
+  recordSpillPath?: (toolCallId: string, path: string) => void;
+}
+
+export interface LoopOutcome {
+  stopReason: StopReason;
+  detail?: string;
+  error?: string;
+  /** The last assistant message this prompt added to the history. */
+  message?: AssistantMessage;
+}
+
+export function createAbortedPromise(signal: AbortSignal): Promise<typeof ABORTED> {
+  return new Promise((resolve) => {
+    if (signal.aborted) resolve(ABORTED);
+    else signal.addEventListener("abort", () => resolve(ABORTED), { once: true });
+  });
+}
+
+export function textResult(text: string, isError: boolean): ToolResult {
+  return { content: [{ type: "text", text }], isError };
+}
+
+export function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}

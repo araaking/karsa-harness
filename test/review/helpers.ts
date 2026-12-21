@@ -160,6 +160,7 @@ export function makeRig(overrides: Partial<ReviewerOptions> = {}, agentSetup?: (
     saveKind: (name) => (name === "memory_save" ? "memory" : name === "skill_manage" ? "skill" : undefined),
     onOutcome: (o) => outcomes.push(o),
     onInternalError: (e) => errors.push(e),
+    idleMs: 0,
     setTimer: timers.setTimer,
     ...overrides,
   };

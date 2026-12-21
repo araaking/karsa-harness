@@ -3,11 +3,12 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { runCli } from "../../src/cli";
-import { completeSlashLine } from "../../src/cli/chat";
-import { buildLlmClient, isVercelAiGateway, sessionAffinityHeaders } from "../../src/cli/llm";
-import { createMarkdownStream } from "../../src/cli/markdown";
-import { createRenderer } from "../../src/cli/render";
-import { runUpdate } from "../../src/cli/update";
+import { completeSlashLine } from "../../src/cli/frontends/chat/chat";
+import { pickerClock } from "../../src/cli/ui/prompt-ui";
+import { buildLlmClient, isVercelAiGateway, sessionAffinityHeaders } from "../../src/cli/session/llm";
+import { createMarkdownStream } from "../../src/cli/ui/markdown";
+import { createRenderer } from "../../src/cli/ui/render";
+import { runUpdate } from "../../src/cli/commands/update";
 import { loadConfig } from "../../src/config";
 import { defaultMemoryProviderName } from "../../src/memory";
 import { textReply } from "../support/fake-llm";
@@ -308,6 +309,10 @@ describe("TTY markdown & pretty renderer", () => {
   });
 
   test("permission prompt uses arrow-key picker on raw TTY", async () => {
+    // Each look at the clock is a second later, so the Enter is not inside the grace window.
+    const realNow = pickerClock.now;
+    let clock = 0;
+    pickerClock.now = () => (clock += 1000);
     const stdin = new PassThrough() as PassThrough & { isTTY: boolean; isRaw: boolean; setRawMode: (m: boolean) => void };
     stdin.isTTY = true;
     stdin.isRaw = false;
@@ -342,6 +347,7 @@ describe("TTY markdown & pretty renderer", () => {
     await waitFor(() => buf.includes("Permission needed (write)") && buf.includes("Choose action") && buf.includes("Allow once"));
     stdin.write("\r");
     await waitFor(() => buf.includes("wrote-it"));
+    pickerClock.now = realNow;
     stdin.write("/exit\r");
     expect(await done).toBe(0);
     expect(await Bun.file(join(sb.cwd, "pick.txt")).text()).toBe("ok");
@@ -357,7 +363,7 @@ describe("TTY markdown & pretty renderer", () => {
     md.write("Hai! Saya ");
     expect(out).toBe("Hai! Saya ");
     md.write("**Kar");
-    expect(out).toBe("Hai! Saya \x1b[1mKar");
+    expect(out).toBe("Hai! Saya "); // held until the closer shows it is emphasis
     md.write("sa**!");
     expect(out).toBe("Hai! Saya \x1b[1mKarsa\x1b[0m!");
     md.flush(true);
@@ -447,7 +453,7 @@ describe("karsa update", () => {
     });
     expect(code).toBe(0);
     expect(calls).toContain("git pull --ff-only");
-    expect(calls).toContain("bun install");
+    expect(calls).toContain("bun install --production --frozen-lockfile");
     expect(out.join("\n")).toContain("Updated aaa1111 -> bbb2222.");
 
     out.length = 0;

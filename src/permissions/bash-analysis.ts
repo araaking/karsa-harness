@@ -4,6 +4,7 @@
  */
 
 import { isProtected } from "./protected";
+import { commandBase, ENV_ASSIGNMENT, unwrapCommand, WRAPPERS } from "./wrappers";
 
 /** Commands whose first TWO words identify what is being run (`git status`, `npm test`). */
 export const TWO_WORD_COMMANDS: ReadonlySet<string> = new Set([
@@ -13,17 +14,14 @@ export const TWO_WORD_COMMANDS: ReadonlySet<string> = new Set([
 
 /** Commands that run arbitrary other commands; never offered as a saved prefix. */
 const BLANKET_COMMANDS: ReadonlySet<string> = new Set([
-  "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "cmd", "powershell", "pwsh", "sudo", "doas",
-  "su", "env", "eval", "exec", "xargs", "nohup", "time", "command", "builtin", "nice", "stdbuf", "timeout",
-  "watch", "source", ".",
+  "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "cmd", "powershell", "pwsh", "su", "eval", "source", ".",
+  ...WRAPPERS.keys(),
 ]);
 
 const READ_ONLY_SINGLE: ReadonlySet<string> = new Set(["ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg", "which"]);
 const READ_ONLY_GIT: ReadonlySet<string> = new Set(["status", "diff", "log", "show"]);
 /** Flags that make otherwise read-only commands run programs or write files. */
 const DANGEROUS_FLAGS = ["--pre", "--output", "--ext-diff", "--textconv", "--hostname-bin"];
-
-const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /** True when the command contains a shell operator: `;` `|` `&` `>` `<` `$(` backtick or a newline. */
 export function isCompound(command: string): boolean {
@@ -356,44 +354,99 @@ export function splitSegments(command: string): string[] {
   return [...new Set([...segments, ...naive])];
 }
 
-const WRAPPERS: ReadonlySet<string> = new Set(["sudo", "doas", "env", "command", "nohup", "time", "exec", "nice", "builtin"]);
-const KEYWORDS: ReadonlySet<string> = new Set(["{", "}", "!", "then", "do", "else", "elif", "if", "while", "until"]);
-const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "powershell", "pwsh"]);
+const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "mksh", "cmd", "powershell", "pwsh"]);
+const FIND_EXEC: ReadonlySet<string> = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+/** `find` tests that narrow what it acts on; without one, `-delete` / `-exec` reach everything under the start path. */
+const FIND_NARROWING: ReadonlySet<string> = new Set([
+  "-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-iregex", "-newer", "-mtime", "-mmin", "-atime", "-amin",
+  "-ctime", "-cmin", "-size", "-empty", "-user", "-group", "-perm", "-lname",
+]);
+const MAX_NESTING = 4;
 
-function baseName(word: string): string {
-  const name = word.replace(/\\/g, "/").split("/").pop() ?? word;
-  return name.replace(/\.(exe|com|bat|cmd)$/, "");
-}
-
-/** The words of a segment with leading keywords, env assignments and wrappers (`sudo`, `env`) removed. */
-function commandWords(segment: string): string[] {
-  const words = tokenize(segment) ?? segment.split(/\s+/).filter(Boolean);
+/** The start paths of a `find` argument list (they come before the first test or action). */
+function findStarts(args: readonly string[]): string[] {
   let i = 0;
-  for (;;) {
-    const w = words[i];
-    if (w === undefined) break;
-    const lw = w.toLowerCase();
-    if (KEYWORDS.has(lw) || ENV_ASSIGNMENT.test(w)) {
-      i++;
-    } else if (WRAPPERS.has(baseName(lw))) {
-      i++;
-      while (words[i]?.startsWith("-")) i++;
-    } else {
-      break;
-    }
-  }
-  return words.slice(i);
+  while (/^-[HLPO]/.test(args[i] ?? "") || args[i] === "-D") i += args[i] === "-D" ? 2 : 1;
+  const starts: string[] = [];
+  for (; i < args.length && !/^[-(!,]/.test(args[i] as string); i++) starts.push(args[i] as string);
+  return starts;
 }
 
-/** Each segment of a command, plus the same segment without leading wrappers; used to match deny rules. */
-export function commandVariants(command: string): string[] {
-  const out = new Set<string>([command.trim()]);
-  for (const seg of splitSegments(command)) {
-    out.add(seg);
-    const rest = commandWords(seg).join(" ");
-    if (rest) out.add(rest);
+/** The commands a `find` would run; `{}` stands for the start paths when nothing narrows the search. */
+function findCommands(args: readonly string[]): string[][] {
+  const narrowed = args.some((a) => FIND_NARROWING.has(a));
+  const starts = findStarts(args);
+  const out: string[][] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (!FIND_EXEC.has(args[i] as string)) continue;
+    let end = i + 1;
+    while (end < args.length && args[end] !== ";" && args[end] !== "+") end++;
+    const argv = args.slice(i + 1, end);
+    out.push(argv);
+    if (!narrowed && argv.includes("{}")) out.push([...argv.filter((a) => a !== "{}"), ...starts]);
+    i = end;
   }
+  return out;
+}
+
+interface Reachable {
+  /** The command and every command string it hands to a shell (`sh -c`, `eval`, `watch`, …). */
+  texts: string[];
+  /** Every command line that would run, wrappers removed. */
+  argvs: string[][];
+}
+
+function reachable(command: string): Reachable {
+  const texts = new Set<string>();
+  const argvs: string[][] = [];
+  const addText = (text: string, depth: number): void => {
+    if (depth > MAX_NESTING || texts.has(text)) return;
+    texts.add(text);
+    for (const segment of splitSegments(text)) addArgv(tokenize(segment) ?? segment.split(/\s+/).filter(Boolean), depth);
+  };
+  const addArgv = (raw: readonly string[], depth: number): void => {
+    const { words, wrappers, payloads } = unwrapCommand(raw);
+    for (const payload of payloads) addText(payload, depth + 1);
+    if (words.length === 0) return;
+    argvs.push(words);
+    // `xargs` appends its input, so `xargs rm` runs `rm <something>`.
+    if (wrappers.includes("xargs")) argvs.push([...words, "{}"]);
+    const name = commandBase(words[0] as string);
+    const args = words.slice(1);
+    if (name === "eval") {
+      addText(args.join(" "), depth + 1);
+    } else if (SHELLS.has(name)) {
+      const i = args.findIndex((a) => /^(-[a-z]*c|\/c|\/k|-command)$/i.test(a));
+      if (i >= 0) {
+        const rest = args.slice(i + 1);
+        for (const inner of [rest.join(" "), ...rest]) addText(inner, depth + 1);
+      }
+      // `bash <<< 'cmd'`: the here-string is the script.
+      const here = args.findIndex((a) => a.startsWith("<<<"));
+      if (here >= 0) addText([args[here]!.slice(3), ...args.slice(here + 1)].join(" "), depth + 1);
+    } else if (name === "find" && depth < MAX_NESTING) {
+      for (const argv of findCommands(args)) addArgv(argv, depth + 1);
+    }
+  };
+  addText(command, 0);
+  return { texts: [...texts], argvs };
+}
+
+/** Each segment of a command, plus every command it would really run (wrappers removed); used to match deny rules. */
+export function commandVariants(command: string): string[] {
+  const { texts, argvs } = reachable(command);
+  const out = new Set<string>([command.trim()]);
+  for (const text of texts) {
+    out.add(text.trim());
+    for (const segment of splitSegments(text)) out.add(segment);
+  }
+  for (const argv of argvs) out.add(argv.join(" "));
   return [...out];
+}
+
+/** Does anything this command would run go through `git`? */
+export function runsGit(command: string): boolean {
+  return reachable(command).argvs.some((argv) => commandBase(argv[0] as string) === "git");
 }
 
 /**
@@ -415,7 +468,7 @@ function isRootTarget(t: string): boolean {
 
 function hardDenyWords(words: string[]): string | null {
   if (words.length === 0) return null;
-  const cmd = baseName((words[0] as string).toLowerCase());
+  const cmd = commandBase(words[0] as string);
   const args = words.slice(1).map((a) => a.toLowerCase());
   if (cmd === "rm") {
     const flags = args.filter((a) => a.startsWith("-") && a !== "--");
@@ -446,27 +499,8 @@ function hardDenyWords(words: string[]): string | null {
   if (cmd === "format" && args.some((a) => /^[a-z]:[\\/]?$/.test(a))) return "format <drive>:";
   if (cmd === "diskpart") return "diskpart";
   if (cmd === "shutdown" || cmd === "reboot" || cmd === "poweroff" || cmd === "halt") return `${cmd} (stops the machine)`;
-  if (SHELLS.has(cmd)) {
-    const i = args.findIndex((a) => /^(-[a-z]*c|\/c|\/k|-command)$/.test(a));
-    if (i >= 0) {
-      // Keep the original case of the inner command text; hardDenyReason lowercases where needed.
-      const rest = words.slice(2 + i);
-      for (const inner of [rest.join(" "), ...rest]) {
-        const hit = hardDenyReason(inner, 1);
-        if (hit) return hit;
-      }
-    }
-  }
-  return null;
-}
-
-function hardDenyReason(command: string, depth: number): string | null {
-  if (depth > 3) return null;
-  if (command.replace(/\s+/g, "").includes(":(){:|:&};:")) return "fork bomb";
-  if (/>\s*\/dev\/(sd|nvme)/i.test(command)) return "redirection to a disk device";
-  for (const seg of splitSegments(command)) {
-    const hit = hardDenyWords(commandWords(seg));
-    if (hit) return hit;
+  if (cmd === "find" && args.includes("-delete") && !args.some((a) => FIND_NARROWING.has(a)) && findStarts(args).some(isRootTarget)) {
+    return "find -delete on a drive root, /, ~ or the home directory";
   }
   return null;
 }
@@ -476,13 +510,48 @@ function hardDenyReason(command: string, depth: number): string | null {
  * case-insensitively. Returns a short description of what matched, or null.
  */
 export function hardDeny(command: string): string | null {
-  return hardDenyReason(command, 0);
+  const { texts, argvs } = reachable(command);
+  for (const text of texts) {
+    if (text.replace(/\s+/g, "").includes(":(){:|:&};:")) return "fork bomb";
+    if (/>\s*\/dev\/(sd|nvme)/i.test(text)) return "redirection to a disk device";
+  }
+  for (const argv of argvs) {
+    const hit = hardDenyWords(argv);
+    if (hit) return hit;
+  }
+  return null;
 }
+
+/** Names to try a glob against: `cat .en*` reads `.env` without naming it. */
+const GLOB_SECRETS = [".env", ".env.local", ".envrc", ".npmrc", ".netrc", ".pgpass", ".git-credentials", "id_rsa", "id_ed25519"];
+
+/** Would the shell expand this word to a secret file? Two literal characters are needed first, so `*` and `.*` do not count. */
+function globReachesSecret(word: string): boolean {
+  const base = word.split("/").pop() ?? "";
+  if (!/^[^*?[\]]{2}[^*?[\]]*[*?[]/.test(base)) return false;
+  const pattern = base
+    .replace(/[.+^${}()|\\]/g, "\\$&")
+    .replace(/\*+/g, ".*")
+    .replaceAll("?", ".")
+    .replace(/\[(?![^\]]+\])/g, "\\[");
+  try {
+    const re = new RegExp(`^${pattern}$`);
+    return GLOB_SECRETS.some((name) => re.test(name));
+  } catch {
+    return false;
+  }
+}
+
+/** `process.env` and friends are code, not a file (`grep -rn process.env src`). */
+const ENV_OBJECT = /^(?:process|import\.meta|meta|bun|deno)\.env$/i;
 
 /**
  * Does any word of this command (compound or not) look like a secret file? Deliberately crude: it splits on
  * whitespace, shell operators, quotes and `=`, and may over-report. Used so a session grant never covers it.
  */
 export function mentionsSecretPath(command: string): boolean {
-  return command.split(/[\s;&|<>()'"`=]+/).some((w) => w !== "" && isSecretPath(w));
+  // Both a crude split and the shell's own words: `".e"nv` is one word to a shell, and so is `.e\nv`.
+  const words = [...command.split(/[\s;&|<>()'"`=]+/), ...(tokenize(command) ?? [])];
+  const secret = (w: string): boolean => !ENV_OBJECT.test(w) && (isSecretPath(w) || globReachesSecret(w));
+  return words.some((w) => w !== "" && (secret(w) || (w.includes("\\") && secret(w.replace(/\\(.)/g, "$1")))));
 }

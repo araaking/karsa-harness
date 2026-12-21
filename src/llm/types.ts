@@ -18,7 +18,13 @@ export type TextContent = { type: "text"; text: string };
  * `signature` is Anthropic's signed-thinking signature: adapters that require it replay the
  * block only when it is present, and drop unsigned thinking instead of failing the request.
  */
-export type ThinkingContent = { type: "thinking"; text: string; signature?: string };
+export type ThinkingContent = {
+  type: "thinking";
+  text: string;
+  signature?: string;
+  /** Set when the server (DeepSeek) wants this reasoning sent back under that field on later requests. */
+  field?: "reasoning_content";
+};
 
 /** A base64 image. OpenAI-compatible servers get a `data:` URL; Anthropic gets a base64 source. */
 export type ImageContent = { type: "image"; data: string; mediaType: string };
@@ -147,6 +153,13 @@ export interface LlmRequest {
    * cached prefix of one request is still the prefix of the next.
    */
   trailer?: string;
+  /**
+   * Indices into `messages` whose last block should carry a prompt-cache breakpoint. Only the
+   * Anthropic adapter needs it; the others cache by prefix on their own.
+   */
+  cacheAnchors?: number[];
+  /** Usage the provider reported while the response was still streaming: billed even if it then fails. */
+  onUsage?: (usage: Usage) => void;
 }
 
 export interface LlmClient {

@@ -1,12 +1,16 @@
 // Karsa's permission question <-> `session/request_permission`.
 
 import type { AskPermission, PermissionOutcome, PermissionRequest } from "../core";
+import { stripTerminalControlsMultiline } from "../shared/terminal-text";
 import type { Connection } from "./jsonrpc";
-import type { ToolCallSnapshot } from "./updates";
+import { toolContent, type ToolCallSnapshot } from "./updates";
 
 const CANCELLED: PermissionOutcome = { outcome: "cancelled" };
 
-/** Params of the request: the call as the client already knows it, and Karsa's options as they are. */
+/**
+ * Params of the request: the call the client already knows (its `rawInput` was sent with it), the
+ * full text of what will run when the title does not show all of it, and Karsa's options as they are.
+ */
 export function permissionParams(sessionId: string, req: PermissionRequest, call: ToolCallSnapshot): Record<string, unknown> {
   return {
     sessionId,
@@ -14,7 +18,9 @@ export function permissionParams(sessionId: string, req: PermissionRequest, call
       toolCallId: call.toolCallId,
       title: call.title,
       kind: call.kind,
-      ...(call.rawInput !== undefined ? { rawInput: call.rawInput } : {}),
+      ...(req.detail !== undefined && req.detail !== ""
+        ? { content: toolContent(stripTerminalControlsMultiline(req.detail)) }
+        : {}),
       ...(call.locations ? { locations: call.locations } : {}),
     },
     options: req.options.map((o) => ({ optionId: o.id, name: o.name, kind: o.kind })),

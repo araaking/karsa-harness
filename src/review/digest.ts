@@ -93,12 +93,21 @@ function capArgs(args: unknown, max: number): unknown {
   return { _truncated_for_review: `${json.slice(0, max)}[... ${json.length - max} chars cut]` };
 }
 
+/** The tags around a tool result in the digest; `fence` is unknown to whatever produced the result. */
+export function fenceTag(fence: string): string {
+  return `tool-output-${fence}`;
+}
+
+function fenced(text: string, fence: string): string {
+  return `<${fenceTag(fence)}>\n${text.replaceAll(fence, "")}\n</${fenceTag(fence)}>`;
+}
+
 /**
  * A copy of the message bounded for the review: tool-result text cut, tool-call arguments cut,
  * images replaced by `[image]` (the review model may be text-only and a base64 image can be
  * megabytes), thinking and provider-opaque blocks dropped. The original is never changed.
  */
-function capMessage(m: Message, maxResultChars: number, maxArgsChars: number): Message {
+function capMessage(m: Message, maxResultChars: number, maxArgsChars: number, fence: string | undefined): Message {
   let changed = false;
   const content: Content[] = [];
   for (const c of m.content) {
@@ -113,12 +122,11 @@ function capMessage(m: Message, maxResultChars: number, maxArgsChars: number): M
         changed = true;
         content.push({ ...c, args });
       } else content.push(c);
-    } else if (m.role === "tool" && c.type === "text" && c.text.length > maxResultChars) {
+    } else if (m.role === "tool" && c.type === "text" && (fence !== undefined || c.text.length > maxResultChars)) {
       changed = true;
-      content.push({
-        ...c,
-        text: `${c.text.slice(0, maxResultChars)}\n[... ${c.text.length - maxResultChars} chars cut for the review]`,
-      });
+      const cut = c.text.length - maxResultChars;
+      const text = cut > 0 ? `${c.text.slice(0, maxResultChars)}\n[... ${cut} chars cut for the review]` : c.text;
+      content.push({ ...c, text: fence === undefined ? text : fenced(text, fence) });
     } else content.push(c);
   }
   if (!changed) return m;
@@ -132,6 +140,8 @@ export interface DigestOptions {
   /** Cut for tool-call arguments in the kept tail (default {@link MAX_ARGS_CHARS}). */
   maxArgsChars?: number;
   maxSummaryChars?: number;
+  /** Wraps every kept tool result in tags carrying this id (see {@link fenceTag}). */
+  fence?: string;
 }
 
 /**
@@ -150,7 +160,7 @@ export function digestHistory(messages: readonly Message[], options: DigestOptio
 
   const kept = messages
     .slice(start)
-    .map((m) => capMessage(m, o.maxResultChars ?? MAX_RESULT_CHARS, o.maxArgsChars ?? MAX_ARGS_CHARS));
+    .map((m) => capMessage(m, o.maxResultChars ?? MAX_RESULT_CHARS, o.maxArgsChars ?? MAX_ARGS_CHARS, o.fence));
   const older = messages.slice(0, start);
   if (older.length > 0) {
     const text = summaryText(older, o.maxSummaryChars ?? MAX_SUMMARY_CHARS);

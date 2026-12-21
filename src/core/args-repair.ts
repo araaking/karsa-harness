@@ -64,7 +64,15 @@ function acceptsAsIs(types: Set<string>, value: unknown): boolean {
 }
 
 const INT_RE = /^[+-]?\d+$/;
-const NUM_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+/** No real number is this long; a longer string is left for the tool to reject. */
+const MAX_NUMBER_CHARS = 64;
+
+/** A decimal number written as text (`Number` alone would also take "", hex and "Infinity"). */
+function decimalOf(text: string): number | undefined {
+  if (text.length > MAX_NUMBER_CHARS || !/^[+-]?\.?\d/.test(text) || /[xob]/i.test(text)) return undefined;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : undefined;
+}
 
 interface Repaired {
   value: unknown;
@@ -96,12 +104,10 @@ function repairValue(schema: Schema, value: unknown, path: string, repairs: stri
         return { value: n, changed: true };
       }
     }
-    if (types.has("number") && NUM_RE.test(text)) {
-      const n = Number(text);
-      if (Number.isFinite(n)) {
-        repairs.push(`${path}:string->number`);
-        return { value: n, changed: true };
-      }
+    const n = types.has("number") ? decimalOf(text) : undefined;
+    if (n !== undefined) {
+      repairs.push(`${path}:string->number`);
+      return { value: n, changed: true };
     }
     if (types.has("boolean")) {
       const lower = text.toLowerCase();
@@ -143,14 +149,44 @@ function repairValue(schema: Schema, value: unknown, path: string, repairs: stri
   }
 
   if (isObject(value)) {
-    for (const b of branchesOf(schema)) {
-      if (asSchema(b.properties)) {
-        const r = repairObject(b, value, path, repairs);
-        if (r.changed) return r;
-      }
-    }
+    const target = objectSchemaFor(schema, value);
+    if (target) return repairObject(target, value, path, repairs);
   }
   return { value, changed: false };
+}
+
+/** `true` / `false` when the branch's `const` / `enum` properties match or contradict `value`; undefined without any. */
+function discriminated(branch: Schema, value: Record<string, unknown>): boolean | undefined {
+  let found: boolean | undefined;
+  for (const [key, raw] of Object.entries(asSchema(branch.properties) ?? {})) {
+    const sub = asSchema(raw);
+    if (!sub) continue;
+    const allowed = "const" in sub ? [sub.const] : Array.isArray(sub.enum) ? sub.enum : undefined;
+    if (!allowed || !(key in value)) continue;
+    if (!allowed.includes(value[key])) return false;
+    found = true;
+  }
+  return found;
+}
+
+/**
+ * The object schema to repair `value` against. In a union, the branch whose discriminators match;
+ * without one, only the properties exactly one branch declares (another branch may want the text as it is).
+ */
+function objectSchemaFor(schema: Schema, value: Record<string, unknown>): Schema | undefined {
+  const branches = branchesOf(schema).filter((b) => asSchema(b.properties));
+  if (branches.length <= 1) return branches[0];
+  const matching = branches.find((b) => discriminated(b, value) === true);
+  if (matching) return matching;
+  const declared = new Map<string, Schema[]>();
+  for (const b of branches) {
+    for (const key of Object.keys(b.properties as Schema)) declared.set(key, [...(declared.get(key) ?? []), b]);
+  }
+  const only = [...declared].filter(([, owners]) => owners.length === 1);
+  return {
+    properties: Object.fromEntries(only.map(([key, [owner]]) => [key, (owner!.properties as Schema)[key]])),
+    required: only.filter(([key, [owner]]) => Array.isArray(owner!.required) && owner!.required.includes(key)).map(([key]) => key),
+  };
 }
 
 function firstBranch<T>(schema: Schema, pick: (b: Schema) => T | undefined): T | undefined {
@@ -159,6 +195,12 @@ function firstBranch<T>(schema: Schema, pick: (b: Schema) => T | undefined): T |
     if (v !== undefined) return v;
   }
   return undefined;
+}
+
+function allowsNull(schema: Schema): boolean {
+  return branchesOf(schema).some(
+    (b) => b.const === null || (Array.isArray(b.enum) && b.enum.includes(null)) || (b !== schema && declaredTypes(b).size === 0),
+  );
 }
 
 function repairObject(schema: Schema, obj: Record<string, unknown>, prefix: string, repairs: string[]): Repaired {
@@ -172,8 +214,9 @@ function repairObject(schema: Schema, obj: Record<string, unknown>, prefix: stri
     const path = prefix === "" ? key : `${prefix}.${key}`;
     const types = declaredTypes(sub);
     // `null` (or the text "null" where text is not a valid value) for an optional property means "absent".
+    // An untyped position (or a `const`/`enum` that lists null) takes null as a value.
     const isNullish =
-      (val === null && !types.has("null")) ||
+      (val === null && types.size > 0 && !types.has("null") && !allowsNull(sub)) ||
       (typeof val === "string" && val.trim() === "null" && types.size > 0 && !types.has("string") && !types.has("enum"));
     if (isNullish && !required.has(key)) {
       out ??= { ...obj };

@@ -4,10 +4,9 @@ import { Type } from "@sinclair/typebox";
 import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe";
 import { hashContent, type FileStateStore } from "../core/file-state";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
+import { errnoCode, errorMessage } from "../shared/errors";
 import {
   capDiffText,
-  errnoCode,
-  errorMessage,
   errorResult,
   fileStateProblem,
   looksBinary,
@@ -15,6 +14,7 @@ import {
   resolvePath,
   StaleFileError,
   staleGuard,
+  summaryPath,
   textResult,
   validate,
 } from "./util";
@@ -38,7 +38,8 @@ export function createWriteTool(options: { cwd: string; fileState?: FileStateSto
       const raw = v.ok ? v.value.path : String((params as { path?: unknown } | null)?.path ?? "");
       const resource = v.ok ? resolvePath(options.cwd, raw) : raw;
       const bytes = v.ok ? Buffer.byteLength(v.value.content, "utf8") : 0;
-      return { action: "write", resource, summary: `Write ${bytes} bytes to ${resource}` };
+      const { shown, detail } = summaryPath(resource);
+      return { action: "write", resource, summary: `Write ${bytes} bytes to ${shown}`, ...(detail ? { detail } : {}) };
     },
     async execute(_id, params): Promise<ToolResult> {
       const v = validate("write", schema, params);

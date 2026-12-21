@@ -4,8 +4,10 @@
 // the first stream event. An aborted signal stops everything at once.
 
 import type { SleepFn } from "./http";
+import { ConnectTimeoutError } from "./timeouts";
 
 export const MAX_RETRIES = 4;
+const MAX_CONNECT_TIMEOUT_RETRIES = 1;
 const BASE_DELAY_MS = 500;
 const MAX_DELAY_MS = 30_000;
 /** A `retry-after` longer than this is not worth waiting for: the error is returned as is. */
@@ -54,6 +56,7 @@ function abortError(signal: AbortSignal): unknown {
  */
 export async function fetchWithRetry(send: () => Promise<Response>, o: RetryOptions): Promise<Response> {
   const max = o.maxRetries ?? MAX_RETRIES;
+  let connectTimeouts = 0;
   for (let attempt = 0; ; attempt++) {
     if (o.signal.aborted) throw abortError(o.signal);
     let res: Response | undefined;
@@ -64,6 +67,7 @@ export async function fetchWithRetry(send: () => Promise<Response>, o: RetryOpti
       if (o.signal.aborted) throw abortError(o.signal);
       failure = e;
     }
+    if (failure instanceof ConnectTimeoutError && ++connectTimeouts > MAX_CONNECT_TIMEOUT_RETRIES) throw failure;
     if (res && !isRetryableStatus(res.status)) return res;
     if (attempt >= max) {
       if (res) return res;

@@ -254,7 +254,7 @@ describe("event translator", () => {
     // not in_progress yet: the gate has not allowed it
     expect(sent.some((u) => u.status === "in_progress")).toBe(false);
     // the permission question refers to the call as the client already knows it
-    expect(t.snapshot("c1", "fallback")).toMatchObject({ toolCallId: "c1", title: "Run: ls -la", kind: "execute", rawInput: { command: "ls -la" } });
+    expect(t.snapshot("c1", "fallback")).toEqual({ toolCallId: "c1", title: "Run: ls -la", kind: "execute" });
     await t.executionApproved("c1");
     expect(sent[2]).toMatchObject({ sessionUpdate: "tool_call_update", toolCallId: "c1", status: "in_progress", title: "Run: ls -la" });
     await feed(t, execEnd("c1", "bash", text("file1\nfile2")));
@@ -265,6 +265,14 @@ describe("event translator", () => {
       content: [{ type: "content", content: { type: "text", text: "file1\nfile2" } }],
     });
     expect(t.open).toEqual([]);
+  });
+
+  test("rawInput is sent once per call, also after the approval", async () => {
+    const { t, sent } = makeTranslator();
+    await feed(t, callStart("c1", "bash"), execStart("c1", "bash", { command: "ls" }));
+    await t.executionApproved("c1");
+    await feed(t, execEnd("c1", "bash", text("o")));
+    expect(sent.filter((u) => "rawInput" in u)).toHaveLength(1);
   });
 
   test("a call first seen at execution start is announced in full (with locations for path tools)", async () => {
@@ -385,16 +393,24 @@ const request = (): PermissionRequest => ({
 
 describe("permission mapping", () => {
   test("the request carries the call as the client knows it and Karsa's options unchanged", () => {
-    const params = permissionParams("s1", request(), { toolCallId: "c1", title: "Run: npm test", kind: "execute", rawInput: { command: "npm test" } });
+    const params = permissionParams("s1", request(), { toolCallId: "c1", title: "Run: npm test", kind: "execute" });
     expect(params).toEqual({
       sessionId: "s1",
-      toolCall: { toolCallId: "c1", title: "Run: npm test", kind: "execute", rawInput: { command: "npm test" } },
+      toolCall: { toolCallId: "c1", title: "Run: npm test", kind: "execute" },
       options: [
         { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
         { optionId: "allow_always", name: "Always allow `npm test` commands in this project", kind: "allow_always" },
         { optionId: "reject_once", name: "Reject", kind: "reject_once" },
       ],
     });
+  });
+
+  test("the full text of a long command is shown as content, with terminal controls stripped", () => {
+    const req = { ...request(), detail: "echo start\n\u001b[2Jrm -rf build" };
+    const params = permissionParams("s1", req, { toolCallId: "c1", title: "Run: echo start…", kind: "execute" });
+    expect((params.toolCall as { content: unknown }).content).toEqual([
+      { type: "content", content: { type: "text", text: "echo start\nrm -rf build" } },
+    ]);
   });
 
   test("the session-scoped option keeps kind allow_always (ACP vocabulary), its own id and a scope in its name", () => {

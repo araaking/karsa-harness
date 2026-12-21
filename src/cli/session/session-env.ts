@@ -1,0 +1,71 @@
+// Secrets and environment handling shared by every session: which variables hold keys, the
+// environment a child shell starts from, and the API key lookup.
+
+import type { Config } from "../../config";
+import { CliError, type CliDeps } from "../deps";
+
+/**
+ * Environment variable names carrying configured API keys or tokens (primary LLM, fallbacks,
+ * review model, Telegram bot, and MCP headers). Used to strip all configured secrets from shell/verify/MCP
+ * child processes and to redact their values from error strings.
+ */
+export function secretEnvNames(config: Config): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (name: string | undefined) => {
+    if (!name) return;
+    const key = name.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(name);
+  };
+  add(config.llm.apiKeyEnv);
+  for (const fb of config.llm.fallbacks ?? []) add(fb.apiKeyEnv);
+  add(config.review.apiKeyEnv);
+  add(config.telegram?.tokenEnv);
+  for (const server of Object.values(config.mcp?.servers ?? {})) {
+    for (const value of Object.values(server.headers ?? {})) {
+      if (value.startsWith("env:")) add(value.slice(4));
+    }
+  }
+  return out;
+}
+
+/**
+ * The environment the model's shell starts from: `env` without the variable(s) that hold API
+ * keys/tokens or `KARSA_TRUST_PROJECT` (the KEY/SECRET/TOKEN name filter in the bash tool is only
+ * a second net, and `bash.env_passthrough` cannot bring these back). Names compare without regard
+ * to case, as on Windows.
+ */
+export function shellBaseEnv(
+  env: CliDeps["env"],
+  apiKeyEnv: string | Iterable<string>,
+): Record<string, string | undefined> {
+  const hidden = new Set<string>(["karsa_trust_project"]);
+  if (typeof apiKeyEnv === "string") {
+    if (apiKeyEnv !== "") hidden.add(apiKeyEnv.toLowerCase());
+  } else {
+    for (const name of apiKeyEnv) {
+      if (name !== "") hidden.add(name.toLowerCase());
+    }
+  }
+  const out: Record<string, string | undefined> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (hidden.has(name.toLowerCase())) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
+/** The API key from the environment. Never printed; errors name only the variable. */
+export function resolveApiKey(config: Config, env: CliDeps["env"]): string {
+  const name = config.llm.apiKeyEnv;
+  if (name === "") return "";
+  const value = env[name];
+  if (value === undefined || value === "") {
+    throw new CliError(
+      `The environment variable ${name} is not set. Set it to your API key and try again (llm.api_key_env in the config names the variable).`,
+    );
+  }
+  return value;
+}

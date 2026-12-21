@@ -192,6 +192,8 @@ describe("e2e v0.3: karsa acp", () => {
       const skill = "---\nname: indonesian-greetings\ndescription: Greet the user in Indonesian\n---\nUse Selamat pagi before 11:00.\n";
       const script: ScriptedResponse[] = [
         { text: "Halo!" },
+        { text: "Halo lagi!" },
+        { text: "Halo sekali lagi!" },
         { toolCalls: [{ id: "call_rev_1", name: "skill_manage", args: { action: "create", name: "indonesian-greetings", content: skill } }] },
         { text: "Saved one skill." },
       ];
@@ -200,7 +202,9 @@ describe("e2e v0.3: karsa acp", () => {
       const { proc, client } = spawn(fx);
       await init(client);
       const { sessionId } = await client.call("session/new", { cwd: fx.proj, mcpServers: [] });
-      expect((await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "sapa saya" }] })).result).toEqual({ stopReason: "end_turn" });
+      for (const text of ["sapa saya", "lagi", "sekali lagi"]) {
+        expect((await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] })).result).toEqual({ stopReason: "end_turn" });
+      }
       // session/close answers at once; the review runs behind it
       expect(await client.call("session/close", { sessionId })).toEqual({});
       proc.endInput();
@@ -208,7 +212,7 @@ describe("e2e v0.3: karsa acp", () => {
       client.close();
       expect(proc.stderr()).toContain("Reviewing the session to save what is worth keeping");
       expect(proc.stderr()).toContain("[review: skill_manage create indonesian-greetings");
-      expect(existsSync(join(fx.home, "skills", "indonesian-greetings", "SKILL.md"))).toBe(true);
+      expect(existsSync(join(fx.home, "skills-pending", "indonesian-greetings", "SKILL.md"))).toBe(true);
       expect(client.badLines).toEqual([]);
       expect(proc.stdoutLines.join("\n")).not.toContain("[review");
       expect(proc.stdoutLines.join("\n")).not.toContain("Reviewing the session");

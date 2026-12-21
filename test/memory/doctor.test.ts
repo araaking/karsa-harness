@@ -184,7 +184,7 @@ describe("ingatan doctor() (karsa doctor)", () => {
 
 describe("formatCheck (karsa doctor output)", () => {
   test("continuation lines of a detail are indented under the check", async () => {
-    const { formatCheck } = await import("../../src/cli/doctor");
+    const { formatCheck } = await import("../../src/cli/commands/doctor");
     expect(formatCheck({ name: "memory/x", status: "warn", detail: "first\nsecond" })).toBe("[warn] memory/x: first\n       second");
     expect(formatCheck({ name: "bun", status: "pass", detail: "Bun 1" })).toBe("[pass] bun: Bun 1");
   });

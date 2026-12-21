@@ -1,6 +1,6 @@
 // Time limits for one model request, shared by both adapters.
 //  - connect: how long one attempt may wait for the response headers. A timeout counts as a network
-//    error, so the normal retry policy applies.
+//    error, but is retried once only: a black-holed endpoint must not cost five full waits.
 //  - idle: the longest gap allowed between two chunks of the response body. When it is exceeded the
 //    request is aborted and the adapter reports one error. It is never retried.
 // `0` switches a limit off. Timers are injectable, so tests do not wait in real time.
@@ -30,6 +30,8 @@ export interface TimeoutOptions {
 export function formatDuration(ms: number): string {
   return ms >= 1000 ? `${Number((ms / 1000).toFixed(2))} s` : `${ms} ms`;
 }
+
+export class ConnectTimeoutError extends Error {}
 
 /** Per-request bookkeeping: one fetch controller per attempt, and the idle watch on the body. */
 export class RequestGuard {
@@ -80,7 +82,7 @@ export class RequestGuard {
     let timer: unknown;
     const timeout = new Promise<never>((_, reject) => {
       timer = this.timers.setTimeout(() => {
-        reject(new Error(`No response from the server within ${formatDuration(this.connectMs)} (llm.connect_timeout_s in the config)`));
+        reject(new ConnectTimeoutError(`No response from the server within ${formatDuration(this.connectMs)} (llm.connect_timeout_s in the config)`));
         ac.abort();
       }, this.connectMs);
     });

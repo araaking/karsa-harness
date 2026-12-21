@@ -2,19 +2,23 @@
 // streamable-HTTP endpoints, or SSE endpoints — and exposes their tools to the agent. Stdio
 // servers are started without a shell (on Windows a .cmd/.bat launcher such as npx runs through
 // cmd.exe, as the MCP client library does it) with the environment we are given, and are
-// stopped when the session ends.
+// stopped when the session ends. The MCP library is loaded only when there is a server to connect.
 
-import { spawn } from "node:child_process";
-import { Client, SSEClientTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import type { Tool } from "../core";
+import type { SSEClientTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import type { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import type { Content, Tool, ToolResult } from "../core";
+import { errorMessage } from "../shared/errors";
+import { descendantPids, isPidAlive, terminateTree } from "../shared/process-tree";
 import { mcpToolName } from "./names";
 import { mapCallResult } from "./result";
 
 export const START_TIMEOUT_MS = 35_000;
 export const CALL_TIMEOUT_MS = 60_000;
 export const SHUTDOWN_GRACE_MS = 2_000;
+export const MAX_DESCRIPTION_CHARS = 2_000;
+export const MAX_SCHEMA_BYTES = 32 * 1024;
 const STDERR_TAIL_CHARS = 1_000;
+const SUMMARY_ARGS_CHARS = 120;
 
 export interface McpStdioServer {
   name: string;
@@ -65,76 +69,18 @@ export interface ConnectOptions {
   startTimeoutMs?: number;
   callTimeoutMs?: number;
   shutdownGraceMs?: number;
+  /** Tool names already used by the session (for example by an earlier connect call). */
+  takenNames?: Iterable<string>;
+  /** Cuts the text of a result to the session's output limits (the wiring layer's job). */
+  capText?(text: string): string | Promise<string>;
+  /** Largest image passed on to the model, in bytes. Default: the strictest provider limit. */
+  maxImageBytes?: number;
 }
 
 export interface McpTools {
   tools: Tool[];
   /** Closes every server (stdin first, then a forced kill of the whole process tree). Never throws. */
   stop(): Promise<void>;
-}
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as { code?: string }).code === "EPERM";
-  }
-}
-
-/** Signals the process group when `pid` leads one, else the process alone. POSIX only. */
-function signalTree(pid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pid, signal);
-    return;
-  } catch {
-    // not a group leader (or gone): the single process
-  }
-  try {
-    process.kill(pid, signal);
-  } catch {
-    // already gone
-  }
-}
-
-/**
- * Ends a server process: SIGTERM, then SIGKILL after `graceMs` if it is still there. On Windows the
- * whole tree at once (a launcher such as npx or uv starts a child). Resolves when done; never throws.
- */
-async function terminateTree(pid: number, graceMs: number): Promise<void> {
-  if (process.platform === "win32") {
-    await new Promise<void>((resolve) => {
-      try {
-        const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
-        const giveUp = setTimeout(resolve, 5_000);
-        killer.on("error", () => {
-          clearTimeout(giveUp);
-          resolve();
-        });
-        killer.on("close", () => {
-          clearTimeout(giveUp);
-          resolve();
-        });
-      } catch {
-        resolve();
-      }
-    });
-    return;
-  }
-  const wait = async (ms: number) => {
-    const until = Date.now() + ms;
-    while (alive(pid) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
-  };
-  signalTree(pid, "SIGTERM");
-  await wait(graceMs);
-  if (alive(pid)) {
-    signalTree(pid, "SIGKILL");
-    await wait(1_000);
-  }
-}
-
-function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 function oneLine(text: string, max: number): string {
@@ -157,7 +103,9 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
   const callTimeout = server.timeoutMs ?? options.callTimeoutMs ?? CALL_TIMEOUT_MS;
   const grace = options.shutdownGraceMs ?? SHUTDOWN_GRACE_MS;
 
+  const { Client, SSEClientTransport, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
   let stderrTail = "";
+  let stdioPid = (): number | null => null;
   let transport: StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
   if (isRemote(server)) {
     const headers = server.headers !== undefined && Object.keys(server.headers).length > 0 ? server.headers : undefined;
@@ -185,6 +133,7 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(options.env)) if (v !== undefined) env[k] = v;
     Object.assign(env, server.env);
+    const { StdioClientTransport } = await import("@modelcontextprotocol/client/stdio");
     const stdio = new StdioClientTransport({
       command: server.command,
       args: server.args,
@@ -195,6 +144,7 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
     stdio.stderr?.on("data", (d: Buffer | string) => {
       stderrTail = (stderrTail + d.toString()).slice(-STDERR_TAIL_CHARS);
     });
+    stdioPid = () => stdio.pid;
     transport = stdio;
   }
   const client = new Client({ name: "karsa", version: options.clientVersion ?? "0.3.0" });
@@ -203,7 +153,9 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
   const close = (): Promise<void> => {
     closing ??= (async () => {
       let killTimer: ReturnType<typeof setTimeout> | undefined;
-      const livePid = transport instanceof StdioClientTransport ? transport.pid : undefined;
+      const livePid = stdioPid();
+      // Listed before closing: once a launcher ends, what it started cannot be found through it.
+      const started = livePid ? await descendantPids(livePid) : [];
       const killer = new Promise<void>((resolve) => {
         killTimer = setTimeout(() => {
           if (livePid) void terminateTree(livePid, grace).then(resolve, resolve);
@@ -215,6 +167,7 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
       } finally {
         if (killTimer) clearTimeout(killTimer);
       }
+      await Promise.all(started.filter(isPidAlive).map((pid) => terminateTree(pid, grace)));
     })();
     return closing;
   };
@@ -224,8 +177,26 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
     // No cursor: the client follows `nextCursor` page by page and returns every tool.
     const listed = await client.listTools(undefined, { timeout: startTimeout });
     const trusted = server.trusted ?? options.trustAnnotations ?? false;
-    const tools = listed.tools.map((t): Tool => {
+    const limit = async (result: ToolResult): Promise<ToolResult> => {
+      if (!options.capText) return result;
+      const texts = result.content.filter((c): c is Extract<Content, { type: "text" }> => c.type === "text");
+      if (texts.length === 0) return result;
+      const joined = texts.map((c) => c.text).join("\n");
+      const capped = await options.capText(joined);
+      if (capped === joined) return result;
+      return { ...result, content: [{ type: "text", text: capped }, ...result.content.filter((c) => c.type !== "text")] };
+    };
+    const tools = listed.tools.flatMap((t): Tool[] => {
+      const params = (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>;
+      if (Buffer.byteLength(JSON.stringify(params), "utf8") > MAX_SCHEMA_BYTES) {
+        options.onWarning(
+          `MCP tool "${oneLine(t.name, 80)}" of "${server.name}" was skipped: its input schema is larger than ${MAX_SCHEMA_BYTES / 1024} KB.`,
+        );
+        return [];
+      }
       const name = mcpToolName(server.name, t.name, taken);
+      let description = `[MCP server "${server.name}"] ${t.description ?? t.title ?? t.name}`;
+      if (description.length > MAX_DESCRIPTION_CHARS) description = `${description.slice(0, MAX_DESCRIPTION_CHARS - 3)}...`;
       const annotations = (t.annotations ?? {}) as Annotations;
       const claimsReadOnly = annotations.readOnlyHint === true;
       // `readOnly` is what lets a tool into minimal mode, so it needs a source we believe.
@@ -234,10 +205,9 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
       // claim takes a tool out of "irreversible" (which merely decides whether "always allow" and
       // session grants are offered; the first call still asks).
       const irreversible = annotations.destructiveHint === true || (annotations.destructiveHint === undefined && !claimsReadOnly);
-      const params = (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>;
-      return {
+      return [{
         name,
-        description: `[MCP server "${server.name}"] ${t.description ?? t.title ?? t.name}`,
+        description,
         parameters: params,
         describe(args) {
           let shown = "";
@@ -246,11 +216,9 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
           } catch {
             shown = "";
           }
-          return {
-            action: name,
-            resource: name,
-            summary: `${server.name}: ${t.name}${shown && shown !== "{}" ? ` ${oneLine(shown, 120)}` : ""}`,
-          };
+          const full = `${server.name}: ${t.name}${shown && shown !== "{}" ? ` ${shown}` : ""}`;
+          const summary = `${server.name}: ${t.name}${shown && shown !== "{}" ? ` ${oneLine(shown, SUMMARY_ARGS_CHARS)}` : ""}`;
+          return { action: name, resource: name, summary, ...(summary !== full ? { detail: full } : {}) };
         },
         ...(irreversible ? { irreversible: true } : {}),
         ...(readOnly ? { readOnly: true } : {}),
@@ -263,21 +231,21 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
               { name: t.name, arguments: args as Record<string, unknown> },
               { timeout: callTimeout, ...(signal ? { signal } : {}) },
             );
-            return mapCallResult(res);
+            return await limit(mapCallResult(res, options.maxImageBytes));
           } catch (err) {
-            return {
-              content: [{ type: "text", text: `The MCP tool ${t.name} of "${server.name}" failed: ${messageOf(err)}` }],
+            return limit({
+              content: [{ type: "text", text: `The MCP tool ${t.name} of "${server.name}" failed: ${errorMessage(err)}` }],
               isError: true,
-            };
+            });
           }
         },
-      };
+      }];
     });
     return { tools, close };
   } catch (err) {
     const tail = stderrTail.trim();
     await close();
-    throw new Error(tail ? `${messageOf(err)} (server stderr: ${oneLine(tail, 300)})` : messageOf(err));
+    throw new Error(tail ? `${errorMessage(err)} (server stderr: ${oneLine(tail, 300)})` : errorMessage(err));
   }
 }
 
@@ -286,13 +254,13 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
  * with a warning; the others still work. Never throws.
  */
 export async function connectMcpServers(servers: readonly McpServerInput[], options: ConnectOptions): Promise<McpTools> {
-  const taken = new Set<string>();
+  const taken = new Set<string>(options.takenNames);
   const results = await Promise.all(
     servers.map(async (server): Promise<Running | undefined> => {
       try {
         return await connectOne(server, taken, options);
       } catch (err) {
-        options.onWarning(`MCP server "${server.name}" was skipped: ${messageOf(err)}`);
+        options.onWarning(`MCP server "${server.name}" was skipped: ${errorMessage(err)}`);
         return undefined;
       }
     }),

@@ -45,7 +45,7 @@ describe("config defaults", () => {
     const c = parseConfig(MINIMAL, OPTS);
     expect(c.llm).toEqual({ provider: "openai-compat", model: "m1", baseUrl: "http://localhost:8080/v1", apiKeyEnv: "" });
     expect(c.limits).toEqual({ maxTurns: 50 });
-    expect(c.bash).toEqual({ timeoutS: 120, maxTimeoutS: 600, envPassthrough: [] });
+    expect(c.bash).toEqual({ timeoutS: 120, maxTimeoutS: 600, envPassthrough: [], condense: true });
     expect(c.memory).toEqual({ provider: "default-mem", settings: {} });
     expect(c.permissions).toEqual({ rules: [] });
     expect(c.pricing).toEqual({});
@@ -104,7 +104,7 @@ cache_read = 0.5
       anthropicVersion: "2026-10-21",
     });
     expect(c.limits).toEqual({ maxTurns: 7, maxCostUsd: 1.5 });
-    expect(c.bash).toEqual({ shell: "C:/Git/bin/bash.exe", timeoutS: 30, maxTimeoutS: 60, envPassthrough: ["MY_TOKEN"] });
+    expect(c.bash).toEqual({ shell: "C:/Git/bin/bash.exe", timeoutS: 30, maxTimeoutS: 60, envPassthrough: ["MY_TOKEN"], condense: true });
     expect(c.permissions.rules).toEqual([{ action: "bash", resource: "npm test*", effect: "allow" }]);
     expect(c.pricing["my-model"]).toEqual({ input: 1, output: 2, cacheRead: 0.5 });
   });
@@ -178,7 +178,8 @@ describe("writeConfig / loadConfig", () => {
       anthropicVersion: "v1",
     },
     limits: { maxTurns: 9, maxCostUsd: 2.25 },
-    bash: { shell: "/bin/zsh", timeoutS: 10, maxTimeoutS: 20, envPassthrough: ["A_TOKEN", "B_KEY"] },
+    bash: { shell: "/bin/zsh", timeoutS: 10, maxTimeoutS: 20, envPassthrough: ["A_TOKEN", "B_KEY"], condense: true },
+    instructions: { files: ["NOTES.md"], maxChars: 100 },
     memory: { provider: "p", settings: { p: { command: "x", list: [1, 2], sub: { k: "v" } }, q: { z: true } } },
     permissions: {
       rules: [
@@ -188,7 +189,7 @@ describe("writeConfig / loadConfig", () => {
     },
     pricing: { "a/b:c": { input: 1.5, output: 2, cacheRead: 0.1, cacheWrite: 0.2 }, plain: { input: 0, output: 0 } },
     skills: { enabled: false },
-    review: { enabled: false, memoryInterval: 3, skillInterval: 0, maxIterations: 5, onExit: false, exitTimeoutS: 12.5 },
+    review: { enabled: false, memoryInterval: 3, skillInterval: 0, maxIterations: 5, onExit: false, exitTimeoutS: 12.5, autoAcceptSkills: false },
   };
 
   test("round trip through a file", async () => {
@@ -283,5 +284,86 @@ describe("pricing overrides reach costOf", () => {
     expect(costOf("my-local", usage)).toBeUndefined();
     expect(costOf("my-local", usage, overrides)).toBe(4);
     expect(costOf("claude-sonnet-5-5", usage, overrides)).toBe(150);
+  });
+});
+
+describe("keys for instructions, notify, budgets, headers and memory settings", () => {
+  const BASE = '[llm]\nprovider = "openai-compat"\nmodel = "m"\nbase_url = "http://localhost:1/v1"\n';
+  const opts = {
+    defaultMemoryProvider: "none",
+    memoryKeys: { p: { command: "string", auto: "boolean", n: "number", args: "strings", env: "table" } },
+  } as const;
+  const parse = (extra: string) => parseConfig(BASE + extra, opts);
+  const failingKey = (extra: string): string | undefined => {
+    try {
+      parse(extra);
+      return "(parsed)";
+    } catch (e) {
+      return (e as ConfigError).key;
+    }
+  };
+
+  test("defaults", () => {
+    const c = parse("");
+    expect(c.bash.condense).toBe(true);
+    expect(c.instructions).toEqual({ files: ["AGENTS.md", "CLAUDE.md"], maxChars: 40_000 });
+    expect(c.review.autoAcceptSkills).toBe(false);
+    expect(c.notify).toBeUndefined();
+    expect(parse("[notify]\n").notify).toEqual({ bell: false, minSeconds: 20 });
+  });
+
+  test("every key is read and round-trips", () => {
+    const c = parse(`
+[bash]
+condense = false
+[instructions]
+files = ["docs/RULES.md"]
+max_chars = 10
+[review]
+auto_accept_skills = true
+[limits]
+max_cost_usd_per_day = 2.5
+max_cost_usd_per_month = 40
+[notify]
+bell = true
+command = "say done"
+min_seconds = 0
+[mcp.servers.web]
+url = "https://mcp.example/x"
+headers = { Authorization = "env:WEB_TOKEN", "X-Plain" = "1" }
+[memory.p]
+command = "c"
+auto = true
+n = 3
+args = ["a"]
+env = { K = "v" }
+`);
+    expect(c.bash.condense).toBe(false);
+    expect(c.instructions).toEqual({ files: ["docs/RULES.md"], maxChars: 10 });
+    expect(c.review.autoAcceptSkills).toBe(true);
+    expect(c.limits).toMatchObject({ maxCostUsdPerDay: 2.5, maxCostUsdPerMonth: 40 });
+    expect(c.notify).toEqual({ bell: true, command: "say done", minSeconds: 0 });
+    expect(c.mcp?.servers.web?.headers).toEqual({ Authorization: "env:WEB_TOKEN", "X-Plain": "1" });
+    expect(parseConfig(stringifyConfig(c), opts)).toEqual(c);
+  });
+
+  test("bad values name the key", () => {
+    expect(failingKey('[bash]\ncondense = "no"\n')).toBe("bash.condense");
+    expect(failingKey('[instructions]\nfiles = ["../secret"]\n')).toBe("instructions.files");
+    expect(failingKey("[instructions]\nmax_chars = 0\n")).toBe("instructions.max_chars");
+    expect(failingKey("[limits]\nmax_cost_usd_per_day = 0\n")).toBe("limits.max_cost_usd_per_day");
+    expect(failingKey('[notify]\nsound = "x"\n')).toBe("notify.sound");
+    expect(failingKey('[mcp.servers.a]\ncommand = "c"\nheaders = { A = "b" }\n')).toBe("mcp.servers.a.headers");
+    expect(failingKey('[mcp.servers.a]\nurl = "https://x.example"\nheaders = { A = 1 }\n')).toBe("mcp.servers.a.headers.A");
+    expect(failingKey('[mcp.servers.a]\nurl = "https://x.example"\nheaders = { A = "env:not a name" }\n')).toBe("mcp.servers.a.headers.A");
+    expect(failingKey('[memory.p]\nauto = "yes"\n')).toBe("memory.p.auto");
+    expect(failingKey('[memory.p]\ncolour = "x"\n')).toBe("memory.p.colour");
+    expect(failingKey('[memory.other]\nanything = "x"\n')).toBe("(parsed)");
+  });
+
+  test("a review endpoint of its own needs its own key variable", () => {
+    expect(failingKey('[review]\nbase_url = "https://other.example/v1"\n')).toBe("review.api_key_env");
+    expect(parse('[review]\nbase_url = "https://other.example/v1"\napi_key_env = ""\n').review.apiKeyEnv).toBe("");
+    expect(parse('[review]\nbase_url = "http://localhost:1/v1"\n').review.baseUrl).toBe("http://localhost:1/v1");
   });
 });

@@ -1,7 +1,8 @@
 import { Type } from "@sinclair/typebox";
 import type { Tool, ToolDescription, ToolResult } from "../core";
+import { errorMessage } from "../shared/errors";
 import { discoverSkills, type DiscoverOptions, type SkillRoot } from "./discover";
-import { errorMessage, textResult } from "./util";
+import { textResult } from "./util";
 
 export interface SkillsListOptions {
   roots: readonly SkillRoot[];

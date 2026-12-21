@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { filterSecretEnv } from "../../core/secret-env";
-import { killTreeNow } from "./proc";
+import { errorMessage } from "../../shared/errors";
+import { killGroupNow } from "../../shared/process-tree";
 
 export interface CliResult {
   /** Exit code; null when the process could not start or was killed on timeout. */
@@ -13,6 +14,8 @@ export interface CliRunOptions {
   cwd: string;
   /** Extra env on top of the process env (settings env, sandbox). */
   env?: Record<string, string>;
+  /** The environment the child's is built from. Default: the process env. */
+  baseEnv?: Record<string, string | undefined>;
   timeoutMs?: number;
   /** Text written to stdin (UTF-8), then stdin is closed. */
   stdin?: string;
@@ -31,9 +34,12 @@ export const MAX_CLI_STREAM_BYTES = 4 * 1024 * 1024;
  * the settings env (a deliberate choice of the operator, so it may carry a key), plus the agent
  * identity lock.
  */
-export function buildChildEnv(extra: Record<string, string> | undefined): Record<string, string> {
-  const own = Object.keys(process.env).filter((k) => k.toUpperCase().startsWith("INGATAN_"));
-  const env = filterSecretEnv(process.env, own);
+export function buildChildEnv(
+  extra: Record<string, string> | undefined,
+  base: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const own = Object.keys(base).filter((k) => k.toUpperCase().startsWith("INGATAN_"));
+  const env = filterSecretEnv(base, own);
   Object.assign(env, extra ?? {});
   env.INGATAN_AGENT = "karsa";
   // Karsa never sets INGATAN_BUSINESS; one the user exported themselves is their choice.
@@ -67,14 +73,14 @@ export const runCli: CliRunner = (command, args, options) =>
     const timer = setTimeout(() => {
       timedOut = true;
       // The whole tree: a launcher (uv, a Python shim) starts the real worker as a child.
-      if (child?.pid !== undefined) void killTreeNow(child.pid);
+      if (child?.pid !== undefined) void killGroupNow(child.pid);
       else child?.kill();
       finish(null, `timed out after ${timeoutMs} ms`);
     }, timeoutMs);
     try {
       child = spawn(command, args, {
         cwd: options.cwd,
-        env: buildChildEnv(options.env),
+        env: buildChildEnv(options.env, options.baseEnv),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         shell: false,
@@ -82,7 +88,7 @@ export const runCli: CliRunner = (command, args, options) =>
         detached: process.platform !== "win32",
       });
     } catch (e) {
-      finish(null, `failed to start: ${e instanceof Error ? e.message : String(e)}`);
+      finish(null, `failed to start: ${errorMessage(e)}`);
       return;
     }
     child.stdout?.on("data", (d: Buffer) => out.push(d));

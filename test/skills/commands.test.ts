@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expandCommand, loadCommands, MAX_COMMAND_CHARS } from "../../src/skills";
-import { createCommandRegistry } from "../../src/cli/session-commands";
-import { registerMarkdownCommands } from "../../src/cli/commands";
+import { createCommandRegistry } from "../../src/cli/session/session-commands";
+import { registerMarkdownCommands } from "../../src/cli/session/commands";
 
 describe("P1-9 markdown commands loader and expander", () => {
   test("loads user and project commands, validates names/size, and expands placeholders once", () => {

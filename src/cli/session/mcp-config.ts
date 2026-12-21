@@ -1,0 +1,162 @@
+// Loads `[mcp]` servers from the user config and (only in trusted folders) `<cwd>/.agents/mcp.toml`,
+// converts them to `McpServerInput[]`, and connects them for every front-end. A value written as
+// `env:NAME` in `env` or `headers` is read from the environment at connect time.
+
+import { readFile } from "node:fs/promises";
+import { parseMcpFile, projectMcpPath, type Config, type McpServerConfig } from "../../config";
+import { filterSecretEnv } from "../../core";
+import { connectMcpServers, type McpServerInput, type McpTools } from "../../mcp";
+import { isEnvVarName } from "../../shared/env-name";
+import { errnoCode } from "../../shared/errors";
+import { errorMessage } from "../deps";
+import { createMcpTextCap } from "./mcp-output";
+import { shellBaseEnv } from "./session-env";
+import type { FolderTrust } from "./session-toolset";
+
+const ENV_REF_PREFIX = "env:";
+
+/**
+ * Replaces `env:NAME` values with the variable's value. Only the user's own config may do this:
+ * a project file must not pull the user's keys into a server it chose. A value that cannot be
+ * resolved is left out, with a warning that names the variable only.
+ */
+function resolveEnvRefs(
+  values: Record<string, string>,
+  where: string,
+  trusted: boolean,
+  env: Readonly<Record<string, string | undefined>>,
+  onWarning: (message: string) => void,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(values)) {
+    const ref = value.startsWith(ENV_REF_PREFIX) ? value.slice(ENV_REF_PREFIX.length) : "";
+    if (!isEnvVarName(ref)) out[key] = value;
+    else if (!trusted) onWarning(`${where} "${key}" was left out: a project file may not use ${value}.`);
+    else if (env[ref]) out[key] = env[ref];
+    else onWarning(`${where} "${key}" was left out: the environment variable ${ref} is not set.`);
+  }
+  return out;
+}
+
+function toInput(
+  name: string,
+  s: McpServerConfig,
+  trusted: boolean,
+  env: Readonly<Record<string, string | undefined>>,
+  onWarning: (message: string) => void,
+): McpServerInput | undefined {
+  if (s.enabled === false) return undefined;
+  const timeoutMs = s.timeoutS !== undefined ? Math.round(s.timeoutS * 1000) : undefined;
+  if (s.url !== undefined) {
+    return {
+      name,
+      url: s.url,
+      ...(s.headers !== undefined
+        ? { headers: resolveEnvRefs(s.headers, `MCP server "${name}": header`, trusted, env, onWarning) }
+        : {}),
+      transport: s.transport === "sse" ? "sse" : "http",
+      trusted,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
+  }
+  if (s.command !== undefined) {
+    return {
+      name,
+      command: s.command,
+      args: s.args ?? [],
+      env: resolveEnvRefs(s.env ?? {}, `MCP server "${name}": variable`, trusted, env, onWarning),
+      trusted,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
+  }
+  return undefined;
+}
+
+export interface LoadMcpOptions {
+  config: Pick<Config, "mcp">;
+  cwd: string;
+  trust: Pick<FolderTrust, "trusted" | "root" | "quotedRoot">;
+  onWarning: (message: string) => void;
+  /** Where `env:NAME` values are read from. Without it they are reported as not set. */
+  env?: Readonly<Record<string, string | undefined>>;
+}
+
+/** The project's MCP file: its text, or why it could not be read. Neither when there is no file. */
+export async function readProjectMcpFile(path: string): Promise<{ text?: string; problem?: string }> {
+  try {
+    return { text: await readFile(path, "utf8") };
+  } catch (e) {
+    return errnoCode(e) === "ENOENT" ? {} : { problem: `could not read ${path}: ${errorMessage(e)}` };
+  }
+}
+
+/**
+ * User config servers are trusted (annotations honoured). Project servers from `.agents/mcp.toml`
+ * are loaded only in trusted folders (and keep `trusted: false` so their `readOnlyHint` is not
+ * blindly elevated into minimal mode).
+ */
+export async function loadConfiguredMcpServers(opts: LoadMcpOptions): Promise<McpServerInput[]> {
+  const out: McpServerInput[] = [];
+  const taken = new Set<string>();
+  const env = opts.env ?? {};
+  if (opts.config.mcp?.enabled !== false) {
+    for (const [name, s] of Object.entries(opts.config.mcp?.servers ?? {})) {
+      const input = toInput(name, s, true, env, opts.onWarning);
+      if (!input) continue;
+      out.push(input);
+      taken.add(name);
+    }
+  }
+  const projectFile = projectMcpPath(opts.cwd);
+  const { text: raw, problem } = await readProjectMcpFile(projectFile);
+  if (problem !== undefined) opts.onWarning(problem);
+  if (raw !== undefined) {
+    if (!opts.trust.trusted) {
+      opts.onWarning(
+        `Project MCP servers in ${projectFile} are ignored because ${opts.trust.root} is not trusted. ` +
+          `Run \`karsa trust ${opts.trust.quotedRoot}\` to trust it, or set KARSA_TRUST_PROJECT=1 for this run.`,
+      );
+    } else {
+      try {
+        const parsed = parseMcpFile(raw);
+        if (parsed.enabled) {
+          for (const [name, s] of Object.entries(parsed.servers)) {
+            if (taken.has(name)) {
+              opts.onWarning(`Project MCP server "${name}" in ${projectFile} is ignored because a user server with that name exists.`);
+              continue;
+            }
+            const input = toInput(name, s, false, env, opts.onWarning);
+            if (input) out.push(input);
+          }
+        }
+      } catch (e) {
+        opts.onWarning(`Project MCP config ${projectFile} is invalid: ${errorMessage(e)}`);
+      }
+    }
+  }
+  return out;
+}
+
+export async function connectConfiguredMcpServers(
+  opts: LoadMcpOptions & {
+    env: Readonly<Record<string, string | undefined>>;
+    hiddenEnv: readonly string[];
+    /** Where the full text of a cut result is saved. */
+    outputsDir?: string;
+    maxImageBytes?: number;
+    /** Tool names the session already has. */
+    takenNames?: Iterable<string>;
+  },
+): Promise<McpTools> {
+  const servers = await loadConfiguredMcpServers(opts);
+  if (servers.length === 0) return { tools: [], stop: async () => {} };
+  const safeEnv = filterSecretEnv(shellBaseEnv(opts.env, opts.hiddenEnv));
+  return connectMcpServers(servers, {
+    cwd: opts.cwd,
+    env: safeEnv,
+    onWarning: opts.onWarning,
+    capText: createMcpTextCap(() => opts.outputsDir),
+    ...(opts.maxImageBytes !== undefined ? { maxImageBytes: opts.maxImageBytes } : {}),
+    ...(opts.takenNames !== undefined ? { takenNames: opts.takenNames } : {}),
+  });
+}

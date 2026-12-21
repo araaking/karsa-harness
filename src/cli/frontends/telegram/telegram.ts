@@ -1,0 +1,157 @@
+// `karsa telegram`: a Telegram bot front-end over the Bot API (long polling, no webhook
+// server). Config:
+//
+//   [telegram]
+//   token_env = "TELEGRAM_BOT_TOKEN"
+//   allowed_chat_ids = [123456789]
+//   cwd = "/path/to/project"          # optional; default is the folder karsa runs in
+//
+// A sender that is not allowed is told their id (and nothing else), at most once an hour.
+// Permission questions are sent as messages; replying with a number or y/a/s/n answers them.
+
+import { stat } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { CliError, errorMessage, type CliDeps } from "../../deps";
+import { loadCliConfig } from "../../session/config-loader";
+import { createSessionHost } from "../../session/session-host";
+import { loadSessionForChat, looksLikePath } from "../../store/session-store";
+import { createTelegramApi, pollUpdates, retryDelayMs, sleep } from "./telegram-api";
+import { asRecord, createTelegramHandler, type TelegramHandler, type TelegramSessionLike } from "./telegram-handler";
+
+export { createTelegramApi, GET_UPDATES_TIMEOUT_MS, pollUpdates, type TelegramApiLike } from "./telegram-api";
+export {
+  createTelegramHandler,
+  type TelegramHandler,
+  type TelegramHandlerOptions,
+  type TelegramSessionLike,
+} from "./telegram-handler";
+export { parseTelegramAnswer, splitTelegramText } from "./telegram-text";
+
+export const TELEGRAM_HELP = `Usage: karsa telegram
+
+Runs a Telegram bot for this Karsa (long polling; no public server needed). Configure it in
+~/.karsa/config.toml:
+
+  [telegram]
+  token_env = "TELEGRAM_BOT_TOKEN"   # env var holding the bot token from @BotFather
+  allowed_chat_ids = [123456789]     # chats that may talk to the bot (empty denies everyone)
+  allowed_user_ids = [123456789]     # group chats ALSO require the sender to be listed here
+  cwd = "/path/to/project"           # optional working folder for new sessions
+
+Commands in the chat: /new, /sessions, /resume <id>, /compact [what to keep], /plan, /cancel, /help.
+Permission questions arrive as messages: reply with a number, or y/a/s/n.
+
+Ctrl+C stops the bot.
+`;
+
+const TELEGRAM_OPTIONS = { help: { type: "boolean", short: "h" } } as const;
+
+export async function telegramCommand(args: string[], deps: CliDeps): Promise<number> {
+  const { values } = parseArgs({ args, options: TELEGRAM_OPTIONS, allowPositionals: false, strict: true });
+  if (values.help) {
+    deps.stdout.write(TELEGRAM_HELP);
+    return 0;
+  }
+  const warn = (m: string): void => void deps.stderr.write(`warning: ${m}\n`);
+  const loaded = await loadCliConfig(deps);
+  const cfg = loaded.config.telegram ?? { allowedChatIds: [] as number[] };
+  const tokenEnv = cfg.tokenEnv ?? "TELEGRAM_BOT_TOKEN";
+  const token = tokenEnv === "" ? undefined : deps.env[tokenEnv];
+  if (token === undefined || token === "") {
+    throw new CliError(
+      `The environment variable ${tokenEnv} is not set. Set it to your Telegram bot token (from @BotFather) first.`,
+    );
+  }
+  const sessionCwd = cfg.cwd !== undefined ? (isAbsolute(cfg.cwd) ? cfg.cwd : resolve(deps.cwd, cfg.cwd)) : deps.cwd;
+  let cwdOk = false;
+  try {
+    cwdOk = (await stat(sessionCwd)).isDirectory();
+  } catch {
+    cwdOk = false;
+  }
+  if (!cwdOk) throw new CliError(`telegram.cwd is not an existing folder: ${sessionCwd}`);
+
+  const home = loaded.home;
+  const abortCtl = new AbortController();
+  let handler!: TelegramHandler;
+  const openSessionFor = async (chatId: number, resumeRef?: string): Promise<TelegramSessionLike> => {
+    if (resumeRef !== undefined && looksLikePath(resumeRef)) {
+      throw new CliError("resume takes a session id (or last), not a file path.");
+    }
+    const resume = resumeRef !== undefined ? await loadSessionForChat(home, sessionCwd, resumeRef) : undefined;
+    const host = await createSessionHost({
+      deps,
+      loaded,
+      session: {
+        surface: "telegram",
+        mode: "interactive",
+        allow: [],
+        allowAll: false,
+        cwd: resume?.replay.header.cwd || sessionCwd,
+        ...(resume !== undefined ? { resume } : {}),
+      },
+      transport: {
+        ask: handler.askFor(chatId),
+        askUser: handler.askUserFor(chatId),
+        notice: (line) => void handler.sendText(chatId, line).catch((e) => warn(`could not send a notice: ${errorMessage(e)}`)),
+        warn,
+      },
+      features: { checkpoints: false, review: true, steering: true },
+    });
+    return {
+      sessionId: host.session.sessionId,
+      agent: host.session.agent,
+      dispatchLine: (line) => host.dispatchLine(line),
+      close: () => host.close({ skip: abortCtl.signal }),
+    };
+  };
+  const api = createTelegramApi(token);
+  handler = createTelegramHandler({
+    api,
+    allowedChatIds: cfg.allowedChatIds,
+    allowedUserIds: cfg.allowedUserIds ?? [],
+    listingCwd: sessionCwd,
+    home,
+    maxTurns: loaded.config.limits.maxTurns,
+    ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
+    openSessionFor,
+    onError: warn,
+  });
+
+  const off = deps.interrupts?.(() => abortCtl.abort());
+  deps.stderr.write(
+    `warning: Telegram bot polling (allowed chat ids: ${cfg.allowedChatIds.join(", ") || "none — everyone will be refused"}). Ctrl+C stops it.\n`,
+  );
+  try {
+    let offset = 0;
+    let backoffMs = 2000;
+    while (!abortCtl.signal.aborted) {
+      let updates: unknown;
+      try {
+        updates = await pollUpdates(api, offset, abortCtl.signal);
+        backoffMs = 2000; // a successful poll resets the failure backoff
+      } catch (e) {
+        if (abortCtl.signal.aborted) break;
+        // Honor Telegram's retry_after when it sends one; otherwise exponential backoff
+        // 2s → 60s instead of hammering the API every 2 seconds through an outage.
+        const retryAfterMs = retryDelayMs(e);
+        const delay = retryAfterMs ?? backoffMs;
+        warn(`getUpdates failed: ${errorMessage(e)}; retrying in ${Math.round(delay / 1000)}s`);
+        if (retryAfterMs === undefined) backoffMs = Math.min(backoffMs * 2, 60_000);
+        await sleep(delay, abortCtl.signal);
+        continue;
+      }
+      const list = Array.isArray(updates) ? updates : [];
+      for (const u of list) {
+        const id = asRecord(u)?.update_id;
+        if (typeof id === "number") offset = Math.max(offset, id + 1);
+        void handler.handle(u).catch((e) => warn(`handling an update failed: ${errorMessage(e)}`));
+      }
+    }
+  } finally {
+    off?.();
+    await handler.close();
+  }
+  return abortCtl.signal.aborted ? 130 : 0;
+}

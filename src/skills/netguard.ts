@@ -73,10 +73,13 @@ function blockedV6(h: readonly number[]): boolean {
   const v4 = (hi: number, lo: number) => blockedV4([hi >> 8, hi & 255, lo >> 8, lo & 255]);
   if (g.slice(0, 6).every((x) => x === 0)) return true; // ::, ::1 and IPv4-compatible
   if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return v4(g[6], g[7]); // IPv4-mapped
+  if (g.slice(0, 4).every((x) => x === 0) && g[4] === 0xffff && g[5] === 0) return true; // IPv4-translated
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) return true; // local-use NAT64
   if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return v4(g[6], g[7]); // NAT64
   if (g[0] === 0x2002) return v4(g[1], g[2]); // 6to4
   if (g[0] === 0x2001 && g[1] === 0) return true; // Teredo
   if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local
+  if ((g[0] & 0xffc0) === 0xfec0) return true; // site-local
   if ((g[0] & 0xfe00) === 0xfc00) return true; // unique local
   return (g[0] >> 8) === 0xff; // multicast
 }

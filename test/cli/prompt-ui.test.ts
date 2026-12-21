@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
-import { createPrompter } from "../../src/cli/io";
-import { PromptCancelledError, parseKeyChunk, renderBanner, renderStep } from "../../src/cli/prompt-ui";
+import { createPrompter } from "../../src/cli/ui/io";
+import { PromptCancelledError, renderBanner, renderStep } from "../../src/cli/ui/prompt-ui";
 import type { InStream, OutStream } from "../../src/cli/deps";
 
 function makeTtyPair() {
@@ -43,19 +43,6 @@ function makePipePair(lines: string[]) {
 }
 
 describe("prompt-ui helpers", () => {
-  test("parseKeyChunk parses batched arrows, app-cursor arrows, enter, backspace, ctrl-c and skips unknown CSI", () => {
-    expect(parseKeyChunk("\x1b[B\x1bOB\x1b[A\x1bOA\x1b[200~a\x7f\r\x03")).toEqual([
-      { type: "down" },
-      { type: "down" },
-      { type: "up" },
-      { type: "up" },
-      { type: "char", ch: "a" },
-      { type: "backspace" },
-      { type: "enter" },
-      { type: "ctrl_c" },
-    ]);
-  });
-
   test("renderBanner and renderStep work with and without color", () => {
     const plain = renderBanner("Karsa Setup", "Safe keys", false);
     expect(plain).toContain("Karsa Setup");

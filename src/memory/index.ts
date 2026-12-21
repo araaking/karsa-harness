@@ -1,15 +1,27 @@
-import { createIngatanProvider } from "./ingatan/provider";
-import { createGenericMcpMemoryProvider } from "./mcp-provider";
+import { errorMessage } from "../shared/errors";
 import { createNoneProvider, createNoneSession } from "./none";
 import type { MemoryProvider, MemorySession, StartContext } from "./types";
 
 export type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "./types";
 export { createNoneProvider, createNoneSession } from "./none";
-export { createGenericMcpMemoryProvider, splitCommandLine } from "./mcp-provider";
+
+/** Stands in for a provider until it is first used, so an unused one (and the MCP SDK) is never loaded. */
+function lazyProvider(name: string, load: () => Promise<MemoryProvider>): MemoryProvider {
+  let loaded: Promise<MemoryProvider> | undefined;
+  const real = () => (loaded ??= load());
+  return {
+    name,
+    setup: async (io, opts) => (await real()).setup(io, opts),
+    doctor: async () => (await real()).doctor(),
+    start: async (ctx) => (await real()).start(ctx),
+  };
+}
 
 const factories: Record<string, (settings: Record<string, unknown>) => MemoryProvider> = {
-  ingatan: (settings) => createIngatanProvider(settings),
-  mcp: (settings) => createGenericMcpMemoryProvider(settings),
+  ingatan: (settings) =>
+    lazyProvider("ingatan", async () => (await import("./ingatan/provider")).createIngatanProvider(settings)),
+  mcp: (settings) =>
+    lazyProvider("mcp", async () => (await import("./mcp-provider")).createGenericMcpMemoryProvider(settings)),
   none: () => createNoneProvider(),
 };
 
@@ -24,6 +36,21 @@ export const memoryProviderDescriptions: Readonly<Record<string, string>> = {
   mcp: "Connect your own MCP memory server",
   none: "No memory (fastest way to start)",
 };
+
+/** The settings of each provider's `[memory.<name>]` table and their types; the config checks them. */
+const settingTypes = {
+  ingatan: {
+    command: "string",
+    env: "table",
+    auto_recall: "boolean",
+    recall_budget_tokens: "number",
+    directive_capture: "boolean",
+  },
+  mcp: { command: "string", args: "strings", env: "table", context_tool: "string", tool_prefix: "string" },
+} as const;
+
+/** What `loadConfig` and `parseConfig` need to know about memory providers. */
+export const memoryConfigOptions = { defaultMemoryProvider: defaultMemoryProviderName, memoryKeys: settingTypes };
 
 export function createMemoryProvider(name: string, settings: Record<string, unknown> = {}): MemoryProvider {
   const factory = Object.hasOwn(factories, name) ? factories[name] : undefined;
@@ -56,7 +83,7 @@ export async function startMemory(
   } catch (e) {
     // If start eventually succeeds after a timeout, shut that session down.
     startPromise.then((s) => s.stop().catch(() => {}), () => {});
-    const reason = e instanceof Error ? e.message : String(e);
+    const reason = errorMessage(e);
     onWarning(`Memory provider "${provider.name}" could not start; continuing without memory. ${reason}`);
     return createNoneSession();
   } finally {

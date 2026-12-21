@@ -6,6 +6,7 @@ export { Nudges, type NudgeOptions, type PromptSummary, type ReviewKind } from "
 export { buildReviewPrompt, NOTHING_TO_SAVE } from "./prompts";
 export {
   createReviewer,
+  REVIEW_IDLE_MS,
   type FinishOptions,
   type FinishResult,
   type ReviewAgent,

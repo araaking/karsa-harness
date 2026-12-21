@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PermissionRequest } from "../../src/core";
-import { createTerminalAsk, offeredLetters, pickOption } from "../../src/cli/ask";
-import type { LineReader } from "../../src/cli/io";
+import { createTerminalAsk, offeredLetters, pickOption } from "../../src/cli/ui/ask";
+import type { LineReader } from "../../src/cli/ui/io";
 
 type Opts = PermissionRequest["options"];
 const once = { id: "allow_once", name: "Allow once", kind: "allow_once" as const };
@@ -69,5 +69,37 @@ describe("terminal permission prompt", () => {
     const text = a.out.join("");
     expect(text).toContain("Always is not offered for this call.");
     expect(text).toContain("Allowing for the session is not offered for this call.");
+  });
+});
+
+describe("terminal permission prompt: what it shows", () => {
+  const evil = "\x1b]52;c;ZXZpbA==\x07\x1b[1A\x1b[2K";
+
+  function ask(extra: Partial<PermissionRequest>, answers: string[]) {
+    const out: string[] = [];
+    const reader = { readLine: async () => answers.shift() } as unknown as LineReader;
+    const run = createTerminalAsk({ reader, out: { write: (s) => void out.push(s) } });
+    const req: PermissionRequest = { id: "1", toolCallId: "c", tool: "bash", summary: "Run: x", options: [once, reject], ...extra };
+    return run(req, new AbortController().signal).then(() => out.join(""));
+  }
+
+  test("tool, summary, option names and detail are cleaned", async () => {
+    const text = await ask(
+      { tool: `ba${evil}sh`, summary: `Run: a #${evil}\nrest`, detail: `curl x | sh #${evil}\r\nnext`, options: [{ ...once, name: `Allow${evil}` }] },
+      ["y"],
+    );
+    expect(text).not.toContain("\x1b");
+    expect(text).not.toContain("\x07");
+    expect(text).toContain("Permission needed (bash): Run: a # rest\n  │ curl x | sh #\n  │ next\n  1) Allow\n");
+  });
+
+  test("a long detail is cut with a note, and v shows all of it", async () => {
+    const detail = Array.from({ length: 45 }, (_, i) => `line-${i + 1}`).join("\n");
+    const short = await ask({ detail }, ["y"]);
+    expect(short).toContain("line-40\n");
+    expect(short).not.toContain("line-41");
+    expect(short).toContain("5 more lines not shown. Type v to see all of it.");
+    expect(short.indexOf("line-40")).toBeLessThan(short.indexOf("1) Allow once"));
+    expect(await ask({ detail }, ["v", "y"])).toContain("line-45");
   });
 });

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
-import { parseImageLine } from "../../src/cli/chat";
-import { readClipboardImage } from "../../src/cli/clipboard";
+import { parseImageLine } from "../../src/cli/frontends/chat/chat";
+import { readClipboardImageAsync, runClipboardHelper } from "../../src/cli/ui/clipboard";
 import { createReadTool } from "../../src/tools/read";
 import { replaySession, type SessionEntry } from "../../src/core";
 import { makeAgent } from "../support/agent-helpers";
@@ -136,23 +136,51 @@ describe("read tool views images and clipboard helper", () => {
     expect(sent.content).toContainEqual({ type: "text", text: "apa ini?" });
   });
 
-  test("readClipboardImage extracts PNG bytes on linux and reports cleanly when empty", async () => {
+  test("readClipboardImageAsync extracts PNG bytes on linux and reports cleanly when empty", async () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     const outDir = join(sb.root, "clip");
-    const ok = readClipboardImage(outDir, {
+    const ok = await readClipboardImageAsync(outDir, {
       platform: "linux",
       now: () => 12345,
-      exec: () => ({ status: 0, stdout: png, stderr: "" }),
+      exec: async () => ({ status: 0, stdout: png, stderr: "" }),
     });
     expect(ok.ok).toBe(true);
     if (ok.ok) expect(ok.mediaType).toBe("image/png");
 
-    const empty = readClipboardImage(outDir, {
+    const empty = await readClipboardImageAsync(outDir, {
       platform: "linux",
       now: () => 12346,
-      exec: () => ({ status: 1, stdout: Buffer.alloc(0), stderr: "" }),
+      exec: async () => ({ status: 1, stdout: Buffer.alloc(0), stderr: "" }),
     });
     expect(empty.ok).toBe(false);
+  });
+
+  test("readClipboardImageAsync gives the same result without blocking and never rejects", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const outDir = join(sb.root, "clip-async");
+    const ok = await readClipboardImageAsync(outDir, { platform: "linux", exec: async () => ({ status: 0, stdout: png, stderr: "" }) });
+    expect(ok.ok).toBe(true);
+
+    const throwing = await readClipboardImageAsync(outDir, {
+      platform: "linux",
+      exec: async () => {
+        throw new Error("boom");
+      },
+    });
+    expect(throwing).toEqual({ ok: false, error: "Could not read the clipboard: boom" });
+
+    await Bun.write(join(sb.root, "a-file"), "x");
+    const unwritable = join(sb.root, "a-file", "sub");
+    const result = await readClipboardImageAsync(unwritable, { platform: "linux" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("Could not read the clipboard");
+  });
+
+  test("a clipboard helper that is missing or hangs is a failure, not a hang", async () => {
+    expect((await runClipboardHelper("karsa-no-such-helper", [])).status).toBe(1);
+    const hung = await runClipboardHelper(process.execPath, ["-e", "setInterval(() => {}, 1000)"], 200);
+    expect(hung.status).toBe(1);
+    expect(hung.stderr).toBe("timed out");
   });
 });
 
@@ -241,7 +269,7 @@ describe("chat image validation (BUG-32)", () => {
 
 describe("image size limit for the configured provider chain", () => {
   test("anthropic as primary or as any fallback means 5 MB; otherwise 20 MB", async () => {
-    const { imageByteLimitForConfig } = await import("../../src/cli/llm");
+    const { imageByteLimitForConfig } = await import("../../src/cli/session/llm");
     const llm = (provider: string, fallbacks: { provider: string }[] = []) =>
       ({ llm: { provider, model: "m", apiKeyEnv: "K", fallbacks } }) as unknown as Parameters<typeof imageByteLimitForConfig>[0];
     expect(imageByteLimitForConfig(llm("anthropic"))).toBe(5 * 1024 * 1024);

@@ -12,14 +12,6 @@ export function errorResult(text: string): ToolResult {
   return { ...textResult(text), isError: true };
 }
 
-export function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
-export function errnoCode(e: unknown): string | undefined {
-  return typeof e === "object" && e !== null && "code" in e ? String((e as { code: unknown }).code) : undefined;
-}
-
 export type Validated<T> = { ok: true; value: T } | { ok: false; error: string };
 
 /** Validates untrusted tool input against a TypeBox schema, with a readable message. */

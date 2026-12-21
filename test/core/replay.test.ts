@@ -143,7 +143,7 @@ describe("replay: equals the agent's own history", () => {
     expect(replayOf(h).cost).toBeUndefined();
   });
 
-  test("a partial message does not count as a model call or add cost", async () => {
+  test("a partial message does not count as a model call; the cancelled call is costed as an estimate", async () => {
     const h = makeAgent([waitUntilAborted([{ type: "text_delta", text: "p" }]), textReply("b")], { costOf: () => 1 });
     let aborted = false;
     h.agent.subscribe((e) => {
@@ -156,7 +156,10 @@ describe("replay: equals the agent's own history", () => {
     await h.agent.prompt("two");
     const r = replayOf(h);
     expect(r.calls).toBe(1);
-    expect(r.cost).toBe(1);
+    expect(r.cost).toBe(2);
+    expect(r.cost).toBe(h.agent.cost);
+    expect(r.usage).toEqual(h.agent.usage);
+    expect(h.sink.entries.find((e) => e.type === "usage/record")).toMatchObject({ data: { reason: "cancelled", estimated: true } });
   });
 
   test("entries of types replay does not know are ignored", async () => {

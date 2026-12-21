@@ -1,22 +1,24 @@
 // Adapter for OpenAI-style Chat Completions streaming (`POST {baseUrl}/chat/completions`) with tools.
 // Works with OpenAI and with servers that copy its wire format. Reasoning deltas
 // (`reasoning_content`, `reasoning`) stream as `thinking_delta` events and are kept in the
-// history as thinking blocks, but are never sent back to the server.
+// history as thinking blocks. They are not sent back, except to DeepSeek: its thinking mode requires
+// `reasoning_content` of every earlier turn when the request has tools
+// (https://api-docs.deepseek.com/guides/thinking_mode).
 
+import { errorMessage } from "../shared/errors";
 import {
   defaultFetch,
   defaultSleep,
-  errorText,
   parseToolArgs,
   redact,
   textOf,
   type FetchFn,
   type SleepFn,
 } from "./http";
-import { errorEvent, httpErrorEvent, networkErrorEvent } from "./overflow";
-import { fetchWithRetry } from "./retry";
+import { errorEvent, networkErrorEvent } from "./overflow";
 import { parseSse } from "./sse";
-import { RequestGuard, type TimeoutOptions } from "./timeouts";
+import { guardedClient, postStream } from "./stream-common";
+import type { RequestGuard, TimeoutOptions } from "./timeouts";
 import type {
   AssistantMessage,
   Content,
@@ -57,15 +59,27 @@ type WirePart =
 type WireMessage =
   | { role: "system"; content: string }
   | { role: "user"; content: string | WirePart[] }
-  | { role: "assistant"; content: string | null; tool_calls?: WireToolCall[] }
+  | { role: "assistant"; content: string | null; tool_calls?: WireToolCall[]; reasoning_content?: string }
   | { role: "tool"; tool_call_id: string; content: string | WirePart[] };
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** Thinking and opaque blocks are never sent back: reasoning is provider-local by convention here. */
-export function toWireMessages(system: string, messages: Message[]): WireMessage[] {
+function isDeepSeek(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname;
+    return host === "deepseek.com" || host.endsWith(".deepseek.com");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Thinking and opaque blocks are not sent back: reasoning is provider-local by convention here.
+ * `reasoning` sends the blocks the server marked as `reasoning_content` (DeepSeek).
+ */
+export function toWireMessages(system: string, messages: Message[], reasoning = false): WireMessage[] {
   const out: WireMessage[] = [];
   if (system !== "") out.push({ role: "system", content: system });
   for (const m of messages) {
@@ -105,6 +119,10 @@ export function toWireMessages(system: string, messages: Message[]): WireMessage
       const text = textOf(m.content);
       const wire: WireMessage = { role: "assistant", content: text === "" && calls.length > 0 ? null : text };
       if (calls.length > 0) wire.tool_calls = calls;
+      if (reasoning) {
+        const kept = m.content.map((c) => (c.type === "thinking" && c.field === "reasoning_content" ? c.text : "")).join("");
+        if (kept !== "") wire.reasoning_content = kept;
+      }
       out.push(wire);
     }
   }
@@ -198,13 +216,14 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
   const url = `${options.baseUrl.replace(/\/+$/, "")}/chat/completions`;
   const maxTokensParam = options.maxTokensParam ?? "max_tokens";
   const secrets = [options.apiKey];
+  const deepSeek = isDeepSeek(options.baseUrl);
 
   async function* run(request: LlmRequest, signal: AbortSignal, guard: RequestGuard): AsyncGenerator<StreamEvent, void, void> {
     {
       if (signal.aborted) return;
       const body: Record<string, unknown> = {
         model: request.model,
-        messages: toWireMessages(request.system, withTrailer(request.messages, request.trailer)),
+        messages: toWireMessages(request.system, withTrailer(request.messages, request.trailer), deepSeek),
         stream: true,
         stream_options: { include_usage: true },
       };
@@ -218,25 +237,12 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
       };
       const payload = JSON.stringify(body);
 
-      let res: Response;
-      try {
-        res = await fetchWithRetry(() => guard.send((s) => doFetch(url, { method: "POST", headers, body: payload, signal: s })), { signal, sleep });
-      } catch (e) {
-        if (signal.aborted) return;
-        yield networkErrorEvent(redact(`Network error: ${errorText(e)}`, secrets));
-        return;
-      }
-      if (!res.ok) {
-        yield await httpErrorEvent(res, secrets);
-        return;
-      }
-      if (!res.body) {
-        yield networkErrorEvent("Empty response body");
-        return;
-      }
+      const responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      if (!responseBody) return;
 
       let text = "";
       let reasoning = "";
+      let reasoningField = false;
       const calls: PendingCall[] = [];
       const byIndex = new Map<number, PendingCall>();
       let finish: string | null | undefined;
@@ -252,7 +258,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
       }
 
       try {
-        const bodyStream = guard.watchBody(res.body);
+        const bodyStream = guard.watchBody(responseBody);
         for await (const sse of parseSse(bodyStream, guard.signal)) {
           let chunk: WireChunk;
           try {
@@ -268,7 +274,10 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
             yield errorEvent(redact(`Provider error: ${msg}`, secrets), undefined, etype !== undefined ? { type: etype } : {});
             return;
           }
-          if (chunk.usage) usage = chunk.usage;
+          if (chunk.usage) {
+            usage = chunk.usage;
+            request.onUsage?.(mapUsage(usage));
+          }
           const choice = chunk.choices?.[0];
           if (!choice) continue;
           const delta = choice.delta;
@@ -280,6 +289,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
                 ? delta.reasoning_content
                 : delta.reasoning;
             if (typeof r === "string" && r !== "") {
+              reasoningField ||= r === delta.reasoning_content;
               reasoning += r;
               yield { type: "thinking_delta", text: r };
             }
@@ -323,7 +333,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
           yield networkErrorEvent(guard.idleMessage());
           return;
         }
-        yield networkErrorEvent(redact(`Stream interrupted: ${errorText(e)}`, secrets));
+        yield networkErrorEvent(redact(`Stream interrupted: ${errorMessage(e)}`, secrets));
         return;
       }
       if (signal.aborted) return;
@@ -338,7 +348,9 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
 
       yield* endOpen();
       const content: Content[] = [];
-      if (reasoning !== "") content.push({ type: "thinking", text: reasoning });
+      if (reasoning !== "") {
+        content.push({ type: "thinking", text: reasoning, ...(deepSeek && reasoningField ? { field: "reasoning_content" as const } : {}) });
+      }
       if (text !== "") content.push({ type: "text", text });
       for (const c of calls) {
         if (!c.started) continue;
@@ -361,14 +373,5 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
     }
   }
 
-  return {
-    async *stream(request: LlmRequest, signal: AbortSignal): AsyncGenerator<StreamEvent, void, void> {
-      const guard = new RequestGuard(signal, options);
-      try {
-        yield* run(request, signal, guard);
-      } finally {
-        guard.dispose();
-      }
-    },
-  };
+  return guardedClient(options, run);
 }

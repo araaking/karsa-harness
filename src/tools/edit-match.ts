@@ -38,20 +38,21 @@ const REPLACE_ALL_TIERS: ReadonlySet<Tier> = new Set<Tier>(["exact", "lf", "typo
 
 export const toLF = (s: string): string => s.replace(/\r\n/g, "\n");
 
-function toLFWithMap(s: string): { lf: string; toOrig: number[] } {
-  let lf = "";
-  const toOrig: number[] = [];
-  for (let i = 0; i < s.length; i++) {
-    toOrig.push(i);
-    if (s[i] === "\r" && s[i + 1] === "\n") {
-      lf += "\n";
-      i++;
-    } else {
-      lf += s[i]!;
+/** Maps an offset in the LF form of `s` back to `s`: one `\r` for every CRLF before it. */
+function lfToOriginal(s: string): (offset: number) => number {
+  // LF offsets of the newlines that were CRLF, in order.
+  const crlf: number[] = [];
+  for (let i = s.indexOf("\r\n"); i !== -1; i = s.indexOf("\r\n", i + 2)) crlf.push(i - crlf.length);
+  return (offset) => {
+    let lo = 0;
+    let hi = crlf.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (crlf[mid]! < offset) lo = mid + 1;
+      else hi = mid;
     }
-  }
-  toOrig.push(s.length);
-  return { lf, toOrig };
+    return offset + lo;
+  };
 }
 
 const FOLD: Record<string, string> = {
@@ -208,9 +209,9 @@ export function matchEdit(content: string, oldText: string, opts: MatchOptions =
   const exact = findAll(content, oldText);
   if (exact.length > 0) return decide("exact", content, exact, oldText.length, undefined, replaceAll);
 
-  const { lf, toOrig } = toLFWithMap(content);
+  const lf = toLF(content);
   const lfOld = toLF(oldText);
-  const origOf = (i: number) => toOrig[i]!;
+  const origOf = lfToOriginal(content);
 
   if (lf !== content || lfOld !== oldText) {
     const hits = findAll(lf, lfOld);

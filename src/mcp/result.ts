@@ -1,7 +1,7 @@
 // MCP tool results -> `ToolResult`. Text stays text, images become real image content parts,
 // and anything else is summarised as text (audio and binary resources are never inlined).
 
-import type { Content, ToolResult } from "../core";
+import { MAX_IMAGE_BYTES_ANTHROPIC, sniffImage, type Content, type ToolResult } from "../core";
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -33,8 +33,11 @@ function partToText(part: unknown): string {
   }
 }
 
-/** The content a model sees for an MCP `callTool` response. `isError` is passed through. */
-export function mapCallResult(res: unknown): ToolResult {
+/**
+ * The content a model sees for an MCP `callTool` response. `isError` is passed through. An image is
+ * only sent on when its bytes are a supported format within `maxImageBytes`.
+ */
+export function mapCallResult(res: unknown, maxImageBytes: number = MAX_IMAGE_BYTES_ANTHROPIC): ToolResult {
   const r = isObject(res) ? res : {};
   const parts = Array.isArray(r.content) ? r.content : [];
   const content: Content[] = [];
@@ -50,7 +53,9 @@ export function mapCallResult(res: unknown): ToolResult {
       typeof part.data === "string" && part.data !== "" &&
       typeof part.mimeType === "string" && part.mimeType !== ""
     ) {
-      content.push({ type: "image", data: part.data, mediaType: part.mimeType });
+      const checked = sniffImage(part.data, maxImageBytes);
+      if ("error" in checked) pushText(`[image: ${part.mimeType}, ${size(part.data)} not shown: ${checked.error}]`);
+      else content.push({ type: "image", data: part.data, mediaType: checked.mediaType });
     } else {
       pushText(partToText(part));
     }

@@ -1,6 +1,7 @@
 // Small helpers shared by the adapters: injectable fetch/sleep, error text, tool-argument parsing.
 // Nothing here reads the environment; keys only ever arrive as arguments.
 
+import { errorMessage } from "../shared/errors";
 import type { Content } from "./types";
 
 export interface FetchInit {
@@ -32,10 +33,6 @@ export const defaultSleep: SleepFn = (ms, signal) =>
     }, ms);
     signal?.addEventListener("abort", onAbort, { once: true });
   });
-
-export function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
 
 /** Replaces every occurrence of each secret in `text`, so a key can never reach an error message. */
 export function redact(text: string, secrets: readonly string[]): string {
@@ -97,7 +94,7 @@ export function parseToolArgs(raw: string): { args: unknown; argsError?: string 
     }
     return { args: value };
   } catch (e) {
-    return { args: {}, argsError: `Invalid JSON in tool arguments: ${errorText(e)}` };
+    return { args: {}, argsError: `Invalid JSON in tool arguments: ${errorMessage(e)}` };
   }
 }
 

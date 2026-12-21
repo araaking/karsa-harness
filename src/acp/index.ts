@@ -18,8 +18,8 @@ export {
 export { asParams, parseMcpServers, type McpServerSpec } from "./params";
 export { createAsk, parsePermissionResponse, permissionParams } from "./permission";
 export { conversationToUpdates } from "./replay";
+export { createAcpServer } from "./server";
 export {
-  createAcpServer,
   DEFAULT_PAGE_SIZE,
   MODE_IDS,
   PROTOCOL_VERSION,
@@ -36,7 +36,7 @@ export {
   type SessionHost,
   type SessionSummary,
   type TerminalExitStatus,
-} from "./server";
+} from "./types";
 export { callLocations, callTitle, describeCall, MCP_TOOL_PREFIX, toolKind, type ToolKind } from "./tool-meta";
 export {
   TurnTranslator,

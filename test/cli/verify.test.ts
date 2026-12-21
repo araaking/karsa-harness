@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { parseConfig, stringifyConfig } from "../../src/config";
-import { createVerifyHook, formatVerifyBlock, runVerifyCommand } from "../../src/cli/verify";
+import { createEditBatches, createVerifyHook, formatVerifyBlock, runVerifyCommand } from "../../src/cli/session/verify";
 import { textReply, toolCallTurn } from "../support/fake-llm";
 import { makeAgent, textOfMessage, textTool } from "../support/agent-helpers";
 import { makeTmp } from "../tools/helpers";
@@ -117,6 +117,42 @@ describe("createVerifyHook through the agent loop", () => {
     ]);
     expect(maxInFlight).toBe(1);
   }, 30_000);
+});
+
+describe("one verify run per batch of edits", () => {
+  const reply = toolCallTurn([1, 2, 3].map((n) => ({ id: `e${n}`, name: "edit", args: { text: `${n}` } })));
+  for (const parallel of [false, true]) {
+    test(`only the last edit of a ${parallel ? "parallel" : "sequential"} batch reports`, async () => {
+      const batches = createEditBatches();
+      let runs = 0;
+      const hook = createVerifyHook({
+        command: "check",
+        cwd: tmp.dir,
+        batches,
+        parallel: () => parallel,
+        run: async () => {
+          runs++;
+          await new Promise((r) => setTimeout(r, 20));
+          return { exitCode: 0, output: "ok", timedOut: false, durationMs: 20 };
+        },
+      });
+      const { agent } = makeAgent([reply, textReply("done")], {
+        tools: [textTool("edit", () => "edited")],
+        hooks: { afterToolCall: hook },
+        limits: { parallelTools: parallel },
+      });
+      agent.subscribe((e) => {
+        if (e.type === "message_end" && e.message.role === "assistant") batches.note(e.message.content);
+      });
+      await agent.prompt("go");
+      const results = agent.messages.filter((m) => m.role === "tool").map((m) => textOfMessage(m));
+      expect(results).toHaveLength(3);
+      // In parallel the first edit may already be verifying when the others arrive.
+      expect(runs).toBeLessThanOrEqual(parallel ? 2 : 1);
+      expect(results.filter((t) => t.includes("not run yet"))).toHaveLength(3 - runs);
+      expect(results.find((_, i) => i === 2) ?? "").toContain("[verify] check -> exit 0");
+    });
+  }
 });
 
 describe("[verify] config", () => {

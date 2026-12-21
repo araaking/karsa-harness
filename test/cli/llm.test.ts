@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildLlmClient, priceOverrides } from "../../src/cli/llm";
+import { buildLlmClient, priceOverrides } from "../../src/cli/session/llm";
 import type { LlmConfig } from "../../src/config";
 import { costOf } from "../../src/llm";
 import { REQUEST, collect, fakeFetch, fixtureResponse } from "../llm/helpers";

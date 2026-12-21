@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { runCli } from "../../src/cli";
+import { commandAvailable } from "../../src/cli/commands/doctor";
 import { KEY_NAME, fakeMemory, makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
@@ -136,5 +138,17 @@ describe("karsa doctor", () => {
     h.deps.runtimeVersion = undefined;
     expect(await runCli(["doctor"], h.deps)).toBe(0);
     expect(lines(h.out.text())[0]).toMatch(/^\[warn\] bun: /);
+  });
+});
+
+describe("commandAvailable", () => {
+  test("on Windows a bare command is found through PATHEXT", async () => {
+    await Bun.write(join(sb.root, "bin", "uvx.cmd"), "");
+    const env = { PATH: join(sb.root, "bin"), PATHEXT: ".EXE;.CMD" };
+    expect(commandAvailable("uvx", env, "win32")).toBe(true);
+    expect(commandAvailable("uvx.cmd", env, "win32")).toBe(true);
+    expect(commandAvailable(join(sb.root, "bin", "uvx"), env, "win32")).toBe(true);
+    expect(commandAvailable("uvx", { ...env, PATHEXT: ".EXE" }, "win32")).toBe(false);
+    expect(commandAvailable("uvx", env, "linux")).toBe(false);
   });
 });

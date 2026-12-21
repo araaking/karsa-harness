@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseConfig, parseMcpFile, projectMcpPath, stringifyConfig, setFolderTrusted } from "../../src/config";
-import { doctorCommand } from "../../src/cli/doctor";
-import { loadConfiguredMcpServers } from "../../src/cli/mcp-config";
-import { openSession } from "../../src/cli/session";
+import { doctorCommand } from "../../src/cli/commands/doctor";
+import { loadConfiguredMcpServers } from "../../src/cli/session/mcp-config";
+import { openSession } from "../../src/cli/session/session";
 import { FakeLlmClient } from "../support/fake-llm";
 import { capture, configToml, KEY_NAME, KEY_VALUE, makeSandbox } from "../cli/helpers";
 

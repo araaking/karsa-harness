@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { runCli } from "../../src/cli";
 import { ShellNotFoundError, resolveShell } from "../../src/tools";
 import {
@@ -9,6 +10,7 @@ import {
   fakeMemory,
   makeHarness,
   makeSandbox,
+  openStdin,
   sessionFolder,
   waitFor,
   writeTestConfig,
@@ -85,7 +87,8 @@ describe("karsa run -p", () => {
     const events = lines.slice(0, -1).map((l) => JSON.parse(l) as { type: string; stopReason?: string });
     expect(events.length).toBeGreaterThan(5);
     expect(events[0]!.type).toBe("agent_start");
-    const last = events.at(-1)!;
+    expect(events.at(-1)!.type).toBe("result");
+    const last = events.at(-2)!;
     expect(last.type).toBe("agent_end");
     expect(last.stopReason).toBe("end_turn");
     const types = new Set(events.map((e) => e.type));
@@ -96,41 +99,42 @@ describe("karsa run -p", () => {
     expect(h.err.text()).toContain("> read");
   });
 
-  test("exit code 1 for every stop reason other than end_turn, with a plain explanation", async () => {
-    const cases: { turns: Parameters<typeof makeHarness>[1]; say: RegExp }[] = [
-      { turns: { turns: [maxTokensTurn({ text: "partial" })] }, say: /output limit/ },
-      { turns: { turns: [refusalTurn("nope")] }, say: /refused/ },
-      { turns: { turns: [errorTurn("upstream 500")] }, say: /request failed: .*upstream 500/ },
+  test("exit code 3 for a limit, 1 for a refusal or an error, with a plain explanation", async () => {
+    const cases: { turns: Parameters<typeof makeHarness>[1]; say: RegExp; code: number }[] = [
+      { turns: { turns: [maxTokensTurn({ text: "partial" })] }, say: /output limit/, code: 3 },
+      { turns: { turns: [refusalTurn("nope")] }, say: /refused/, code: 1 },
+      { turns: { turns: [errorTurn("upstream 500")] }, say: /request failed: .*upstream 500/, code: 1 },
     ];
     for (const c of cases) {
       await writeTestConfig(sb);
       const h = makeHarness(sb, c.turns);
-      expect(await runCli(["run", "-p", "x"], h.deps)).toBe(1);
+      expect(await runCli(["run", "-p", "x"], h.deps)).toBe(c.code);
       expect(h.err.text()).toMatch(c.say);
     }
   });
 
-  test("the step limit stops the run with exit 1 and names max_turns", async () => {
+  test("the step limit stops the run with exit 3 and names max_turns", async () => {
     await writeTestConfig(sb, { extra: "" });
     await Bun.write(join(sb.home, "config.toml"), (await Bun.file(join(sb.home, "config.toml")).text()) + "\n[limits]\nmax_turns = 1\n");
     await Bun.write(join(sb.cwd, "a.txt"), "a");
     const h = makeHarness(sb, {
       turns: [toolCallTurn([{ id: "c1", name: "read", args: { path: "a.txt" } }]), textReply("never")],
     });
-    expect(await runCli(["run", "-p", "x"], h.deps)).toBe(1);
+    expect(await runCli(["run", "-p", "x"], h.deps)).toBe(3);
     expect(h.err.text()).toContain("step limit of 1 model calls");
     expect(h.err.text()).toContain("limits.max_turns");
   });
 
-  test("Ctrl+C aborts the run: stop reason cancelled, exit 1", async () => {
+  test("Ctrl+C aborts the run: stop reason cancelled, exit 130", async () => {
     await writeTestConfig(sb);
     const h = makeHarness(sb, { turns: [waitUntilAborted([{ type: "text_delta", text: "thinking" }])] });
     const done = runCli(["run", "-p", "x", "--json"], h.deps);
     await waitFor(() => h.out.text().includes("message_update"), "the stream to start");
     h.interrupt();
-    expect(await done).toBe(1);
+    expect(await done).toBe(130);
     const events = h.out.text().trim().split("\n").map((l) => JSON.parse(l) as { type: string; stopReason?: string });
-    expect(events.at(-1)).toMatchObject({ type: "agent_end", stopReason: "cancelled" });
+    expect(events.at(-2)).toMatchObject({ type: "agent_end", stopReason: "cancelled" });
+    expect(events.at(-1)).toMatchObject({ type: "result", stopReason: "cancelled", exitCode: 130 });
     expect(h.err.text()).toContain("Cancelled");
   });
 
@@ -300,7 +304,7 @@ describe("karsa run -p", () => {
     const h = makeHarness(sb, {
       turns: [toolCallTurn([{ id: "c1", name: "read", args: { path: "a.txt" } }], { usage }), textReply("never")],
     });
-    expect(await runCli(["run", "-p", "x"], h.deps)).toBe(1);
+    expect(await runCli(["run", "-p", "x"], h.deps)).toBe(3);
     expect(h.err.text()).toContain("cost limit of $1");
   });
 
@@ -315,7 +319,7 @@ describe("karsa run -p", () => {
         textReply("never"),
       ],
     });
-    expect(await runCli(["run", "-p", "x"], h.deps)).toBe(1);
+    expect(await runCli(["run", "-p", "x"], h.deps)).toBe(3);
     expect(h.err.text()).toContain("context window is nearly full");
     expect(h.err.text()).toContain("new session");
   });
@@ -471,5 +475,189 @@ describe("karsa run: memory provider wiring", () => {
     await runCli(["run", "-p", "x"], h.deps);
     const llm = h.llm;
     expect(llm.requests[0]!.tools.map((t) => t.name)).toEqual(["read", "write", "edit", "bash", "grep", "glob", "ls", "todo", "skill_view", "skills_list", "skill_manage", "subagent"]);
+  });
+});
+
+type ResultLine = {
+  type: string;
+  sessionId: string | null;
+  stopReason: string;
+  exitCode: number;
+  text: string;
+  usage: { input: number; output: number };
+  costUsd: number | null;
+  modelCalls: number;
+  durationMs: number;
+  denied: { tool: string; summary: string; reason: string; allowWith?: string }[];
+  error?: string;
+};
+
+function resultOf(stdout: string): ResultLine {
+  const lines = stdout.trim().split("\n").map((l) => JSON.parse(l) as ResultLine);
+  expect(lines.filter((l) => l.type === "result")).toHaveLength(1);
+  return lines.at(-1)!;
+}
+
+function piped(text: string): PassThrough {
+  const s = new PassThrough();
+  s.end(text);
+  return s;
+}
+
+describe("karsa run: prompt from stdin", () => {
+  const userText = (h: ReturnType<typeof makeHarness>): string => {
+    const content = h.llm.requests[0]!.messages[0]!.content;
+    const last = content.at(-1)!;
+    return last.type === "text" ? last.text : "";
+  };
+
+  test("-p - and no -p both read a piped prompt", async () => {
+    await writeTestConfig(sb);
+    for (const args of [["run", "-p", "-"], ["run"]]) {
+      const h = makeHarness(sb, { turns: [textReply("ok")], stdin: piped("line one\nline two\n") });
+      expect(await runCli(args, h.deps)).toBe(0);
+      expect(userText(h)).toBe("line one\nline two\n");
+    }
+  });
+
+  test("-p with text ignores piped stdin", async () => {
+    await writeTestConfig(sb);
+    const h = makeHarness(sb, { turns: [textReply("ok")], stdin: piped("not this") });
+    expect(await runCli(["run", "-p", "this"], h.deps)).toBe(0);
+    expect(userText(h)).toBe("this");
+  });
+
+  test("a terminal without -p is a usage error, and a huge prompt is refused", async () => {
+    await writeTestConfig(sb);
+    const tty = makeHarness(sb, { stdin: Object.assign(openStdin(), { isTTY: true }) });
+    expect(await runCli(["run"], tty.deps)).toBe(2);
+    expect(tty.err.text()).toContain("needs a prompt");
+
+    const big = makeHarness(sb, { stdin: piped("x".repeat(1024 * 1024 + 1)) });
+    expect(await runCli(["run"], big.deps)).toBe(2);
+    expect(big.err.text()).toContain("larger than 1 MiB");
+    expect(big.llm.calls).toBe(0);
+  });
+});
+
+describe("karsa run: limits and resume", () => {
+  test("--max-turns and --max-cost override the config for this run", async () => {
+    await writeTestConfig(sb, { extra: `[pricing."fake-model"]\ninput = 1\noutput = 2` });
+    await Bun.write(join(sb.cwd, "a.txt"), "a");
+    const call = { id: "c1", name: "read", args: { path: "a.txt" } };
+    const usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+    const turns = makeHarness(sb, { turns: [toolCallTurn([call]), textReply("never")] });
+    expect(await runCli(["run", "-p", "x", "--max-turns", "1"], turns.deps)).toBe(3);
+    expect(turns.err.text()).toContain("step limit of 1 model calls");
+
+    const cost = makeHarness(sb, { turns: [toolCallTurn([call], { usage }), textReply("never")] });
+    expect(await runCli(["run", "-p", "x", "--max-cost", "0.5"], cost.deps)).toBe(3);
+    expect(cost.err.text()).toContain("cost limit of $0.5");
+  });
+
+  test("--max-cost of a resumed session counts only this run", async () => {
+    await writeTestConfig(sb, { extra: `[pricing."fake-model"]\ninput = 1\noutput = 2`, contextWindow: 10_000_000 });
+    await Bun.write(join(sb.cwd, "a.txt"), "a");
+    const usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 };
+    await runCli(["run", "-p", "first"], makeHarness(sb, { turns: [textReply("one", { usage })] }).deps);
+
+    const h = makeHarness(sb, {
+      turns: [toolCallTurn([{ id: "c1", name: "read", args: { path: "a.txt" } }], { usage }), textReply("never")],
+    });
+    expect(await runCli(["run", "-p", "second", "--resume", "last", "--max-cost", "0.5", "--json"], h.deps)).toBe(3);
+    expect(resultOf(h.out.text())).toMatchObject({ modelCalls: 1, costUsd: 1 });
+    expect(h.err.text()).toContain("cost limit of $0.5");
+  });
+
+  test("bad limit values are usage errors, reported in the result line with --json", async () => {
+    await writeTestConfig(sb);
+    for (const flags of [["--max-cost", "0"], ["--max-cost", "abc"], ["--max-turns", "1.5"], ["--max-turns", "0"]]) {
+      const h = makeHarness(sb);
+      expect(await runCli(["run", "-p", "x", "--json", ...flags], h.deps)).toBe(2);
+      expect(resultOf(h.out.text())).toMatchObject({ exitCode: 2, sessionId: null, stopReason: "error" });
+      expect(h.llmCalls).toHaveLength(0);
+    }
+  });
+
+  test("--resume last continues the stored session", async () => {
+    await writeTestConfig(sb);
+    await runCli(["run", "-p", "first"], makeHarness(sb, { turns: [textReply("one")] }).deps);
+    const h = makeHarness(sb, { turns: [textReply("two")] });
+    expect(await runCli(["run", "-p", "second", "--resume", "last", "--json"], h.deps)).toBe(0);
+    expect(JSON.stringify(h.llm.requests[0]!.messages)).toContain("first");
+    expect(resultOf(h.out.text())).toMatchObject({ sessionId: "sess0001", text: "two", modelCalls: 1 });
+  });
+});
+
+describe("karsa run: the result line and denied actions", () => {
+  test("--json ends with a result line; stdout holds nothing but JSON lines", async () => {
+    await writeTestConfig(sb, { extra: `[pricing."fake-model"]\ninput = 1\noutput = 2` });
+    const usage = { input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0 };
+    const h = makeHarness(sb, { turns: [textReply("answer", { usage })] });
+    expect(await runCli(["run", "-p", "x", "--json"], h.deps)).toBe(0);
+    const result = resultOf(h.out.text());
+    expect(result).toMatchObject({
+      sessionId: "sess0001",
+      stopReason: "end_turn",
+      exitCode: 0,
+      text: "answer",
+      costUsd: 3,
+      modelCalls: 1,
+      denied: [],
+      usage,
+    });
+    expect(result.durationMs).toBeGreaterThan(0);
+    expect(result.error).toBeUndefined();
+  });
+
+  test("an unknown price is null, and a failed run still writes the result with the error", async () => {
+    await writeTestConfig(sb);
+    const ok = makeHarness(sb, { turns: [textReply("a")] });
+    await runCli(["run", "-p", "x", "--json"], ok.deps);
+    expect(resultOf(ok.out.text()).costUsd).toBeNull();
+
+    const failed = makeHarness(sb, { turns: [errorTurn("upstream 500")] });
+    expect(await runCli(["run", "-p", "x", "--json"], failed.deps)).toBe(1);
+    expect(resultOf(failed.out.text())).toMatchObject({ exitCode: 1, stopReason: "error", text: "" });
+    expect(resultOf(failed.out.text()).error).toContain("upstream 500");
+
+    const noKey = makeHarness(sb, { env: { [KEY_NAME]: undefined } });
+    expect(await runCli(["run", "-p", "x", "--json"], noKey.deps)).toBe(1);
+    expect(resultOf(noKey.out.text()).error).toContain(KEY_NAME);
+  });
+
+  test("denied lists the flag that allows each call, for the user only", async () => {
+    await writeTestConfig(sb);
+    const calls = [
+      { id: "w", name: "write", args: { path: "o.txt", content: "x" } },
+      { id: "b", name: "bash", args: { command: "bun install" } },
+      { id: "h", name: "bash", args: { command: "shutdown" } },
+    ];
+    const h = makeHarness(sb, { turns: [toolCallTurn(calls), textReply("done")] });
+    expect(await runCli(["run", "-p", "x", "--json"], h.deps)).toBe(0);
+    const denied = resultOf(h.out.text()).denied;
+    expect(denied.map((d) => d.tool)).toEqual(["write", "bash", "bash"]);
+    expect(denied[0]!.allowWith).toBe('--allow "write"');
+    expect(denied[1]!.allowWith).toContain("--allow");
+    expect(denied[2]!.allowWith).toBeUndefined();
+    expect(JSON.stringify(h.llm.requests[1]!.messages)).not.toContain("--allow");
+    expect(h.err.text()).not.toContain("to allow:");
+  });
+
+  test("without --json the denials go to stderr, five at most, without terminal controls", async () => {
+    await writeTestConfig(sb);
+    const calls = Array.from({ length: 7 }, (_, i) => ({
+      id: `w${i}`,
+      name: "write",
+      args: { path: `o${i}\u001b[2J.txt`, content: "x" },
+    }));
+    const h = makeHarness(sb, { turns: [toolCallTurn(calls), textReply("done")] });
+    expect(await runCli(["run", "-p", "x"], h.deps)).toBe(0);
+    const lines = h.err.text().split("\n").filter((l) => l.startsWith("Denied"));
+    expect(lines).toHaveLength(6);
+    expect(lines[0]).toContain('(to allow: --allow "write")');
+    expect(lines[5]).toBe("Denied: and 2 more.");
+    expect(h.err.text()).not.toContain("\u001b");
   });
 });

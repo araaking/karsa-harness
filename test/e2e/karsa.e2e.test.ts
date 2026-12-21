@@ -138,7 +138,8 @@ describe("e2e: tool loop, permissions, output modes (memory none)", () => {
       expect(lines.length).toBeGreaterThan(4);
       const events = lines.map((l) => JSON.parse(l) as { type: string; stopReason?: string });
       expect(events[0]!.type).toBe("agent_start");
-      expect(events[events.length - 1]).toMatchObject({ type: "agent_end", stopReason: "end_turn" });
+      expect(events[events.length - 2]).toMatchObject({ type: "agent_end", stopReason: "end_turn" });
+      expect(events[events.length - 1]).toMatchObject({ type: "result", exitCode: 0, text: "Folder kosong." });
       expect(events.some((e) => e.type === "tool_execution_end")).toBe(true);
       expect(r.stdout.endsWith("\n")).toBe(true);
     },
@@ -146,13 +147,42 @@ describe("e2e: tool loop, permissions, output modes (memory none)", () => {
   );
 
   test(
-    "5. a reply cut off by the output limit exits 1 with a plain explanation on stderr",
+    "4b. a piped prompt: stdin reaches the model, the result line lists the denial, the ledger gets one line",
+    async () => {
+      fx = makeFixture([
+        { toolCalls: [{ id: "call_w", name: "write", args: { path: "o.txt", content: "x" } }] },
+        { text: "Selesai." },
+      ]);
+      fx.writeConfig("none");
+      const r = await runKarsa(["run", "--json"], {
+        karsaHome: fx.home,
+        cwd: fx.proj,
+        memory: "none",
+        env: withKey,
+        stdin: "prompt dari pipa\n",
+      });
+
+      expect(r.code, r.stderr).toBe(0);
+      expect(JSON.stringify(fx.fake.requests[0]!.body)).toContain("prompt dari pipa");
+      const result = JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { type: string; denied: { allowWith?: string }[] };
+      expect(result.type).toBe("result");
+      expect(result.denied.map((d) => d.allowWith)).toEqual(['--allow "write"']);
+      const [month] = readdirSync(join(fx.home, "spend"));
+      const ledger = readFileSync(join(fx.home, "spend", month!), "utf8").split("\n").filter((l) => l !== "");
+      expect(ledger).toHaveLength(1);
+      expect(JSON.parse(ledger[0]!)).toMatchObject({ surface: "run", kind: "prompt" });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "5. a reply cut off by the output limit exits 3 with a plain explanation on stderr",
     async () => {
       fx = makeFixture([{ text: "Jawaban yang terpotong di teng", finishReason: "length" }]);
       fx.writeConfig("none");
       const r = await run(fx, ["run", "-p", "ceritakan panjang sekali"]);
 
-      expect(r.code).toBe(1);
+      expect(r.code).toBe(3);
       expect(r.stderr).toContain("Stopped: the model hit its output limit before it finished.");
       const { lines } = await readSession(sessionFolders(fx.home)[0]!);
       expect(ofType(lines, "turn/end")[0]!.data!.reason).toBe("max_tokens");
@@ -165,8 +195,8 @@ describe("e2e: a model server that never answers", () => {
   test(
     "7a. the request times out, is retried, and karsa run exits 1 with a plain explanation instead of hanging",
     async () => {
-      fx = makeFixture(Array.from({ length: 6 }, () => ({ hang: true })));
-      // 0.3 s per attempt keeps the five attempts and their back-off within a few seconds.
+      fx = makeFixture(Array.from({ length: 3 }, () => ({ hang: true })));
+      // A connect timeout is retried once: two attempts of 0.3 s.
       fx.writeConfig("none", "connect_timeout_s = 0.3\n");
       const started = Date.now();
       const r = await runKarsa(["run", "-p", "hello"], { karsaHome: fx.home, cwd: fx.proj, memory: "none", env: withKey, timeoutMs: 40_000 });
@@ -177,7 +207,7 @@ describe("e2e: a model server that never answers", () => {
       expect(r.code).toBe(1);
       expect(seconds).toBeLessThan(25);
       expect(r.stderr).toContain("The request failed: Network error: No response from the server within 300 ms (llm.connect_timeout_s in the config)");
-      expect(fx.fake.requests).toHaveLength(5);
+      expect(fx.fake.requests).toHaveLength(2);
       expect(r.stdout).toBe("");
     },
     TIMEOUT,

@@ -9,13 +9,17 @@
 //   - hard clear: once the (unpruned) history fills `hardClearFraction` of the window, old tool results are
 //     replaced by a one-line stub (with the spill path when the full output was saved to a file).
 //
-// Prompt-cache friendliness: the pruned region only ever grows, and it grows in steps of
-// `chunkTokens` of the ORIGINAL history. Between two steps the outgoing prefix is byte-identical, so
-// the provider cache is broken at most once per chunk, not on every turn. Everything below depends
-// only on the messages before a position (never on later ones), which is what makes the boundary
-// move forward monotonically.
+// Old tool calls are cut the same way: long string arguments (a whole file passed to `write`) keep
+// head and tail in the outgoing copy. The arguments stay a JSON object.
+//
+// Prompt-cache friendliness: the pruned region only ever grows, and it grows in large steps of the
+// ORIGINAL history (a tenth of the window, at least 16k tokens). Between two steps the outgoing prefix
+// is byte-identical. A step rewrites only what lies behind the previous step's end, so `planPrune`
+// also reports the last two step ends for the adapter to put cache breakpoints on. Everything below
+// depends only on the messages before a position (never on later ones), which is what makes the
+// boundary move forward monotonically.
 
-import type { Message, ToolCallContent } from "../llm/types";
+import type { Message } from "../llm/types";
 import { estimateMessagesChars, trimTextTo } from "./compaction";
 
 export interface PruneSettings {
@@ -26,8 +30,8 @@ export interface PruneSettings {
   softTrimChars: number;
   /** Fraction of the context window at which old tool results become stubs. Default 0.5. */
   hardClearFraction: number;
-  /** The pruned region only advances in multiples of this many (estimated) tokens. Default 8000. */
-  chunkTokens: number;
+  /** The pruned region only advances in multiples of this many (estimated) tokens. Default: from the window. */
+  chunkTokens?: number;
   /** Where the full output of a tool call was saved (for the stub text); undefined = not saved. */
   spillPath?: (toolCallId: string) => string | undefined;
 }
@@ -37,7 +41,6 @@ export const DEFAULT_PRUNE_SETTINGS: PruneSettings = {
   protectAssistantTurns: 3,
   softTrimChars: 4_000,
   hardClearFraction: 0.5,
-  chunkTokens: 8_000,
 };
 
 export interface PruneContext {
@@ -55,7 +58,37 @@ export interface PruneContext {
 /** Results shorter than this are never replaced by a stub (the stub would not be smaller). */
 const MIN_CLEAR_CHARS = 240;
 
-const encoder = new TextEncoder();
+/** Argument strings of an old call are cut to this once old results are cleared. */
+const CLEARED_ARG_CHARS = 600;
+const MIN_CHUNK_TOKENS = 16_000;
+const CHUNK_FRACTION = 0.1;
+/** Nesting deeper than this in tool arguments is left alone. */
+const MAX_ARG_DEPTH = 20;
+
+function chunkFor(s: PruneSettings, window: number | undefined): number {
+  if (s.chunkTokens !== undefined) return Math.max(1, s.chunkTokens);
+  if (window === undefined || window <= 0) return MIN_CHUNK_TOKENS;
+  // A small window must still see steps, so the floor gives way there.
+  return Math.max(1, Math.floor(Math.min(Math.max(MIN_CHUNK_TOKENS, window * CHUNK_FRACTION), window / 4)));
+}
+
+/** `value` with every long string cut to head and tail; the same reference when nothing was cut. */
+function trimArgs(value: unknown, max: number, depth: number): unknown {
+  if (typeof value === "string") {
+    if (value.length <= max) return value;
+    const tail = Math.floor(max / 8);
+    return `${value.slice(0, max - tail)}\n[… ${value.length - max} chars of this earlier argument are not shown here …]\n${value.slice(value.length - tail)}`;
+  }
+  if (typeof value !== "object" || value === null || depth >= MAX_ARG_DEPTH) return value;
+  let changed = false;
+  const entries = Object.entries(value).map(([k, v]) => {
+    const next = trimArgs(v, max, depth + 1);
+    changed ||= next !== v;
+    return [k, next] as const;
+  });
+  if (!changed) return value;
+  return Array.isArray(value) ? entries.map(([, v]) => v) : Object.fromEntries(entries);
+}
 
 function toolTextOf(message: Extract<Message, { role: "tool" }>): string {
   let out = "";
@@ -68,13 +101,22 @@ export function clearedStub(tool: string, bytes: number, spill: string | undefin
   return `[tool result cleared: ${tool} ${bytes} bytes${spill !== undefined ? `; full output: ${spill}` : ""}]`;
 }
 
+export interface PrunePlan {
+  /** The messages to send: a new array, with the original message objects wherever nothing is pruned. */
+  messages: Message[];
+  /** Indices of the messages that end the last two prune steps (where cache breakpoints pay off). */
+  anchors: number[];
+  /** Ids of the tool calls whose RESULT is trimmed or cleared in `messages`. */
+  elided: Set<string>;
+}
+
 /**
- * The messages to send with a request. Returns the very same array contents (new array, same message
- * objects) when nothing is pruned. Never mutates its input; tool-call/result pairing is untouched
- * because only the content of tool messages changes, never which messages exist.
+ * What to send with a request. Never mutates its input; tool-call/result pairing is untouched
+ * because only the content of messages changes, never which messages exist.
  */
-export function pruneForRequest(messages: readonly Message[], s: PruneSettings, ctx: PruneContext = {}): Message[] {
-  if (!s.enabled) return messages.slice();
+export function planPrune(messages: readonly Message[], s: PruneSettings, ctx: PruneContext = {}): PrunePlan {
+  const untouched = (): PrunePlan => ({ messages: messages.slice(), anchors: [], elided: new Set() });
+  if (!s.enabled) return untouched();
 
   // Start of the protected tail: the Nth assistant message from the end.
   let protectedFrom = -1;
@@ -85,10 +127,10 @@ export function pruneForRequest(messages: readonly Message[], s: PruneSettings, 
       break;
     }
   }
-  if (protectedFrom <= 0) return messages.slice();
+  if (protectedFrom <= 0) return untouched();
 
   // Token position of every message boundary, from the ORIGINAL sizes (a prefix property).
-  const chunk = Math.max(1, s.chunkTokens);
+  const chunk = chunkFor(s, ctx.contextWindow);
   const end: number[] = new Array<number>(protectedFrom);
   let tokens = 0;
   for (let i = 0; i < protectedFrom; i++) {
@@ -96,7 +138,7 @@ export function pruneForRequest(messages: readonly Message[], s: PruneSettings, 
     end[i] = tokens;
   }
   const limit = Math.floor(tokens / chunk) * chunk; // the pruned region ends at a chunk multiple
-  if (limit <= 0) return messages.slice();
+  if (limit <= 0) return untouched();
 
   // Hard clear is decided on the estimated size of the whole unpruned history, so it is stable.
   let hardClear = false;
@@ -104,24 +146,38 @@ export function pruneForRequest(messages: readonly Message[], s: PruneSettings, 
     const total = estimateMessagesChars(messages) / 4 + (ctx.overheadTokens ?? 0);
     hardClear = total >= ctx.contextWindow * s.hardClearFraction;
   }
+  const argChars = hardClear ? Math.min(CLEARED_ARG_CHARS, s.softTrimChars) : s.softTrimChars;
 
   // Tool names by call id, for the stub text.
   const toolNames = new Map<string, string>();
-  for (let i = 0; i < protectedFrom; i++) {
-    const m = messages[i]!;
-    if (m.role !== "assistant") continue;
-    for (const c of m.content) if (c.type === "tool_call") toolNames.set((c as ToolCallContent).id, (c as ToolCallContent).name);
-  }
-
   const out = messages.slice();
+  const elided = new Set<string>();
+  let previousEnd = -1;
+  let last = -1;
   for (let i = 0; i < protectedFrom && end[i]! <= limit; i++) {
+    last = i;
+    if (end[i]! <= limit - chunk) previousEnd = i;
     const m = messages[i]!;
+    if (m.role === "assistant") {
+      let changed = false;
+      const content = m.content.map((c) => {
+        if (c.type !== "tool_call") return c;
+        toolNames.set(c.id, c.name);
+        const args = trimArgs(c.args, argChars, 0);
+        if (args === c.args) return c;
+        changed = true;
+        return { ...c, args };
+      });
+      if (changed) out[i] = { ...m, content };
+      continue;
+    }
     if (m.role !== "tool") continue;
     const text = toolTextOf(m);
     if (hardClear && (text.length >= MIN_CLEAR_CHARS || m.content.some((c) => c.type === "image"))) {
       const name = toolNames.get(m.toolCallId) ?? "tool";
-      const stub = clearedStub(name, encoder.encode(text).length, s.spillPath?.(m.toolCallId));
+      const stub = clearedStub(name, Buffer.byteLength(text), s.spillPath?.(m.toolCallId));
       out[i] = { ...m, content: [{ type: "text", text: stub }] };
+      elided.add(m.toolCallId);
       continue;
     }
     if (m.content.some((c) => c.type === "text" && c.text.length > s.softTrimChars)) {
@@ -129,7 +185,13 @@ export function pruneForRequest(messages: readonly Message[], s: PruneSettings, 
         ...m,
         content: m.content.map((c) => (c.type === "text" && c.text.length > s.softTrimChars ? { ...c, text: trimTextTo(c.text, s.softTrimChars) } : c)),
       };
+      elided.add(m.toolCallId);
     }
   }
-  return out;
+  return { messages: out, anchors: [...new Set([previousEnd, last])].filter((i) => i >= 0), elided };
+}
+
+/** `planPrune`, messages only. */
+export function pruneForRequest(messages: readonly Message[], s: PruneSettings, ctx: PruneContext = {}): Message[] {
+  return planPrune(messages, s, ctx).messages;
 }

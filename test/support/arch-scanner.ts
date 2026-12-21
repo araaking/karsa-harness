@@ -6,7 +6,15 @@ export interface SourceFile {
   source: string;
 }
 
-export type Rule = "import-boundary" | "forbidden-core-llm" | "forbidden-acp" | "memory-rule";
+export type Rule =
+  | "import-boundary"
+  | "forbidden-core-llm"
+  | "forbidden-acp"
+  | "forbidden-shared"
+  | "memory-rule"
+  | "unknown-module"
+  | "opaque-import"
+  | "cli-area";
 
 export interface Violation {
   path: string;
@@ -14,35 +22,45 @@ export interface Violation {
   message: string;
 }
 
+// `shared` is the leaf layer: everybody may import it, it imports nothing from the project.
 const ALLOWED_IMPORTS: Record<string, string[]> = {
-  core: ["core"],
-  llm: ["llm"],
-  config: ["config"],
-  tools: ["tools", "core", "config"],
-  permissions: ["permissions", "core", "config"],
-  memory: ["memory", "core", "config"],
-  prompt: ["prompt", "core", "config"],
-  skills: ["skills", "core", "config"],
-  review: ["review", "core"],
+  shared: ["shared"],
+  core: ["core", "shared"],
+  llm: ["llm", "shared"],
+  config: ["config", "shared"],
+  tools: ["tools", "core", "config", "shared"],
+  permissions: ["permissions", "core", "config", "shared"],
+  memory: ["memory", "core", "config", "shared"],
+  prompt: ["prompt", "core", "config", "shared"],
+  skills: ["skills", "core", "config", "shared"],
+  review: ["review", "core", "shared"],
   // v0.3: the protocol layer sees only core; the MCP client is a tier-mate of tools/memory/skills.
-  acp: ["acp", "core"],
-  mcp: ["mcp", "core", "config"],
-  cli: ["cli", "core", "llm", "tools", "permissions", "memory", "config", "prompt", "skills", "review", "acp", "mcp"],
+  acp: ["acp", "core", "shared"],
+  mcp: ["mcp", "core", "config", "shared"],
+  cli: ["cli", "core", "llm", "tools", "permissions", "memory", "config", "prompt", "skills", "review", "acp", "mcp", "shared"],
 };
 
 // Forbidden text inside src/core and src/llm. Matched against the raw source.
+const ANSI: { label: string; pattern: RegExp } = {
+  label: "ANSI escape sequence",
+  pattern: /\\x1b[\[\]]|\\u001b[\[\]]|\\u\{1b\}[\[\]]|\x1b[\[\]]|fromCharCode\(\s*(?:27|0x1b)\s*\)/i,
+};
 const FORBIDDEN_TEXT: { label: string; pattern: RegExp }[] = [
   { label: "console.", pattern: /\bconsole\./ },
-  { label: "process.stdout", pattern: /process\.stdout/ },
-  { label: "process.stdin", pattern: /process\.stdin/ },
-  { label: "process.env", pattern: /process\.env/ },
-  { label: "ANSI escape sequence", pattern: /\\x1b\[|\\u001b\[|\x1b\[/i },
+  { label: "process.stdout", pattern: /process\??\.stdout|process\[["']stdout["']\]|\bBun\.stdout/ },
+  { label: "process.stdin", pattern: /process\??\.stdin|process\[["']stdin["']\]|\bBun\.stdin/ },
+  { label: "process.env", pattern: /process\??\.env|process\[["']env["']\]|\bBun\.env|import\.meta\.env/ },
+  { label: "destructured process", pattern: /\}\s*=\s*(?:globalThis\.)?process\b(?!\.)/ },
+  ANSI,
   { label: "ingatan", pattern: /ingatan/i },
   { label: ".karsa", pattern: /\.karsa/ },
 ];
 
 // Extra for src/acp: no process access at all (streams and callbacks are injected by cli).
-const FORBIDDEN_ACP_EXTRA: { label: string; pattern: RegExp }[] = [{ label: "process.", pattern: /\bprocess\./ }];
+const FORBIDDEN_ACP_EXTRA: { label: string; pattern: RegExp }[] = [
+  { label: "process.", pattern: /\bprocess\b\s*(?:\?\.|\.|\[)/ },
+  { label: "Bun output", pattern: /\bBun\.(?:write|stdout|stderr)\b/ },
+];
 
 function normalize(path: string): string {
   return path.replace(/\\/g, "/");
@@ -54,8 +72,52 @@ function moduleOf(path: string): string | undefined {
   return m ? m[1] : undefined;
 }
 
-function stripComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+/**
+ * Blanks out comments in one pass that knows about strings, templates and regex literals, so
+ * a `/*` inside a line comment (`// commands/*.md`) or a string cannot hide the code after it.
+ */
+export function stripComments(source: string): string {
+  let out = "";
+  let i = 0;
+  // Last significant character, to tell a regex literal from a division.
+  let prev = "";
+  const regexMayFollow = () => prev === "" || /[(,=:[!&|?{};+\-*%~^<>]/.test(prev) || /\b(?:return|typeof|case|in|of|do|else)$/.test(out.trimEnd());
+  while (i < source.length) {
+    const c = source[i]!;
+    const next = source[i + 1];
+    if (c === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      const end = source.indexOf("*/", i + 2);
+      const stop = end === -1 ? source.length : end + 2;
+      out += source.slice(i, stop).replace(/[^\n]/g, " ");
+      i = stop;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`" || (c === "/" && regexMayFollow())) {
+      const start = i++;
+      let inClass = false;
+      while (i < source.length) {
+        const d = source[i]!;
+        if (d === "\\") i++;
+        else if (c === "/" && d === "[") inClass = true;
+        else if (c === "/" && d === "]") inClass = false;
+        else if (d === c && !inClass) break;
+        else if (d === "\n" && c !== "`") break;
+        i++;
+      }
+      i++;
+      out += source.slice(start, i);
+      prev = c;
+      continue;
+    }
+    out += c;
+    if (!/\s/.test(c)) prev = c;
+    i++;
+  }
+  return out;
 }
 
 // Collects every module specifier from import / export-from / dynamic import.
@@ -87,12 +149,49 @@ export function resolveSpecifier(fromPath: string, spec: string): string | undef
   return parts.join("/").replace(/\.(ts|tsx|js|mjs)$/, "");
 }
 
+/** A dynamic `import(...)` or `require(...)` whose argument is not a plain string literal. */
+function hasOpaqueImport(source: string): boolean {
+  return /(?<![.\w])(?:import|require)\s*\(\s*(?!["'][^"']*["']\s*[,)])/.test(stripComments(source));
+}
+
 function isLlmTypes(target: string): boolean {
   return target === "src/llm/types" || target.startsWith("src/llm/types/");
 }
 
-function isReadline(spec: string): boolean {
+/** The folders of `src/cli/` each folder may import, besides itself and the shared files beside them (`deps.ts`, …). */
+const CLI_AREAS: Record<string, readonly string[]> = {
+  ui: [],
+  store: [],
+  session: ["store"],
+  commands: ["session", "store", "ui", "frontends/chat"],
+  "frontends/chat": ["session", "store", "ui", "commands"],
+  "frontends/acp": ["session", "store", "ui"],
+  "frontends/web": ["session", "store", "ui"],
+  "frontends/telegram": ["session", "store", "ui"],
+};
+/** The only files directly in `src/cli/` that may import from its folders. */
+const CLI_ENTRY_FILES = ["src/cli/main.ts", "src/cli/cli.ts", "src/cli/index.ts"];
+
+/** `src/cli/ui/tui` -> `ui`, `src/cli/frontends/web/web` -> `frontends/web`, `src/cli/deps` -> `""`. */
+function cliArea(path: string): string {
+  const parts = path.split("/").slice(2, -1);
+  return parts.slice(0, parts[0] === "frontends" ? 2 : 1).join("/");
+}
+
+/** Why a file in `src/cli/` may not import `target` (also in `src/cli/`), if it may not. */
+function cliAreaViolation(path: string, target: string): string | undefined {
+  const from = cliArea(path);
+  const to = cliArea(target);
+  if (from !== "" && !CLI_AREAS[from]) return `src/cli/${from}/ has no import rule; add it to CLI_AREAS`;
+  if (to === "" || to === from || CLI_ENTRY_FILES.includes(path)) return undefined;
+  if (CLI_AREAS[from]?.includes(to)) return undefined;
+  return `src/cli/${from === "" ? path.split("/").at(-1) : `${from}/`} must not import from src/cli/${to}/`;
+}
+
+function isTerminalModule(spec: string): boolean {
   return (
+    spec === "tty" ||
+    spec === "node:tty" ||
     spec === "readline" ||
     spec === "node:readline" ||
     spec.startsWith("readline/") ||
@@ -105,8 +204,19 @@ export function scanSources(files: SourceFile[]): Violation[] {
   for (const file of files) {
     const path = normalize(file.path);
     const mod = moduleOf(path);
-    if (!mod) continue;
+    if (!mod) {
+      if (path.startsWith("src/")) {
+        out.push({ path, rule: "unknown-module", message: "files directly in src/ belong to no module; move it into one" });
+      }
+      continue;
+    }
     const specs = extractSpecifiers(file.source);
+    if (!ALLOWED_IMPORTS[mod]) {
+      out.push({ path, rule: "unknown-module", message: `src/${mod}/ has no import rule; add it to ALLOWED_IMPORTS` });
+    }
+    if (hasOpaqueImport(file.source)) {
+      out.push({ path, rule: "opaque-import", message: "import() must take a plain string literal so its target can be checked" });
+    }
 
     // Import rules.
     const allowed = ALLOWED_IMPORTS[mod];
@@ -115,7 +225,12 @@ export function scanSources(files: SourceFile[]): Violation[] {
         const target = resolveSpecifier(path, spec);
         if (!target) continue;
         const targetMod = moduleOf(target + "/");
-        if (!targetMod) continue; // resolves outside src/
+        if (!targetMod) {
+          // `package.json` (the version) is the only file outside src/ the program reads as a module.
+          if (mod === "cli" && target === "package.json") continue;
+          out.push({ path, rule: "import-boundary", message: `${mod} must not import from outside src/ (${spec})` });
+          continue;
+        }
         // core and review may use the plain types of the LLM layer, nothing else from it.
         if ((mod === "core" || mod === "review") && targetMod === "llm" && isLlmTypes(target)) continue;
         if (!allowed.includes(targetMod)) {
@@ -125,6 +240,8 @@ export function scanSources(files: SourceFile[]): Violation[] {
             message: `${mod} must not import from ${targetMod} (${spec})`,
           });
         }
+        const area = mod === "cli" && targetMod === "cli" ? cliAreaViolation(path, target) : undefined;
+        if (area !== undefined) out.push({ path, rule: "cli-area", message: `${area} (${spec})` });
       }
     }
 
@@ -136,8 +253,18 @@ export function scanSources(files: SourceFile[]): Violation[] {
         }
       }
       for (const spec of specs) {
-        if (isReadline(spec)) {
+        if (isTerminalModule(spec)) {
           out.push({ path, rule: "forbidden-core-llm", message: `${mod} must not import ${spec}` });
+        }
+      }
+    }
+
+    // The leaf layer is as headless as core; only the terminal-text cleaner names escape sequences.
+    if (mod === "shared") {
+      for (const { label, pattern } of FORBIDDEN_TEXT) {
+        if (label === ANSI.label && path === "src/shared/terminal-text.ts") continue;
+        if (pattern.test(file.source)) {
+          out.push({ path, rule: "forbidden-shared", message: `shared must not contain ${label}` });
         }
       }
     }
@@ -150,14 +277,14 @@ export function scanSources(files: SourceFile[]): Violation[] {
         }
       }
       for (const spec of specs) {
-        if (isReadline(spec)) out.push({ path, rule: "forbidden-acp", message: `acp must not import ${spec}` });
+        if (isTerminalModule(spec)) out.push({ path, rule: "forbidden-acp", message: `acp must not import ${spec}` });
       }
     }
 
     // Memory rule: "ingatan" only in src/memory/ingatan/ and src/memory/index.ts.
     // core, llm and acp already report it under their own rule, so skip them here.
     const ingatanAllowed = path.startsWith("src/memory/ingatan/") || path === "src/memory/index.ts";
-    if (!ingatanAllowed && mod !== "core" && mod !== "llm" && mod !== "acp" && /ingatan/i.test(file.source)) {
+    if (!ingatanAllowed && mod !== "core" && mod !== "llm" && mod !== "acp" && mod !== "shared" && /ingatan/i.test(file.source)) {
       out.push({
         path,
         rule: "memory-rule",

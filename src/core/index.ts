@@ -68,6 +68,8 @@ export {
 export {
   createFileSink,
   createMemorySink,
+  SessionLockedError,
+  type FileSink,
   type EntryDataMap,
   type EntryType,
   type Envelope,

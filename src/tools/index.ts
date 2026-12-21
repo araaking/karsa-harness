@@ -1,7 +1,8 @@
 import type { Message } from "../core";
 import type { FileStateStore } from "../core/file-state";
 import type { Tool } from "../core/types";
-import { createBashTool, type LiveGroups } from "./bash";
+import type { LiveGroups } from "../shared/live-groups";
+import { createBashTool } from "./bash";
 import { createEditTool } from "./edit";
 import { createReadTool } from "./read";
 import { createGlobTool, createGrepTool, createLsTool } from "./search";
@@ -23,6 +24,8 @@ export interface CreateToolsOptions {
     onWarning?: (message: string) => void;
     /** Process-group registry for `cmd &` children. Default: the process-wide one (killed at exit). */
     liveGroups?: LiveGroups;
+    /** Fold noisy output before the model sees it. Default true. */
+    condense?: boolean;
   };
   /** Environment the child process starts from. Default `process.env`. */
   baseEnv?: Record<string, string | undefined>;
@@ -58,11 +61,10 @@ export function createTools(options: CreateToolsOptions): Tool[] {
 }
 
 export { ASK_USER_TOOL, createAskUserTool, MAX_ASK_USER_OPTIONS } from "./ask-user";
-export { createLiveGroups, liveBashGroups, type LiveGroups } from "./bash";
 export { isShFallback, resolveShell, SH_FALLBACK_WARNING, ShellNotFoundError } from "./shell";
 export type { ShellResolveOptions } from "./shell";
 export { truncateMiddle, MAX_LINES, MAX_BYTES } from "./truncate";
-export { createGrepTool, createGlobTool, createLsTool, globToRegExp } from "./search";
+export { createGrepTool, createGlobTool, createLsTool } from "./search";
 export {
   createTodoTool,
   encodeTodoMarker,

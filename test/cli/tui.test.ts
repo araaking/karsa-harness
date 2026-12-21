@@ -3,8 +3,10 @@ import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { runCli } from "../../src/cli";
-import { readChatLine } from "../../src/cli/chat-input";
+import { readChatLine } from "../../src/cli/ui/chat-input";
+import { pickerClock } from "../../src/cli/ui/prompt-ui";
 import {
+  fallbackGraphemeWidth,
   getColumns,
   highlightRow,
   renderCallout,
@@ -17,7 +19,7 @@ import {
   windowLine,
   wrapText,
   type TtyOutStream,
-} from "../../src/cli/tui";
+} from "../../src/cli/ui/tui";
 import { isFolderTrusted } from "../../src/config";
 import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 
@@ -135,6 +137,56 @@ describe("tui layout primitives", () => {
   });
 });
 
+describe("display width by grapheme cluster", () => {
+  const widths: [string, number][] = [
+    ["✅", 2], ["⭐", 2], ["❤️", 2], ["1️⃣", 2], ["👨‍👩‍👧", 2], ["👍🏽", 2], ["🇮🇩", 2], ["你", 2],
+    ["\u200b", 0], ["\u2060", 0], ["e\u0301", 1], ["a\tb", 9], ["⚠", 1], ["✓", 1],
+  ];
+
+  test.each(widths)("%j is %d columns", (text, width) => {
+    expect(visibleLength(text)).toBe(width);
+  });
+
+  test("the fallback without Bun agrees on single clusters", () => {
+    for (const [text, width] of widths) {
+      if (text.includes("\t") || text === "⚠") continue;
+      expect([text, fallbackGraphemeWidth(text)]).toEqual([text, width]);
+    }
+  });
+
+  test("truncateVisible, wrapText and windowLine never split a cluster or exceed the limit", () => {
+    const family = "👨‍👩‍👧";
+    for (const text of [`${family} plan `.repeat(20), "✅ done ".repeat(20), `a\t${"x".repeat(90)}`]) {
+      for (const width of [1, 7, 40]) {
+        expect(visibleLength(truncateVisible(text, width))).toBeLessThanOrEqual(width);
+        for (const row of wrapText(text, width)) expect(visibleLength(row)).toBeLessThanOrEqual(width);
+      }
+      const win = windowLine(text, text.length, 20);
+      expect(visibleLength(win.visible)).toBeLessThanOrEqual(20);
+      expect(win.cursorCol).toBeLessThanOrEqual(20);
+    }
+    expect(truncateVisible(`${family}${family}${family}`, 5)).toBe(`${family}${family}…`);
+    expect(wrapText(family.repeat(3), 4)).toEqual([family.repeat(2), family]);
+  });
+
+  test("wrapText hard-breaks a word longer than the width and keeps the text", () => {
+    const path = "/very/long/path/without/any/space/at/all/file.ts";
+    const rows = wrapText(`see ${path} now`, 10);
+    expect(rows.every((r) => visibleLength(r) <= 10)).toBe(true);
+    expect(rows.join("").replaceAll(" ", "")).toBe(`see${path}now`);
+    expect(wrapText(`\x1b[1m${"y".repeat(12)}\x1b[0m`, 5).map(stripAnsi)).toEqual(["yyyyy", "yyyyy", "yy"]);
+  });
+
+  test("windowLine shows the cursor's neighbourhood of a very long buffer", () => {
+    const text = `${"a".repeat(100_000)}HERE${"b".repeat(100_000)}`;
+    const win = windowLine(text, 100_004, 40);
+    expect(win.clippedLeft && win.clippedRight).toBe(true);
+    expect(win.visible).toContain("HERE");
+    expect(win.visible.slice(win.cursorCol - 2, win.cursorCol)).toBe("RE");
+    expect(visibleLength(win.visible)).toBeLessThanOrEqual(40);
+  });
+});
+
 describe("chat-input full-width composer and resize", () => {
   test("renders edge-to-edge hairline rules, right-aligned meta bar, split footer, and redraws on resize", async () => {
     const stdin = makeRawStdin();
@@ -169,6 +221,15 @@ describe("chat-input full-width composer and resize", () => {
 
 describe("interactive Folder access trust gate", () => {
   let sb: Sandbox;
+  const realNow = pickerClock.now;
+  // Each look at the clock is a second later, so a key is never inside the grace window.
+  let clock = 0;
+  beforeEach(() => {
+    pickerClock.now = () => (clock += 1000);
+  });
+  afterEach(() => {
+    pickerClock.now = realNow;
+  });
   beforeEach(async () => {
     sb = await makeSandbox();
     await writeTestConfig(sb);

@@ -4,7 +4,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { createLineSource } from "../../src/cli/frontends/acp/acp-lines";
 import { runCli, MAIN_HELP } from "../../src/cli/cli";
+import type { InStream } from "../../src/cli/deps";
 import { errorTurn, maxTokensTurn, refusalTurn, textReply, toolCallTurn, waitUntilAborted, type Turn } from "../support/fake-llm";
 import { AcpPeer, summarize, tick, until, type Msg } from "../acp/helpers";
 import { KEY_NAME, KEY_VALUE, fakeMemory, makeHarness, makeSandbox, writeTestConfig, type ConfigOptions, type FakeMemory, type Sandbox } from "./helpers";
@@ -151,7 +153,10 @@ describe("acp: a prompt with a permission question", () => {
 
     const q = peer.incoming.find((m) => m.method === "session/request_permission")!;
     expect(q.params.sessionId).toBe(sessionId);
-    expect(q.params.toolCall).toMatchObject({ toolCallId: "c1", kind: "edit", rawInput: { path: "out.txt", content: "hello" } });
+    expect(q.params.toolCall).toMatchObject({ toolCallId: "c1", kind: "edit" });
+    // the input went out once, with the update that precedes the question
+    expect(peer.updates(sessionId).filter((u) => u.rawInput !== undefined).map((u) => u.rawInput)).toEqual([{ path: "out.txt", content: "hello" }]);
+    expect(q.params.toolCall.rawInput).toBeUndefined();
     expect(q.params.toolCall.title).toContain("out.txt");
     expect(q.params.toolCall.locations[0].path.endsWith("out.txt")).toBe(true);
     expect(q.params.options.map((o: any) => [o.optionId, o.kind])).toEqual([
@@ -378,7 +383,8 @@ describe("acp: cancellation and concurrency", () => {
     const a = (await sessionNew(peer)).sessionId;
     const b = (await sessionNew(peer)).sessionId;
     const first = prompt(peer, a);
-    await until(() => peer.updates(a).length > 0, "a is running");
+    // Its first chunk, not just any update: only then has `a` taken the waiting turn.
+    await until(() => peer.updates(a).some((u) => u.sessionUpdate === "agent_message_chunk"), "a is running");
     expect((await prompt(peer, a, "again")).error!.code).toBe(-32600);
     // another session is not blocked
     expect((await prompt(peer, b, "hi")).result).toEqual({ stopReason: "end_turn" });
@@ -705,17 +711,20 @@ describe("acp: background review", () => {
         void signal;
       })();
     const { peer, h } = await start({
-      turns: [textReply("Hello!"), delayed, textReply("Saved a skill.")],
+      turns: [textReply("Hello!"), textReply("Sure."), textReply("Bye."), delayed, textReply("Saved a skill.")],
       config: { review: "[review]\nenabled = true\n" },
     });
     const { sessionId } = await sessionNew(peer);
-    await prompt(peer, sessionId, "greet me");
+    // A session shorter than this is not reviewed at its end.
+    for (const text of ["greet me", "again", "and once more"]) await prompt(peer, sessionId, text);
     expect(await peer.call("session/close", { sessionId })).toEqual({}); // answered while the review waits
-    await until(() => h.llm.calls === 2, "the review's model call");
+    await until(() => h.llm.calls === 4, "the review's model call");
     expect(existsSync(join(sb.home, "skills", "greetings"))).toBe(false);
     release();
     await until(() => h.err.text().includes("[review: skill_manage create greetings"), "the review notice", 10_000);
-    expect(existsSync(join(sb.home, "skills", "greetings", "SKILL.md"))).toBe(true);
+    // Not live until the user accepts it (`[review] auto_accept_skills` is off).
+    expect(existsSync(join(sb.home, "skills", "greetings", "SKILL.md"))).toBe(false);
+    expect(h.err.text()).toContain("karsa skills accept greetings");
     expect(h.err.text()).toContain("Reviewing the session to save what is worth keeping");
     expect(h.out.text()).toBe("");
     expect(peer.badLines).toEqual([]);
@@ -724,14 +733,14 @@ describe("acp: background review", () => {
 
   test("the review at exit runs when the input closes, and the run waits for it", async () => {
     const { peer, h, exit } = await start({
-      turns: [textReply("Hello!"), textReply("Nothing to save.")],
+      turns: [textReply("Hello!"), textReply("Sure."), textReply("Bye."), textReply("Nothing to save.")],
       config: { review: "[review]\nenabled = true\n" },
     });
     const { sessionId } = await sessionNew(peer);
-    await prompt(peer, sessionId, "hi");
+    for (const text of ["hi", "again", "and once more"]) await prompt(peer, sessionId, text);
     peer.end();
     expect(await exit).toBe(0);
-    expect(h.llm.calls).toBe(2); // the review's call happened before the process finished
+    expect(h.llm.calls).toBe(4); // the review's call happened before the process finished
     expect(h.err.text()).toContain("Reviewing the session");
   });
 });
@@ -818,5 +827,49 @@ describe("acp: command line", () => {
     expect(rawUpdates).not.toContain('"sessionUpdate":"plan_update"');
     expect(rawUpdates).not.toContain(secret);
     expect(h.err.text()).not.toContain(secret);
+  });
+});
+
+describe("acp: servers handed over by the client", () => {
+  const handed = (name: string) => ({ name, command: process.execPath, args: [FAKE_SERVER], env: [] });
+
+  test("they do not see the secrets of Karsa's environment", async () => {
+    const { peer, h } = await start({
+      turns: [toolCallTurn([{ id: "w1", name: "mcp__fake__who", args: { env: "GITHUB_TOKEN" } }]), textReply("ok")],
+      env: { GITHUB_TOKEN: "ghp_not_for_servers" },
+    });
+    peer.handlers["session/request_permission"] = allow;
+    const { sessionId } = await sessionNew(peer, [handed("fake")]);
+    await prompt(peer, sessionId);
+    const result = JSON.stringify(h.llm.requests[1]!.messages.at(-1));
+    expect(result).toContain('\\"value\\":null');
+    expect(result).not.toContain("ghp_not_for_servers");
+  });
+
+  test("a server that is also configured in Karsa is connected once", async () => {
+    const extra = `[mcp.servers.fake]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(FAKE_SERVER)}]\n`;
+    const { peer, h } = await start({ turns: [textReply("ok")], config: { extra } });
+    const { sessionId } = await sessionNew(peer, [handed("fake"), handed("other")]);
+    await prompt(peer, sessionId);
+    const names = h.llm.requests[0]!.tools.map((t) => t.name);
+    expect(names.filter((n) => n === "mcp__fake__echo")).toHaveLength(1);
+    expect(names).toContain("mcp__other__echo");
+    expect(new Set(names).size).toBe(names.length);
+    expect(h.err.text()).toContain('MCP server "fake" from the client was skipped');
+  });
+});
+
+describe("acp: very long input lines", () => {
+  test("a line over the limit is dropped and reported; the lines around it are read", async () => {
+    const chunks = ["a\nbbbb", "bbbbbbbb", "bbbb\nc\r\nd", "e"];
+    const stdin = (async function* () {
+      yield* chunks;
+    })() as unknown as InStream;
+    let dropped = 0;
+    const source = createLineSource(stdin, { maxLineChars: 8, onOversize: () => dropped++ });
+    const got: string[] = [];
+    for await (const line of source.lines) got.push(line);
+    expect(got).toEqual(["a", "c", "de"]);
+    expect(dropped).toBe(1);
   });
 });

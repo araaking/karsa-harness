@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { runCli } from "../../src/cli";
-import { filterToolsForMode } from "../../src/cli/session";
-import { createSubagentTool } from "../../src/cli/subagent";
+import { filterToolsForMode } from "../../src/cli/session/session";
+import { createSubagentTool } from "../../src/cli/session/subagent";
 import type { Tool } from "../../src/core";
 import { makeHarness, makeSandbox, scriptedStdin, writeTestConfig, type Sandbox } from "./helpers";
 import { textReply, toolCallTurn } from "../support/fake-llm";

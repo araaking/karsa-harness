@@ -260,6 +260,14 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
         }
         break;
       }
+      case "usage/record": {
+        const d = e.data as unknown as Data<"usage/record">;
+        if (!isObject(d.usage)) break;
+        usage = addUsage(usage, { ...emptyUsage(), ...d.usage });
+        if (typeof d.cost === "number" && Number.isFinite(d.cost)) costSum += d.cost;
+        else costKnown = false;
+        break;
+      }
       case "history/strip-images": {
         const stripped = stripImageBlocks(raw);
         raw.splice(0, raw.length, ...stripped.messages);

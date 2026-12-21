@@ -571,3 +571,63 @@ describe("server: mode, model, config options, delete, authenticate", () => {
     await b.done;
   });
 });
+
+describe("server: a close that is still running", () => {
+  test("session/load of the same id waits for it", async () => {
+    const host = new FakeHost();
+    host.closeDelayMs = 80;
+    host.stored.set("old", []);
+    const b = await ready({}, host);
+    await b.peer.call("session/load", { sessionId: "old", cwd: CWD, mcpServers: [] });
+    await b.peer.call("session/close", { sessionId: "old" });
+    await b.peer.call("session/load", { sessionId: "old", cwd: CWD, mcpServers: [] });
+    expect(host.closeLog).toEqual(["start:old", "end:old"]);
+    expect(host.sessions).toHaveLength(2);
+    b.peer.end();
+    await b.done;
+  });
+});
+
+describe("server: list with unreadable logs", () => {
+  test("the cursor moves by the page size, so nothing is listed twice", async () => {
+    const host = new FakeHost();
+    // The second entry of the first page cannot be read, so the host leaves it out.
+    const rows = ["a", "b", "c", "d"].map((sessionId) => ({ sessionId, cwd: CWD }));
+    host.list = async (p) => ({
+      sessions: rows.slice(p.offset, p.offset + p.limit).filter((s) => s.sessionId !== "b"),
+      hasMore: rows.length > p.offset + p.limit,
+    });
+    const b = await ready({ pageSize: 2 }, host);
+    const p1 = await b.peer.call("session/list", {});
+    const p2 = await b.peer.call("session/list", { cursor: p1.nextCursor });
+    expect([...p1.sessions, ...p2.sessions].map((s: any) => s.sessionId)).toEqual(["a", "c", "d"]);
+    expect(p2.nextCursor).toBeUndefined();
+    b.peer.end();
+    await b.done;
+  });
+});
+
+describe("server: cancel while a slash command expands", () => {
+  test("the prompt ends as cancelled and never reaches the model", async () => {
+    const host = new FakeHost();
+    const b = await ready({}, host);
+    const { sessionId } = await b.peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    const { session, agent } = host.sessions[0]!;
+    let finish!: () => void;
+    let expanding = false;
+    session.dispatchLine = async () => {
+      expanding = true;
+      await new Promise<void>((r) => (finish = r));
+      return { kind: "prompt", text: "expanded" };
+    };
+    const reply = b.peer.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "/review" }] });
+    await until(() => expanding, "the command to expand");
+    b.peer.notify("session/cancel", { sessionId });
+    await until(() => agent.aborted > 0, "the cancel");
+    finish();
+    expect((await reply).result).toEqual({ stopReason: "cancelled" });
+    expect(agent.prompts).toEqual([]);
+    b.peer.end();
+    await b.done;
+  });
+});

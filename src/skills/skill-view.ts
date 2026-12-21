@@ -1,5 +1,6 @@
 import { Type } from "@sinclair/typebox";
 import type { Tool, ToolDescription, ToolResult } from "../core";
+import { errorMessage } from "../shared/errors";
 import {
   discoverSkills,
   findSkill,
@@ -18,7 +19,7 @@ import {
   readHead,
   resolveInSkill,
 } from "./files";
-import { errorMessage, errorResult, looksBinary, textResult, validate } from "./util";
+import { errorResult, looksBinary, textResult, validate } from "./util";
 
 export interface SkillViewOptions {
   /** Skill roots, highest precedence first. */

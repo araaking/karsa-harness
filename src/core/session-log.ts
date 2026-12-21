@@ -1,6 +1,11 @@
+import { execFile } from "node:child_process";
+import { close, fsync, open as openFd, write } from "node:fs";
 import { link, mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { promisify } from "node:util";
 import type { Content, Message, Usage } from "../llm/types";
+import { errnoCode } from "../shared/errors";
+import { isPidAlive } from "../shared/process-tree";
 import type { StopReason } from "./types";
 
 /** First line of every session log. `createdAt` and every envelope `time` come from the injected clock (ms). */
@@ -58,6 +63,11 @@ export interface EntryDataMap {
    * `IMAGE_REMOVED_TEXT` (replay applies the same replacement), so the session does not keep failing.
    */
   "history/strip-images": { reason: string; removed: number };
+  /**
+   * What a model call spent when it left no message in the history: it failed, was cancelled or came
+   * back empty. `estimated` means the provider did not report (all of) it, so it was counted in chars/4.
+   */
+  "usage/record": { reason: "failed" | "cancelled" | "empty"; usage: Usage; cost?: number; estimated?: boolean };
 }
 
 /** Outcome of one background review run. */
@@ -81,6 +91,13 @@ export type SessionEntry = SessionHeader | { [K in EntryType]: Envelope<K> }[Ent
 
 export interface SessionSink {
   append(entry: SessionEntry): Promise<void>;
+  /**
+   * Takes the writer lock and opens the log now, so a second writer is refused before the first
+   * prompt instead of losing every entry of it.
+   */
+  ensureWritable?(): Promise<void>;
+  /** Waits for pending appends, then releases what the sink holds (file handle, writer lock). Idempotent. */
+  close?(): Promise<void>;
 }
 
 export interface MemorySink extends SessionSink {
@@ -98,47 +115,104 @@ export function createMemorySink(): MemorySink {
   };
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as { code?: unknown } | null)?.code === "EPERM";
-  }
-}
-
 /**
  * A session log holds prompts, tool output and file contents: only the owner reads it. Modes apply
  * to what is CREATED (POSIX; Node ignores them on Windows); an existing log keeps its mode.
  */
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
+const PS_TIMEOUT_MS = 2_000;
 
-let lockTmpCounter = 0;
+// A bare descriptor, not a `FileHandle`: a sink that is dropped without `close()` must not turn
+// into an error when the garbage collector finds it.
+const openLog = promisify(openFd);
+const writeLog = promisify(write);
+const syncLog = promisify(fsync);
+const closeLog = promisify(close);
+
+/** The whole text: one `write` call may take only part of it. */
+async function writeAll(fd: number, text: string): Promise<void> {
+  const data = Buffer.from(text, "utf8");
+  for (let done = 0; done < data.length; ) done += (await writeLog(fd, data, done, data.length - done, null)).bytesWritten;
+}
+
+/** Entries after which the log is flushed to disk; the rest are written and reach disk with the next one. */
+const SYNC_AFTER: ReadonlySet<SessionEntry["type"]> = new Set(["user/message", "turn/end", "compaction/run"]);
+
+export class SessionLockedError extends Error {
+  constructor(
+    path: string,
+    readonly pid: number,
+  ) {
+    super(
+      `the session log ${path} is already open by process ${pid}; refusing a second writer. ` +
+        `Close that Karsa, or delete ${path}.lock if it is not running.`,
+    );
+    this.name = "SessionLockedError";
+  }
+}
 
 /**
- * Single-writer guard: `<path>.lock` holds the owner's pid. Uses temp-file + hardlink so the pid
- * is present atomically from creation (with an `open("wx")` fallback if hardlinks are unsupported).
- * A live other-process owner refuses; a dead (or our own) lock is broken and replaced.
+ * When process `pid` started, as an opaque word: it tells the owner of a lock from a later process
+ * that got the same pid. `undefined` where the system cannot say (then the pid alone decides).
  */
-async function acquireWriterLock(path: string): Promise<void> {
+export async function processStartToken(pid: number): Promise<string | undefined> {
+  if (process.platform === "linux") {
+    try {
+      // `pid (comm) state …`: comm may hold spaces, so count from the last `)`; field 22 is the start time.
+      const text = await readFile(`/proc/${pid}/stat`, "utf8");
+      const ticks = text.slice(text.lastIndexOf(")") + 2).split(" ")[19];
+      const boot = await readFile("/proc/sys/kernel/random/boot_id", "utf8").catch(() => "");
+      return ticks ? `${boot.slice(0, 8)}:${ticks}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (process.platform === "win32") return undefined;
+  return new Promise((done) => {
+    execFile("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { timeout: PS_TIMEOUT_MS, env: { LC_ALL: "C", TZ: "UTC" } }, (err, out) => {
+      done(err || out.trim() === "" ? undefined : out.trim().replace(/\s+/g, "_"));
+    });
+  });
+}
+
+let ownToken: Promise<string | undefined> | undefined;
+let lockTmpCounter = 0;
+
+/** `<pid> <start>\n`; older versions wrote the pid alone, and still read the first number. */
+function parseLock(raw: string): { pid: number; start?: string } | undefined {
+  const [first = "", start] = raw.trim().split(/\s+/);
+  const pid = Number.parseInt(first, 10);
+  return pid > 0 ? { pid, ...(start ? { start } : {}) } : undefined;
+}
+
+/**
+ * Single-writer guard: `<path>.lock` names the owner. Uses temp-file + hardlink so the owner is
+ * present atomically from creation (with an `open("wx")` fallback if hardlinks are unsupported).
+ * A live other-process owner refuses; a dead one (or our own lock) is broken and replaced.
+ * Returns the text written, which is what identifies the lock as ours.
+ */
+async function acquireWriterLock(path: string): Promise<string> {
   const lockPath = `${path}.lock`;
+  ownToken ??= processStartToken(process.pid);
+  const token = await ownToken;
+  const content = `${process.pid}${token ? ` ${token}` : ""}\n`;
   for (let attempt = 0; attempt < 3; attempt++) {
     const tmpPath = `${lockPath}.${process.pid}.${++lockTmpCounter}.tmp`;
     let linked = false;
     try {
-      await writeFile(tmpPath, `${process.pid}\n`, { encoding: "utf8", mode: FILE_MODE });
+      await writeFile(tmpPath, content, { encoding: "utf8", mode: FILE_MODE });
       try {
         await link(tmpPath, lockPath);
         linked = true;
       } catch (e) {
-        const code = (e as { code?: unknown } | null)?.code;
+        const code = errnoCode(e);
         if (code === "EEXIST") {
           // Handle below as existing lock.
         } else if (code === "EPERM" || code === "EXDEV" || code === "ENOSYS" || code === "EACCES") {
           const fh = await open(lockPath, "wx", FILE_MODE);
           try {
-            await fh.writeFile(`${process.pid}\n`, "utf8");
+            await fh.writeFile(content, "utf8");
           } finally {
             await fh.close();
           }
@@ -150,7 +224,7 @@ async function acquireWriterLock(path: string): Promise<void> {
     } finally {
       await unlink(tmpPath).catch(() => {});
     }
-    if (linked) return;
+    if (linked) return content;
 
     let raw = "";
     try {
@@ -158,21 +232,20 @@ async function acquireWriterLock(path: string): Promise<void> {
     } catch {
       continue; // lock vanished between link and read; retry
     }
-    let pid = Number.parseInt(raw.trim(), 10) || undefined;
-    if (pid === undefined) {
+    let owner = parseLock(raw);
+    if (!owner) {
       // If another process just created the lock via fallback open("wx") before writing its pid,
       // wait briefly before assuming it is corrupt/abandoned.
       const st = await stat(lockPath).catch(() => undefined);
       if (st && Date.now() - st.mtimeMs < 1000) {
         await new Promise<void>((r) => setTimeout(r, 30));
-        raw = await readFile(lockPath, "utf8").catch(() => "");
-        pid = Number.parseInt(raw.trim(), 10) || undefined;
+        owner = parseLock(await readFile(lockPath, "utf8").catch(() => ""));
       }
     }
-    if (pid !== undefined && pid !== process.pid && pidAlive(pid)) {
-      throw new Error(
-        `the session log ${path} is already open by process ${pid}; refusing a second writer`,
-      );
+    if (owner && owner.pid !== process.pid && isPidAlive(owner.pid)) {
+      // A different start time means the pid was recycled: that process never held this lock.
+      const now = owner.start ? await processStartToken(owner.pid) : undefined;
+      if (now === undefined || now === owner.start) throw new SessionLockedError(path, owner.pid);
     }
     await unlink(lockPath).catch(() => {});
   }
@@ -182,7 +255,7 @@ async function acquireWriterLock(path: string): Promise<void> {
 /**
  * Repairs a torn tail left by a crash mid-write: a last line that does not parse as JSON is
  * truncated away; a complete last line that merely lacks its newline is kept (the caller writes
- * the newline before the next entry). Returns whether a separating newline is due.
+ * the newline before the next entry). Returns whether a separating newline is due. Runs under the lock.
  */
 async function repairTornTail(path: string): Promise<boolean> {
   let fh;
@@ -217,49 +290,97 @@ async function repairTornTail(path: string): Promise<boolean> {
   }
 }
 
-const fileQueues = new Map<string, Promise<void>>();
+const fileQueues = new Map<string, Promise<unknown>>();
+/** How many open sinks of this process share each path's lock. */
+const lockHolders = new Map<string, number>();
+
+/** Runs `task` after everything already queued for `key`, whether or not that succeeded. */
+function queued<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const run = (fileQueues.get(key) ?? Promise.resolve()).then(task);
+  const next = run.catch(() => {});
+  fileQueues.set(key, next);
+  void next.finally(() => {
+    if (fileQueues.get(key) === next) fileQueues.delete(key);
+  });
+  return run;
+}
+
+export type FileSink = Required<SessionSink>;
 
 /**
- * Appends one JSON object per line, fsynced per entry, serialized within the process (even across
- * multiple sinks targeting the same path), guarded against a second writer process, and repaired
- * (torn tail truncated) on first open. The path is always supplied by the caller.
+ * Appends one JSON object per line through one open handle, flushed to disk at the entries in
+ * `SYNC_AFTER` and on close, serialized within the process (even across multiple sinks targeting the
+ * same path), guarded against a second writer process, and repaired (torn tail truncated) on first
+ * open. `close()` releases the handle and the lock. The path is always supplied by the caller.
  */
-export function createFileSink(path: string): SessionSink {
-  const queueKey = resolve(path);
-  let ready = false;
+export function createFileSink(path: string): FileSink {
+  const key = resolve(path);
+  let handle: number | undefined;
+  let lock = "";
   let needsNewline = false;
-  const ensureReady = async (): Promise<void> => {
-    if (ready) return;
-    await mkdir(dirname(path), { recursive: true, mode: DIR_MODE });
-    await acquireWriterLock(path);
-    needsNewline = await repairTornTail(path);
-    ready = true;
+  let closing: Promise<void> | undefined;
+
+  const release = async (): Promise<void> => {
+    const left = (lockHolders.get(key) ?? 1) - 1;
+    if (left > 0) {
+      lockHolders.set(key, left);
+      return;
+    }
+    lockHolders.delete(key);
+    // Only our own lock: after a stale-lock takeover the file may name somebody else.
+    if ((await readFile(`${path}.lock`, "utf8").catch(() => "")) === lock) await unlink(`${path}.lock`).catch(() => {});
   };
+
+  const ready = async (): Promise<number> => {
+    if (handle !== undefined) return handle;
+    await mkdir(dirname(path), { recursive: true, mode: DIR_MODE });
+    lock = await acquireWriterLock(path);
+    lockHolders.set(key, (lockHolders.get(key) ?? 0) + 1);
+    try {
+      needsNewline = await repairTornTail(path);
+      handle = await openLog(path, "a", FILE_MODE);
+    } catch (e) {
+      await release();
+      throw e;
+    }
+    return handle;
+  };
+
+  const refuseClosed = (): Promise<never> => Promise.reject(new Error(`the session log ${path} is closed`));
+
   return {
     append(entry) {
+      if (closing) return refuseClosed();
       const line = JSON.stringify(entry) + "\n";
-      const prev = fileQueues.get(queueKey) ?? Promise.resolve();
-      const task = prev.then(async () => {
-        await ensureReady();
-        const fh = await open(path, "a", FILE_MODE);
+      return queued(key, async () => {
+        const fd = await ready();
+        if (needsNewline) {
+          await writeAll(fd, "\n");
+          needsNewline = false;
+        }
+        await writeAll(fd, line);
+        if (SYNC_AFTER.has(entry.type)) await syncLog(fd);
+      });
+    },
+    ensureWritable() {
+      if (closing) return refuseClosed();
+      return queued(key, async () => {
+        await ready();
+      });
+    },
+    close() {
+      closing ??= queued(key, async () => {
+        const fd = handle;
+        if (fd === undefined) return;
+        handle = undefined;
         try {
-          if (needsNewline) {
-            await fh.write("\n");
-            needsNewline = false;
-          }
-          await fh.write(line);
-          await fh.sync();
+          await syncLog(fd);
         } finally {
-          await fh.close();
+          await closeLog(fd).catch(() => {});
+          await release();
         }
       });
-      // Keep the chain alive for later appends even when this one failed, and prune when idle.
-      const next = task.catch(() => {});
-      fileQueues.set(queueKey, next);
-      void next.finally(() => {
-        if (fileQueues.get(queueKey) === next) fileQueues.delete(queueKey);
-      });
-      return task;
+      return closing;
     },
   };
 }
@@ -273,6 +394,7 @@ export function createFileSink(path: string): SessionSink {
 export class SessionLog {
   private seq: number;
   private headerWritten: boolean;
+  private lockReported = false;
 
   constructor(
     private readonly opts: {
@@ -303,11 +425,25 @@ export class SessionLog {
     await this.write(entry);
   }
 
+  /** Waits for pending writes and releases the sink. A failure is reported like a failed write. */
+  async close(): Promise<void> {
+    try {
+      await this.opts.sink?.close?.();
+    } catch (err) {
+      this.opts.onError(err);
+    }
+  }
+
   private async write(entry: SessionEntry): Promise<void> {
     if (!this.opts.sink) return;
     try {
       await this.opts.sink.append(entry);
     } catch (err) {
+      // A locked log fails on every entry; saying so once is enough.
+      if (err instanceof SessionLockedError) {
+        if (this.lockReported) return;
+        this.lockReported = true;
+      }
       this.opts.onError(err);
     }
   }

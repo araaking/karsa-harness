@@ -21,6 +21,8 @@ export interface ToolDescription {
   action: string;
   resource: string;
   summary: string;
+  /** The complete text of what will run or change, when `summary` does not show all of it. */
+  detail?: string;
 }
 
 /** `content` is visible to the model; `details` is for UIs and logs only. */
@@ -66,7 +68,7 @@ export interface AgentLimits {
   /**
    * Pruning of old tool output from each outgoing request (the history itself is never changed).
    * Partial settings merge over the defaults (on, protect 3 assistant turns, soft trim 4000 chars,
-   * stubs from 50% of the window, 8000-token steps). `{ enabled: false }` turns it off.
+   * stubs from 50% of the window, steps of a tenth of the window). `{ enabled: false }` turns it off.
    */
   prune?: Partial<PruneSettings>;
   /**

@@ -42,10 +42,11 @@ if (-not $bunApp) {
 Push-Location $repoRoot
 try {
   Write-Host "Installing dependencies..."
-  & $bunPath install
+  & $bunPath install --production --frozen-lockfile
   if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
   }
+  Write-Host "To develop Karsa, run ``bun install`` in $repoRoot to get the dev dependencies."
 } finally {
   Pop-Location
 }
@@ -77,10 +78,15 @@ if ((Test-Path $bunShimExe) -and (Test-Path $bunShimMeta)) {
 
 if (-not $keepExistingExe) {
   $shimPath = Join-Path $bunBin "karsa.cmd"
-  $invoke = if ($bunPath -match '\.(cmd|bat)$') { "call `"$bunPath`"" } else { "`"$bunPath`"" }
+  # cmd.exe expands %NAME% inside a .cmd file, so % in a path is doubled; `call` expands the line twice.
+  $useCall = $bunPath -match '\.(cmd|bat)$'
+  $percent = if ($useCall) { "%%%%" } else { "%%" }
+  $cmdBun = $bunPath.Replace("%", $percent)
+  $cmdEntry = $entry.Replace("%", $percent)
+  $invoke = if ($useCall) { "call `"$cmdBun`"" } else { "`"$cmdBun`"" }
   $shim = @(
     "@echo off"
-    "$invoke run `"$entry`" %*"
+    "$invoke run `"$cmdEntry`" %*"
   ) -join "`r`n"
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
   [System.IO.File]::WriteAllText($shimPath, $shim + "`r`n", $utf8NoBom)
@@ -94,18 +100,28 @@ if (-not $keepExistingExe) {
   [System.IO.File]::WriteAllText($shShimPath, $shShim, $utf8NoBom)
 }
 
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+# Read and write the registry value itself: [Environment]::GetEnvironmentVariable returns %VAR%
+# entries expanded, and writing that back would freeze them.
+$envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+$userPath = [string]$envKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+$pathKind = if ($envKey.GetValueNames() -contains "Path") { $envKey.GetValueKind("Path") } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
 $entries = @()
 if ($userPath) {
   $entries = $userPath -split ";" | Where-Object { $_ -ne "" }
 }
 $normBin = $bunBin.TrimEnd("\").ToLowerInvariant()
-$alreadyInUserPath = $entries | Where-Object { $_.TrimEnd("\").ToLowerInvariant() -eq $normBin }
+$alreadyInUserPath = $entries | Where-Object {
+  [Environment]::ExpandEnvironmentVariables($_).TrimEnd("\").ToLowerInvariant() -eq $normBin
+}
 if (-not $alreadyInUserPath) {
   $newUserPath = (@($entries) + $bunBin) -join ";"
-  [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+  $envKey.SetValue("Path", $newUserPath, $pathKind)
+  # Setting and removing a throwaway variable tells running programs that the environment changed.
+  [Environment]::SetEnvironmentVariable("KARSA_PATH_REFRESH", "1", "User")
+  [Environment]::SetEnvironmentVariable("KARSA_PATH_REFRESH", $null, "User")
   Write-Host "Added $bunBin to your User PATH (open a new terminal for other windows to pick it up)."
 }
+$envKey.Close()
 
 $sessionEntries = $env:Path -split ";" | Where-Object { $_ -ne "" }
 if (-not ($sessionEntries | Where-Object { $_.TrimEnd("\").ToLowerInvariant() -eq $normBin })) {

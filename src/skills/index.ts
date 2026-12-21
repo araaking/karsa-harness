@@ -23,7 +23,6 @@ export {
   type SkillRoot,
   type SkillScope,
 } from "./discover";
-export { parseFrontmatter, type Frontmatter } from "./frontmatter";
 export {
   COMMAND_NAME_PATTERN,
   expandCommand,
@@ -38,7 +37,15 @@ export {
   MAX_SKILL_CONTENT_CHARS,
   MAX_SUPPORT_FILE_BYTES,
   replaceOnce,
+  stagedSkillManage,
 } from "./skill-manage";
+export {
+  acceptPendingSkill,
+  listPendingSkills,
+  pendingSkillsDir,
+  rejectPendingSkill,
+  type PendingSkill,
+} from "./pending";
 export { createSkillViewTool } from "./skill-view";
 export { createSkillsListTool } from "./skills-list";
 
@@ -104,3 +111,4 @@ export function createSkills(options: SkillsOptions): Skills {
     ],
   };
 }
+export { parseFrontmatter, type Frontmatter } from "../shared/frontmatter";

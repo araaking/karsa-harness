@@ -3,6 +3,8 @@
 // problem (restarting silently would duplicate output). Each client entry may pin its own
 // model (the primary's entry leaves the request model untouched, so live model switches work).
 
+import { errorMessage } from "../shared/errors";
+import { formatDuration } from "./timeouts";
 import type { LlmClient, LlmErrorKind, LlmRequest, StreamEvent } from "./types";
 
 export interface FallbackEntry {
@@ -52,7 +54,7 @@ export interface FallbackOptions {
   failureThreshold?: number;
   /** Cooldown after a network failure. Default 15_000. */
   networkCooldownMs?: number;
-  /** An entry that is cooling down is probed at most this often when every entry is cooling. Default 30_000. */
+  /** When every entry is cooling down, the one that recovers first is probed at most this often. Default 30_000. */
   probeIntervalMs?: number;
   /** Clock in ms (tests). Default Date.now. */
   now?: () => number;
@@ -62,6 +64,7 @@ interface EntryState {
   failures: number;
   cooldownUntil: number;
   lastProbe: number;
+  lastError?: Extract<StreamEvent, { type: "error" }>;
 }
 
 export function createFallbackLlmClient(entries: readonly FallbackEntry[], opts: FallbackOptions = {}): LlmClient {
@@ -95,12 +98,24 @@ export function createFallbackLlmClient(entries: readonly FallbackEntry[], opts:
     }
   };
 
+  /** Nothing was tried because everything is cooling down: say why, and how long it lasts. */
+  const coolingError = (): StreamEvent => {
+    const soonest = [...states].sort((a, b) => a.cooldownUntil - b.cooldownUntil)[0];
+    const last = soonest?.lastError;
+    if (!soonest || !last) return { type: "error", error: "all providers failed" };
+    const wait = Math.max(0, soonest.cooldownUntil - now());
+    return { ...last, error: `${last.error} (every provider is cooling down; next attempt in ${formatDuration(wait)})`, retryAfterMs: wait };
+  };
+
   return {
     stream(request: LlmRequest, signal: AbortSignal): AsyncIterable<StreamEvent> {
       const gen = async function* (): AsyncGenerator<StreamEvent> {
         let lastError: string | undefined;
         let lastEvent: StreamEvent | undefined;
-        for (let i = 0; i < entries.length; i++) {
+        // With everything cooling down, the entry that recovers first is probed first.
+        const order = entries.map((_, i) => i);
+        if (states.every((s) => s.cooldownUntil > now())) order.sort((a, b) => states[a]!.cooldownUntil - states[b]!.cooldownUntil);
+        for (const i of order) {
           if (signal.aborted) return;
           const entry = entries[i]!;
           const state = states[i]!;
@@ -140,14 +155,15 @@ export function createFallbackLlmClient(entries: readonly FallbackEntry[], opts:
             }
           } catch (err) {
             if (signal.aborted) return;
-            const message = err instanceof Error ? err.message : String(err);
+            const message = errorMessage(err);
             if (started) {
               yield { type: "error", error: message };
               return;
             }
             preContentError = message;
           }
-          if (sawDone || started) return;
+          // A cancel says nothing about the provider: no failure, no cooldown.
+          if (sawDone || started || signal.aborted) return;
           const failure = preContentError ?? "the provider stream ended without a response";
           lastError = failure;
           lastEvent = preContentEvent;
@@ -158,11 +174,13 @@ export function createFallbackLlmClient(entries: readonly FallbackEntry[], opts:
             yield preContentEvent ?? { type: "error", error: preContentError };
             return;
           }
+          state.lastError = preContentEvent?.type === "error" ? preContentEvent : { type: "error", error: failure };
           recordFailure(state, preContentEvent);
         }
         if (!signal.aborted) {
           // Keep the last error's structure (kind/status/retry-after) so the loop can still act on it.
-          yield lastEvent?.type === "error" ? lastEvent : { type: "error", error: lastError ?? "all providers failed" };
+          if (lastEvent?.type === "error") yield lastEvent;
+          else yield lastError !== undefined ? { type: "error", error: lastError } : coolingError();
         }
       };
       return gen();

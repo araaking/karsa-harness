@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createGenericMcpMemoryProvider, createMemoryProvider, splitCommandLine } from "../../src/memory";
+import { createMemoryProvider } from "../../src/memory";
+import { createGenericMcpMemoryProvider, splitCommandLine } from "../../src/memory/mcp-provider";
 import type { MemoryProvider } from "../../src/memory";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "fake-memory-server.ts");

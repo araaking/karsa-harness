@@ -4,16 +4,19 @@
 // are skipped, glob matching is linear-time (no ReDoS), and output is byte-capped.
 
 import { existsSync } from "node:fs";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { open, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { Type } from "@sinclair/typebox";
-import { isSecretPath } from "../core";
+import { isSecretPath } from "../core/paths";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { byteLength, sliceBytesStart, splitLines } from "./truncate";
-import { errnoCode, errorMessage, errorResult, looksBinary, resolvePath, textResult, validate } from "./util";
+import { errnoCode, errorMessage } from "../shared/errors";
+import { compileGlob, type Matcher } from "../shared/glob";
+import { errorResult, looksBinary, resolvePath, textResult, validate } from "./util";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".karsa", ".hg", ".svn", "dist", "build", "target", ".next"]);
 const MAX_FILE_BYTES = 1024 * 1024;
+const BINARY_PROBE_BYTES = 8192;
 // Output budgets are token budgets: a grep/glob answer is a pointer to refine, not a dump.
 const MAX_WALK_FILES = 10_000;
 const MAX_MATCHES = 100;
@@ -24,215 +27,6 @@ const MAX_REGEX_PATTERN_CHARS = 2000;
 const MAX_GLOB_RESULTS = 200;
 const MAX_LS_LINES = 200;
 
-/** Expand simple non-nested `{a,b}` alternatives into a list of patterns. */
-function expandBraces(pattern: string): string[] {
-  const open = pattern.indexOf("{");
-  if (open === -1) return [pattern];
-  const close = pattern.indexOf("}", open + 1);
-  if (close === -1 || pattern.slice(open + 1, close).includes("{")) return [pattern];
-  const prefix = pattern.slice(0, open);
-  const suffix = pattern.slice(close + 1);
-  const alts = pattern.slice(open + 1, close).split(",");
-  const out: string[] = [];
-  for (const alt of alts) {
-    for (const rest of expandBraces(suffix)) out.push(prefix + alt + rest);
-  }
-  return out.length > 0 ? out : [pattern];
-}
-
-/** Match a single character class `[abc]`, `[a-z]`, `[!a-z]`, `[^a-z]` against `ch` (`ch !== "/"`). */
-function matchCharClass(pattern: string, start: number, ch: string): { matched: boolean; end: number } | undefined {
-  let i = start + 1;
-  if (i >= pattern.length) return undefined;
-  let negate = false;
-  if (pattern[i] === "!" || pattern[i] === "^") {
-    negate = true;
-    i++;
-  }
-  let matched = false;
-  let first = true;
-  while (i < pattern.length) {
-    const c = pattern[i]!;
-    if (c === "]" && !first) {
-      return { matched: negate ? !matched : matched, end: i };
-    }
-    first = false;
-    if (c === "\\" && i + 1 < pattern.length) {
-      i++;
-      if (pattern[i] === ch) matched = true;
-      i++;
-      continue;
-    }
-    if (i + 2 < pattern.length && pattern[i + 1] === "-" && pattern[i + 2] !== "]") {
-      const lo = c.charCodeAt(0);
-      const hi = pattern[i + 2]!.charCodeAt(0);
-      const code = ch.charCodeAt(0);
-      if (lo <= hi && code >= lo && code <= hi) matched = true;
-      i += 3;
-      continue;
-    }
-    if (c === ch) matched = true;
-    i++;
-  }
-  return undefined;
-}
-
-type GlobOp =
-  | { kind: "lit"; ch: string }
-  | { kind: "q" }
-  | { kind: "star" }
-  | { kind: "globstar" }
-  | { kind: "globstarSlash" }
-  | { kind: "cls"; pattern: string; start: number };
-
-function compileGlobOps(pattern: string): GlobOp[] {
-  const ops: GlobOp[] = [];
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i]!;
-    if (c === "*") {
-      if (pattern[i + 1] === "*") {
-        while (i + 1 < pattern.length && pattern[i + 1] === "*") i++;
-        if (pattern[i + 1] === "/") {
-          ops.push({ kind: "globstarSlash" });
-          i++;
-        } else {
-          ops.push({ kind: "globstar" });
-        }
-      } else {
-        ops.push({ kind: "star" });
-      }
-    } else if (c === "?") {
-      ops.push({ kind: "q" });
-    } else if (c === "[") {
-      const probe = matchCharClass(pattern, i, "a");
-      if (probe) {
-        ops.push({ kind: "cls", pattern, start: i });
-        i = probe.end;
-      } else {
-        ops.push({ kind: "lit", ch: "[" });
-      }
-    } else {
-      ops.push({ kind: "lit", ch: c });
-    }
-  }
-  return ops;
-}
-
-/**
- * Linear-time NFA glob matcher over posix paths (zero RegExp backtracking or SyntaxError).
- * Each `GlobOp` `i` occupies at most 2 NFA states (`2*i` = op entry, `2*i+1` = mid-directory
- * body inside a double-star directory segment before its trailing slash).
- */
-function matchGlobSingle(pattern: string, text: string): boolean {
-  const ops = compileGlobOps(pattern);
-  const accept = ops.length * 2;
-  const addEps = (state: number, set: Set<number>): void => {
-    if (set.has(state)) return;
-    set.add(state);
-    if (state === accept || (state & 1) === 1) return;
-    const op = ops[state >> 1]!;
-    if (op.kind === "star" || op.kind === "globstar" || op.kind === "globstarSlash") {
-      addEps(state + 2, set);
-    }
-  };
-
-  let cur = new Set<number>();
-  addEps(0, cur);
-  for (let ti = 0; ti < text.length; ti++) {
-    const ch = text[ti]!;
-    const next = new Set<number>();
-    for (const s of cur) {
-      if (s === accept) continue;
-      const op = ops[s >> 1]!;
-      if ((s & 1) === 1) {
-        // Inside double-star directory segment: stay on non-slash, or consume slash and re-enter entry.
-        if (ch === "/") addEps(s - 1, next);
-        else next.add(s);
-        continue;
-      }
-      if (op.kind === "globstar") {
-        addEps(s, next);
-      } else if (op.kind === "globstarSlash") {
-        if (ch === "/") addEps(s, next);
-        else next.add(s + 1);
-      } else if (op.kind === "star") {
-        if (ch !== "/") addEps(s, next);
-      } else if (op.kind === "q") {
-        if (ch !== "/") addEps(s + 2, next);
-      } else if (op.kind === "cls") {
-        if (ch !== "/" && matchCharClass(op.pattern, op.start, ch)?.matched) addEps(s + 2, next);
-      } else if (op.ch === ch) {
-        addEps(s + 2, next);
-      }
-    }
-    if (next.size === 0) return false;
-    cur = next;
-  }
-  return cur.has(accept);
-}
-
-export function matchGlob(pattern: string, text: string): boolean {
-  const normalized = pattern.replace(/\\/g, "/");
-  for (const alt of expandBraces(normalized)) {
-    if (matchGlobSingle(alt, text)) return true;
-  }
-  return false;
-}
-
-/** Glob → RegExp over posix-style relative paths. Supports `**`, `*`, `?`, `[...]` and `{a,b}` safely. */
-export function globToRegExp(glob: string): RegExp {
-  const build = (pat: string): string => {
-    let out = "";
-    for (let i = 0; i < pat.length; i++) {
-      const c = pat[i]!;
-      if (c === "*") {
-        while (pat[i + 1] === "*" && pat[i + 2] === "*") i++;
-        if (pat[i + 1] === "*") {
-          while (pat[i + 1] === "*") i++;
-          if (pat[i + 1] === "/") {
-            out += "(?:.*/)?";
-            i++;
-          } else {
-            out += ".*";
-          }
-        } else {
-          out += "[^/]*";
-        }
-      } else if (c === "?") {
-        out += "[^/]";
-      } else if (c === "[") {
-        const end = pat.indexOf("]", i + 1);
-        if (end === -1) {
-          out += "\\[";
-        } else {
-          let inner = pat.slice(i + 1, end);
-          if (inner.startsWith("!")) inner = "^" + inner.slice(1);
-          const candidate = `[${inner}]`;
-          try {
-            new RegExp(candidate);
-            out += candidate;
-            i = end;
-          } catch {
-            out += "\\[";
-          }
-        }
-      } else if ("\\^$.|+(){}".includes(c)) {
-        out += "\\" + c;
-      } else {
-        out += c;
-      }
-    }
-    return out;
-  };
-  const alts = expandBraces(glob.replace(/\\/g, "/")).map(build);
-  const src = alts.length === 1 ? `^${alts[0]}$` : `^(?:${alts.join("|")})$`;
-  try {
-    return new RegExp(src);
-  } catch {
-    return new RegExp(`^${glob.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
-  }
-}
-
 function toPosix(p: string): string {
   return p.split(sep).join("/");
 }
@@ -240,7 +34,8 @@ function toPosix(p: string): string {
 /** A tiny .gitignore subset: comments, dir-only suffix, leading slash anchors, no negations. */
 interface IgnoreRule {
   dirAbs: string;
-  pattern: string;
+  match: Matcher;
+  hasSlash: boolean;
   dirOnly: boolean;
   anchored: boolean;
 }
@@ -260,7 +55,7 @@ async function readIgnoreFile(dirAbs: string): Promise<IgnoreRule[]> {
     const anchored = line.startsWith("/");
     const pattern = line.replace(/^\/+/, "").replace(/\/+$/, "");
     if (pattern === "") continue;
-    rules.push({ dirAbs, pattern, dirOnly, anchored });
+    rules.push({ dirAbs, match: compileGlob(pattern), hasSlash: pattern.includes("/"), dirOnly, anchored });
   }
   return rules;
 }
@@ -301,13 +96,7 @@ function isIgnored(abs: string, isDir: boolean, rules: readonly IgnoreRule[]): b
       const prefix = parts.slice(0, i).join("/");
       const prefixIsDir = i < parts.length || isDir;
       if (r.dirOnly && !prefixIsDir) continue;
-      if (r.anchored) {
-        if (matchGlob(r.pattern, prefix)) return true;
-      } else if (!r.pattern.includes("/")) {
-        if (matchGlob(r.pattern, parts[i - 1]!)) return true;
-      } else if (matchGlob(r.pattern, prefix)) {
-        return true;
-      }
+      if (r.match(r.anchored || r.hasSlash ? prefix : parts[i - 1]!)) return true;
     }
   }
   return false;
@@ -318,10 +107,17 @@ interface WalkedFile {
   rel: string;
 }
 
+interface WalkFilter {
+  accept: (rel: string, abs: string) => boolean;
+  /** Larger files are left out (each candidate is stat'ed once). */
+  maxBytes?: number;
+}
+
 /** All files under `base` (recursively), honouring skip-dirs, secret files, and .gitignore rules. */
 async function walkFiles(
   base: string,
   cwd: string,
+  filter: WalkFilter,
   signal?: AbortSignal,
 ): Promise<{ files: WalkedFile[]; truncated: boolean }> {
   const baseRules = await loadAncestorIgnore(base, cwd);
@@ -351,8 +147,12 @@ async function walkFiles(
         if (isIgnored(abs, true, active)) continue;
         await walk(abs, active);
       } else if (e.isFile()) {
-        if (isSecretPath(e.name)) continue;
-        if (isIgnored(abs, false, active)) continue;
+        if (isSecretPath(abs)) continue;
+        if (!filter.accept(rel, abs) || isIgnored(abs, false, active)) continue;
+        if (filter.maxBytes !== undefined) {
+          const size = await stat(abs).then((s) => s.size, () => undefined);
+          if (size === undefined || size > filter.maxBytes) continue;
+        }
         out.push({ abs, rel });
       }
     }
@@ -368,6 +168,21 @@ async function statOrError(abs: string): Promise<{ ok: true; isDir: boolean; siz
   } catch (e) {
     if (errnoCode(e) === "ENOENT") return { ok: false, result: errorResult(`Path not found: ${abs}`) };
     return { ok: false, result: errorResult(`Cannot access ${abs}: ${errorMessage(e)}`) };
+  }
+}
+
+/** The content of a text file, or undefined for a binary one (only its first 8 KB are read then). */
+async function readText(abs: string): Promise<Buffer | undefined> {
+  const file = await open(abs, "r");
+  try {
+    const head = Buffer.alloc(BINARY_PROBE_BYTES);
+    const { bytesRead } = await file.read(head, 0, head.length, null);
+    const start = head.subarray(0, bytesRead);
+    if (looksBinary(start)) return undefined;
+    // A short read is not the end of the file, so always ask for the rest.
+    return Buffer.concat([start, await file.readFile()]);
+  } finally {
+    await file.close();
   }
 }
 
@@ -420,28 +235,25 @@ export function createGrepTool(options: { cwd: string }): Tool {
         const needle = v.value.pattern.toLowerCase();
         match = (line) => line.toLowerCase().includes(needle);
       }
-      const includeGlob = v.value.include !== undefined ? v.value.include.replace(/\\/g, "/") : undefined;
+      const includeGlob = v.value.include !== undefined ? compileGlob(v.value.include) : undefined;
+      const included = (rel: string, abs: string): boolean =>
+        includeGlob === undefined ||
+        includeGlob(rel) ||
+        includeGlob(rel.split("/").pop() ?? rel) ||
+        includeGlob(toPosix(relative(options.cwd, abs)));
 
       let files: WalkedFile[];
       let walkTruncated = false;
       if (st.isDir) {
-        const walked = await walkFiles(base, options.cwd, signal);
+        const walked = await walkFiles(base, options.cwd, { accept: included, maxBytes: MAX_FILE_BYTES }, signal);
         files = walked.files;
         walkTruncated = walked.truncated;
       } else {
         if (st.size > MAX_FILE_BYTES) {
           return errorResult(`${base} is too large to search (${st.size} bytes; limit ${MAX_FILE_BYTES}).`);
         }
-        let singleBuf: Buffer;
-        try {
-          singleBuf = await readFile(base);
-        } catch (e) {
-          return errorResult(`Cannot read ${base}: ${errorMessage(e)}`);
-        }
-        if (looksBinary(singleBuf)) {
-          return errorResult(`${base} looks like a binary file; grep only searches text.`);
-        }
-        files = [{ abs: base, rel: toPosix(v.value.path ?? base.split(sep).pop() ?? base) }];
+        const rel = toPosix(v.value.path ?? base.split(sep).pop() ?? base);
+        files = included(rel, base) ? [{ abs: base, rel }] : [];
       }
 
       const lines: string[] = [];
@@ -449,23 +261,17 @@ export function createGrepTool(options: { cwd: string }): Tool {
       let truncated = false;
       outer: for (const f of files) {
         if (signal?.aborted) break;
-        if (
-          includeGlob !== undefined &&
-          !matchGlob(includeGlob, f.rel) &&
-          !matchGlob(includeGlob, f.rel.split("/").pop() ?? f.rel) &&
-          !matchGlob(includeGlob, toPosix(relative(options.cwd, f.abs)))
-        ) {
-          continue;
-        }
-        let buf: Buffer;
+        let buf: Buffer | undefined;
         try {
-          const s = await stat(f.abs);
-          if (!s.isFile() || s.size > MAX_FILE_BYTES) continue;
-          buf = await readFile(f.abs);
-        } catch {
+          buf = await readText(f.abs);
+        } catch (e) {
+          if (!st.isDir) return errorResult(`Cannot read ${base}: ${errorMessage(e)}`);
           continue;
         }
-        if (looksBinary(buf)) continue;
+        if (buf === undefined) {
+          if (!st.isDir) return errorResult(`${base} looks like a binary file; grep only searches text.`);
+          continue;
+        }
         const showPath = st.isDir ? f.rel : f.abs;
         const textLines = splitLines(buf.toString("utf8"));
         for (let i = 0; i < textLines.length; i++) {
@@ -533,8 +339,9 @@ export function createGlobTool(options: { cwd: string }): Tool {
       if (!st.ok) return st.result;
       if (!st.isDir) return errorResult(`${base} is not a folder.`);
       const pattern = v.value.pattern.replace(/\\/g, "/");
-      const { files, truncated: walkTruncated } = await walkFiles(base, options.cwd, signal);
-      const hits = files.filter((f) => matchGlob(pattern, f.rel)).map((f) => f.rel);
+      const matches = compileGlob(pattern);
+      const { files, truncated: walkTruncated } = await walkFiles(base, options.cwd, { accept: matches }, signal);
+      const hits = files.map((f) => f.rel);
       hits.sort();
       const shown = hits.slice(0, MAX_GLOB_RESULTS);
       if (shown.length === 0) {

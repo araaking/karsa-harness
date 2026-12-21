@@ -29,14 +29,21 @@ export class UsageTracker {
   private last: Usage | undefined;
   private lastIsEstimate = false;
   private count = 0;
+  private unpriced = 0;
 
   record(usage: Usage, cost: number | undefined): void {
     this.total = addUsage(this.total, usage);
     this.last = { ...usage };
     this.lastIsEstimate = false;
     this.count++;
-    if (cost === undefined || !Number.isFinite(cost)) this.costKnown = false;
-    else this.costSum += cost;
+    this.addCost(cost);
+  }
+
+  private addCost(cost: number | undefined): void {
+    if (cost === undefined || !Number.isFinite(cost)) {
+      this.costKnown = false;
+      this.unpriced++;
+    } else this.costSum += cost;
   }
 
   /**
@@ -48,7 +55,7 @@ export class UsageTracker {
     this.last = { input: Math.max(0, Math.ceil(estimatedInput)), output: 0, cacheRead: 0, cacheWrite: 0 };
     this.lastIsEstimate = true;
     this.count++;
-    this.costKnown = false;
+    this.addCost(undefined);
   }
 
   /**
@@ -59,8 +66,7 @@ export class UsageTracker {
   addExternal(usage: Usage, cost: number | undefined): void {
     this.total = addUsage(this.total, usage);
     this.count++;
-    if (cost === undefined || !Number.isFinite(cost)) this.costKnown = false;
-    else this.costSum += cost;
+    this.addCost(cost);
   }
 
   /**
@@ -88,6 +94,16 @@ export class UsageTracker {
   /** Cumulative cost in USD; `undefined` when any call's cost was unknown. */
   get cost(): number | undefined {
     return this.costKnown ? this.costSum : undefined;
+  }
+
+  /** Cost of the calls that could be priced, even when another call's cost is unknown. */
+  get knownCost(): number {
+    return this.costSum;
+  }
+
+  /** How many calls of this process had no known cost (restored history is not counted). */
+  get unpricedCalls(): number {
+    return this.unpriced;
   }
 
   /** Usage of the most recent model call. */

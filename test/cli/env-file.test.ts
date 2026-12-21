@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { runCli } from "../../src/cli";
 import { configPath, loadConfig } from "../../src/config";
-import { envFilePath, loadEnvFile, mergeHomeEnv, parseEnvFile, saveEnvVar } from "../../src/cli/env-file";
-import { createPrompter } from "../../src/cli/io";
-import { PromptCancelledError } from "../../src/cli/prompt-ui";
+import { envFilePath, loadEnvFile, mergeHomeEnv, parseEnvFile, saveEnvVar } from "../../src/cli/store/env-file";
+import { createPrompter } from "../../src/cli/ui/io";
+import { PromptCancelledError } from "../../src/cli/ui/prompt-ui";
 import type { InStream, OutStream } from "../../src/cli/deps";
 import { makeHarness, makeSandbox, type Sandbox } from "./helpers";
 

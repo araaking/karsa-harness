@@ -26,7 +26,7 @@ export type GuardVerdict =
   | { kind: "stop"; reason: string };
 
 export interface LoopGuard {
-  observe(call: { name: string; args: unknown }, result: ToolResult): GuardVerdict;
+  observe(call: { id?: string; name: string; args: unknown }, result: ToolResult): GuardVerdict;
   /** Forgets everything (a steering message from the user, a compaction). */
   reset(): void;
 }
@@ -37,6 +37,8 @@ export interface LoopGuardOptions {
   progressTools: ReadonlySet<string>;
   /** Bookkeeping tools: never observed, and they do not break a chain of repeats. */
   exempt: ReadonlySet<string>;
+  /** Whether the result of an earlier call is trimmed or cleared in what the model is sent. */
+  isElided?: (toolCallId: string) => boolean;
 }
 
 /** Tools that change things, so a success means the situation moved on. */
@@ -127,7 +129,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
   let streak = 0;
   let identicalFailures = new Map<string, number>();
   let toolFailures = new Map<string, number>();
-  let resultSeen = new Map<string, { hash: string; count: number }>();
+  let resultSeen = new Map<string, { hash: string; count: number; id: string | undefined }>();
   let unknownStreak = 0;
 
   const reset = (): void => {
@@ -246,7 +248,9 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     if (!isError && !progressed) {
       // identical-result: the same read call, the same answer, nothing changed in between.
       const seen = resultSeen.get(key);
-      if (seen !== undefined && seen.hash === hash) {
+      // "Use the earlier one" is only honest while the model can still read the earlier one.
+      const gone = text.length >= STUB_MIN_CHARS && seen?.id !== undefined && opts.isElided?.(seen.id) === true;
+      if (seen !== undefined && seen.hash === hash && !gone) {
         seen.count++;
         if (text.length >= STUB_MIN_CHARS && seen.count >= IDENTICAL_RESULT_WARN) {
           cands.push({
@@ -266,7 +270,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
           });
         }
       } else {
-        resultSeen.set(key, { hash, count: 1 });
+        resultSeen.set(key, { hash, count: 1, id: call.id });
       }
     }
 

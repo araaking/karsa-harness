@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { createRenderer, explainStop, formatDuration } from "../../src/cli/render";
+import { createRenderer, explainStop, formatDuration } from "../../src/cli/ui/render";
+import { visibleLength } from "../../src/cli/ui/tui";
 import type { AgentEvent, StopReason } from "../../src/core";
 import type { Usage } from "../../src/llm";
 import { capture } from "./helpers";
@@ -189,6 +190,54 @@ describe("renderer", () => {
     r.listener({ type: "message_update", message: { role: "assistant", content: [] }, delta: { type: "text_delta", text: "secret answer" } });
     r.listener({ type: "agent_end", stopReason: "end_turn" });
     expect(info.text()).not.toContain("secret answer");
+  });
+});
+
+describe("foreign text is cleaned before it is written", () => {
+  const evil = "\x1b]52;c;ZXZpbA==\x07\x1b]0;owned\x07\x1b[1A\x1b[2Kx\x9b2J";
+  const run = (extra: Parameters<typeof setup>[0]) => {
+    const { r, text, info } = setup({ showThinking: true, describe: () => `Run: ${evil}\nsecond`, memoryLabel: evil, ...extra });
+    const update = (type: "text_delta" | "thinking_delta", value: string) =>
+      r.listener({ type: "message_update", message: { role: "assistant", content: [] }, delta: { type, text: value } });
+    r.listener({ type: "agent_start" });
+    for (const type of ["text_delta", "thinking_delta"] as const) {
+      update(type, "a\x1b[");
+      update(type, `2Kb ${evil}\n`);
+    }
+    r.listener({ type: "tool_execution_start", toolCallId: "c", toolName: `bash${evil}`, args: {} });
+    r.listener(toolEnd({ isError: true, result: { content: [{ type: "text", text: `boom ${evil}` }] } }));
+    r.listener({ type: "tool_execution_start", toolCallId: "d", toolName: "edit", args: {} });
+    r.listener(toolEnd({ toolCallId: "d", toolName: "edit", result: { content: [], details: { diff: { oldText: evil, newText: `new\t${evil}` } } } }));
+    r.listener({ type: "agent_end", stopReason: "error", error: `bad ${evil}` });
+    r.dispose?.();
+    return text.text() + info.text();
+  };
+
+  test.each([
+    ["plain", { color: false }],
+    ["pretty", { color: true, pretty: true }],
+  ])("%s", (_name, extra) => {
+    const out = run(extra);
+    expect(out).not.toContain("\x1b]");
+    expect(out).not.toContain("\x1b[2K" + "x");
+    expect(out).not.toContain("\x1b[1A");
+    expect(out).not.toContain("2J");
+    expect(out).not.toContain("\x9b");
+    expect(out).not.toContain("\x07");
+    expect(out).toContain("ab x");
+  });
+
+  test("a tool row is cut to the terminal width, so the finished row replaces it", () => {
+    const info = Object.assign(capture(), { columns: 60 });
+    const r = createRenderer({ info, color: true, pretty: true, describe: () => `Run: ${"✅ x".repeat(60)}`, costOf: () => 0, maxTurns: 5, now: () => 0 });
+    r.listener({ type: "tool_execution_start", toolCallId: "c", toolName: "bash", args: {} });
+    const start = info.text();
+    r.listener(toolEnd({ durationMs: 5 }));
+    const end = info.text().slice(start.length);
+    expect(visibleLength(start)).toBeLessThan(60);
+    expect(end.startsWith("\r\x1b[K")).toBe(true);
+    expect(visibleLength(end.slice(4).trimEnd())).toBeLessThan(60);
+    expect(end).toContain("(5ms)");
   });
 });
 

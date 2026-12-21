@@ -13,7 +13,9 @@ import type { StopReason, ToolResult } from "./types";
  *
  * Quirks: a turn that fails or is cancelled before any content streamed has no assistant
  * message events; its `turn_end.message` is then an empty assistant message that is NOT in
- * the history. `message_update.message` is the partial assistant message so far; the
+ * the history. `message_update.message` is the partial assistant message so far and `delta` is
+ * the one stream event that changed it: a consumer that only forwards new text reads `delta` alone
+ * and never serialises the message. The
  * `args` of a partial tool call stay `{}` until its `tool_call_end` (the JSON is parsed once, there).
  */
 export type AgentEvent =

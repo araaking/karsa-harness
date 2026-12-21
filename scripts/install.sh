@@ -35,7 +35,8 @@ fi
 
 cd "$REPO_ROOT"
 printf 'Installing dependencies...\n'
-bun install
+bun install --production --frozen-lockfile
+printf 'To develop Karsa, run `bun install` in %s to get the dev dependencies.\n' "$REPO_ROOT"
 
 printf 'Linking karsa...\n'
 bun link || printf 'warning: bun link failed; falling back to a wrapper shim.\n' >&2

@@ -2,7 +2,8 @@
 // picks from a list instead of typing a model id from memory. Best-effort by
 // design — callers fall back to typing the id when an endpoint has no listing.
 
-import { defaultFetch, describeHttpError, errorText, type FetchFn } from "./http";
+import { errorMessage } from "../shared/errors";
+import { defaultFetch, describeHttpError, type FetchFn } from "./http";
 
 export type ModelsProvider = "openai-compat" | "anthropic";
 
@@ -56,7 +57,7 @@ export async function listModelIds(
   try {
     res = await fetchFn(modelsUrl(provider, baseUrl), { method: "GET", headers, signal: controller.signal });
   } catch (e) {
-    throw new Error(`Could not list models: ${errorText(e)}`);
+    throw new Error(`Could not list models: ${errorMessage(e)}`);
   } finally {
     clearTimeout(timer);
   }

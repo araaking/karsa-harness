@@ -154,3 +154,50 @@ describe("repair in the loop", () => {
     expect(JSON.stringify(tool.content)).toContain("[ignored unknown argument(s): file. Valid: path, offset, limit]");
   });
 });
+
+describe("repairArgs does not change a valid call", () => {
+  const union = {
+    type: "object",
+    properties: {
+      op: {
+        anyOf: [
+          { type: "object", properties: { kind: { const: "count" }, value: { type: "integer" } }, required: ["kind", "value"] },
+          { type: "object", properties: { kind: { const: "label" }, value: { type: "string" } }, required: ["kind", "value"] },
+        ],
+      },
+    },
+  };
+
+  test("null stays in an untyped property, and where enum or an untyped branch allows it", () => {
+    const schema = { type: "object", properties: { a: { description: "any" }, b: { enum: ["x", null] }, c: { anyOf: [{ type: "string" }, {}] } } };
+    const args = { a: null, b: null, c: null };
+    expect(repairArgs(schema, args).args).toBe(args);
+  });
+
+  test("a discriminated union repairs only the matching branch", () => {
+    const label = { op: { kind: "label", value: "007" } };
+    expect(repairArgs(union, label).args).toBe(label);
+    expect(repairArgs(union, { op: { kind: "count", value: "007" } }).args).toEqual({ op: { kind: "count", value: 7 } });
+  });
+
+  test("without a discriminator, only a property one branch declares is repaired", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        q: {
+          anyOf: [
+            { type: "object", properties: { id: { type: "integer" }, limit: { type: "integer" } } },
+            { type: "object", properties: { id: { type: "string" } } },
+          ],
+        },
+      },
+    };
+    expect(repairArgs(schema, { q: { id: "5", limit: "3" } }).args).toEqual({ q: { id: "5", limit: 3 } });
+  });
+
+  test("numbers: decimal text only, and a long digit run costs nothing", () => {
+    const schema = { type: "object", properties: { n: { type: "number" } } };
+    for (const n of ["0x10", "Infinity", "", "1".repeat(200_000) + "a"]) expect(repairArgs(schema, { n }).args).toEqual({ n });
+    expect(repairArgs(schema, { n: "-.5e2" }).args).toEqual({ n: -50 });
+  });
+});

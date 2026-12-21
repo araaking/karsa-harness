@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
-import { loadCliConfig } from "../../src/cli/session";
-import { createWebServer, type WebServer } from "../../src/cli/web";
+import { loadCliConfig } from "../../src/cli/session/config-loader";
+import { openPageScript } from "./web-page-dom";
+import { waitFor } from "./helpers";
+import { createWebServer, type WebServer } from "../../src/cli/frontends/web/web";
 import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
 import { makeHarness, makeSandbox, writeTestConfig, type Harness, type Sandbox } from "./helpers";
 
@@ -31,8 +33,8 @@ async function startWeb(turns: Turn[], token?: string): Promise<string> {
   return base;
 }
 
-function headers(token?: string): Record<string, string> {
-  return { "content-type": "application/json", ...(token ? { "x-karsa-token": token } : {}) };
+function headers(token: string = server!.token): Record<string, string> {
+  return { "content-type": "application/json", "x-karsa-token": token };
 }
 
 /** Reads an SSE stream until `needle` appears in what arrived (or times out). */
@@ -49,18 +51,23 @@ async function readUntil(res: Response, needle: string, timeoutMs = 8000): Promi
   return text;
 }
 
+async function openPage(o: Parameters<typeof openPageScript>[1] = {}) {
+  const html = await (await fetch(`${base}/?token=${server!.token}`)).text();
+  return openPageScript(html, o);
+}
+
 describe("karsa serve (web UI)", () => {
   test("serves the page, health, sessions list, and a full prompt with a permission round-trip", async () => {
     await startWeb([
       toolCallTurn([{ id: "w1", name: "write", args: { path: "web.txt", content: "hello web" } }]),
       textReply("written"),
     ]);
-    const page = await fetch(`${base}/`);
+    const page = await fetch(`${base}/?token=${server!.token}`);
     expect(page.status).toBe(200);
     expect(await page.text()).toContain("Karsa");
 
-    expect(await (await fetch(`${base}/api/health`)).json()).toEqual({ ok: true });
-    expect(await (await fetch(`${base}/api/sessions`)).json()).toEqual({ sessions: [] });
+    expect(await (await fetch(`${base}/api/health`, { headers: headers() })).json()).toEqual({ ok: true });
+    expect(await (await fetch(`${base}/api/sessions`, { headers: headers() })).json()).toEqual({ sessions: [] });
 
     const created = await fetch(`${base}/api/sessions`, {
       method: "POST",
@@ -70,7 +77,7 @@ describe("karsa serve (web UI)", () => {
     const { sessionId } = (await created.json()) as { sessionId: string };
     expect(sessionId).toBe("sess0001");
 
-    const eventsRes = await fetch(`${base}/api/sessions/${sessionId}/events`);
+    const eventsRes = await fetch(`${base}/api/sessions/${sessionId}/events?token=${server!.token}`);
     const promptPromise = fetch(`${base}/api/sessions/${sessionId}/prompt`, {
       method: "POST",
       headers: headers(),
@@ -93,21 +100,21 @@ describe("karsa serve (web UI)", () => {
     expect(await promptRes.json()).toMatchObject({ stopReason: "end_turn" });
     expect(existsSync(join(sb.cwd, "web.txt"))).toBe(true);
 
-    const del = await fetch(`${base}/api/sessions/${sessionId}`, { method: "DELETE" });
+    const del = await fetch(`${base}/api/sessions/${sessionId}`, { method: "DELETE", headers: headers() });
     expect(del.status).toBe(200);
-    expect((await fetch(`${base}/api/sessions/${sessionId}`)).status).toBe(404);
+    expect((await fetch(`${base}/api/sessions/${sessionId}`, { headers: headers() })).status).toBe(404);
   });
 
   test("unknown sessions are 404 and a busy session steers with 202", async () => {
     await startWeb([textReply("x")]);
-    expect((await fetch(`${base}/api/sessions/nope`)).status).toBe(404);
+    expect((await fetch(`${base}/api/sessions/nope`, { headers: headers() })).status).toBe(404);
     const created = await fetch(`${base}/api/sessions`, {
       method: "POST",
       headers: headers(),
       body: JSON.stringify({ cwd: sb.cwd }),
     });
     const { sessionId } = (await created.json()) as { sessionId: string };
-    expect((await fetch(`${base}/api/sessions/${sessionId}`)).status).toBe(200);
+    expect((await fetch(`${base}/api/sessions/${sessionId}`, { headers: headers() })).status).toBe(200);
   });
 
   test("a token guards the API", async () => {
@@ -117,10 +124,11 @@ describe("karsa serve (web UI)", () => {
     expect((await fetch(`${base}/api/sessions`, { headers: headers("wrong") })).status).toBe(401);
   });
 
-  test("?token= bootstraps the page and the event stream only — never the API", async () => {
+  test("?token= opens the event stream only — never the API; the page itself holds no secret", async () => {
     await startWeb([textReply("x")], "sekret");
-    expect((await fetch(`${base}/`)).status).toBe(401); // the page itself is guarded too
-    expect((await fetch(`${base}/?token=sekret`)).status).toBe(200);
+    const page = await fetch(`${base}/`);
+    expect(page.status).toBe(200);
+    expect(await page.text()).not.toContain("sekret");
     expect((await fetch(`${base}/api/sessions?token=sekret`)).status).toBe(401); // header required here
     const created = await fetch(`${base}/api/sessions`, {
       method: "POST",
@@ -152,7 +160,8 @@ describe("karsa serve (web UI)", () => {
       });
     expect(await raw({ origin: "https://evil.example" })).toBe(403);
     expect(await raw({ host: "evil.example" })).toBe(403);
-    expect(await raw({ origin: "http://127.0.0.1" })).toBe(200);
+    expect(await raw({ origin: "http://127.0.0.1" })).toBe(403); // another port
+    expect(await raw({ origin: base })).toBe(200);
   });
 
   test("malformed JSON is a 400, not a 500", async () => {
@@ -177,7 +186,7 @@ describe("karsa serve (web UI)", () => {
 describe("web front-end fixes (P0-7)", () => {
   test("BUG-13: a malformed percent-encoded session id is a 400, not a 500", async () => {
     await startWeb([]);
-    const res = await fetch(`${base}/api/sessions/%E0%A4%A/events`);
+    const res = await fetch(`${base}/api/sessions/%E0%A4%A/events?token=${server!.token}`);
     expect(res.status).toBe(400);
   });
 
@@ -257,7 +266,7 @@ describe("web front-end fixes (P0-7)", () => {
       body: JSON.stringify({ text: "write it" }),
     });
     await new Promise((r) => setTimeout(r, 100)); // the question is already open, nobody listening
-    const events = await fetch(`${base}/api/sessions/${sessionId}/events`);
+    const events = await fetch(`${base}/api/sessions/${sessionId}/events?token=${server!.token}`);
     const streamed = await readUntil(events, "permission");
     expect(streamed).toContain("event: permission");
     const data = JSON.parse(/event: permission\ndata: (.*)\n/.exec(streamed)![1]!) as {
@@ -274,64 +283,20 @@ describe("web front-end fixes (P0-7)", () => {
     expect(existsSync(join(sb.cwd, "late.txt"))).toBe(true);
   }, 20_000);
 
-  test("BUG-06: clicking a stored session in the page POSTs {resumeId} and opens the stream on the returned id", async () => {
+  test("BUG-06 / F5: clicking a stored session creates nothing; the first prompt resumes it and streams the returned id", async () => {
     await startWeb([]);
-    const html = await (await fetch(`${base}/`)).text();
-    const script = /<script>([\s\S]*)<\/script>/.exec(html)![1]!;
-
-    const calls: { path: string; body: unknown }[] = [];
-    const sources: string[] = [];
-    const els = new Map<string, any>();
-    const mkEl = (): any => ({
-      style: {},
-      children: [] as any[],
-      appendChild(c: any) {
-        this.children.push(c);
-        return c;
-      },
-      addEventListener() {},
-      set innerHTML(_v: string) {
-        this.children = [];
-      },
-      get innerHTML() {
-        return "";
-      },
-      value: "",
-    });
-    const document = {
-      getElementById: (id: string) => {
-        if (!els.has(id)) els.set(id, mkEl());
-        return els.get(id);
-      },
-      createElement: () => mkEl(),
-      createTextNode: (t: string) => ({ text: t }),
-    };
-    const fetchStub = async (path: string, init?: { method?: string; body?: string }) => {
-      const body = init?.body !== undefined ? JSON.parse(init.body) : undefined;
-      calls.push({ path, body });
-      const data =
-        path === "/api/sessions" && init?.method === "POST"
-          ? { sessionId: "live-id-123" }
-          : { sessions: [{ sessionId: "stored-id-1", title: "old" }] };
-      return { ok: true, json: async () => data, text: async () => JSON.stringify(data) };
-    };
-    class FakeEventSource {
-      constructor(url: string) {
-        sources.push(url);
-      }
-      addEventListener() {}
-      close() {}
-    }
-    const run = new Function("document", "fetch", "EventSource", "location", script);
-    run(document, fetchStub, FakeEventSource, { search: "" });
-    await new Promise((r) => setTimeout(r, 20));
-    const stored = els.get("list").children[0];
-    expect(stored).toBeDefined();
-    stored.onclick();
-    await new Promise((r) => setTimeout(r, 20));
-    const post = calls.find((c) => c.path === "/api/sessions" && c.body !== undefined);
-    expect(post?.body).toEqual({ resumeId: "stored-id-1" });
-    expect(sources).toEqual(["/api/sessions/live-id-123/events"]);
+    const page = await openPage({ stored: [{ sessionId: "stored-id-1", title: "old" }] });
+    await waitFor(() => page.el("list").children.length === 1, "the session list");
+    page.el("list").children[0]!.onclick!();
+    await waitFor(() => page.calls.some((c) => c.path === "/api/sessions/stored-id-1"), "the liveness check");
+    expect(page.calls.filter((c) => c.method === "POST")).toEqual([]);
+    await page.submit("hello");
+    await waitFor(() => page.calls.some((c) => c.path === "/api/sessions/live-id-123/prompt"), "the prompt");
+    expect(page.calls.filter((c) => c.method === "POST").map((c) => [c.path, c.body])).toEqual([
+      ["/api/sessions", { resumeId: "stored-id-1" }],
+      ["/api/sessions/live-id-123/prompt", { text: "hello" }],
+    ]);
+    expect(page.sources.map((s) => s.url.split("?")[0])).toEqual(["/api/sessions/live-id-123/events"]);
   });
 
   test("resuming a stored session through the API continues it (and a second POST reuses the live one)", async () => {

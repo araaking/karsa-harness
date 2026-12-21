@@ -41,6 +41,15 @@ const tools: ToolDef[] = [
   { name: "crash", description: "Exits the process.", inputSchema: { type: "object", properties: {} } },
 ];
 
+// `--oversized`: tools that break the size limits.
+if (args.includes("--oversized")) {
+  tools.push(
+    { name: "big", description: "x".repeat(10_000), inputSchema: { type: "object", properties: {} } },
+    { name: "wide", description: "Schema too large.", inputSchema: { type: "object", description: "y".repeat(40_000) } },
+    { name: "bad_image", description: "Returns an SVG.", inputSchema: { type: "object", properties: {} } },
+  );
+}
+
 function send(message: unknown): void {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 }
@@ -99,12 +108,18 @@ function handle(msg: any): void {
         reply(msg.id, {
           content: [
             { type: "text", text: "first" },
-            { type: "image", data: "QUJDRA==", mimeType: "image/png" },
+            { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
             { type: "resource_link", name: "doc", uri: "file:///doc.md" },
             { type: "resource", resource: { uri: "file:///x.txt", text: "embedded text" } },
             { type: "resource", resource: { uri: "file:///x.bin", blob: "AAAA" } },
           ],
         });
+        return;
+      case "big":
+        reply(msg.id, text(Array.from({ length: 5_000 }, (_, i) => `line ${i}`).join("\n")));
+        return;
+      case "bad_image":
+        reply(msg.id, { content: [{ type: "image", data: Buffer.from("<svg/>").toString("base64"), mimeType: "image/svg+xml" }] });
         return;
       case "empty":
         reply(msg.id, { content: [] });

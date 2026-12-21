@@ -5,9 +5,10 @@
 import type { AgentEvent, PromptResult, ReviewRunData, StopReason } from "../core";
 import { addUsage, emptyUsage } from "../core";
 import type { Message, Usage } from "../llm/types";
+import { errorMessage } from "../shared/errors";
 import { digestHistory, DIGEST_TAIL } from "./digest";
 import { Nudges, type ReviewKind } from "./nudge";
-import { buildCuratorPrompt, buildReviewPrompt } from "./prompts";
+import { buildReviewPrompt } from "./prompts";
 
 /** The main agent, as far as the reviewer needs it. `Agent` satisfies it. */
 export interface ReviewSource {
@@ -23,6 +24,8 @@ export interface ReviewAgent {
   subscribe(listener: (event: AgentEvent) => void | Promise<void>): () => void;
   readonly usage: Usage;
   readonly cost: number | undefined;
+  /** Closes the review's log. */
+  close?(): Promise<void>;
 }
 
 export interface ReviewRun {
@@ -78,6 +81,8 @@ export interface ReviewerOptions {
   startIndex?: number;
   /** Messages the digest keeps. Default 24. */
   tail?: number;
+  /** A due review starts after this long without a new prompt; 0 starts it at once. Default 25 s. */
+  idleMs?: number;
   /** Timer seam: runs `fn` after `ms` and returns a cancel function. Default `setTimeout`. */
   setTimer?(fn: () => void, ms: number): () => void;
   /** Called when a review fails to start or throws; for a warning line. */
@@ -101,7 +106,7 @@ export interface Reviewer {
   readonly running: boolean;
   /** Review work done so far (cost is `undefined` when any review's cost was unknown). */
   readonly totals: { runs: number; usage: Usage; cost: number | undefined };
-  /** Runs one last review if something happened since the previous one, and waits for it (or for the one running). */
+  /** Runs one last review if enough happened since the previous one, and waits for it (or for the one running). */
   finish(options: FinishOptions): Promise<FinishResult>;
   /** Stops listening and cancels a running review. */
   dispose(): void;
@@ -119,12 +124,13 @@ const defaultTimer = (fn: () => void, ms: number): (() => void) => {
   return () => clearTimeout(id);
 };
 
+export const REVIEW_IDLE_MS = 25_000;
+/** The exit review needs at least this many prompts, or this many tool calls, since the last review. */
+const EXIT_MIN_PROMPTS = 3;
+const EXIT_MIN_TOOL_CALLS = 5;
+
 /** How long a cancelled review gets to wind down before `finish` stops waiting for it. */
 const CANCEL_GRACE_MS = 2000;
-
-function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
 
 export function createReviewer(options: ReviewerOptions): Reviewer {
   const nudges = new Nudges({
@@ -139,8 +145,11 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
   let toolIterations = 0;
   /** Skill-ish reviews that finished (skill, combined, curate); drives the curator cadence. */
   let skillRuns = 0;
-  /** `end_turn` prompts since the last review that was not cancelled. */
+  /** `end_turn` prompts and tool calls since the last review that was not cancelled. */
   let sinceReview = 0;
+  let toolsSinceReview = 0;
+  const idleMs = options.idleMs ?? REVIEW_IDLE_MS;
+  let cancelIdle: (() => void) | undefined;
   let disposed = false;
   const totals = { runs: 0, usage: emptyUsage(), cost: 0 as number | undefined };
 
@@ -154,10 +163,10 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
 
   async function execute(
     kind: ReviewKind,
-    nudgeKind: ReviewKind,
     history: Message[],
+    fence: string,
     cur: Current,
-    consumed: number,
+    consumed: { prompts: number; tools: number },
   ): Promise<void> {
     const toolCalls: string[] = [];
     const saved: string[] = [];
@@ -188,27 +197,27 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
       } else {
         try {
           result = await run.agent.prompt(
-            kind === "curate"
-              ? buildCuratorPrompt(run.toolNames, run.snapshotTaken ?? true)
-              : buildReviewPrompt(kind, run.toolNames),
+            buildReviewPrompt(kind, run.toolNames, { snapshotTaken: run.snapshotTaken ?? true, fence }),
           );
         } catch (e) {
-          result = { stopReason: "error", error: messageOf(e) };
+          result = { stopReason: "error", error: errorMessage(e) };
         } finally {
           off();
         }
       }
       usage = run.agent.usage;
       cost = run.agent.cost;
+      await run.agent.close?.().catch(internalError);
     } catch (e) {
       internalError(e);
-      result = { stopReason: "error", error: messageOf(e) };
+      result = { stopReason: "error", error: errorMessage(e) };
     }
 
     if (cur.cancelled || result.stopReason === "cancelled") {
-      // Nothing was concluded: the work is still due.
-      nudges.rearm(nudgeKind);
-      sinceReview += consumed;
+      // Nothing was concluded, so it still counts for the exit review. The nudge counters stay
+      // consumed: the next attempt comes after the normal interval, not after every prompt.
+      sinceReview += consumed.prompts;
+      toolsSinceReview += consumed.tools;
     } else if (kind === "skill" || kind === "combined" || kind === "curate") {
       skillRuns++;
     }
@@ -248,8 +257,9 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
   function start(kind: ReviewKind): Current | undefined {
     if (current || disposed) return undefined;
     nudges.consume(kind);
-    const consumed = sinceReview;
+    const consumed = { prompts: sinceReview, tools: toolsSinceReview };
     sinceReview = 0;
+    toolsSinceReview = 0;
     // Every Nth skill review becomes a curator run over the whole library. A `combined` run
     // counts as a skill review for the cadence AND can convert: with the default equal intervals
     // both counters come due together, so skill-only runs may never occur on their own — gating
@@ -259,12 +269,13 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
       (kind === "skill" || kind === "combined") && curatorInterval > 0 && (skillRuns + 1) % curatorInterval === 0
         ? "curate"
         : kind;
-    const history = digestHistory(options.source.messages, options.tail ?? DIGEST_TAIL);
+    const fence = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+    const history = digestHistory(options.source.messages, { tail: options.tail ?? DIGEST_TAIL, fence });
     const cur: Current = { kind: runKind, run: undefined, done: Promise.resolve(), cancelled: false };
     current = cur;
     // `execute` guards its own work, but bookkeeping after the guarded block can still throw
     // (a malformed usage object, for one); nothing may escape as an unhandled rejection.
-    cur.done = execute(runKind, kind, history, cur, consumed)
+    cur.done = execute(runKind, history, fence, cur, consumed)
       .catch(internalError)
       .finally(() => {
         if (current === cur) current = undefined;
@@ -282,10 +293,22 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     }
   }
 
+  function disarm(): void {
+    cancelIdle?.();
+    cancelIdle = undefined;
+  }
+
+  function startDue(): void {
+    cancelIdle = undefined;
+    const kind = nudges.dueKind();
+    if (kind) start(kind);
+  }
+
   const off = options.source.subscribe((event) => {
     switch (event.type) {
       case "agent_start":
         // A new user prompt always wins over a review.
+        disarm();
         cancelCurrent();
         toolIterations = 0;
         break;
@@ -295,6 +318,7 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
         }
         break;
       case "tool_execution_end": {
+        toolsSinceReview++;
         const kind = event.isError ? undefined : options.saveKind?.(event.toolName);
         if (kind) nudges.noteSaved(kind);
         break;
@@ -302,9 +326,10 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
       case "agent_end": {
         nudges.promptEnded({ stopReason: event.stopReason, toolIterations });
         if (event.stopReason === "end_turn") sinceReview++;
-        if (!current) {
-          const kind = nudges.dueKind();
-          if (kind) start(kind);
+        disarm();
+        if (!current && nudges.dueKind()) {
+          if (idleMs <= 0) startDue();
+          else cancelIdle = setTimer(startDue, idleMs);
         }
         break;
       }
@@ -325,9 +350,10 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     },
     async finish(opts: FinishOptions): Promise<FinishResult> {
       if (disposed || !nudges.available) return "none";
+      disarm();
       let waiting = current;
       if (!waiting) {
-        if (sinceReview <= 0) return "none";
+        if (sinceReview < EXIT_MIN_PROMPTS && toolsSinceReview < EXIT_MIN_TOOL_CALLS) return "none";
         const kind = nudges.anyKind();
         if (!kind) return "none";
         waiting = start(kind);
@@ -369,6 +395,7 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
       if (disposed) return;
       disposed = true;
       off();
+      disarm();
       cancelCurrent();
     },
   };

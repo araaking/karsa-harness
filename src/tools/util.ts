@@ -4,6 +4,8 @@ import type { TSchema, Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import { hashContent, type FileStateStore } from "../core/file-state";
 import type { ToolResult } from "../core/types";
+import { errnoCode } from "../shared/errors";
+import { stripTerminalControls } from "../shared/terminal-text";
 
 export function textResult(text: string, details?: unknown): ToolResult {
   return details === undefined
@@ -56,16 +58,6 @@ export function capDiffText(text: string): { text: string; truncated: boolean } 
   return { text: text.slice(0, end) + "\n[diff truncated]", truncated: true };
 }
 
-export function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
-export function errnoCode(e: unknown): string | undefined {
-  return typeof e === "object" && e !== null && "code" in e
-    ? String((e as { code: unknown }).code)
-    : undefined;
-}
-
 /** A tool-call id made safe for use as a file name. */
 export function safeFileName(id: string): string {
   const cleaned = id.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
@@ -111,4 +103,18 @@ export async function recordOwnWrite(store: FileStateStore, abs: string, data: s
   } catch {
     store.forget(abs);
   }
+}
+
+const PATH_SUMMARY_CHARS = 120;
+const PATH_HEAD_CHARS = 40;
+const PATH_TAIL_CHARS = 70;
+
+/** A path for a one-line summary; `detail` carries the whole path when the line does not show it. */
+export function summaryPath(path: string): { shown: string; detail?: string } {
+  const clean = stripTerminalControls(path);
+  const shown =
+    clean.length > PATH_SUMMARY_CHARS
+      ? `${clean.slice(0, PATH_HEAD_CHARS)}…(+${clean.length - PATH_HEAD_CHARS - PATH_TAIL_CHARS} chars)…${clean.slice(-PATH_TAIL_CHARS)}`
+      : clean;
+  return shown === path ? { shown } : { shown, detail: path };
 }

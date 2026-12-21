@@ -19,14 +19,14 @@ const fixedNow = () => new Date(2026, 11, 9, 12, 0, 0);
 describe("environment provider", () => {
   test("one block with cwd, os, shell and date", async () => {
     const cwd = tmp();
-    const blocks = await createEnvironmentProvider({ cwd, shell: "C:\bash.exe", now: fixedNow, platform: "win32" }).blocks();
+    const blocks = await createEnvironmentProvider({ cwd, shell: "C:\\bash.exe", now: fixedNow, platform: "win32" }).blocks();
     expect(blocks).toHaveLength(1);
     const b = blocks[0]!;
     expect(b.startsWith("<environment>\n")).toBe(true);
     expect(b.endsWith("\n</environment>")).toBe(true);
     expect(b).toContain(`cwd: ${cwd}`);
     expect(b).toContain("os: Windows");
-    expect(b).toContain("shell: C:\bash.exe");
+    expect(b).toContain("shell: C:\\bash.exe");
     expect(b).toContain("date: 2026-12-09");
   });
 

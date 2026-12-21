@@ -74,21 +74,63 @@ function textOf(content: readonly Content[]): string {
   return content.map((c) => (c.type === "text" ? c.text : "")).join("");
 }
 
-function lineOf(message: Message): string {
-  if (message.role === "user") {
-    const text = textOf(message.content);
-    if (text.startsWith("<compaction>")) {
-      // A previous compaction's summary message being recompacted: keep its summary VERBATIM
-      // instead of truncating it into a `USER:` line, so repeated compactions do not eat it.
-      const inner = text
-        .replace(/^<compaction>\n?/, "")
-        .replace(/\n?<\/compaction>$/, "")
-        .replace(COMPACTION_PREFIX, "")
-        .trim();
-      if (inner !== "") return inner;
-    }
-    return `USER: ${flatten(text, 600)}`;
+/** Keeps the start and the end of `text`, with a visible marker for what was left out. */
+function cutMiddle(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = Math.ceil(max / 2);
+  return `${text.slice(0, head)}\n[… ${text.length - max} chars cut …]\n${text.slice(text.length - (max - head))}`;
+}
+
+/** The summary inside an earlier compaction's message, or `undefined` for any other message. */
+function previousSummaryOf(message: Message): string | undefined {
+  if (message.role !== "user") return undefined;
+  const text = textOf(message.content);
+  if (!text.startsWith("<compaction>")) return undefined;
+  const inner = text
+    .replace(/^<compaction>\n?/, "")
+    .replace(/\n?<\/compaction>$/, "")
+    .replace(COMPACTION_PREFIX, "")
+    .trim();
+  return inner === "" ? undefined : inner;
+}
+
+/**
+ * One transcript for a summary. The previous summary and the first real user message (the goal) come
+ * first, each under its own cap, so they are never the part that falls out; the rest of `maxChars`
+ * is filled with the newest messages.
+ */
+function transcript(
+  messages: readonly Message[],
+  opts: { maxChars: number; previousChars: number; goalChars: number; previousLabel: string; line: (m: Message) => string },
+): string {
+  const head: string[] = [];
+  const pinned = new Set<number>();
+  const previousAt = messages.findIndex((m) => previousSummaryOf(m) !== undefined);
+  if (previousAt >= 0) {
+    pinned.add(previousAt);
+    head.push(`${opts.previousLabel}${cutMiddle(previousSummaryOf(messages[previousAt]!)!, opts.previousChars)}`);
   }
+  const goalAt = messages.findIndex((m, i) => i !== previousAt && m.role === "user");
+  if (goalAt >= 0) {
+    pinned.add(goalAt);
+    // The user's own words come after the injected context blocks, so a long message is cut in the middle.
+    head.push(`USER: ${cutMiddle(textOf(messages[goalAt]!.content).replace(/\s+/g, " ").trim(), opts.goalChars)}`);
+  }
+  const lines: string[] = [];
+  let total = head.reduce((n, l) => n + l.length + 1, 0);
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (pinned.has(i)) continue;
+    const line = opts.line(messages[i]!);
+    if (line === "") continue;
+    if (total + line.length + 1 > opts.maxChars && lines.length > 0) break;
+    lines.unshift(line);
+    total += line.length + 1;
+  }
+  return [...head, ...lines].join("\n");
+}
+
+function lineOf(message: Message): string {
+  if (message.role === "user") return `USER: ${flatten(textOf(message.content), 600)}`;
   if (message.role === "tool") return `TOOL RESULT: ${flatten(textOf(message.content), 200)}`;
   const calls = message.content
     .filter((c) => c.type === "tool_call")
@@ -101,39 +143,46 @@ function lineOf(message: Message): string {
 const SUMMARY_MAX_CHARS = 6_000;
 
 /**
- * A bounded digest of `messages`, newest lines kept (the same shape the review digest uses):
- * one flattened line per message, capped per role and in total.
+ * A bounded digest of `messages` (the same shape the review digest uses): the previous summary and
+ * the goal, then one flattened line per newest message, capped per role and in total.
  */
 export function buildCompactionSummary(messages: readonly Message[]): string {
-  const lines: string[] = [];
-  let total = 0;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const line = lineOf(messages[i]!);
-    if (line === "") continue;
-    if (total + line.length + 1 > SUMMARY_MAX_CHARS && lines.length > 0) break;
-    lines.unshift(line);
-    total += line.length + 1;
-  }
-  return lines.join("\n");
+  return transcript(messages, {
+    maxChars: SUMMARY_MAX_CHARS,
+    previousChars: SUMMARY_MAX_CHARS / 2,
+    goalChars: 1_000,
+    previousLabel: "",
+    line: lineOf,
+  });
 }
 
 /** What an image block counts for in size estimates (chars, ~1.5k tokens): its base64 payload is not text. */
 export const IMAGE_ESTIMATE_CHARS = 6_000;
 
+// Messages are never changed once they are in a history (every rewrite makes new objects).
+const messageChars = new WeakMap<Message, number>();
+
+function charsOf(m: Message): number {
+  const known = messageChars.get(m);
+  if (known !== undefined) return known;
+  let n = 0;
+  try {
+    if (m.content.some((c) => c.type === "image")) {
+      for (const c of m.content) n += c.type === "image" ? IMAGE_ESTIMATE_CHARS : JSON.stringify(c).length;
+    } else {
+      n = JSON.stringify(m.content).length;
+    }
+  } catch {
+    n = 0;
+  }
+  messageChars.set(m, n);
+  return n;
+}
+
 /** Rough size of a history, for "did compaction actually shrink anything". */
 export function estimateMessagesChars(messages: readonly Message[]): number {
   let n = 0;
-  for (const m of messages) {
-    try {
-      if (m.content.some((c) => c.type === "image")) {
-        for (const c of m.content) n += c.type === "image" ? IMAGE_ESTIMATE_CHARS : JSON.stringify(c).length;
-      } else {
-        n += JSON.stringify(m.content).length;
-      }
-    } catch {
-      n += 0;
-    }
-  }
+  for (const m of messages) n += charsOf(m);
   return n;
 }
 
@@ -312,21 +361,17 @@ export function withFileOps(summary: string, messages: readonly Message[]): stri
 }
 
 const SUMMARY_LINE_CHARS = 6_000;
+/** Tool output is cut harder than what the user or the model said, so more turns fit. */
+const SUMMARY_TOOL_CHARS = 1_500;
+const SUMMARY_PREVIOUS_CHARS = 20_000;
+const FOCUS_CHARS = 1_000;
 
 function summaryLineOf(message: Message): string {
-  if (message.role === "user") {
-    const text = textOf(message.content);
-    if (text.startsWith("<compaction>")) {
-      const inner = text
-        .replace(/^<compaction>\n?/, "")
-        .replace(/\n?<\/compaction>$/, "")
-        .replace(COMPACTION_PREFIX, "")
-        .trim();
-      if (inner !== "") return `PREVIOUS SUMMARY:\n${inner}`;
-    }
-    return `USER: ${flatten(text, SUMMARY_LINE_CHARS)}`;
+  if (message.role === "user") return `USER: ${flatten(textOf(message.content), SUMMARY_LINE_CHARS)}`;
+  if (message.role === "tool") {
+    // Head and tail: the error that matters is usually at the end of the output.
+    return `TOOL RESULT: ${cutMiddle(textOf(message.content).replace(/\s+/g, " ").trim(), SUMMARY_TOOL_CHARS)}`;
   }
-  if (message.role === "tool") return `TOOL RESULT: ${flatten(textOf(message.content), SUMMARY_LINE_CHARS)}`;
   const calls = message.content
     .filter((c) => c.type === "tool_call")
     .map((c) => (c.type === "tool_call" ? `${c.name} ${JSON.stringify(c.args).slice(0, 200)}` : ""));
@@ -346,17 +391,18 @@ export const COMPACTION_SUMMARY_TEMPLATE = `## Goal
  * The prompt an injected summarizer receives: a strict template, the (pruned) transcript, and
  * the deterministic file lists. Core builds it so every wiring layer summarizes identically.
  */
-export function buildStructuredCompactionPrompt(messages: readonly Message[]): string {
-  const pruned = pruneMessagesForSummary(messages);
-  const lines: string[] = [];
-  let total = 0;
-  for (let i = pruned.length - 1; i >= 0; i--) {
-    const line = summaryLineOf(pruned[i]!);
-    if (line === "") continue;
-    if (total + line.length + 1 > SUMMARY_TRANSCRIPT_CHARS && lines.length > 0) break;
-    lines.unshift(line);
-    total += line.length + 1;
-  }
+export function buildStructuredCompactionPrompt(messages: readonly Message[], focus?: string): string {
+  // The pinned head is cut to its own caps, so it is read from the unpruned messages.
+  const pruned = pruneMessagesForSummary(messages).map((m, i) =>
+    messages[i]!.role === "user" ? messages[i]! : m,
+  );
+  const lines = transcript(pruned, {
+    maxChars: SUMMARY_TRANSCRIPT_CHARS,
+    previousChars: SUMMARY_PREVIOUS_CHARS,
+    goalChars: SUMMARY_LINE_CHARS,
+    previousLabel: "PREVIOUS SUMMARY:\n",
+    line: summaryLineOf,
+  });
   const ops = formatFileOps(collectFileOps(messages));
   return [
     "You are compacting the earlier part of a long coding-agent conversation. Replace it with ONE structured summary using exactly these headings (omit a heading only if truly empty):",
@@ -364,8 +410,9 @@ export function buildStructuredCompactionPrompt(messages: readonly Message[]): s
     "",
     "Rules: keep identifiers, file paths, commands and exact error strings verbatim; newer messages supersede older ones when they conflict (note the conflict); do not invent progress that the transcript does not show; output ONLY the summary, no preamble.",
     "",
-    "Transcript (older messages may be truncated at the start):",
-    lines.join("\n"),
+    ...(focus ? [`The user asked you to keep this in particular: ${cutMiddle(focus, FOCUS_CHARS)}`, ""] : []),
+    "Transcript (the previous summary and the first request come first; other older messages may be missing):",
+    lines,
     ...(ops !== "" ? ["", `Files involved (verify and keep):\n${ops}`] : []),
   ].join("\n");
 }
@@ -377,6 +424,12 @@ export interface ExecuteCompactionParams {
   model: string;
   signal: AbortSignal;
   compactWith?: (prompt: string, signal: AbortSignal) => Promise<CompactionSummaryResult | undefined>;
+  /** What the user asked to keep (manual compaction). */
+  focus?: string;
+  /** Tokens besides the messages that share the window: system prompt, tool specs, room for the answer. */
+  overheadTokens?: number;
+  /** Size in chars of a history as it will be sent (after request pruning). Default `estimateMessagesChars`. */
+  measure?: (messages: readonly Message[]) => number;
   costOf?: (model: string, usage: Usage) => number | undefined;
   recordUsage: (usage: Usage, cost: number | undefined) => void;
   internalError: (err: unknown) => void;
@@ -396,15 +449,19 @@ export interface ExecuteCompactionOutcome {
   cost?: number;
 }
 
+/** An automatic compaction aims below this fraction of the window, everything included. */
+export const COMPACTION_TARGET_FRACTION = 0.6;
+
 /**
  * Shared compaction runner used by both auto-compaction in `runLoop` and manual `Agent.compactNow`.
  *
- * With `requireFit` (auto-compaction near the window) a first cut that cannot fit is retried with a
- * shorter kept tail (`KEEP_RECENT_LADDER`), then with oversized tool results in the tail cut
- * (`TAIL_TRIM_LADDER`), before giving up. A manual compaction tries the configured cut only.
+ * With `requireFit` (auto-compaction near the window) the kept tail is shortened (`KEEP_RECENT_LADDER`),
+ * then oversized tool results in it are cut (`TAIL_TRIM_LADDER`), until the request is under
+ * `COMPACTION_TARGET_FRACTION` of the window; when no rung gets there the smallest that fits is taken.
+ * A manual compaction tries the configured cut only.
  */
 export async function executeCompaction(params: ExecuteCompactionParams): Promise<ExecuteCompactionOutcome | undefined> {
-  const { signal } = params;
+  const { signal, messages, contextWindow } = params;
   // A token budget becomes the equivalent message count first: everything below (and the log, and
   // replay) works on counts, so the cut is reproduced exactly.
   const settings: CompactionSettings =
@@ -416,16 +473,24 @@ export async function executeCompaction(params: ExecuteCompactionParams): Promis
         })()
       : params.settings;
   if (!params.requireFit) return attemptCompaction(params, settings, undefined);
+
+  const measure = params.measure ?? estimateMessagesChars;
+  const window = contextWindow ?? Number.POSITIVE_INFINITY;
+  const target = window * COMPACTION_TARGET_FRACTION - (params.overheadTokens ?? 0);
   const keeps = [settings.keepRecent, ...KEEP_RECENT_LADDER.filter((k) => k < settings.keepRecent)];
-  const trims: (number | undefined)[] = [undefined, ...TAIL_TRIM_LADDER];
-  for (const trim of trims) {
+  let best: { keep: number; trim: number | undefined; tokens: number } | undefined;
+  for (const trim of [undefined, ...TAIL_TRIM_LADDER]) {
     for (const keep of keeps) {
       if (signal.aborted) return undefined;
-      const outcome = await attemptCompaction(params, { ...settings, keepRecent: keep }, trim);
-      if (outcome) return outcome;
+      const cut = tryCompactMessages(messages, { ...settings, keepRecent: keep }, trim);
+      if (!cut) continue;
+      const tokens = measure(cut.messages) / 4;
+      if (tokens >= window) continue;
+      if (tokens < target) return attemptCompaction(params, { ...settings, keepRecent: keep }, trim);
+      if (best === undefined || tokens < best.tokens) best = { keep, trim, tokens };
     }
   }
-  return undefined;
+  return best && attemptCompaction(params, { ...settings, keepRecent: best.keep }, best.trim);
 }
 
 async function attemptCompaction(
@@ -433,16 +498,18 @@ async function attemptCompaction(
   settings: CompactionSettings,
   tailTrimChars: number | undefined,
 ): Promise<ExecuteCompactionOutcome | undefined> {
-  const { messages, contextWindow, model, signal, compactWith, costOf, recordUsage, internalError, requireFit } = params;
+  const { messages, contextWindow, model, signal, compactWith, costOf, recordUsage, internalError, requireFit, focus } = params;
+  const measure = params.measure ?? estimateMessagesChars;
   const deterministic = tryCompactMessages(messages, settings, tailTrimChars);
   if (!deterministic) return undefined;
 
   const originalChars = estimateMessagesChars(messages);
   const dropped = messages.slice(0, deterministic.droppedMessages);
-  const detSummary = withFileOps(deterministic.summary, dropped);
+  const kept = focus ? `Keep (asked by the user): ${cutMiddle(focus, FOCUS_CHARS)}\n` : "";
+  const detSummary = withFileOps(`${kept}${deterministic.summary}`, dropped);
   const detMessages = applyCompaction(messages, detSummary, settings.keepRecent, tailTrimChars);
   const detFits =
-    (!requireFit || contextWindow === undefined || estimateMessagesChars(detMessages) / 4 < contextWindow) &&
+    (!requireFit || contextWindow === undefined || measure(detMessages) / 4 < contextWindow) &&
     estimateMessagesChars(detMessages) < originalChars;
 
   // Size probe: skip spending an LLM call when auto-compacting and even the deterministic cut cannot fit.
@@ -457,7 +524,7 @@ async function attemptCompaction(
   let spentCost: number | undefined;
   if (settings.llmSummary !== false && compactWith) {
     try {
-      const llmResult = await compactWith(buildStructuredCompactionPrompt(dropped), signal);
+      const llmResult = await compactWith(buildStructuredCompactionPrompt(dropped, focus), signal);
       if (llmResult?.usage) {
         let cost: number | undefined;
         try {
@@ -474,7 +541,7 @@ async function attemptCompaction(
       if (llmSummary) {
         const candidate = withFileOps(llmSummary, dropped);
         const candidateMessages = applyCompaction(messages, candidate, settings.keepRecent, tailTrimChars);
-        const fits = contextWindow === undefined || estimateMessagesChars(candidateMessages) / 4 < contextWindow;
+        const fits = contextWindow === undefined || measure(candidateMessages) / 4 < contextWindow;
         if (fits && estimateMessagesChars(candidateMessages) < originalChars) {
           return {
             summary: candidate,

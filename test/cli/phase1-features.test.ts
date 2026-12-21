@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { createAcpServer, type HostSession } from "../../src/acp/server";
 import { TurnTranslator } from "../../src/acp/updates";
 import { runCli } from "../../src/cli";
-import { loadCliConfig } from "../../src/cli/session";
-import { createTelegramHandler } from "../../src/cli/telegram";
-import { createWebServer } from "../../src/cli/web";
+import { loadCliConfig } from "../../src/cli/session/config-loader";
+import { createTelegramHandler } from "../../src/cli/frontends/telegram/telegram";
+import { createWebServer } from "../../src/cli/frontends/web/web";
 import { makeAgent } from "../support/agent-helpers";
 import { textReply, toolCallTurn, waitUntilAborted } from "../support/fake-llm";
 import { makeHarness, makeSandbox, scriptedStdin, waitFor, writeTestConfig, type Sandbox } from "./helpers";
@@ -73,15 +73,16 @@ describe("P1-9/P1-10/P1-11 across front-ends", () => {
     const web = createWebServer({ deps: h.deps, loaded, port: 0 });
     const { port } = await web.listen();
     const base = `http://127.0.0.1:${port}`;
+    const auth = { "content-type": "application/json", "x-karsa-token": web.token };
     try {
-      const created = (await (await fetch(`${base}/api/sessions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cwd: sb.cwd }) })).json()) as { sessionId: string };
-      const cmds = (await (await fetch(`${base}/api/sessions/${created.sessionId}/commands`)).json()) as { commands: { name: string }[] };
+      const created = (await (await fetch(`${base}/api/sessions`, { method: "POST", headers: auth, body: JSON.stringify({ cwd: sb.cwd }) })).json()) as { sessionId: string };
+      const cmds = (await (await fetch(`${base}/api/sessions/${created.sessionId}/commands`, { headers: auth })).json()) as { commands: { name: string }[] };
       expect(cmds.commands.some((c) => c.name === "review")).toBe(true);
       expect(cmds.commands.some((c) => c.name === "plan")).toBe(true);
 
       const expanded = await fetch(`${base}/api/sessions/${created.sessionId}/prompt`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: auth,
         body: JSON.stringify({ text: "/review index.ts" }),
       });
       expect(expanded.status).toBe(200);
@@ -90,13 +91,13 @@ describe("P1-9/P1-10/P1-11 across front-ends", () => {
       // Busy prompt -> 202 { mode: "steer" } (hold request 2 open on a gate/promise).
       const pSlow = fetch(`${base}/api/sessions/${created.sessionId}/prompt`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: auth,
         body: JSON.stringify({ text: "start slow" }),
       });
       await waitFor(() => typeof releaseSlow === "function", "slow turn active");
       const steerRes = await fetch(`${base}/api/sessions/${created.sessionId}/prompt`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: auth,
         body: JSON.stringify({ text: "change direction" }),
       });
       expect(steerRes.status).toBe(202);
@@ -156,8 +157,8 @@ describe("P1-13 ACP polish", () => {
       tools: [],
       contextWindow: 10000,
       availableCommands: [{ name: "review", description: "Review code", input: { hint: "<path>" } }],
-      expandCommand: async (name, args) =>
-        name === "review" ? { handled: true, prompt: `Review ${args}` } : { handled: false },
+      dispatchLine: async (text) =>
+        text.startsWith("/review ") ? { kind: "prompt", text: `Review ${text.slice(8)}` } : { kind: "unknown" },
       setTitle: async (t) => void savedTitles.push(t),
       close: async () => {},
     };

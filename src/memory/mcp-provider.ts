@@ -17,17 +17,14 @@
 // background review) when `destructiveHint` is true, or when it has no `destructiveHint` and is not
 // read-only.
 
-import { spawn } from "node:child_process";
-import { Client } from "@modelcontextprotocol/client";
-import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { filterSecretEnv } from "../core/secret-env";
 import type { Tool } from "../core/types";
+import { errorMessage } from "../shared/errors";
+import { openStdioMcp } from "./stdio-mcp";
 import type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "./types";
 
 const START_TIMEOUT_MS = 35_000;
 const CALL_TIMEOUT_MS = 60_000;
-const SHUTDOWN_GRACE_MS = 2_000;
-const STDERR_TAIL_CHARS = 2_000;
 
 interface GenericSettings {
   command?: string;
@@ -77,70 +74,6 @@ function toolName(prefix: string, raw: string, taken: Set<string>): string {
   return name;
 }
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as { code?: string }).code === "EPERM";
-  }
-}
-
-/** Signals the process group when `pid` leads one, else the process alone. POSIX only. */
-function signalTree(pid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pid, signal);
-    return;
-  } catch {
-    // not a group leader (or gone): the single process
-  }
-  try {
-    process.kill(pid, signal);
-  } catch {
-    // already gone
-  }
-}
-
-/**
- * Ends a server process: SIGTERM, then SIGKILL after `graceMs` if it is still there. On Windows the
- * whole tree is killed at once, because a launcher may start a child. Resolves when it is done.
- */
-function terminateTree(pid: number, graceMs: number): Promise<void> {
-  if (process.platform === "win32") {
-    return new Promise((resolve) => {
-      try {
-        const killer = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
-        const giveUp = setTimeout(() => {
-          killer.kill();
-          resolve();
-        }, 5_000);
-        killer.on("error", () => {
-          clearTimeout(giveUp);
-          resolve();
-        });
-        killer.on("close", () => {
-          clearTimeout(giveUp);
-          resolve();
-        });
-      } catch {
-        resolve(); // already gone
-      }
-    });
-  }
-  return (async () => {
-    signalTree(pid, "SIGTERM");
-    const wait = async (ms: number) => {
-      const until = Date.now() + ms;
-      while (alive(pid) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
-    };
-    await wait(graceMs);
-    if (alive(pid)) {
-      signalTree(pid, "SIGKILL");
-      await wait(1_000);
-    }
-  })();
-}
-
 interface ListedTool {
   name: string;
   description: string;
@@ -156,89 +89,53 @@ interface Connection {
 }
 
 /**
- * The server's environment: Karsa's own process env MINUS secret-shaped variables (LLM API keys,
+ * The server's environment: Karsa's own env MINUS secret-shaped variables (LLM API keys,
  * web/telegram tokens, database URLs, …; the shared filter in `core/secret-env`). A configured
  * third-party memory server must never inherit the keys Karsa itself runs on. Variables the user
  * names explicitly in `[memory.mcp] env` are added afterwards on purpose — those are the
  * operator's deliberate choice for this server.
  */
-function childEnv(extra: Record<string, string>): Record<string, string> {
-  return { ...filterSecretEnv(process.env), ...extra };
-}
-
-async function connect(settings: Required<Pick<GenericSettings, "command">> & GenericSettings, cwd: string): Promise<Connection> {
-  const transport = new StdioClientTransport({
+async function connect(
+  settings: Required<Pick<GenericSettings, "command">> & GenericSettings,
+  cwd: string,
+  baseEnv: Record<string, string | undefined> = process.env,
+): Promise<Connection> {
+  const server = await openStdioMcp({
     command: settings.command,
     args: settings.args,
     cwd,
-    env: childEnv(settings.env),
-    stderr: "pipe",
+    env: { ...filterSecretEnv(baseEnv), ...settings.env },
+    startTimeoutMs: START_TIMEOUT_MS,
   });
-  let stderrTail = "";
-  transport.stderr?.on("data", (d: Buffer | string) => {
-    stderrTail = (stderrTail + d.toString()).slice(-STDERR_TAIL_CHARS);
-  });
-  const client = new Client({ name: "karsa", version: "0.4.0" });
-  let closing: Promise<void> | undefined;
-  const close = (): Promise<void> => {
-    closing ??= (async () => {
-      const pid = transport.pid;
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
-      const killer = new Promise<void>((resolve) => {
-        killTimer = setTimeout(() => {
-          // SIGTERM, then SIGKILL after a grace period; awaited, because a fire-and-forget kill
-          // races process exit and can orphan the server (tree).
-          if (pid) void terminateTree(pid, SHUTDOWN_GRACE_MS).then(resolve, resolve);
-          else resolve();
-        }, SHUTDOWN_GRACE_MS);
-      });
-      try {
-        await Promise.race([client.close().catch(() => {}), killer]);
-      } finally {
-        if (killTimer) clearTimeout(killTimer);
-      }
-    })();
-    return closing;
-  };
-  try {
-    await client.connect(transport, { timeout: START_TIMEOUT_MS });
-    // No cursor: the client follows `nextCursor` page by page and returns every tool.
-    const listed = await client.listTools(undefined, { timeout: START_TIMEOUT_MS });
-    const tools: ListedTool[] = listed.tools.map((t) => {
-      const ann = (t.annotations ?? {}) as { readOnlyHint?: unknown; destructiveHint?: unknown };
-      const readOnly = ann.readOnlyHint === true;
-      return {
-        name: t.name,
-        description: t.description ?? "",
-        inputSchema: (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
-        readOnly,
-        // MCP defaults a tool to destructive unless it says otherwise: only an explicit
-        // `destructiveHint: false` or a read-only claim is not irreversible.
-        destructive: ann.destructiveHint === true || (ann.destructiveHint === undefined && !readOnly),
-      };
-    });
+  const tools: ListedTool[] = server.tools.map((t) => {
+    const ann = (t.annotations ?? {}) as { readOnlyHint?: unknown; destructiveHint?: unknown };
+    const readOnly = ann.readOnlyHint === true;
     return {
-      tools,
-      async call(name, args, signal) {
-        const res = await client.callTool({ name, arguments: args }, { timeout: CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
-        const texts: string[] = [];
-        for (const part of Array.isArray(res.content) ? res.content : []) {
-          if (part && typeof part === "object" && (part as { type?: string }).type === "text") {
-            texts.push(String((part as { text?: unknown }).text ?? ""));
-          } else if (part && typeof part === "object" && (part as { type?: string }).type === "image") {
-            texts.push("[image content from the memory server]");
-          }
-        }
-        return { texts, isError: res.isError === true };
-      },
-      close,
+      name: t.name,
+      description: t.description ?? "",
+      inputSchema: (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
+      readOnly,
+      // MCP defaults a tool to destructive unless it says otherwise: only an explicit
+      // `destructiveHint: false` or a read-only claim is not irreversible.
+      destructive: ann.destructiveHint === true || (ann.destructiveHint === undefined && !readOnly),
     };
-  } catch (e) {
-    const tail = stderrTail.trim();
-    await close();
-    const msg = e instanceof Error ? e.message : String(e);
-    throw new Error(tail ? `${msg}\n--- server stderr (last ${STDERR_TAIL_CHARS} chars) ---\n${tail}` : msg);
-  }
+  });
+  return {
+    tools,
+    async call(name, args, signal) {
+      const res = await server.client.callTool({ name, arguments: args }, { timeout: CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
+      const texts: string[] = [];
+      for (const part of Array.isArray(res.content) ? res.content : []) {
+        if (part && typeof part === "object" && (part as { type?: string }).type === "text") {
+          texts.push(String((part as { text?: unknown }).text ?? ""));
+        } else if (part && typeof part === "object" && (part as { type?: string }).type === "image") {
+          texts.push("[image content from the memory server]");
+        }
+      }
+      return { texts, isError: res.isError === true };
+    },
+    close: server.close,
+  };
 }
 
 /** Splits a command line typed during setup into argv (simple quoting, no shell). */
@@ -312,7 +209,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
           `After setup, put this in ~/.karsa/config.toml so later runs find it:\n  [memory.mcp]\n  command = ${JSON.stringify(effective.command)}${argsLine}`,
         );
       }
-      const conn = await connect(requireCommand(effective), opts.cwd);
+      const conn = await connect(requireCommand(effective), opts.cwd, opts.env);
       try {
         const names = conn.tools.map((t) => t.name).join(", ") || "(no tools)";
         io.info(`Connected to the memory server "${effective.command}": ${conn.tools.length} tool(s): ${names}.`);
@@ -360,14 +257,14 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
           {
             name: "memory server",
             status: "fail",
-            detail: `${cfg.command}: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`,
+            detail: `${cfg.command}: ${errorMessage(e).split("\n")[0]}`,
           },
         ];
       }
     },
 
     async start(ctx: StartContext): Promise<MemorySession> {
-      const conn = await connect(requireCommand(), ctx.cwd);
+      const conn = await connect(requireCommand(), ctx.cwd, ctx.env);
       const taken = new Set<string>();
       const prefix = cfg.toolPrefix;
       const exposed: { tool: Tool; raw: string }[] = [];
@@ -406,7 +303,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
               } catch (err) {
                 return {
                   content: [
-                    { type: "text", text: `Memory tool ${t.name} failed: ${err instanceof Error ? err.message : String(err)}` },
+                    { type: "text", text: `Memory tool ${t.name} failed: ${errorMessage(err)}` },
                   ],
                   isError: true,
                 };
@@ -430,16 +327,16 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
       };
       if (cfg.contextTool !== undefined) {
         session.contextProvider = {
-          async blocks() {
+          async blocks(_query, signal) {
             try {
-              const res = await conn.call(cfg.contextTool!, {});
+              const res = await conn.call(cfg.contextTool!, {}, signal);
               const text = res.texts.join("\n").trim();
               return text === "" ? [] : [`<memory-context>\n${text}\n</memory-context>`];
             } catch (e) {
-              if (!warnedContext) {
+              if (!warnedContext && !signal?.aborted) {
                 warnedContext = true;
                 ctx.onWarning?.(
-                  `the memory context tool "${cfg.contextTool}" failed: ${e instanceof Error ? e.message : String(e)}`,
+                  `the memory context tool "${cfg.contextTool}" failed: ${errorMessage(e)}`,
                 );
               }
               return [];

@@ -21,6 +21,8 @@ export interface SetupOptions {
   cwd: string;
   /** Provider-specific flags (for example a business name). */
   options: Record<string, string | boolean>;
+  /** The environment memory child processes are built from. Default: the process env. */
+  env?: Record<string, string | undefined>;
 }
 
 export interface MemoryProvider {
@@ -31,9 +33,9 @@ export interface MemoryProvider {
 }
 
 export interface MemorySession {
-  /** Text appended to the system prompt; empty when the provider has nothing to say. */
   /** Short text for a status line, for example "<provider>: <business> / <agent>". */
   label?: string;
+  /** Text appended to the system prompt; empty when the provider has nothing to say. */
   guidance: string;
   contextProvider?: ContextProvider;
   tools: Tool[];
@@ -48,4 +50,6 @@ export interface StartContext {
   sessionId: string;
   /** Receives background problems (for example a capture that cannot run). */
   onWarning?: (message: string) => void;
+  /** The environment memory child processes are built from. Default: the process env. */
+  env?: Record<string, string | undefined>;
 }

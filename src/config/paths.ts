@@ -88,6 +88,17 @@ export function permissionsPath(home: string, cwd: string): string {
   return join(home, "projects", encodeCwd(cwd), "permissions.json");
 }
 
+/** `<home>/spend/`: the spend ledger, one file per month. */
+export function spendDir(home: string): string {
+  return join(home, "spend");
+}
+
+/** `<home>/spend/<YYYY-MM>.jsonl` of the local month of `ms`. */
+export function spendLogPath(home: string, ms: number): string {
+  const d = new Date(ms);
+  return join(spendDir(home), `${pad(d.getFullYear(), 4)}-${pad(d.getMonth() + 1)}.jsonl`);
+}
+
 /** `<home>/skills/`: the user's skills, one folder per skill with a `SKILL.md`. */
 export function skillsDir(home: string): string {
   return join(home, "skills");

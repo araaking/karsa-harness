@@ -1,4 +1,5 @@
 import { redactSecrets } from "../../core";
+import { errorMessage } from "../../shared/errors";
 import type { CliRunner } from "./cli-runner";
 
 export interface EpisodeInput {
@@ -16,6 +17,7 @@ export interface EpisodeDeps {
   command: string;
   cwd: string;
   env?: Record<string, string>;
+  baseEnv?: Record<string, string | undefined>;
   timeoutMs?: number;
 }
 
@@ -31,6 +33,7 @@ export async function captureEpisode(deps: EpisodeDeps, input: EpisodeInput): Pr
       {
         cwd: deps.cwd,
         env: deps.env,
+        baseEnv: deps.baseEnv,
         timeoutMs: deps.timeoutMs ?? 30_000,
         stdin: JSON.stringify({
           user_text: redactSecrets(input.userText),
@@ -53,6 +56,6 @@ export async function captureEpisode(deps: EpisodeDeps, input: EpisodeInput): Pr
       reason: typeof p.reason === "string" ? p.reason : undefined,
     };
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, error: errorMessage(e) };
   }
 }

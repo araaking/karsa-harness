@@ -62,21 +62,22 @@ describe("project instructions provider", () => {
     expect(await createProjectInstructionsProvider({ cwd: child, trusted: true }).blocks()).toEqual([]);
   });
 
-  test("truncates at 40,000 characters with a note", async () => {
+  test("a file over 40,000 characters without headings keeps its head and says where the rest is", async () => {
     const cwd = tmp();
     writeFileSync(join(cwd, "AGENTS.md"), "x".repeat(MAX_INSTRUCTIONS_CHARS + 500));
     const [b] = await createProjectInstructionsProvider({ cwd, trusted: true }).blocks();
     expect(MAX_INSTRUCTIONS_CHARS).toBe(40_000);
-    expect(b).toContain("x".repeat(MAX_INSTRUCTIONS_CHARS));
-    expect(b).not.toContain("x".repeat(MAX_INSTRUCTIONS_CHARS + 1));
-    expect(b).toContain("[truncated");
+    expect(b).toContain("x".repeat(MAX_INSTRUCTIONS_CHARS / 2));
+    expect(b!.length).toBeLessThan(MAX_INSTRUCTIONS_CHARS);
+    expect(b).toContain('rest of "(start of file)" (AGENTS.md:');
+    expect(b).toContain("`read` tool");
   });
 
   test("exactly 40,000 characters is not truncated", async () => {
     const cwd = tmp();
     writeFileSync(join(cwd, "AGENTS.md"), "y".repeat(MAX_INSTRUCTIONS_CHARS));
     const [b] = await createProjectInstructionsProvider({ cwd, trusted: true }).blocks();
-    expect(b).not.toContain("[truncated");
+    expect(b).not.toContain("did not fit");
   });
 
   test("omitting trusted fails closed and symlink AGENTS.md outside root is rejected", async () => {
@@ -95,5 +96,82 @@ describe("project instructions provider", () => {
       return; // Windows without SeCreateSymbolicLinkPrivilege skips symlink subtest
     }
     expect(await createProjectInstructionsProvider({ cwd: repo, trusted: true }).blocks()).toEqual([]);
+  });
+});
+
+const provide = async (cwd: string, options: { files?: string[]; maxChars?: number } = {}) =>
+  (await createProjectInstructionsProvider({ cwd, trusted: true, ...options }).blocks())[0];
+
+describe("file names and imports", () => {
+  test("the first existing name of the list wins in a folder", async () => {
+    const cwd = tmp();
+    writeFileSync(join(cwd, "CLAUDE.md"), "claude rules");
+    expect(await provide(cwd)).toContain("claude rules");
+    writeFileSync(join(cwd, "AGENTS.md"), "agent rules");
+    expect(await provide(cwd)).not.toContain("claude rules");
+    expect(await provide(cwd, { files: ["CLAUDE.md"] })).toContain("claude rules");
+  });
+
+  test("an @file.md line imports one level, once, only from inside the project and never a secret", async () => {
+    const cwd = tmp();
+    const outside = tmp();
+    mkdirSync(join(cwd, ".git"));
+    mkdirSync(join(cwd, "docs"));
+    writeFileSync(join(outside, "out.md"), "OUTSIDE");
+    writeFileSync(join(cwd, "docs", "a.md"), "A rules\n@b.md");
+    writeFileSync(join(cwd, "docs", "b.md"), "NESTED");
+    writeFileSync(join(cwd, "credentials.md"), "SECRET");
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync(join(outside, "out.md"), join(cwd, "link.md"));
+    writeFileSync(
+      join(cwd, "CLAUDE.md"),
+      `@docs/a.md\n@docs/a.md\n@link.md\n@../${join(outside, "out.md")}\n@credentials.md\nsee @docs/b.md inline\n`,
+    );
+    const block = await provide(cwd);
+    expect(block!.split("A rules")).toHaveLength(2);
+    expect(block).toContain("@b.md");
+    for (const hidden of ["NESTED", "OUTSIDE", "SECRET"]) expect(block).not.toContain(hidden);
+  });
+
+  test("a large imported file is counted in the budget", async () => {
+    const cwd = tmp();
+    writeFileSync(join(cwd, "BIG.md"), `# Intro\nhello\n## Table\n${"row\n".repeat(500)}`);
+    writeFileSync(join(cwd, "CLAUDE.md"), "@BIG.md");
+    const block = await provide(cwd, { maxChars: 1000 });
+    expect(block!.length).toBeLessThan(1200);
+    expect(block).toContain("- Table (BIG.md:3)");
+  });
+});
+
+describe("over the budget", () => {
+  test("a 75,000-character file keeps its last rule sections and names every section left out", async () => {
+    const cwd = tmp();
+    const table = (name: string, chars: number) => `## ${name}\n${"| a long reference row |\n".repeat(Math.ceil(chars / 25))}`;
+    const file = [
+      "# PROJECT\nintro line",
+      table("STRUCTURE", 22_000),
+      table("WHERE TO LOOK", 25_000),
+      table("LIBRARIES", 9_000),
+      "```\n## not a heading\n```",
+      table("ARCHITECTURE DEEP DIVE", 18_000),
+      `## GIT OPERATIONS\nNEVER push to main.\n${"- a git rule\n".repeat(200)}`,
+      "## BOUNDARIES\nDo nothing beyond the task.",
+    ].join("\n");
+    expect(file.length).toBeGreaterThan(75_000);
+    writeFileSync(join(cwd, "AGENTS.md"), file);
+    const block = (await provide(cwd))!;
+    expect(block.length).toBeLessThan(MAX_INSTRUCTIONS_CHARS + 200);
+    expect(block).toContain("intro line");
+    expect(block).toContain("NEVER push to main.");
+    expect(block).toContain("Do nothing beyond the task.");
+    expect(block).not.toContain("- not a heading");
+    const lineOf = (heading: string) => file.split("\n").indexOf(`## ${heading}`) + 1;
+    for (const name of ["STRUCTURE", "WHERE TO LOOK"]) {
+      expect(block).toContain(`- ${name} (AGENTS.md:${lineOf(name)})`);
+    }
+    for (const name of ["LIBRARIES", "ARCHITECTURE DEEP DIVE"]) {
+      expect(block.includes(`## ${name}`) || block.includes(`- ${name} (AGENTS.md:${lineOf(name)})`)).toBe(true);
+    }
+    expect(block.indexOf("## GIT OPERATIONS")).toBeLessThan(block.indexOf("## BOUNDARIES"));
   });
 });

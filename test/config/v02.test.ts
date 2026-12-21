@@ -35,6 +35,7 @@ describe("config: [skills] and [review]", () => {
       maxIterations: 8,
       onExit: true,
       exitTimeoutS: 60,
+      autoAcceptSkills: false,
     });
     expect(c.skills).toEqual(DEFAULT_SKILLS);
     expect(c.review).toEqual(DEFAULT_REVIEW);
@@ -57,7 +58,7 @@ exit_timeout_s = 12.5
       OPTS,
     );
     expect(c.skills.enabled).toBe(false);
-    expect(c.review).toEqual({ enabled: false, memoryInterval: 3, skillInterval: 0, maxIterations: 5, onExit: false, exitTimeoutS: 12.5 });
+    expect(c.review).toEqual({ enabled: false, memoryInterval: 3, skillInterval: 0, maxIterations: 5, onExit: false, exitTimeoutS: 12.5, autoAcceptSkills: false });
   });
 
   test("unknown keys and bad values are errors that name the key", () => {

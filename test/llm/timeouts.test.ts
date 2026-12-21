@@ -91,14 +91,14 @@ async function collectAll(c: LlmClient, signal: AbortSignal = new AbortControlle
 
 for (const a of adapters) {
   describe(`${a.name}: time limits`, () => {
-    test("headers never arrive: every attempt times out, is retried, then one plain error", async () => {
+    test("headers never arrive: times out, is retried once, then one plain error", async () => {
       const timers = new FakeTimers();
       const { fetch, calls } = silentFetch();
       const { sleep, delays } = fakeSleep();
       const c = a.make(fetch, timers, sleep, { connectTimeoutMs: 1000 });
       const events = await drive(collectAll(c), timers, 1000);
-      expect(calls).toHaveLength(5);
-      expect(delays).toHaveLength(4);
+      expect(calls).toHaveLength(2);
+      expect(delays).toHaveLength(1);
       expect(events).toHaveLength(1);
       const e = events[0] as Extract<StreamEvent, { type: "error" }>;
       expect(e.type).toBe("error");

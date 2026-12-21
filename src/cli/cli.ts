@@ -2,9 +2,9 @@
 
 import { homedir } from "node:os";
 import pkg from "../../package.json";
-import { resolveHome } from "../config";
+import { resolveHome } from "../config/paths";
 import { CliError, errorMessage, type CliDeps } from "./deps";
-import { mergeHomeEnv } from "./env-file";
+import { mergeHomeEnv } from "./store/env-file";
 
 export const VERSION: string = pkg.version;
 
@@ -18,10 +18,12 @@ Commands:
   chat        Chat with the agent in this folder (karsa chat --resume last continues the last one)
   sessions    List earlier sessions, resume one, or branch one (karsa sessions --resume last)
   run         Run one prompt without asking questions (karsa run -p "...")
+  stats       Tokens and cost of past prompts, per day, model and surface (karsa stats)
   trajectory  Export a session as training data (karsa trajectory export <session>)
   acp         Run as an Agent Client Protocol agent for an editor or UI (Zed, troupe)
   serve       Start the web UI (karsa serve --port 8787)
   telegram    Run the Telegram bot (needs [telegram] in the config)
+  perm        Say what the permission rules decide for a command (karsa perm test "...")
   trust       Trust this folder's AGENTS.md and project skills (karsa trust [--revoke] [folder])
   skills      List, add, remove skills, or undo curator snapshots (karsa skills list|add|remove)
   mcp         Manage MCP servers in config.toml (karsa mcp list|add|remove|enable|disable)
@@ -40,55 +42,63 @@ type CommandEntry = { run: Command; help: string };
 
 const COMMANDS: Record<string, () => Promise<CommandEntry>> = {
   setup: async () => {
-    const m = await import("./setup");
+    const m = await import("./commands/setup");
     return { run: m.setupCommand, help: m.SETUP_HELP };
   },
   doctor: async () => {
-    const m = await import("./doctor");
+    const m = await import("./commands/doctor");
     return { run: m.doctorCommand, help: m.DOCTOR_HELP };
   },
   chat: async () => {
-    const m = await import("./chat");
+    const m = await import("./frontends/chat/chat");
     return { run: m.chatCommand, help: m.CHAT_HELP };
   },
   sessions: async () => {
-    const m = await import("./sessions");
+    const m = await import("./commands/sessions");
     return { run: m.sessionsCommand, help: m.SESSIONS_HELP };
   },
   run: async () => {
-    const m = await import("./run");
+    const m = await import("./commands/run");
     return { run: m.runCommand, help: m.RUN_HELP };
   },
+  stats: async () => {
+    const m = await import("./commands/stats");
+    return { run: m.statsCommand, help: m.STATS_HELP };
+  },
   trajectory: async () => {
-    const m = await import("./trajectory");
+    const m = await import("./commands/trajectory");
     return { run: m.trajectoryCommand, help: m.TRAJECTORY_HELP };
   },
   acp: async () => {
-    const m = await import("./acp");
+    const m = await import("./frontends/acp/acp");
     return { run: m.acpCommand, help: m.ACP_HELP };
   },
   serve: async () => {
-    const m = await import("./web");
+    const m = await import("./frontends/web/web");
     return { run: m.serveCommand, help: m.SERVE_HELP };
   },
   telegram: async () => {
-    const m = await import("./telegram");
+    const m = await import("./frontends/telegram/telegram");
     return { run: m.telegramCommand, help: m.TELEGRAM_HELP };
   },
+  perm: async () => {
+    const m = await import("./commands/perm");
+    return { run: m.permCommand, help: m.PERM_HELP };
+  },
   trust: async () => {
-    const m = await import("./trust");
+    const m = await import("./commands/trust");
     return { run: m.trustCommand, help: m.TRUST_HELP };
   },
   skills: async () => {
-    const m = await import("./skills");
+    const m = await import("./commands/skills");
     return { run: m.skillsCommand, help: m.SKILLS_HELP };
   },
   mcp: async () => {
-    const m = await import("./mcp");
+    const m = await import("./commands/mcp");
     return { run: m.mcpCommand, help: m.MCP_HELP };
   },
   update: async () => {
-    const m = await import("./update");
+    const m = await import("./commands/update");
     return { run: m.updateCommand, help: m.UPDATE_HELP };
   },
 };

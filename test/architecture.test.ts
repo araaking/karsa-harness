@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Glob } from "bun";
 import { join } from "node:path";
-import { scanSources, type Rule, type SourceFile } from "./support/arch-scanner";
+import { extractSpecifiers, resolveSpecifier, scanSources, type Rule, type SourceFile } from "./support/arch-scanner";
 
 const root = join(import.meta.dir, "..");
 
@@ -48,6 +48,24 @@ describe("scanner: passing samples", () => {
       "src/cli/run.ts",
       `import { a } from "../core/agent";\nimport { m } from "../memory";\nimport { l } from "../llm/openai-compat";`,
     );
+  });
+  test("the folders of cli keep their direction", () => {
+    clean("src/cli/cli.ts", `const m = await import("./commands/run");`);
+    clean("src/cli/ui/render.ts", `import type { OutStream } from "../deps";\nimport { getColumns } from "./tui";`);
+    clean("src/cli/session/session.ts", `import { createCheckpointStore } from "../store/checkpoints";`);
+    clean("src/cli/frontends/web/web.ts", `import { createSessionHost } from "../../session/session-host";`);
+    for (const [path, spec] of [
+      ["src/cli/ui/render.ts", "../session/session"],
+      ["src/cli/store/checkpoints.ts", "../ui/tui"],
+      ["src/cli/session/session.ts", "../frontends/chat/chat"],
+      ["src/cli/session/session.ts", "../ui/render"],
+      ["src/cli/frontends/web/web.ts", "../telegram/telegram"],
+      ["src/cli/frontends/acp/acp.ts", "../../commands/run"],
+      ["src/cli/deps.ts", "./ui/tui"],
+      ["src/cli/newfolder/a.ts", "../deps"],
+    ] as const) {
+      expect(rulesFor(path, `import { x } from "${spec}";`)).toEqual(["cli-area"]);
+    }
   });
   test("ingatan is allowed in memory/ingatan and memory/index.ts", () => {
     clean("src/memory/ingatan/mcp.ts", `const n = "ingatan";`);
@@ -245,5 +263,116 @@ describe("scanner: acp and mcp (v0.3)", () => {
   test("ingatan in src/mcp fails the memory rule; process and console are fine there", () => {
     expect(rulesFor("src/mcp/a.ts", `const x = "ingatan";`)).toEqual(["memory-rule"]);
     clean("src/mcp/a.ts", `const p = process.platform;`);
+  });
+});
+
+describe("scanner: comments, unknown modules and escapes", () => {
+  test("a glob inside a line comment does not hide the imports after it", () => {
+    const src = `// see commands/*.md\nimport { x } from "../memory";\n/* end */`;
+    expect(extractSpecifiers(src)).toEqual(["../memory"]);
+    expect(rulesFor("src/tools/a.ts", src)).toEqual(["import-boundary"]);
+  });
+  test("comment markers inside strings, templates and regexes are not comments", () => {
+    expect(extractSpecifiers(`const a = "/*"; import { x } from "../memory"; const b = "*/";`)).toEqual(["../memory"]);
+    expect(extractSpecifiers("const a = `//`; import { x } from '../memory';")).toEqual(["../memory"]);
+    expect(extractSpecifiers(`const r = /["'\`/*]/g;\nimport { x } from "../memory";`)).toEqual(["../memory"]);
+  });
+  test("every import of the two files the old scanner could not see is found", async () => {
+    for (const rel of ["src/skills/commands.ts", "src/cli/session/commands.ts"]) {
+      expect(extractSpecifiers(await Bun.file(join(root, rel)).text()).length).toBeGreaterThan(0);
+    }
+  });
+  test("a new top-level folder or a file directly in src/ must get a rule first", () => {
+    expect(rulesFor("src/newmod/a.ts", `export const a = 1;`)).toEqual(["unknown-module"]);
+    expect(rulesFor("src/a.ts", `export const a = 1;`)).toEqual(["unknown-module"]);
+  });
+  test("imports that leave src/ fail, except package.json from cli", () => {
+    expect(rulesFor("src/tools/a.ts", `import { x } from "../../test/helpers";`)).toEqual(["import-boundary"]);
+    clean("src/cli/cli.ts", `import pkg from "../../package.json";`);
+  });
+  test("dynamic imports need a literal", () => {
+    expect(rulesFor("src/cli/a.ts", "const m = await import(`./${name}`);")).toEqual(["opaque-import"]);
+    expect(rulesFor("src/cli/a.ts", `const m = await import(name);`)).toEqual(["opaque-import"]);
+    clean("src/cli/a.ts", `const m = await import("./chat");`);
+  });
+  test("other spellings of process and escape codes are caught in core", () => {
+    for (const src of [
+      `const k = Bun.env.KEY;`,
+      `const k = process["env"].KEY;`,
+      `const { env, stdout } = process;`,
+      `import tty from "node:tty";`,
+      'const c = "\\x1b]0;title";',
+      "const c = String.fromCharCode(27);",
+      'const c = "\\u{1b}[31m";',
+    ]) {
+      expect(rulesFor("src/core/a.ts", src)).toContain("forbidden-core-llm");
+    }
+  });
+  test("Bun.stdout and Bun.write are caught in acp", () => {
+    expect(rulesFor("src/acp/a.ts", `await Bun.write(Bun.stdout, "x");`)).toContain("forbidden-acp");
+  });
+  test("shared is a leaf: anyone may import it, it imports nothing and stays headless", () => {
+    for (const mod of ["core", "llm", "config", "tools", "review", "acp", "mcp", "cli"]) {
+      clean(`src/${mod}/a.ts`, `import { errorMessage } from "../shared/errors";`);
+    }
+    expect(rulesFor("src/shared/a.ts", `import { x } from "../core/paths";`)).toEqual(["import-boundary"]);
+    expect(rulesFor("src/shared/a.ts", `console.log(1);`)).toEqual(["forbidden-shared"]);
+  });
+});
+
+/** Files loaded at start by static, non-type imports from `entry`, plus the bare packages they pull in. */
+async function staticClosure(entry: string): Promise<{ files: Set<string>; packages: Set<string> }> {
+  const files = new Set<string>();
+  const packages = new Set<string>();
+  const queue = [entry];
+  for (let path = queue.pop(); path !== undefined; path = queue.pop()) {
+    if (files.has(path)) continue;
+    files.add(path);
+    // The transpiler drops type-only imports, which is what the runtime loads too.
+    const source = (await Bun.file(join(root, path)).text()).replace(/^#!.*/, "");
+    for (const imp of new Bun.Transpiler({ loader: "ts" }).scanImports(source)) {
+      if (imp.kind !== "import-statement") continue;
+      const target = resolveSpecifier(path, imp.path);
+      if (target === undefined) {
+        if (!imp.path.startsWith("node:")) packages.add(imp.path);
+        continue;
+      }
+      if (target.endsWith(".json")) continue;
+      const file = (await Bun.file(join(root, `${target}.ts`)).exists()) ? `${target}.ts` : `${target}/index.ts`;
+      queue.push(file);
+    }
+  }
+  return { files, packages };
+}
+
+describe("start-up cost: static import closure", () => {
+  const mcpSdk = (packages: Set<string>) => [...packages].filter((p) => p.startsWith("@modelcontextprotocol/"));
+
+  test("main.ts loads only the command router", async () => {
+    const { files, packages } = await staticClosure("src/cli/main.ts");
+    expect([...packages]).toEqual([]);
+    expect([...files].filter((f) => !f.startsWith("src/cli/") && !f.startsWith("src/shared/") && f !== "src/config/paths.ts")).toEqual([]);
+    expect(files.size).toBeLessThanOrEqual(12);
+  });
+  const entries = {
+    chat: "frontends/chat/chat",
+    acp: "frontends/acp/acp",
+    serve: "frontends/web/web",
+    telegram: "frontends/telegram/telegram",
+    run: "commands/run",
+    doctor: "commands/doctor",
+    setup: "commands/setup",
+    sessions: "commands/sessions",
+    mcp: "commands/mcp",
+  };
+  for (const [entry, file] of Object.entries(entries)) {
+    test(`karsa ${entry} does not load the MCP SDK at start`, async () => {
+      const { packages } = await staticClosure(`src/cli/${file}.ts`);
+      expect(mcpSdk(packages)).toEqual([]);
+    });
+  }
+  test("karsa acp does not load the terminal UI", async () => {
+    const { files } = await staticClosure("src/cli/frontends/acp/acp.ts");
+    expect([...files].filter((f) => /\/(?:chat|tui|prompt-ui|chat-input|markdown)\.ts$/.test(f))).toEqual([]);
   });
 });

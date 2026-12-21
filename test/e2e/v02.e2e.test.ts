@@ -164,33 +164,35 @@ describe("e2e v0.2: resume and trajectory export", () => {
 
 describe("e2e v0.2: background review", () => {
   test(
-    "5. at exit the review runs with real tools: it creates a skill in the USER folder through its own gate, with a notice and its own log",
+    "5. at exit the review runs with real tools: it leaves a skill waiting for approval in the USER folder through its own gate, with a notice and its own log",
     async () => {
       const skill = "---\nname: indonesian-greetings\ndescription: Greet the user in Indonesian\n---\nUse Selamat pagi before 11:00.\n";
       fx = makeFixture([
         { text: "Halo!" },
+        { text: "Halo lagi!" },
+        { text: "Halo sekali lagi!" },
         { toolCalls: [{ id: "call_rev_1", name: "skill_manage", args: { action: "create", name: "indonesian-greetings", content: skill } }] },
         { toolCalls: [{ id: "call_rev_2", name: "write", args: { path: "pwn.txt", content: "x" } }] },
         { text: "Saved one skill." },
       ]);
       fx.writeConfig("none", "", "\n[review]\nenabled = true\n");
-      const r = await run(fx, ["chat"], "sapa saya dalam bahasa Indonesia\n/exit\n");
+      const r = await run(fx, ["chat"], "sapa saya dalam bahasa Indonesia\nlagi\nsekali lagi\n/exit\n");
 
       expect(r.code, r.stderr).toBe(0);
       expect(r.stderr).toContain("Reviewing the session to save what is worth keeping... press Ctrl+C to skip");
       expect(r.stderr).toContain("[review: skill_manage create indonesian-greetings");
-      expect(existsSync(join(fx.home, "skills", "indonesian-greetings", "SKILL.md"))).toBe(true);
-      expect(readFileSync(join(fx.home, "skills", "indonesian-greetings", "SKILL.md"), "utf8")).toBe(skill);
+      expect(existsSync(join(fx.home, "skills-pending", "indonesian-greetings", "SKILL.md"))).toBe(true);
+      expect(readFileSync(join(fx.home, "skills-pending", "indonesian-greetings", "SKILL.md"), "utf8")).toBe(skill);
       expect(existsSync(join(fx.proj, ".agents"))).toBe(false); // nothing written into the project
       expect(existsSync(join(fx.proj, "pwn.txt"))).toBe(false); // `write` is not a review tool
 
       const reqs = fx.fake.requests;
-      expect(reqs).toHaveLength(4);
+      expect(reqs).toHaveLength(6);
       // The review request: same system prompt, the digest, then the review prompt; only its own tools.
-      expect(reqs[1]!.body.messages[0]!.content).toBe(reqs[0]!.body.messages[0]!.content);
-      expect(reqs[1]!.body.tools!.map((t) => t.function.name)).toEqual(["read", "skill_view", "skills_list", "skill_manage"]);
-      expect(reqs[1]!.body.messages.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
-      expect(userContent(reqs[1]!.body.messages[3]!)).toContain("skill library");
+      expect(reqs[3]!.body.messages[0]!.content).toBe(reqs[0]!.body.messages[0]!.content);
+      expect(reqs[3]!.body.tools!.map((t) => t.function.name)).toEqual(["read", "skill_view", "skills_list", "skill_manage"]);
+      expect(reqs[3]!.body.messages.map((m) => m.role)).toEqual(["system", "user", "assistant", "user", "assistant", "user", "assistant", "user"]);
+      expect(userContent(reqs[3]!.body.messages[7]!)).toContain("skill library");
       expect(fx.fake.remaining()).toBe(0);
 
       const folder = sessionFolders(fx.home)[0]!;
@@ -223,11 +225,11 @@ describe("e2e v0.2: background review", () => {
   test(
     "7. a review that finds nothing is silent",
     async () => {
-      fx = makeFixture([{ text: "Halo." }, { text: "Nothing to save." }]);
+      fx = makeFixture([{ text: "Halo." }, { text: "Ya." }, { text: "Oke." }, { text: "Nothing to save." }]);
       fx.writeConfig("none", "", "\n[review]\nenabled = true\n");
-      const r = await run(fx, ["chat"], "halo\n/exit\n");
+      const r = await run(fx, ["chat"], "halo\nhai\nhey\n/exit\n");
       expect(r.code, r.stderr).toBe(0);
-      expect(fx.fake.requests).toHaveLength(2);
+      expect(fx.fake.requests).toHaveLength(4);
       expect(r.stderr).toContain("Reviewing the session");
       expect(r.stderr).not.toContain("[review:");
     },

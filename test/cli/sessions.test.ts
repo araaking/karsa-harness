@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdir, stat, truncate, writeFile } from "node:fs/promises";
 import { sessionDir, sessionLogPath } from "../../src/config";
-import { describeCoverage, searchStoredSessionsDetailed } from "../../src/cli/sessions";
+import { describeCoverage, searchStoredSessionsDetailed } from "../../src/cli/commands/sessions";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
-import { loadSessionForChat } from "../../src/cli/session-store";
-import { listStoredSessions } from "../../src/cli/acp-store";
+import { loadSessionForChat } from "../../src/cli/store/session-store";
+import { listStoredSessions } from "../../src/cli/store/session-list";
 import { makeHarness, makeSandbox, scriptedStdin, writeTestConfig, type Sandbox } from "./helpers";
 import { textReply, toolCallTurn } from "../support/fake-llm";
 

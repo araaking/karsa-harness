@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sessionDir, sessionLogPath } from "../../src/config";
-import { findSessionFolder, listStoredSessions, makeTitle, readStoredConversation, summarizeLogHead, TITLE_MAX } from "../../src/cli/acp-store";
+import { findSessionFolder, listStoredSessions, makeTitle, readStoredConversation, summarizeLogHead, TITLE_MAX } from "../../src/cli/store/session-list";
 import { makeSandbox, type Sandbox } from "./helpers";
 
 let sb: Sandbox;

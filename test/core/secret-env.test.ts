@@ -43,3 +43,25 @@ describe("filterSecretEnv", () => {
     expect(base).toEqual({ A: "1" });
   });
 });
+
+describe("wider secret names", () => {
+  test.each([
+    "DB_PASS", "SMTP_PASS", "MYSQL_PWD", "PGPWD", "GH_PAT", "STRIPE_SK", "SENTRY_DSN", "WEBHOOK_URL", "SLACK_WEBHOOK",
+    "CONNECTION_STRING", "REDIS_URL", "MONGODB_URI", "MONGO_URL", "POSTGRES_URL", "AMQP_URL",
+  ])("%s is filtered", (name) => {
+    expect(filterSecretEnv({ [name]: "value" })).toEqual({});
+  });
+
+  test.each(["PWD", "OLDPWD", "PATH", "GOPATH", "PYTHONPATH", "LD_LIBRARY_PATH", "NIX_SSL_PASSTHROUGH", "XDG_SESSION_PATH", "API_URL", "TASK_ID"])(
+    "%s is kept",
+    (name) => {
+      expect(filterSecretEnv({ [name]: "/value" })).toEqual({ [name]: "/value" });
+    },
+  );
+
+  test("a URL or URI is filtered when its value carries a password", () => {
+    const env = { API_URL: "https://user:hunter2@x.test/v1", SVC_URI: "custom+tls://:pw@host", DOCS_URL: "https://x.test/a@b" };
+    expect(filterSecretEnv(env)).toEqual({ DOCS_URL: "https://x.test/a@b" });
+    expect(filterSecretEnv(env, ["api_url"]).API_URL).toBeDefined();
+  });
+});

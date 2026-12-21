@@ -2,6 +2,8 @@ import { lstat, mkdir, readFile, rm, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { atomicWriteFile, decodeUtf8Strict, withPathLock, type Tool, type ToolDescription, type ToolResult } from "../core";
+import { BodyTooLargeError, readBodyCapped } from "../shared/capped-body";
+import { errnoCode, errorMessage } from "../shared/errors";
 import {
   checkSkillText,
   findSkill,
@@ -13,10 +15,11 @@ import {
   type Skill,
   type SkillRoot,
 } from "./discover";
-import { parseFrontmatter } from "./frontmatter";
+import { parseFrontmatter } from "../shared/frontmatter";
 import { isFile, isSymlink, readHead, resolveInSkill } from "./files";
 import { checkImportHost, createGuardedFetch, defaultLookup, type HostLookup, type ImportFetch } from "./netguard";
-import { errnoCode, errorMessage, errorResult, looksBinary, textResult, validate } from "./util";
+import { deletionMarker, markPendingDeletion, pendingSkillsDir } from "./pending";
+import { errorResult, looksBinary, textResult, validate } from "./util";
 
 export interface SkillManageOptions {
   /** Skill roots, highest precedence first (the project root, then the user root). */
@@ -35,6 +38,10 @@ export interface SkillManageOptions {
   allowPrivateHosts?: boolean;
   /** Session conditions (`platforms:`/`tools:`): mutating actions act on the skill the session actually sees. */
   condition?: DiscoverOptions;
+  /** Set for an unattended caller: every change lands here and waits for the user (see `pending.ts`). */
+  pendingRoot?: string;
+  /** Time limit of a whole `import_url`. Default 60 s. */
+  importDeadlineMs?: number;
 }
 
 /** Most redirects `import_url` follows (each hop is checked against the public-host rule). */
@@ -42,6 +49,7 @@ const MAX_IMPORT_REDIRECTS = 5;
 
 /** Longest response `import_url` will read, in BYTES (enforced while streaming, not after buffering). */
 export const MAX_IMPORT_CHARS = 512 * 1024;
+const IMPORT_DEADLINE_MS = 60_000;
 
 /** Longest SKILL.md the tool accepts, in characters. */
 export const MAX_SKILL_CONTENT_CHARS = 100_000;
@@ -65,8 +73,6 @@ const schema = Type.Object({
   url: Type.Optional(Type.String({ minLength: 1, description: "import_url: the http(s) URL of a SKILL.md file." })),
 });
 
-class ImportTooLarge extends Error {}
-
 /** One-line excerpt of `text` for a permission prompt: whitespace collapsed, cut at `max` characters. */
 function snippet(text: string, max: number): string {
   const t = text.replace(/\s+/g, " ").trim();
@@ -77,30 +83,14 @@ function snippet(text: string, max: number): string {
   return `${t.slice(0, end)}…`;
 }
 
-/** Reads a response body under a BYTE cap, aborting the stream the moment the cap is passed. */
-async function readCapped(response: Response): Promise<string> {
-  const body = (response as { body?: ReadableStream<Uint8Array> | null }).body;
-  if (body !== undefined && body !== null && typeof body.getReader === "function") {
-    const reader = body.getReader();
-    const decoder = new TextDecoder();
-    let total = 0;
-    let out = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_IMPORT_CHARS) {
-        await reader.cancel().catch(() => {});
-        throw new ImportTooLarge("import body exceeds the byte cap");
-      }
-      out += decoder.decode(value, { stream: true });
-    }
-    return out + decoder.decode();
-  }
-  // Bodies without a reader (test doubles): still byte-checked before use.
-  const text = await response.text();
-  if (new TextEncoder().encode(text).byteLength > MAX_IMPORT_CHARS) throw new ImportTooLarge("import body exceeds the byte cap");
-  return text;
+/** `work`, but rejects when `signal` aborts even if the fetch or the body ignores it. */
+function beforeAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function countMatches(haystack: string, needle: string): number {
@@ -147,12 +137,27 @@ export function replaceOnce(
   return { ok: true, updated: crlf ? out.replace(/\n/g, "\r\n") : out };
 }
 
+const builtWith = new WeakMap<Tool, SkillManageOptions>();
+
+/** The same `skill_manage`, keeping every change pending; `undefined` for a tool this module did not build. */
+export function stagedSkillManage(tool: Tool): Tool | undefined {
+  const options = builtWith.get(tool);
+  return options && createSkillManageTool({ ...options, pendingRoot: pendingSkillsDir(options.userRoot) });
+}
+
 export function createSkillManageTool(options: SkillManageOptions): Tool {
+  const { pendingRoot } = options;
   const userRoot: SkillRoot = { dir: options.userRoot, scope: "user" };
   const projectRoots = options.roots.filter((r) => r.scope === "project");
 
   /** The skill to change: it must be the one the model gets, and it must live in the user root. */
   async function editable(name: string): Promise<{ ok: true; skill: Skill } | { ok: false; error: string }> {
+    if (pendingRoot !== undefined) {
+      if (await isFile(deletionMarker(pendingRoot, name))) return { ok: false, error: `Skill "${name}" is already pending deletion.` };
+      // A skill that is only pending so far.
+      const staged = await loadSkill({ dir: pendingRoot, scope: "user" }, name);
+      if (staged.kind === "skill" && !(await isFile(join(userRoot.dir, name, SKILL_FILE)))) return { ok: true, skill: staged.skill };
+    }
     const effective = await findSkill(options.roots, name, options.onWarning, options.condition ?? {});
     if (!effective) return { ok: false, error: `Skill "${name}" not found. Use action "create" to make it.` };
     if (effective.scope === "project") {
@@ -162,6 +167,15 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
       };
     }
     return { ok: true, skill: effective };
+  }
+
+  /** Says in a result that the change is not in force yet. */
+  function done(text: string, details: { action: string; name: string; path: string }): ToolResult {
+    if (pendingRoot === undefined) return textResult(text, details);
+    return textResult(
+      `${text} It is pending: it takes effect only after the user runs \`karsa skills accept ${details.name}\`.`,
+      details,
+    );
   }
 
   async function create(name: string, content: string | undefined): Promise<ToolResult> {
@@ -179,7 +193,10 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
         return errorResult(`A project skill named "${name}" already exists and would hide a new one. Pick another name.`);
       }
     }
-    const dir = join(userRoot.dir, name);
+    if (pendingRoot !== undefined && (await isFile(join(userRoot.dir, name, SKILL_FILE)))) {
+      return errorResult(`Skill "${name}" already exists. Use action "patch" to change it or "write_file" to add a file.`);
+    }
+    const dir = join(pendingRoot ?? userRoot.dir, name);
     const file = join(dir, SKILL_FILE);
     try {
       await mkdir(dir, { recursive: true });
@@ -193,7 +210,7 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     } catch (e) {
       return errorResult(`Cannot create the skill: ${errorMessage(e)}`);
     }
-    return textResult(`Created skill "${name}" at ${file}.`, { action: "create", name, path: file });
+    return done(`Created skill "${name}" at ${file}.`, { action: "create", name, path: file });
   }
 
   async function patch(
@@ -209,14 +226,15 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     const rel = filePath ?? SKILL_FILE;
     const resolved = await resolveInSkill(skill.dir, rel);
     if (!resolved.ok) return errorResult(resolved.error);
-    if (!(await isFile(resolved.abs))) return errorResult(`File "${resolved.rel}" not found in skill "${name}".`);
-    const head = await readHead(resolved.abs, MAX_SKILL_CONTENT_CHARS * 4);
+    const abs = pendingRoot === undefined ? resolved.abs : join(pendingRoot, name, resolved.rel);
+    const source = async () => ((await isFile(abs)) ? abs : resolved.abs);
+    if (!(await isFile(await source()))) return errorResult(`File "${resolved.rel}" not found in skill "${name}".`);
+    const head = await readHead(await source(), MAX_SKILL_CONTENT_CHARS * 4);
     if (head.size > head.buf.length) return errorResult(`"${resolved.rel}" is too large to patch.`);
     if (looksBinary(head.buf)) return errorResult(`"${resolved.rel}" looks like a binary file; patch only handles text.`);
-    const abs = resolved.abs;
     // Read-modify-write under the path lock so two patches to one file both land.
     return withPathLock(abs, async () => {
-      const raw = await readFile(abs);
+      const raw = await readFile(await source());
       const decoded = decodeUtf8Strict(raw);
       if (!decoded.ok) {
         return errorResult(`"${resolved.rel}" in skill "${name}" is not valid UTF-8; patch refuses to rewrite it.`);
@@ -232,11 +250,12 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
         if (!check.ok) return errorResult(`The patch would leave SKILL.md invalid, so nothing was written: ${check.error}`);
       }
       try {
+        await mkdir(dirname(abs), { recursive: true });
         await atomicWriteFile(abs, bom + replaced.updated);
       } catch (e) {
         return errorResult(`Cannot write ${abs}: ${errorMessage(e)}`);
       }
-      return textResult(`Patched ${resolved.rel} in skill "${name}".`, { action: "patch", name, path: abs });
+      return done(`Patched ${resolved.rel} in skill "${name}".`, { action: "patch", name, path: abs });
     });
   }
 
@@ -255,24 +274,33 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     if (resolved.rel.toLowerCase() === SKILL_FILE.toLowerCase()) {
       return errorResult('SKILL.md cannot be written with write_file; use action "patch" (or "create" for a new skill) so the frontmatter stays valid.');
     }
+    const abs = pendingRoot === undefined ? resolved.abs : join(pendingRoot, name, resolved.rel);
     try {
-      await mkdir(dirname(resolved.abs), { recursive: true });
+      await mkdir(dirname(abs), { recursive: true });
       // The folder now exists; make sure it really is inside the skill (a link could have led out).
-      const again = await resolveInSkill(skill.dir, filePath);
+      const again = await resolveInSkill(pendingRoot === undefined ? skill.dir : join(pendingRoot, name), filePath);
       if (!again.ok) return errorResult(again.error);
-      if (await isSymlink(resolved.abs)) return errorResult(`"${resolved.rel}" is a symbolic link; Karsa will not write through it.`);
-      await withPathLock(resolved.abs, () => atomicWriteFile(resolved.abs, content));
+      if (await isSymlink(abs)) return errorResult(`"${resolved.rel}" is a symbolic link; Karsa will not write through it.`);
+      await withPathLock(abs, () => atomicWriteFile(abs, content));
     } catch (e) {
       return errorResult(`Cannot write ${resolved.rel}: ${errorMessage(e)}`);
     }
-    return textResult(`Wrote ${resolved.rel} (${bytes} bytes) in skill "${name}".`, {
+    return done(`Wrote ${resolved.rel} (${bytes} bytes) in skill "${name}".`, {
       action: "write_file",
       name,
-      path: resolved.abs,
+      path: abs,
     });
   }
 
   async function removeSkill(name: string): Promise<ToolResult> {
+    // A skill that never left the pending folder has nothing to keep for the user to decide.
+    if (pendingRoot !== undefined && !(await isFile(join(userRoot.dir, name, SKILL_FILE)))) {
+      const staged = join(pendingRoot, name);
+      if (await isFile(join(staged, SKILL_FILE))) {
+        await rm(staged, { recursive: true, force: true });
+        return textResult(`Dropped the pending skill "${name}".`, { action: "delete", name, path: staged });
+      }
+    }
     const effective = await findSkill(options.roots, name, options.onWarning, options.condition ?? {});
     if (!effective) return errorResult(`Skill "${name}" not found.`);
     if (effective.scope === "project") {
@@ -282,6 +310,10 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     }
     const dir = join(userRoot.dir, name);
     try {
+      if (pendingRoot !== undefined) {
+        const marker = await markPendingDeletion(pendingRoot, name);
+        return done(`Marked skill "${name}" for deletion.`, { action: "delete", name, path: marker });
+      }
       const st = await lstat(dir);
       // A symlinked skill folder: remove only the link itself, never what it points at.
       if (st.isSymbolicLink()) await unlink(dir);
@@ -308,19 +340,23 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     const doFetch: ImportFetch =
       (options.fetch as ImportFetch | undefined) ??
       createGuardedFetch({ lookup, ...(options.allowPrivateHosts === true ? { allowPrivateHosts: true } : {}) });
+    const deadlineMs = options.importDeadlineMs ?? IMPORT_DEADLINE_MS;
+    const deadline = AbortSignal.timeout(deadlineMs);
+    const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const reason = (e: unknown) => (deadline.aborted ? `it took longer than ${deadlineMs / 1000} s` : errorMessage(e));
     let response: Response;
     let current = parsed;
     // Redirects are followed by hand so EVERY hop is checked: a public host must not bounce the
     // fetch to 169.254.169.254 or a loopback service.
     for (let hop = 0; ; hop++) {
       if (options.allowPrivateHosts !== true) {
-        const refused = await checkImportHost(current, lookup);
+        const refused = await beforeAbort(checkImportHost(current, lookup), stop).catch((e) => `Cannot fetch ${url}: ${reason(e)}`);
         if (refused !== undefined) return errorResult(refused);
       }
       try {
-        response = await doFetch(current, { signal, redirect: "manual" });
+        response = await beforeAbort(doFetch(current, { signal: stop, redirect: "manual" }), stop);
       } catch (e) {
-        return errorResult(`Cannot fetch ${url}: ${errorMessage(e)}`);
+        return errorResult(`Cannot fetch ${url}: ${reason(e)}`);
       }
       const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
       if (location === null) break;
@@ -356,10 +392,10 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     }
     let content: string;
     try {
-      content = await readCapped(response);
+      content = await beforeAbort(readBodyCapped(response, MAX_IMPORT_CHARS), stop);
     } catch (e) {
-      if (e instanceof ImportTooLarge) return errorResult(`The file at ${url} is larger than the import limit (${MAX_IMPORT_CHARS} bytes). Nothing was imported.`);
-      return errorResult(`Cannot read ${url}: ${errorMessage(e)}`);
+      if (e instanceof BodyTooLargeError) return errorResult(`The file at ${url} is larger than the import limit (${MAX_IMPORT_CHARS} bytes). Nothing was imported.`);
+      return errorResult(`Cannot read ${url}: ${reason(e)}`);
     }
     const fm = parseFrontmatter(content);
     const name = fm?.meta.name;
@@ -374,7 +410,7 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
     return textResult(`Imported skill "${name}" from ${url}.`, { action: "import_url", name, url });
   }
 
-  return {
+  const tool: Tool = {
     name: "skill_manage",
     description:
       "Create or improve a skill (reusable instructions) in the user's own skills folder. Actions: create (name, content = the whole SKILL.md with name and description in the frontmatter), " +
@@ -439,4 +475,6 @@ export function createSkillManageTool(options: SkillManageOptions): Tool {
       }
     },
   };
+  builtWith.set(tool, options);
+  return tool;
 }

@@ -4,10 +4,9 @@ import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe
 import { hashContent, type FileStateStore } from "../core/file-state";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { matchEdit, replacementFor, toLF, type Tier } from "./edit-match";
+import { errnoCode, errorMessage } from "../shared/errors";
 import {
   capDiffText,
-  errnoCode,
-  errorMessage,
   errorResult,
   fileStateProblem,
   looksBinary,
@@ -15,6 +14,7 @@ import {
   resolvePath,
   StaleFileError,
   staleGuard,
+  summaryPath,
   textResult,
   validate,
 } from "./util";
@@ -311,7 +311,13 @@ export function createEditTool(options: { cwd: string; fileState?: FileStateStor
       const raw = v.ok ? v.value.path : String((params as { path?: unknown } | null)?.path ?? "");
       const resource = v.ok ? resolvePath(options.cwd, raw) : raw;
       const n = v.ok && v.value.edits ? v.value.edits.length : 1;
-      return { action: "edit", resource, summary: `Edit ${resource}${n > 1 ? ` (${n} replacements)` : ""}` };
+      const { shown, detail } = summaryPath(resource);
+      return {
+        action: "edit",
+        resource,
+        summary: `Edit ${shown}${n > 1 ? ` (${n} replacements)` : ""}`,
+        ...(detail ? { detail } : {}),
+      };
     },
     async execute(_id, params): Promise<ToolResult> {
       const v = validate("edit", schema, params);

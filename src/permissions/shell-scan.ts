@@ -10,6 +10,7 @@
 // Still a convenience guard, not a sandbox: anything this misses can still hurt you.
 
 import { isSecretPath, splitSegments, tokenize } from "./bash-analysis";
+import { commandBase as baseName, unwrapCommand, type Unwrapped } from "./wrappers";
 
 export type ShellSeverity = "block" | "warn";
 
@@ -31,24 +32,6 @@ const INTERPRETERS: ReadonlySet<string> = new Set([
 /** Shells that take a command string with `-c`. */
 const SHELLS_WITH_C: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "mksh", "posh", "yash", "rbash"]);
 const AWKS: ReadonlySet<string> = new Set(["awk", "gawk", "mawk", "nawk"]);
-/** `xargs` options that take the next word as their value. */
-const XARGS_VALUE_OPTS: ReadonlySet<string> = new Set(["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "-J", "-R", "-S"]);
-
-const WRAPPERS: ReadonlySet<string> = new Set([
-  "sudo", "doas", "env", "command", "nohup", "time", "exec", "nice", "stdbuf", "timeout",
-]);
-
-function baseName(word: string): string {
-  // Unescape and unquote spellings (`s\h`, `"sh"`, `(sh)`, `{ sh; }`): the shell reads them the same way.
-  const unescaped = word.replace(/\\(.)/g, "$1").replace(/["']/g, "");
-  const name = unescaped.replace(/\\/g, "/").split("/").pop() ?? unescaped;
-  return name
-    .replace(/^[({!&]+/, "")
-    .replace(/[)};]+$/, "")
-    .replace(/\.(exe|com|bat|cmd)$/i, "")
-    .toLowerCase();
-}
-
 /** Interpreter check tolerant of version suffixes (`python3.11`, `perl5`, `php8.2`, …). */
 function isInterpreter(word: string): boolean {
   if (word === "") return false;
@@ -56,83 +39,22 @@ function isInterpreter(word: string): boolean {
   return INTERPRETERS.has(word.replace(/[0-9.]+$/, ""));
 }
 
-/** Options of a wrapper that take the NEXT word as their argument (attached forms need no skip). */
-const WRAPPER_ARG_OPTS: Record<string, ReadonlySet<string>> = {
-  sudo: new Set(["-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-T", "--command-timeout", "-t", "--type", "-r", "--role"]),
-  doas: new Set(["-u", "-C", "-t"]),
-  env: new Set(["-u", "--unset", "-C", "--chdir"]),
-  nice: new Set(["-n", "--adjustment"]),
-  stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
-  timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
-  exec: new Set(["-a"]),
-};
-
-/** Index just past a wrapper's own options (and, for `timeout`, its duration argument). */
-function skipWrapperArgs(wrapper: string, words: string[], i: number): number {
-  const argOpts = WRAPPER_ARG_OPTS[wrapper];
-  while (words[i]?.startsWith("-") && words[i] !== "-") {
-    const w = words[i]!;
-    if (w === "--") return i + 1;
-    i++;
-    if (argOpts?.has(w)) i++; // the option's separate argument (`-u root`, `-n 10`, …)
-  }
-  // `timeout 5 sh`: the duration is a bare word between the wrapper and the command.
-  if (wrapper === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/i.test(words[i] ?? "")) i++;
-  return i;
-}
-
 /** The command word of a segment with leading env assignments and wrappers removed. */
-function commandWord(segment: string): { word: string; words: string[] } {
-  const words = tokenize(segment) ?? segment.split(/\s+/).filter(Boolean);
-  let i = 0;
-  for (;;) {
-    const w = words[i];
-    if (w === undefined) break;
-    if (baseName(w) === "") {
-      i++; // a bare `(`, `{`, `!`, … token before the real command
-      continue;
-    }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
-      i++;
-      continue;
-    }
-    const bn = baseName(w);
-    if (WRAPPERS.has(bn)) {
-      i = skipWrapperArgs(bn, words, i + 1);
-      continue;
-    }
-    break;
-  }
-  const first = words[i] ?? "";
-  return { word: baseName(first), words: words.slice(i) };
+function commandWord(segment: string): Unwrapped & { word: string } {
+  const unwrapped = unwrapCommand(tokenize(segment) ?? segment.split(/\s+/).filter(Boolean));
+  return { ...unwrapped, word: baseName(unwrapped.words[0] ?? "") };
 }
 
 /**
  * Does running this command hand its input (or argument text) to something that executes it?
  * Returns a short description for the finding, or undefined. `words[0]` is the raw command word.
  */
-function runsCode(word: string, words: string[], depth = 0): string | undefined {
+function runsCode(word: string, words: string[]): string | undefined {
   if (word === "") return undefined;
   // `$SHELL`, `${SHELL}`, `$0`, `$(which sh)`: the command is only known at run time.
   if (/^["']?(?:\$|`)/.test(words[0] ?? "")) return "a command chosen at run time (a variable or substitution)";
   if (isInterpreter(word)) return word;
   if (AWKS.has(word) && /system\s*\(|\|\s*"|\|&/.test(words.slice(1).join(" "))) return `${word} with system() or a command pipe`;
-  if ((word === "busybox" || word === "toybox") && depth < 2 && words[1] !== undefined) {
-    const inner = runsCode(baseName(words[1]), words.slice(1), depth + 1);
-    if (inner !== undefined) return `${word} ${inner}`;
-  }
-  if (word === "xargs" && depth < 2) {
-    for (let i = 1; i < words.length; i++) {
-      const w = words[i]!;
-      if (w === "--") continue;
-      if (w.startsWith("-")) {
-        if (XARGS_VALUE_OPTS.has(w)) i++;
-        continue;
-      }
-      const inner = runsCode(baseName(w), words.slice(i), depth + 1);
-      return inner === undefined ? undefined : `xargs ${inner}`;
-    }
-  }
   return undefined;
 }
 
@@ -383,7 +305,7 @@ export function scanBash(command: string, depth = 0): ShellFinding[] {
   const downloaded = new Set<string>();
 
   for (const seg of segments) {
-    const { word, words } = commandWord(seg);
+    const { word, words, wrappers, payloads } = commandWord(seg);
     const args = words.slice(1);
     if (downloaded.size > 0) {
       const normalized = (w: string) => w.replace(/["']/g, "").replace(/^\.\//, "");
@@ -393,11 +315,12 @@ export function scanBash(command: string, depth = 0): ShellFinding[] {
     }
     if (word === "curl" || word === "wget") for (const t of downloadTargets(word, args, seg)) downloaded.add(t);
     // `sh -c "curl x | sh"`: look inside the command string of a shell
-    if (SHELLS_WITH_C.has(word) && depth < 2) {
-      const ci = args.findIndex((a) => /^-[A-Za-z]*c$/.test(a));
-      const inner = ci >= 0 ? args[ci + 1] : undefined;
-      if (inner !== undefined) {
-        for (const f of scanBash(inner, depth + 1)) if (f.severity === "block") add(f.rule, "block", `inside ${word} -c: ${f.detail}`);
+    if (depth < 2) {
+      const ci = SHELLS_WITH_C.has(word) ? args.findIndex((a) => /^-[A-Za-z]*c$/.test(a)) : -1;
+      const inline = ci >= 0 ? args[ci + 1] : undefined;
+      const inner = [...payloads.map((p) => [wrappers.join(" "), p] as const), ...(inline !== undefined ? [[`${word} -c`, inline] as const] : [])];
+      for (const [where, text] of inner) {
+        for (const f of scanBash(text, depth + 1)) if (f.severity === "block") add(f.rule, "block", `inside ${where}: ${f.detail}`);
       }
     }
     const segWords = tokenize(seg) ?? [];
@@ -412,15 +335,12 @@ export function scanBash(command: string, depth = 0): ShellFinding[] {
     if (word === "find" && args.some((a) => a === "-exec" || a === "-execdir" || a === "-delete" || a === "-fprint" || a === "-fprintf" || a === "-fls")) {
       add("find-exec", "warn", "find -exec/-delete can run commands or delete files anywhere the search reaches");
     }
-    if (word === "xargs") {
+    if (wrappers.includes("xargs")) {
       add("xargs", "warn", "xargs turns its input into command arguments");
     }
     // Bare `env` dumps the environment. commandWord strips `env` as a wrapper, so look at the RAW
     // first word: `env` (plus only assignments/flags of its own) with no command after it dumps.
     if (rawFirst === "env" && word === "") {
-      add("env-dump", "warn", "prints the whole environment");
-    }
-    if (word === "env" && args.length === 0) {
       add("env-dump", "warn", "prints the whole environment");
     }
     if (word === "printenv" && args.length === 0) {

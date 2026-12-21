@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createSessionHost, type HostTransport } from "../../src/cli/session-host";
-import { loadCliConfig } from "../../src/cli/session";
+import { createSessionHost, type HostTransport } from "../../src/cli/session/session-host";
+import { loadCliConfig } from "../../src/cli/session/config-loader";
 import type { AgentEvent, PermissionOutcome, PermissionRequest } from "../../src/core";
 import type { Reviewer } from "../../src/review";
 import { toolCallTurn, textReply } from "../support/fake-llm";

@@ -494,3 +494,28 @@ describe("anthropic: errors, retry, abort", () => {
     expect(a.calls).toHaveLength(0);
   });
 });
+
+describe("wire safety and breakpoints", () => {
+  test("whitespace-only text is skipped and non-object arguments become {}", () => {
+    const wire = toWireMessages([
+      { role: "user", content: [{ type: "text", text: "go" }] },
+      { role: "assistant", content: [{ type: "text", text: "\n\n" }, { type: "tool_call", id: "a", name: "t", args: ["/a"] }] },
+      { role: "tool", toolCallId: "a", content: [{ type: "text", text: "  " }] },
+    ]);
+    expect(wire[1]!.content).toEqual([{ type: "tool_use", id: "a", name: "t", input: {} }]);
+    expect(wire[2]!.content).toEqual([{ type: "tool_result", tool_use_id: "a" }]);
+  });
+
+  test("an anchored message gets a breakpoint on a copy of its last cacheable block", () => {
+    const opaque = { type: "server_tool_use", id: "x" };
+    const messages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "go" }] },
+      { role: "assistant", content: [{ type: "opaque", provider: "anthropic", data: opaque }, { type: "thinking", text: "t", signature: "s" }] },
+      { role: "user", content: [{ type: "text", text: "next" }] },
+    ];
+    const wire = toWireMessages(messages, [1]);
+    expect(wire[1]!.content[0]).toMatchObject({ cache_control: { type: "ephemeral" } });
+    expect(wire[1]!.content[1]).not.toHaveProperty("cache_control");
+    expect(opaque).toEqual({ type: "server_tool_use", id: "x" });
+  });
+});

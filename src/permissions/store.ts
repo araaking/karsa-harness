@@ -1,5 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import path from "node:path";
+import { readFileSync } from "node:fs";
+import { atomicWriteFileSync } from "../shared/atomic-file";
+import { errnoCode, errorMessage } from "../shared/errors";
 
 /** A rule saved by an "always" answer. These are prefix/tool allows, never wildcards. */
 export type SavedRule =
@@ -59,7 +60,7 @@ export function createFileRuleStore(filePath: string, opts: { onError?: (err: Er
     try {
       text = readFileSync(filePath, "utf8");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") report(err);
+      if (errnoCode(err) !== "ENOENT") report(err);
       return (cache = []);
     }
     try {
@@ -70,7 +71,7 @@ export function createFileRuleStore(filePath: string, opts: { onError?: (err: Er
       }
       return (cache = d.rules.filter(isSavedRule));
     } catch (err) {
-      report(new Error(`permissions file ${filePath} is corrupt and was ignored: ${(err as Error).message}`));
+      report(new Error(`permissions file ${filePath} is corrupt and was ignored: ${errorMessage(err)}`));
       return (cache = []);
     }
   };
@@ -81,16 +82,8 @@ export function createFileRuleStore(filePath: string, opts: { onError?: (err: Er
       const rules = load();
       if (rules.some((r) => sameRule(r, rule))) return;
       rules.push(rule);
-      mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-      const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-      try {
-        // Owner-only (POSIX; Windows ignores the mode): the rules say what runs without asking.
-        writeFileSync(tmp, `${JSON.stringify({ version: 1, rules }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-        renameSync(tmp, filePath);
-      } catch (err) {
-        rmSync(tmp, { force: true });
-        throw err;
-      }
+      // Owner-only (POSIX; Windows ignores the mode): the rules say what runs without asking.
+      atomicWriteFileSync(filePath, `${JSON.stringify({ version: 1, rules }, null, 2)}\n`, { mode: 0o600, forceMode: true, dirMode: 0o700 });
     },
   };
 }

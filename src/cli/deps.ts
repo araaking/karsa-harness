@@ -4,7 +4,8 @@ import { homedir } from "node:os";
 import type { LlmConfig, LlmProviderName } from "../config";
 import type { LlmClient } from "../llm";
 import type { MemoryProvider } from "../memory";
-import { liveBashGroups } from "../tools";
+import { errorMessage } from "../shared/errors";
+import { liveBashGroups } from "../shared/live-groups";
 
 /** One model-listing request from `karsa setup`. */
 export interface ListModelsQuery {
@@ -190,6 +191,4 @@ export class CliError extends Error {
   }
 }
 
-export function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
+export { errorMessage };

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
-import { listSnapshots, restoreLatestSnapshot, snapshotSkills } from "../../src/cli/skill-snapshots";
+import { listSnapshots, restoreLatestSnapshot, snapshotSkills } from "../../src/cli/store/skill-snapshots";
 import { buildReviewPrompt } from "../../src/review/prompts";
 import { makeHarness, makeSandbox, type Sandbox } from "./helpers";
 import { makeTmp } from "../tools/helpers";

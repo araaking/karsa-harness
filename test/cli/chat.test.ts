@@ -55,7 +55,7 @@ describe("karsa chat", () => {
   test("slash parsing (BUG-42): only known commands are intercepted; paths and prose go to the model", async () => {
     const h = makeHarness(sb, {
       turns: [textReply("a"), textReply("b")],
-      stdin: scriptedStdin(["/tmp/x is broken", "/etc/hosts has a typo", "/UNDO 2", "/compact please", "/foo bar", "/exit"]),
+      stdin: scriptedStdin(["/tmp/x is broken", "/etc/hosts has a typo", "/UNDO 2", "/checkpoints please", "/foo bar", "/exit"]),
     });
     expect(await runCli(["chat"], h.deps)).toBe(0);
     // Prose that merely starts with a path reaches the model unchanged.
@@ -64,7 +64,7 @@ describe("karsa chat", () => {
     // A known command with arguments and an unknown word are answered locally, never sent.
     expect(h.llm.calls).toBe(2);
     expect(h.out.text()).toContain("/undo takes no arguments");
-    expect(h.out.text()).toContain("/compact takes no arguments");
+    expect(h.out.text()).toContain("/checkpoints takes no arguments");
     expect(h.out.text()).toContain("Unknown command /foo");
   });
 

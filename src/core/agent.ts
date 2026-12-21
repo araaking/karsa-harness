@@ -1,5 +1,6 @@
-import type { AssistantMessage, Content, LlmClient, Message, Usage } from "../llm/types";
+import type { Content, LlmClient, Message, Usage } from "../llm/types";
 import {
+  estimateMessagesChars,
   executeCompaction,
   resolveCompactionSettings,
   type CompactionSettings,
@@ -7,7 +8,8 @@ import {
 } from "./compaction";
 import type { AgentEvent, AgentListener } from "./events";
 import type { ContextProvider, Hooks } from "./hooks";
-import { createAbortedPromise, runLoop, type LoopEnv, type LoopOutcome } from "./loop";
+import { ABORTED, createAbortedPromise, estimateToolSpecsTokens, runLoop, type LoopEnv, type LoopOutcome } from "./loop";
+import { errorMessage } from "../shared/errors";
 import { SessionLog, type EntryDataMap, type EntryType, type SessionSink } from "./session-log";
 import type { AgentLimits, PromptResult, Tool } from "./types";
 import { UsageTracker } from "./usage";
@@ -75,6 +77,12 @@ export class Agent {
   private readonly now: () => number;
   private controller: AbortController | undefined;
   private started = false;
+  /** Session-scoped context providers still have to run (a cancel can cut them short). */
+  private sessionContextPending = true;
+  private sessionStartCalled = false;
+  private activeRun: Promise<unknown> | undefined;
+  private closing: Promise<void> | undefined;
+  private readonly compactionState: LoopEnv["compaction"] = {};
   private currentModel: string;
   private currentTools: Tool[];
   private currentContextWindow: number | undefined;
@@ -103,6 +111,8 @@ export class Agent {
     if (resume) {
       this.history.push(...resume.messages);
       this.started = resume.messages.length > 0;
+      this.sessionContextPending = !this.started;
+      this.sessionStartCalled = this.started;
       if (resume.usage) this.tracker.restore(resume.usage);
       if (resume.outputPaths) {
         for (const [id, p] of Object.entries(resume.outputPaths)) this.outputPaths.set(id, p);
@@ -127,6 +137,16 @@ export class Agent {
   /** Cumulative cost in USD, or `undefined` when any call's cost is unknown. */
   get cost(): number | undefined {
     return this.tracker.cost;
+  }
+
+  /** Cost of the calls that could be priced (see `cost`). */
+  get knownCost(): number {
+    return this.tracker.knownCost;
+  }
+
+  /** How many calls so far had no known cost. */
+  get unpricedCalls(): number {
+    return this.tracker.unpricedCalls;
   }
 
   /** Usage of the most recent model call (what the context window is currently holding). */
@@ -196,9 +216,9 @@ export class Agent {
    * Compacts the older history into a summary now (the chat `/compact` command), whatever the
    * current window usage is. `false` when running, when compaction is disabled, or when there
    * is nothing older to drop. The compaction is logged like an automatic one, so replay and
-   * resume reproduce it.
+   * resume reproduce it. `focus` says what the summary should keep in particular.
    */
-  async compactNow(): Promise<boolean> {
+  async compactNow(options: { focus?: string } = {}): Promise<boolean> {
     if (this.controller) return false;
     const settings = resolveCompactionSettings(this.compactionSettings.enabled ? this.compactionSettings : { enabled: false });
     if (!settings.enabled) return false;
@@ -208,6 +228,7 @@ export class Agent {
       const outcome = await executeCompaction({
         messages: this.history,
         settings,
+        ...(options.focus?.trim() ? { focus: options.focus.trim() } : {}),
         ...(this.currentContextWindow !== undefined ? { contextWindow: this.currentContextWindow } : {}),
         model: this.currentModel,
         signal: ctl.signal,
@@ -229,6 +250,7 @@ export class Agent {
       }
       this.history.splice(0, this.history.length, ...outcome.messages);
       this.tracker.clearLastCall();
+      this.compactionState.mark = estimateMessagesChars(this.history) / 4;
       await this.append("compaction/run", {
         summary: outcome.summary,
         keepRecent: outcome.keepRecent,
@@ -278,7 +300,27 @@ export class Agent {
     return this.promptInput({ text, parts });
   }
 
-  private async promptInput(input: PromptInput): Promise<PromptResult> {
+  /**
+   * Waits for pending log writes and releases the session log (handle and writer lock). A prompt
+   * still running is cancelled first. Idempotent; the agent cannot be used to prompt afterwards.
+   */
+  close(): Promise<void> {
+    this.closing ??= (async () => {
+      this.controller?.abort();
+      await this.activeRun?.catch(() => {});
+      await this.log.close();
+    })();
+    return this.closing;
+  }
+
+  private promptInput(input: PromptInput): Promise<PromptResult> {
+    const run = this.runPrompts(input);
+    this.activeRun = run;
+    return run;
+  }
+
+  private async runPrompts(input: PromptInput): Promise<PromptResult> {
+    if (this.closing) throw new Error("Agent is closed.");
     if (this.controller) throw new Error("Agent is already running a prompt.");
     const controller = new AbortController();
     this.controller = controller;
@@ -350,11 +392,18 @@ export class Agent {
     const hooks = this.opts.hooks ?? {};
     const firstPrompt = !this.started;
     this.started = true;
-    const firstNewIndex = this.history.length;
 
     await this.log.writeHeader();
     await this.emit({ type: "agent_start" });
-    if (hooks.onPromptStart) {
+    const costBefore = this.tracker.knownCost;
+    let spendCheck: ((promptCost: number) => string | undefined) | undefined;
+    try {
+      spendCheck = await hooks.spendCheck?.();
+    } catch (err) {
+      this.internalError(err);
+    }
+    const overCap = spendCheck?.(0);
+    if (hooks.onPromptStart && overCap === undefined) {
       try {
         await hooks.onPromptStart({ sessionId: this.opts.sessionId });
       } catch (err) {
@@ -364,8 +413,10 @@ export class Agent {
 
     let outcome: LoopOutcome;
     try {
+      const aborted = createAbortedPromise(signal);
       const contextBlocks: string[] = [];
-      if (firstPrompt && hooks.onSessionStart) {
+      if (!this.sessionStartCalled && hooks.onSessionStart) {
+        this.sessionStartCalled = true;
         try {
           await hooks.onSessionStart();
         } catch (err) {
@@ -374,9 +425,13 @@ export class Agent {
       }
       for (const provider of this.opts.contextProviders ?? []) {
         const perPrompt = provider.scope === "prompt";
-        if (!firstPrompt && !perPrompt) continue;
+        if (!this.sessionContextPending && !perPrompt) continue;
+        if (signal.aborted) break;
         try {
-          contextBlocks.push(...(await provider.blocks(perPrompt ? input.text : undefined)));
+          // A provider that ignores the signal must still not keep a cancelled prompt waiting.
+          const blocks = await Promise.race([provider.blocks(perPrompt ? input.text : undefined, signal), aborted]);
+          if (blocks === ABORTED) break;
+          contextBlocks.push(...blocks);
         } catch (err) {
           this.internalError(err);
         }
@@ -389,52 +444,28 @@ export class Agent {
           ...(input.parts ?? [{ type: "text" as const, text: input.text }]),
         ],
       };
-      this.history.push(userMessage);
-      await this.emit({ type: "message_start", message: userMessage });
-      await this.emit({ type: "message_end", message: userMessage });
-      await this.append("user/message", {
-        text: input.text,
-        ...(input.parts !== undefined ? { parts: input.parts } : {}),
-        ...(contextBlocks.length > 0 ? { contextBlocks } : {}),
-      });
-
-      const env: LoopEnv = {
-        llm: this.opts.llm,
-        model: this.currentModel,
-        system: this.opts.system,
-        ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
-        tools: this.currentTools,
-        limits: {
-          maxTurns: this.opts.limits?.maxTurns ?? DEFAULT_MAX_TURNS,
-          ...(this.opts.limits?.maxCostUsd !== undefined ? { maxCostUsd: this.opts.limits.maxCostUsd } : {}),
-          ...(this.currentContextWindow !== undefined ? { contextWindow: this.currentContextWindow } : {}),
-          compaction: this.compactionSettings,
-          parallelTools: this.parallelTools,
-          ...(this.opts.limits?.prune !== undefined ? { prune: this.opts.limits.prune } : {}),
-          ...(this.opts.limits?.loopGuard !== undefined ? { loopGuard: this.opts.limits.loopGuard } : {}),
-        },
-        hooks,
-        messages: this.history,
-        usage: this.tracker,
-        ...(this.opts.costOf ? { costOf: this.opts.costOf } : {}),
-        now: this.now,
-        signal,
-        aborted: createAbortedPromise(signal),
-        emit: (event) => this.emit(event),
-        log: (type, data) => this.append(type, data),
-        internalError: (err) => this.internalError(err),
-        takeSteering: () => this.steeringQueue.splice(0),
-        hasSteering: () => this.steeringQueue.length > 0,
-        spillPath: (id) => this.outputPaths.get(id),
-        recordSpillPath: (id, p) => {
-          this.outputPaths.set(id, p);
-        },
-        ...(this.opts.compactWith ? { compactWith: this.opts.compactWith } : {}),
-      };
-      outcome = await runLoop(env);
+      // A message that cannot fit stays out of the history: once in, every later prompt would
+      // resend it and fail, and compaction cannot drop the newest message.
+      const refused = overCap ?? this.tooLargeError(userMessage);
+      if (refused !== undefined) {
+        this.started = !firstPrompt;
+        outcome = { stopReason: "error", error: refused, ...(overCap !== undefined ? { detail: "spend_cap" } : {}) };
+      } else {
+        this.sessionContextPending &&= signal.aborted;
+        this.history.push(userMessage);
+        await this.emit({ type: "message_start", message: userMessage });
+        await this.emit({ type: "message_end", message: userMessage });
+        await this.append("user/message", {
+          text: input.text,
+          ...(input.parts !== undefined ? { parts: input.parts } : {}),
+          ...(contextBlocks.length > 0 ? { contextBlocks } : {}),
+        });
+        const capped = spendCheck && (() => spendCheck(this.tracker.knownCost - costBefore));
+        outcome = await this.runLoopFor(signal, aborted, hooks, capped);
+      }
     } catch (err) {
       this.internalError(err);
-      outcome = { stopReason: "error", error: err instanceof Error ? err.message : String(err) };
+      outcome = { stopReason: "error", error: errorMessage(err) };
     }
 
     const result: PromptResult = {
@@ -450,13 +481,11 @@ export class Agent {
     await this.emit({ type: "agent_end", ...result });
 
     if (hooks.onTurnEnd) {
-      const thisPrompt = this.history.slice(firstNewIndex);
-      const finalAssistant = [...thisPrompt].reverse().find((m): m is AssistantMessage => m.role === "assistant");
       try {
         await hooks.onTurnEnd({
           sessionId: this.opts.sessionId,
           userText: input.text,
-          assistantText: textOf(finalAssistant),
+          assistantText: textOf(outcome.message),
           messages: this.history.slice(),
           stopReason: result.stopReason,
         });
@@ -465,6 +494,59 @@ export class Agent {
       }
     }
     return result;
+  }
+
+  private runLoopFor(
+    signal: AbortSignal,
+    aborted: LoopEnv["aborted"],
+    hooks: Partial<Hooks>,
+    spendCheck: LoopEnv["spendCheck"],
+  ): Promise<LoopOutcome> {
+    const env: LoopEnv = {
+      llm: this.opts.llm,
+      model: this.currentModel,
+      system: this.opts.system,
+      ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
+      tools: this.currentTools,
+      limits: {
+        maxTurns: this.opts.limits?.maxTurns ?? DEFAULT_MAX_TURNS,
+        ...(this.opts.limits?.maxCostUsd !== undefined ? { maxCostUsd: this.opts.limits.maxCostUsd } : {}),
+        ...(this.currentContextWindow !== undefined ? { contextWindow: this.currentContextWindow } : {}),
+        compaction: this.compactionSettings,
+        parallelTools: this.parallelTools,
+        ...(this.opts.limits?.prune !== undefined ? { prune: this.opts.limits.prune } : {}),
+        ...(this.opts.limits?.loopGuard !== undefined ? { loopGuard: this.opts.limits.loopGuard } : {}),
+      },
+      hooks,
+      messages: this.history,
+      compaction: this.compactionState,
+      usage: this.tracker,
+      ...(spendCheck ? { spendCheck } : {}),
+      ...(this.opts.costOf ? { costOf: this.opts.costOf } : {}),
+      now: this.now,
+      signal,
+      aborted,
+      emit: (event) => this.emit(event),
+      log: (type, data) => this.append(type, data),
+      internalError: (err) => this.internalError(err),
+      takeSteering: () => this.steeringQueue.splice(0),
+      hasSteering: () => this.steeringQueue.length > 0,
+      spillPath: (id) => this.outputPaths.get(id),
+      recordSpillPath: (id, p) => {
+        this.outputPaths.set(id, p);
+      },
+      ...(this.opts.compactWith ? { compactWith: this.opts.compactWith } : {}),
+    };
+    return runLoop(env);
+  }
+
+  private tooLargeError(message: Message): string | undefined {
+    const window = this.currentContextWindow;
+    if (window === undefined) return undefined;
+    const size = Math.ceil(estimateMessagesChars([message]) / 4);
+    const overhead = Math.ceil(this.opts.system.length / 4) + estimateToolSpecsTokens(this.currentTools);
+    if (overhead >= window || size <= window - overhead) return undefined;
+    return `This message is too large for the model's context window (about ${size} tokens, ${window - overhead} free). It was not sent: shorten it, or give the content as a file to read in parts.`;
   }
 
   private async emit(event: AgentEvent): Promise<void> {

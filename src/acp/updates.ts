@@ -26,7 +26,6 @@ export interface ToolCallSnapshot {
   toolCallId: string;
   title: string;
   kind: ToolKind;
-  rawInput?: unknown;
   locations?: { path: string }[];
 }
 
@@ -177,7 +176,6 @@ export class TurnTranslator {
       toolCallId,
       title: s.title,
       kind: s.kind,
-      ...(s.rawInput !== undefined ? { rawInput: s.rawInput } : {}),
       ...(s.locations ? { locations: s.locations } : {}),
     };
   }
@@ -192,7 +190,6 @@ export class TurnTranslator {
       toolCallId,
       status: "in_progress",
       title: s.title,
-      ...(s.rawInput !== undefined ? { rawInput: s.rawInput } : {}),
       ...(s.locations ? { locations: s.locations } : {}),
     });
   }
@@ -292,7 +289,6 @@ export class TurnTranslator {
         name,
         title,
         kind,
-        rawInput: args,
         ...(locations ? { locations } : {}),
         status: "pending",
       });
@@ -309,7 +305,6 @@ export class TurnTranslator {
       return;
     }
     known.title = title;
-    known.rawInput = args;
     if (locations) known.locations = locations;
     await this.send({
       sessionUpdate: "tool_call_update",

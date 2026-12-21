@@ -160,7 +160,9 @@ function redactValue(value: unknown, forced: boolean, depth: number): unknown {
     for (const [k, v] of Object.entries(value)) {
       // A secret-looking KEY masks everything under it — the JSON tool-args shape
       // (`{password: "hunter2"}`) where the bare value alone carries no recognizable pattern.
-      out[k] = redactValue(v, forced || looksSecretName(k), depth + 1);
+      // Base64 picture data is not text: a text rule that matches inside it would corrupt the image.
+      const image = k === "data" && (value as { type?: unknown }).type === "image";
+      out[k] = image ? v : redactValue(v, forced || looksSecretName(k), depth + 1);
     }
     return out;
   }

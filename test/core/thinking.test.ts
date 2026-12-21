@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { TurnTranslator } from "../../src/acp/updates";
-import { createRenderer } from "../../src/cli/render";
+import { createRenderer } from "../../src/cli/ui/render";
 import { makeAgent } from "../support/agent-helpers";
 
 describe("thinking in the loop", () => {

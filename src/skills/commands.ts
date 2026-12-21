@@ -3,7 +3,7 @@
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, extname, join } from "node:path";
-import { parseFrontmatter } from "./frontmatter";
+import { parseFrontmatter } from "../shared/frontmatter";
 
 export const COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 export const MAX_COMMAND_CHARS = 20_000;

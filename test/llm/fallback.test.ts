@@ -171,3 +171,50 @@ api_key_env = ""
     expect(() => parseConfig(bad, OPTS)).toThrow("llm.fallback.0.api_key_env");
   });
 });
+
+describe("fallback and cancel", () => {
+  const request = { model: "m", system: "", messages: [], tools: [] };
+  const done: StreamEvent = { type: "done", message: { role: "assistant", content: [] }, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, stopReason: "end_turn" };
+  const all = async (c: LlmClient, signal = new AbortController().signal) => {
+    const out: StreamEvent[] = [];
+    for await (const ev of c.stream(request, signal)) out.push(ev);
+    return out;
+  };
+
+  test("a cancel is not a provider failure", async () => {
+    let calls = 0;
+    let controller = new AbortController();
+    const primary: LlmClient = {
+      async *stream() {
+        calls++;
+        if (calls <= 3) {
+          controller.abort();
+          yield { type: "error", error: "aborted", kind: "network" };
+        } else yield done;
+      },
+    };
+    const chain = createFallbackLlmClient([{ client: primary }, { client: { async *stream() {} } }]);
+    for (let i = 0; i < 3; i++) {
+      controller = new AbortController();
+      expect(await all(chain, controller.signal)).toEqual([]);
+    }
+    expect((await all(chain))[0]?.type).toBe("done");
+    expect(calls).toBe(4);
+  });
+
+  test("with everything cooling, the stored error says its kind and how long is left", async () => {
+    let t = 0;
+    const limited: LlmClient = {
+      async *stream() {
+        yield { type: "error", error: "slow down", kind: "rate_limit", retryAfterMs: 60_000 };
+      },
+    };
+    const chain = createFallbackLlmClient([{ client: limited }], { now: () => t });
+    await all(chain);
+    t = 3_000;
+    const [ev] = await all(chain);
+    expect(ev).toMatchObject({ type: "error", kind: "rate_limit", retryAfterMs: 57_000 });
+    expect((ev as { error: string }).error).toContain("slow down");
+    expect((ev as { error: string }).error).toContain("57 s");
+  });
+});

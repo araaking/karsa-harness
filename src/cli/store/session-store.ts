@@ -1,0 +1,256 @@
+// Finding and reading the session folders on disk (for `chat --resume` and `trajectory export`).
+
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { parseSessionFolder, pickSessionFolder, sessionDir, sessionLogPath, sessionsRoot } from "../../config";
+import { replaySession, type LogEnvelope, type ReplayResult } from "../../core";
+import type { Usage } from "../../llm";
+import { CliError, errorMessage } from "../deps";
+
+export interface StoredSession {
+  /** The session folder (holds `session.jsonl`, `outputs/` and `reviews/`). */
+  dir: string;
+  logPath: string;
+  replay: ReplayResult;
+  /** Every envelope of the log, in order (the header is in `replay.header`). */
+  entries: LogEnvelope[];
+  /** The last line of the log was cut off. */
+  tornTail: boolean;
+  /** 1-based numbers of corrupt middle lines that were skipped (a damaged session still opens); empty when intact. */
+  skippedLines: number[];
+}
+
+/** The entries of a folder; none when it cannot be read. */
+export async function folderNames(root: string): Promise<string[]> {
+  try {
+    return await readdir(root);
+  } catch {
+    return [];
+  }
+}
+
+/** A session id or `last`, looked up in the sessions of `cwd`. Returns the session folder. */
+export async function findSessionDir(home: string, cwd: string, ref: string): Promise<string> {
+  const root = sessionsRoot(home, cwd);
+  const pick = pickSessionFolder(await folderNames(root), ref);
+  if (!pick.ok) throw new CliError(pick.error);
+  return join(root, pick.name);
+}
+
+/** True when `ref` is meant as a path rather than a session id: it ends in `.jsonl` or has a separator. */
+export function looksLikePath(ref: string): boolean {
+  return ref.endsWith(".jsonl") || ref.includes("/") || ref.includes("\\");
+}
+
+/**
+ * Resolves what the user typed to a session folder and log file: a session id or `last` (in the
+ * sessions of `cwd`), a path to a `session.jsonl`, or a path to a session folder.
+ */
+export async function resolveSessionRef(
+  home: string,
+  cwd: string,
+  ref: string,
+): Promise<{ dir: string; logPath: string }> {
+  if (!looksLikePath(ref)) {
+    const dir = await findSessionDir(home, cwd, ref);
+    return { dir, logPath: sessionLogPath(dir) };
+  }
+  const abs = isAbsolute(ref) ? ref : resolve(cwd, ref);
+  try {
+    if ((await stat(abs)).isDirectory()) return { dir: abs, logPath: sessionLogPath(abs) };
+  } catch {
+    throw new CliError(`No such file or folder: ${abs}`);
+  }
+  return { dir: dirname(abs), logPath: abs };
+}
+
+/**
+ * Reads and replays one session log. Does not change it. User-facing loads are TOLERANT by default:
+ * a corrupt line in the middle of the log is skipped (and listed in `skippedLines`) instead of making
+ * the whole session unreadable; pass `{ strict: true }` to fail on it.
+ */
+export async function readStoredSession(
+  dir: string,
+  logPath: string,
+  opts: { strict?: boolean } = {},
+): Promise<StoredSession> {
+  let text: string;
+  try {
+    text = await readFile(logPath, "utf8");
+  } catch (e) {
+    throw new CliError(`Cannot read the session log ${logPath}: ${errorMessage(e)}`);
+  }
+  const parsed = replaySession(text, { tolerant: opts.strict !== true });
+  if (!parsed.ok) throw new CliError(`${logPath}: ${parsed.error}`);
+  return {
+    dir,
+    logPath,
+    replay: parsed.replay,
+    entries: parsed.log.entries,
+    tornTail: parsed.log.tornTail,
+    skippedLines: parsed.log.skippedLines,
+  };
+}
+
+/** Loads a session to continue it. A torn last line is repaired by the log sink, under its lock. */
+export async function loadSessionForResume(home: string, cwd: string, ref: string): Promise<StoredSession> {
+  const dir = await findSessionDir(home, cwd, ref);
+  return readStoredSession(dir, sessionLogPath(dir));
+}
+
+/** Every project's session folders: those whose id is `ref`, and the newest one overall. */
+export async function scanSessionDirs(home: string, ref: string): Promise<{ hits: string[]; newest: string | undefined }> {
+  const base = join(home, "sessions");
+  const hits: string[] = [];
+  let newest: { name: string; dir: string } | undefined;
+  for (const rootName of await folderNames(base)) {
+    const root = join(base, rootName);
+    const names = await folderNames(root);
+    for (const name of names) {
+      if (!parseSessionFolder(name)) continue;
+      if (!newest || name > newest.name) newest = { name, dir: join(root, name) };
+    }
+    if (ref !== "last") {
+      const pick = pickSessionFolder(names, ref);
+      if (pick.ok) hits.push(join(root, pick.name));
+    }
+  }
+  return { hits, newest: newest?.dir };
+}
+
+/**
+ * Finds a session in ANY project folder: `last` is the newest folder name overall (the UTC
+ * timestamp prefix sorts across folders too); an id must match exactly one session overall.
+ */
+export async function findSessionDirAnywhere(home: string, ref: string): Promise<string> {
+  const { hits, newest } = await scanSessionDirs(home, ref);
+  if (ref === "last") {
+    if (!newest) throw new CliError("There are no sessions yet.");
+    return newest;
+  }
+  if (hits.length === 1) return hits[0]!;
+  if (hits.length > 1) {
+    throw new CliError(
+      `The session id "${ref}" matches more than one session:\n${hits.map((h) => `  ${h}`).join("\n")}\nUse the folder path to pick one.`,
+    );
+  }
+  throw new CliError(`No session "${ref}" found in any project folder.`);
+}
+
+/**
+ * Resolves a chat `--resume` reference: a path to a log/folder, `last` (the newest session in ANY
+ * project), an id in this folder's sessions, or (fallback) an id in any other project. The
+ * returned session keeps its own header `cwd`, so the caller should run the session in that folder.
+ *
+ * A session FOUND in this folder whose log fails to load surfaces that error as-is: falling back
+ * to another project's session with the same id would silently continue the wrong conversation.
+ */
+export async function loadSessionForChat(home: string, cwd: string, ref: string): Promise<StoredSession> {
+  if (looksLikePath(ref)) {
+    const { dir, logPath } = await resolveSessionRef(home, cwd, ref);
+    return readStoredSession(dir, logPath);
+  }
+  const here = ref === "last" ? undefined : pickSessionFolder(await folderNames(sessionsRoot(home, cwd)), ref);
+  const dir = here?.ok ? join(sessionsRoot(home, cwd), here.name) : await findSessionDirAnywhere(home, ref);
+  return readStoredSession(dir, sessionLogPath(dir));
+}
+
+/** Parses a `--at <seq>` branch point; `undefined` means the whole log. */
+export function parseBranchAt(value: string | undefined, lastSeq: number): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0) throw new CliError(`--at must be a whole number >= 0 (got "${value}").`, 2);
+  if (n > lastSeq) throw new CliError(`--at ${n} is past the end of the log (last seq ${lastSeq}).`, 2);
+  return n;
+}
+
+export interface BranchOptions {
+  newId: string;
+  nowMs: number;
+  /** Copy entries up to this `seq` (default: the whole log). Must not exceed the log's last seq. */
+  atSeq?: number;
+}
+
+/**
+ * Branches a session: a NEW session folder whose log is the parent's header (new id, `parentId`
+ * and `branchFromSeq` recorded) plus the copied entry prefix. Continuing the branch appends to
+ * the branch log only; the parent is untouched. Compaction entries inside the prefix replay
+ * exactly as they did in the parent.
+ */
+export async function branchStoredSession(
+  home: string,
+  stored: StoredSession,
+  opts: BranchOptions,
+): Promise<StoredSession> {
+  const atSeq = opts.atSeq;
+  const entries = atSeq !== undefined ? stored.entries.filter((e) => e.seq <= atSeq) : stored.entries;
+  const lastSeq = entries.length > 0 ? entries[entries.length - 1]!.seq : 0;
+  const header = {
+    ...stored.replay.header,
+    id: opts.newId,
+    createdAt: opts.nowMs,
+    parentId: stored.replay.header.id,
+    branchFromSeq: lastSeq,
+  };
+  const dir = sessionDir(home, header.cwd, opts.newId, opts.nowMs);
+  const logPath = sessionLogPath(dir);
+  try {
+    // Private like the logs the session sink writes: folder 0700, log 0600 (POSIX; ignored on Windows).
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const text = `${[JSON.stringify(header), ...entries.map((e) => JSON.stringify(e))].join("\n")}\n`;
+    // `wx`: a (timestamp, id) collision must fail loudly instead of overwriting an existing log.
+    await writeFile(logPath, text, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  } catch (e) {
+    throw new CliError(`Cannot create the branch in ${dir}: ${errorMessage(e)}`);
+  }
+  return readStoredSession(dir, logPath);
+}
+
+export interface SeedOptions {
+  newId: string;
+  nowMs: number;
+  model: string;
+  /** The first message of the new session. */
+  text: string;
+  /** What writing `text` cost, so the new session's totals include it. */
+  spent?: { usage: Usage; cost: number | undefined; droppedMessages: number };
+}
+
+/**
+ * A NEW session that continues `parent` from one message instead of its log (`/handoff`). The
+ * header records `parentId`, as a branch does; the parent is not touched.
+ */
+export async function createSeededSession(home: string, parent: StoredSession, opts: SeedOptions): Promise<StoredSession> {
+  const { newId, nowMs, spent } = opts;
+  const { cwd, id } = parent.replay.header;
+  const header = { type: "session", version: 1, id: newId, createdAt: nowMs, cwd, model: opts.model, parentId: id };
+  const entries = [
+    // Replaying a compaction of an empty history changes nothing; it carries the cost.
+    ...(spent
+      ? [
+          {
+            type: "compaction/run",
+            data: {
+              summary: `Handoff from session ${id}.`,
+              keepRecent: 1,
+              droppedMessages: spent.droppedMessages,
+              via: "llm",
+              usage: spent.usage,
+              ...(spent.cost !== undefined ? { cost: spent.cost } : {}),
+            },
+          },
+        ]
+      : []),
+    { type: "user/message", data: { text: opts.text } },
+  ].map((entry, i) => ({ type: entry.type, seq: i + 1, time: nowMs, data: entry.data }));
+  const dir = sessionDir(home, cwd, newId, nowMs);
+  const logPath = sessionLogPath(dir);
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const text = `${[header, ...entries].map((line) => JSON.stringify(line)).join("\n")}\n`;
+    await writeFile(logPath, text, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  } catch (e) {
+    throw new CliError(`Cannot create the new session in ${dir}: ${errorMessage(e)}`);
+  }
+  return readStoredSession(dir, logPath);
+}

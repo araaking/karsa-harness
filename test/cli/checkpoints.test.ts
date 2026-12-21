@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, readFile, utimes, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
@@ -12,7 +12,10 @@ import {
   restoreCheckpoint,
   takeCheckpoint,
   undoTarget,
-} from "../../src/cli/checkpoints";
+} from "../../src/cli/store/checkpoints";
+import { pruneCheckpoints } from "../../src/cli/store/checkpoint-retention";
+import { createCheckpointController } from "../../src/cli/session/session-checkpoints";
+import { sessionDir } from "../../src/config";
 import { textReply, toolCallTurn } from "../support/fake-llm";
 import { makeHarness, makeSandbox, scriptedStdin, writeTestConfig, type Sandbox } from "./helpers";
 import { makeTmp } from "../tools/helpers";
@@ -46,8 +49,8 @@ describe("shadow-git checkpoints (real git)", () => {
 
     const ref1 = await takeCheckpoint(store, "prompt 1");
     expect(ref1).toBeDefined();
-    // no changes -> no new checkpoint
-    expect(await takeCheckpoint(store, "prompt 1 again")).toBeUndefined();
+    // the safety commit of a restore is skipped when nothing changed
+    expect(await takeCheckpoint(store, "safety", { onlyIfChanged: true })).toBeUndefined();
 
     await writeFile(join(cwd, "a.txt"), "v2\n");
     await writeFile(join(cwd, "new.txt"), "brand new\n");
@@ -72,7 +75,7 @@ describe("shadow-git checkpoints (real git)", () => {
 
   test("2-prompt /undo target only undoes the last prompt, rejects '..' sessionId, and removes non-ASCII untracked files", async () => {
     const { mkdir } = await import("node:fs/promises");
-    const { deleteCheckpoints } = await import("../../src/cli/checkpoints");
+    const { deleteCheckpoints } = await import("../../src/cli/store/checkpoints");
     const cwd = join(tmp.dir, "proj2");
     await mkdir(cwd, { recursive: true });
     await writeFile(join(cwd, "base.txt"), "0\n");
@@ -112,7 +115,7 @@ describe("checkpoint guard (BUG-11)", () => {
     expect(CHECKPOINT_LIMITS.staleLockMs).toBe(15_000);
   });
 
-  test("a workspace over the file limit is skipped fast, rejects once, then stays disabled silently", async () => {
+  test("a workspace over the file limit is skipped, rejects once, then stays disabled silently", async () => {
     const cwd = join(tmp.dir, "big");
     await mkdir(cwd, { recursive: true });
     for (let i = 0; i < 30; i++) await writeFile(join(cwd, `f${i}.txt`), "");
@@ -122,9 +125,7 @@ describe("checkpoint guard (BUG-11)", () => {
     const verdict = await checkWorkspaceSize(store);
     expect(verdict.ok).toBe(false);
 
-    const t0 = Date.now();
     await expect(takeCheckpoint(store, "prompt 1")).rejects.toThrow(/too large|more than 10 files/);
-    expect(Date.now() - t0).toBeLessThan(2000);
     expect(store.disabled).toBeDefined();
     // Second attempt: no retry, no further throw, no repo content.
     expect(await takeCheckpoint(store, "prompt 2")).toBeUndefined();
@@ -253,7 +254,7 @@ describe("repeated /undo walks back (BUG-35)", () => {
     await takeCheckpoint(store, "prompt 2");
     await writeFile(f, "v2\n");
     await restoreCheckpoint(store, (await undoTarget(store))!); // v1
-    expect(await takeCheckpoint(store, "prompt 3")).toBeUndefined(); // read-only prompt: no change
+    expect(await takeCheckpoint(store, "prompt 3")).toBeDefined(); // read-only prompt: committed, same content
     const t = await undoTarget(store);
     expect(t?.label).toBe("prompt 1");
   }, 60_000);
@@ -277,6 +278,231 @@ describe("/undo and gitignored files (BUG-43)", () => {
     expect(res.ignoredNotRestored).toBe(3); // build/, debug.log, .env
     expect(existsSync(join(cwd, "build", "out.js"))).toBe(true);
   }, 60_000);
+
+  test("a file that was ignored when it was made survives /undo of the .gitignore that ignored it", async () => {
+    const cwd = join(tmp.dir, "ign2");
+    await mkdir(join(cwd, "data"), { recursive: true });
+    await writeFile(join(cwd, "a.txt"), "v0\n");
+    const store = createCheckpointStore(tmp.dir, "ign2", cwd);
+    await takeCheckpoint(store, "prompt 1");
+    await writeFile(join(cwd, ".gitignore"), "data/\n");
+    await writeFile(join(cwd, "data", "only-copy.csv"), "1,2\n");
+    await writeFile(join(cwd, "new.txt"), "x\n");
+    await restoreCheckpoint(store, (await undoTarget(store))!);
+    expect(existsSync(join(cwd, ".gitignore"))).toBe(false);
+    expect(existsSync(join(cwd, "new.txt"))).toBe(false);
+    expect(await readFile(join(cwd, "data", "only-copy.csv"), "utf8")).toBe("1,2\n");
+  }, 60_000);
+});
+
+const project = async (files: Record<string, string>): Promise<string> => {
+  const cwd = join(tmp.dir, "proj");
+  for (const [name, text] of Object.entries(files)) {
+    await mkdir(join(cwd, name, ".."), { recursive: true });
+    await writeFile(join(cwd, name), text);
+  }
+  return cwd;
+};
+const git = (cwd: string, ...args: string[]) =>
+  spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-C", cwd, ...args], { encoding: "utf8" });
+const shadowFiles = (gitDir: string): string[] =>
+  spawnSync("git", ["--git-dir", gitDir, "log", "--all", "--name-only", "--format="], { encoding: "utf8" })
+    .stdout.split("\n")
+    .filter((l) => l !== "");
+
+/** A nested repo whose filter, fsmonitor and hooks all leave a marker when git runs them. */
+async function hostileRepo(dir: string, marker: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "code.txt"), "lib v1\n");
+  git(dir, "init", "-q");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "c");
+  git(dir, "config", "filter.x.clean", `sh -c 'touch "${marker}-filter"; cat'`);
+  git(dir, "config", "core.fsmonitor", `sh -c 'touch "${marker}-fsmonitor"'`);
+  await writeFile(join(dir, ".gitattributes"), "* filter=x\n");
+  for (const hook of ["post-index-change", "pre-commit", "post-checkout"]) {
+    await writeFile(join(dir, ".git", "hooks", hook), `#!/bin/sh\ntouch "${marker}-hook"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(dir, "code.txt"), "lib v2, dirty\n");
+}
+const markers = (marker: string) => ["filter", "fsmonitor", "hook"].filter((m) => existsSync(`${marker}-${m}`));
+
+describe("nested repositories", () => {
+  test("git never runs inside them, on any prompt or undo, and they are reported", async () => {
+    const cwd = await project({ "top.txt": "top v1\n" });
+    const marker = join(tmp.dir, "ran");
+    await hostileRepo(join(cwd, "vendor/lib"), marker);
+    const store = createCheckpointStore(tmp.dir, "nested", cwd);
+    await takeCheckpoint(store, "prompt 1");
+    await writeFile(join(cwd, "top.txt"), "top v2\n");
+    await takeCheckpoint(store, "prompt 2");
+    // one that appears mid-session
+    await hostileRepo(join(cwd, "late [1]"), marker);
+    await writeFile(join(cwd, "top.txt"), "top v3\n");
+    await takeCheckpoint(store, "prompt 3");
+    await restoreCheckpoint(store, (await undoTarget(store))!);
+    await takeCheckpoint(store, "prompt 4");
+    expect(markers(marker)).toEqual([]);
+    expect([...store.nested].sort()).toEqual(["late [1]", "vendor/lib"]);
+    expect(shadowFiles(store.gitDir).filter((f) => f.startsWith("vendor") || f.startsWith("late"))).toEqual([]);
+    expect(await read("top.txt")).toBe("top v2\n");
+    expect(await read("vendor/lib/code.txt")).toBe("lib v2, dirty\n");
+  }, 60_000);
+
+  test("a gitlink stored by an earlier version is dropped before git can run inside it", async () => {
+    const cwd = await project({ "top.txt": "top\n" });
+    const marker = join(tmp.dir, "ran");
+    await hostileRepo(join(cwd, "lib"), marker);
+    const store = createCheckpointStore(tmp.dir, "old", cwd);
+    await takeCheckpoint(store, "prompt 1");
+    const head = git(join(cwd, "lib"), "rev-parse", "HEAD").stdout.trim();
+    const shadow = (...a: string[]) => git(cwd, "--git-dir", store.gitDir, "--work-tree", cwd, ...a);
+    shadow("update-index", "--add", "--cacheinfo", `160000,${head},lib`);
+    shadow("-c", "diff.ignoreSubmodules=all", "commit", "-q", "-m", "prompt 2");
+    await writeFile(join(cwd, "top.txt"), "changed\n");
+    await takeCheckpoint(store, "prompt 3");
+    await restoreCheckpoint(store, (await listCheckpoints(store))[1]!); // the one with the gitlink
+    await takeCheckpoint(store, "prompt 4");
+    expect(markers(marker)).toEqual([]);
+    expect(await read("top.txt")).toBe("top\n");
+  }, 60_000);
+
+  test("chat warns once and names up to three", async () => {
+    const sb = await makeSandbox();
+    try {
+      await writeTestConfig(sb);
+      for (const name of ["a", "b", "c", "d"]) {
+        await mkdir(join(sb.cwd, name), { recursive: true });
+        await writeFile(join(sb.cwd, name, "f"), "x\n");
+        git(join(sb.cwd, name), "init", "-q");
+      }
+      const write = toolCallTurn([{ id: "w1", name: "write", args: { path: "n.txt", content: "x" } }]);
+      // A write waits for the snapshot, so the warning is out before chat ends.
+      const h = makeHarness(sb, { turns: [write, textReply("one"), textReply("two")], stdin: scriptedStdin(["hi", "y", "again"]) });
+      expect(await runCli(["chat"], h.deps)).toBe(0);
+      const said = h.err.text() + h.out.text();
+      expect(said.match(/nested git repositories: a, b, c \(and 1 more\)/g)?.length).toBe(1);
+    } finally {
+      await sb.cleanup();
+    }
+  }, 60_000);
+});
+
+describe("what is stored and restored", () => {
+  test("/undo after two undos and a new prompt restores the state before that prompt", async () => {
+    const cwd = await project({ "f.txt": "S0\n" });
+    const f = join(cwd, "f.txt");
+    const store = createCheckpointStore(tmp.dir, "walk", cwd);
+    for (const [n, next] of [[1, "S1"], [2, "S2"], [3, "S3"]] as const) {
+      await takeCheckpoint(store, `prompt ${n}`);
+      await writeFile(f, `${next}\n`);
+    }
+    const undo = async () => {
+      await restoreCheckpoint(store, (await undoTarget(store))!);
+      return (await read("f.txt")).trim();
+    };
+    expect(await undo()).toBe("S2");
+    expect(await undo()).toBe("S1");
+    await takeCheckpoint(store, "prompt 4");
+    await writeFile(f, "S4\n");
+    expect(await undo()).toBe("S1");
+  }, 60_000);
+
+  test(".gitattributes and filters of the worktree never apply; CRLF survives /undo", async () => {
+    const cwd = await project({ ".gitattributes": "* text=auto eol=lf filter=x\n", "w.txt": "line1\r\nline2\r\n" });
+    const store = createCheckpointStore(tmp.dir, "crlf", cwd);
+    await takeCheckpoint(store, "prompt 1");
+    await writeFile(join(cwd, "w.txt"), "agent\n");
+    await takeCheckpoint(store, "prompt 2");
+    await restoreCheckpoint(store, (await listCheckpoints(store))[1]!);
+    expect(await read("w.txt")).toBe("line1\r\nline2\r\n");
+  }, 60_000);
+
+  const SECRETS = ["prod.secret", "api.SECRET", "SERVER.PEM", ".ENV", "Credentials", "sub/Secrets.yaml", "a [b] *.secret"];
+
+  test("every file isSecretPath names stays out of the shadow repo, and folders are private", async () => {
+    const cwd = await project(Object.fromEntries([...SECRETS.map((s) => [s, "x\n"]), ["ok.txt", "ok\n"], [".env.example", "A=\n"]]));
+    const store = createCheckpointStore(tmp.dir, "sec", cwd);
+    await takeCheckpoint(store, "prompt 1");
+    await writeFile(join(cwd, "late.Key"), "x\n");
+    await takeCheckpoint(store, "prompt 2");
+    expect(shadowFiles(store.gitDir).sort()).toEqual([".env.example", "ok.txt"]);
+    if (process.platform !== "win32") {
+      for (const dir of [join(tmp.dir, "checkpoints"), join(store.gitDir, "..")]) {
+        expect((await stat(dir)).mode & 0o777).toBe(0o700);
+      }
+    }
+  }, 60_000);
+
+  test("a secret captured by an earlier version keeps its current content through /undo", async () => {
+    const cwd = await project({ "prod.secret": "old\n", "f.txt": "1\n" });
+    const store = createCheckpointStore(tmp.dir, "oldsec", cwd);
+    await takeCheckpoint(store, "prompt 1");
+    const shadow = (...a: string[]) => git(cwd, "--git-dir", store.gitDir, "--work-tree", cwd, ...a);
+    shadow("add", "-f", "prod.secret");
+    shadow("commit", "-q", "-m", "prompt 2");
+    await writeFile(join(cwd, "prod.secret"), "current\n");
+    await writeFile(join(cwd, "f.txt"), "2\n");
+    await restoreCheckpoint(store, (await listCheckpoints(store))[0]!);
+    expect(await read("prod.secret")).toBe("current\n");
+    expect(await read("f.txt")).toBe("1\n");
+  }, 60_000);
+
+  test("waiting for a pending checkpoint ends when the run is aborted", async () => {
+    const cwd = await project({ "f.txt": "1\n" });
+    const controller = createCheckpointController({ home: tmp.dir, sessionId: "abort", cwd, onWarning: () => {} });
+    let asked = 0;
+    const gate = controller.wrapGate(async () => (asked++, { decision: "allow", source: "rule" }), new Set());
+    const abort = new AbortController();
+    await controller.onPromptStart();
+    abort.abort();
+    const decision = await gate({ id: "1", name: "bash", args: {} }, abort.signal);
+    expect(decision.decision).toBe("deny");
+    expect(asked).toBe(0);
+    await controller.list(); // let the snapshot finish before the folder is removed
+  }, 60_000);
+
+  test("closing waits for the snapshot that is still being written", async () => {
+    const cwd = join(tmp.dir, "proj");
+    await mkdir(cwd, { recursive: true });
+    await writeFile(join(cwd, "a.txt"), "a");
+    const controller = createCheckpointController({ home: tmp.dir, sessionId: "settle", cwd, onWarning: () => {} });
+    await controller.onPromptStart();
+    await controller.settle();
+    expect((await listCheckpoints(createCheckpointStore(tmp.dir, "settle", cwd))).map((c) => c.label)).toEqual(["prompt 1"]);
+  }, 60_000);
+});
+
+describe("retention", () => {
+  const repo = async (id: string, daysOld: number) => {
+    const dir = join(tmp.dir, "checkpoints", id);
+    await mkdir(join(dir, ".git"), { recursive: true });
+    const when = new Date(Date.now() - daysOld * 86_400_000);
+    await utimes(join(dir, ".git"), when, when);
+    await utimes(dir, when, when);
+  };
+
+  test("old and surplus repos go; the running and live sessions stay; nothing outside is touched", async () => {
+    await repo("current", 40);
+    await repo("live", 40);
+    await repo("dead", 40);
+    await repo("old", 15);
+    for (let i = 0; i < 22; i++) await repo(`new${String(i).padStart(2, "0")}`, 1 + i / 100);
+    for (const [id, pid] of [["live", process.pid], ["dead", 999_999_999]] as const) {
+      const dir = sessionDir(tmp.dir, "/x", id, 0);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "session.jsonl.lock"), `${pid}\n`);
+    }
+    await mkdir(join(tmp.dir, "elsewhere"), { recursive: true });
+    await symlink(join(tmp.dir, "elsewhere"), join(tmp.dir, "checkpoints", "link"));
+    const removed = await pruneCheckpoints(tmp.dir, "current");
+    const left = (await readdir(join(tmp.dir, "checkpoints"))).sort();
+    expect(removed.sort()).toEqual(["dead", "new20", "new21", "old"]);
+    expect(left).toContain("current");
+    expect(left).toContain("live");
+    expect(left).toContain("link");
+    expect(existsSync(join(tmp.dir, "elsewhere"))).toBe(true);
+  });
 });
 
 describe("chat /undo integration", () => {

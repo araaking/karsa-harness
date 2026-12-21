@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { runCli } from "../../src/cli";
-import { shellBaseEnv } from "../../src/cli/session";
+import { shellBaseEnv } from "../../src/cli/session/session";
 import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 import { textReply, toolCallTurn } from "../support/fake-llm";
 
