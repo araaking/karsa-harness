@@ -1,26 +1,47 @@
-// `karsa chat`: an interactive loop on plain readline.
+// `karsa chat`: interactive terminal chat loop (rich inline ANSI on TTY, plain text on pipes).
 
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { extname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { formatListedSession, listStoredSessions } from "./acp-store";
-import { sniffImageBytes, type AskPermission, type AskUser } from "../core";
+import { DEFAULT_COMPACTION, projectSkillsDir } from "../config";
+import {
+  DEFAULT_COMPACTION_SETTINGS,
+  estimateMessagesChars,
+  sniffImageBytes,
+  type AskPermission,
+  type AskUser,
+  type Message,
+} from "../core";
 import { imageByteLimitForConfig } from "./llm";
 import { formatRegistryHelp, parseSlashInput } from "./commands";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { createTerminalAsk } from "./ask";
-import { createLineReader } from "./io";
+import { createLineReader, type LineReader } from "./io";
+import {
+  buildMcpAddSpec,
+  collectMcpEntries,
+  describeMcpServer,
+  formatMcpEntries,
+  removeMcpServer,
+  setMcpServerEnabled,
+  upsertMcpServer,
+} from "./mcp";
 import { createNotices } from "./notices";
+import { interactiveSelect, isRawTty, PromptCancelledError, renderBanner, style } from "./prompt-ui";
 import { createRenderer } from "./render";
 import { createSessionHost, type SessionHost } from "./session-host";
 import { loadCliConfig, parseSessionMode } from "./session";
+import { formatListedSession, listStoredSessions, type ListedSession } from "./acp-store";
 import {
   branchStoredSession,
   loadSessionForChat,
   parseBranchAt,
   type StoredSession,
 } from "./session-store";
+import { resolveFolderTrust } from "./session-toolset";
+import { formatSkillsList, installSkillSource, listInstalledSkills, removeUserSkill } from "./skills";
 
 export const CHAT_HELP = `Usage: karsa chat [options]
 
@@ -45,7 +66,10 @@ Options:
 In the chat:
   /help                 List the commands
   /sessions             List this folder's sessions
+  /resume [id|last]     Pick an earlier session interactively, or switch to one by id/path
   /compact              Compact the earlier conversation into a summary, freeing the window
+  /skills [subcmd]      List, add (<path|url>), view, or remove user skills
+  /mcp [subcmd]         List, add, enable, disable, or remove MCP servers
   /checkpoints          List workspace checkpoints (taken automatically at each prompt)
   /undo                 Restore the workspace to before the last prompt; repeat it to go
                         further back (gitignored and secret files are not restored)
@@ -61,15 +85,18 @@ keeping (memory, skills). See [review] in the config; it can be turned off.
 `;
 
 export const CHAT_COMMANDS_HELP = `Commands:
-  /help        Show this list
-  /sessions    List this folder's sessions (resume one with: karsa chat --resume <id>)
-  /compact     Compact the earlier conversation into a summary, freeing the context window
-  /checkpoints List workspace checkpoints (automatic at each prompt)
-  /undo        Restore the workspace files to before the last prompt (repeat to go further
-               back; gitignored and secret files are not restored)
-  /plan        Toggle read-only plan mode (/plan on|off|status)
-  /queue <msg> Queue a follow-up prompt (/dequeue clears queued follow-ups)
-  /exit        Leave the chat (also /quit, or Ctrl+C at the prompt)
+  /help                 Show this list
+  /sessions             List this folder's sessions
+  /resume [id|last]     Pick an earlier session (arrow keys on a TTY) or switch by id/path
+  /compact              Compact the earlier conversation into a summary, freeing context
+  /skills [subcmd]      Manage skills: list | add <path|url> [--force] | view <name> | remove <name>
+  /mcp [subcmd]         Manage MCP: list | add <name> <url|cmd...> | enable/disable/remove <name>
+  /checkpoints          List workspace checkpoints (automatic at each prompt)
+  /undo                 Restore the workspace files to before the last prompt (repeat to go
+                        further back; gitignored and secret files are not restored)
+  /plan                 Toggle read-only plan mode (/plan on|off|status)
+  /queue <msg>          Queue a follow-up prompt (/dequeue clears queued follow-ups)
+  /exit                 Leave the chat (also /quit, or Ctrl+C at the prompt)
 Ctrl+C while the model is working stops that turn.
 Anything else you type is sent to the model (while running in a terminal, lines you type steer the turn).`;
 
@@ -122,6 +149,9 @@ export const CHAT_COMMAND_NAMES: ReadonlySet<string> = new Set([
   "undo",
   "checkpoints",
   "sessions",
+  "resume",
+  "skills",
+  "mcp",
   "plan",
   "queue",
   "dequeue",
@@ -142,20 +172,95 @@ async function pathExists(p: string): Promise<boolean> {
   }
 }
 
+function shortCwd(cwd: string, home?: string): string {
+  let shown = cwd;
+  if (home && cwd.startsWith(home)) shown = `~${cwd.slice(home.length)}`;
+  if (shown.length <= 44) return shown;
+  const leaf = basename(shown);
+  const parent = basename(dirname(shown));
+  return parent && parent !== shown ? `…/${parent}/${leaf}` : `…/${shown.slice(-40)}`;
+}
+
+function formatShortAge(iso: string, nowMs: number): string {
+  const diffS = Math.max(0, Math.round((nowMs - Date.parse(iso)) / 1000));
+  if (!Number.isFinite(diffS)) return iso.slice(0, 10);
+  if (diffS < 60) return `${diffS}s ago`;
+  if (diffS < 3600) return `${Math.floor(diffS / 60)}m ago`;
+  if (diffS < 86400) return `${Math.floor(diffS / 3600)}h ago`;
+  if (diffS < 86400 * 14) return `${Math.floor(diffS / 86400)}d ago`;
+  return iso.slice(0, 10);
+}
+
+function splitCommandArgs(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | undefined;
+  let inTok = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inTok = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inTok) {
+        out.push(cur);
+        cur = "";
+        inTok = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inTok = true;
+  }
+  if (inTok) out.push(cur);
+  return out;
+}
+
+function previewResumedMessages(messages: readonly Message[], limit = 4): string[] {
+  const picked: string[] = [];
+  for (let i = messages.length - 1; i >= 0 && picked.length < limit; i--) {
+    const m = messages[i]!;
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    const text = m.content
+      .filter((c): c is { type: "text"; text: string } => c.type === "text")
+      .map((c) => c.text)
+      .filter((t) => !t.startsWith("<environment>") && !t.startsWith("<skills>") && !t.startsWith("<project_instructions>") && !t.startsWith("<memory"))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!text) continue;
+    const clipped = text.length > 96 ? `${text.slice(0, 93)}...` : text;
+    picked.unshift(`  ${m.role === "user" ? "you" : "karsa"}: ${clipped}`);
+  }
+  return picked;
+}
+
 export async function chatCommand(args: string[], deps: CliDeps): Promise<number> {
   const { values } = parseArgs({ args, options: CHAT_OPTIONS, allowPositionals: false, strict: true });
   if (values.help) {
     deps.stdout.write(CHAT_HELP);
     return 0;
   }
-  const out = (s: string) => void deps.stdout.write(`${s}\n`);
-  const warn = (m: string) => void deps.stderr.write(`warning: ${m}\n`);
+  const color = deps.stdout.isTTY === true && deps.env.NO_COLOR === undefined;
+  const pretty = color;
+  const rawTty = isRawTty(deps.stdin, deps.stdout);
+  const s = style(color);
+  const out = (line: string) => void deps.stdout.write(`${line}\n`);
+  const warn = (m: string) =>
+    void deps.stderr.write(pretty ? `${s.yellow("⚠")} ${s.dim(m)}\n` : `warning: ${m}\n`);
 
   const loaded = await loadCliConfig(deps);
   if (values.list === true) {
     const page = await listStoredSessions(loaded.home, { cwd: deps.cwd, offset: 0, limit: 50 });
     if (page.sessions.length === 0) out(`No sessions for ${deps.cwd} yet.`);
-    for (const s of page.sessions) out(formatListedSession(s));
+    for (const row of page.sessions) out(formatListedSession(row));
     return 0;
   }
   let resume: StoredSession | undefined;
@@ -176,16 +281,36 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     resume = await loadSessionForChat(loaded.home, deps.cwd, values.resume);
   }
 
-  if (resume && resume.skippedLines.length > 0) {
-    const lines = resume.skippedLines.slice(0, 5).map((n) => `line ${n}`).join(", ");
-    warn(
-      `skipped ${resume.skippedLines.length} corrupt line(s) in the session log (${lines}${resume.skippedLines.length > 5 ? ", ..." : ""}); the rest was loaded, nothing was deleted.`,
-    );
-  }
+  let activeReader: LineReader | undefined;
+  let offActiveReader: (() => void) | undefined;
+  let onInterruptRef: ((signal?: NodeJS.Signals) => void) = () => {};
+  const ensureReader = (): LineReader => {
+    if (!activeReader) {
+      activeReader = createLineReader(deps.stdin, deps.stdout);
+      offActiveReader = activeReader.onInterrupt((sig?: NodeJS.Signals) => onInterruptRef(sig));
+    }
+    return activeReader;
+  };
+  const releaseReader = (): void => {
+    offActiveReader?.();
+    offActiveReader = undefined;
+    if (activeReader) {
+      activeReader.close();
+      activeReader = undefined;
+    }
+  };
+  const readerProxy: LineReader = {
+    readLine: (prompt, signal) => ensureReader().readLine(prompt, signal),
+    onInterrupt: (handler) => ensureReader().onInterrupt(handler),
+    print: (line, fallback) => {
+      if (activeReader) activeReader.print(line, fallback);
+      else fallback.write(`${line}\n`);
+    },
+    close: releaseReader,
+  };
 
-  const reader = createLineReader(deps.stdin, deps.stdout);
   let renderer: ReturnType<typeof createRenderer> | undefined;
-  const rawAsk = createTerminalAsk({ reader, out: deps.stdout, breakLine: () => renderer?.breakLine() });
+  const rawAsk = createTerminalAsk({ reader: readerProxy, out: deps.stdout, breakLine: () => renderer?.breakLine(), color });
   let steerPause: (() => void) | undefined;
   let steerResume: (() => void) | undefined;
   const ask: AskPermission = async (req, signal) => {
@@ -200,15 +325,15 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     steerPause?.();
     try {
       renderer?.breakLine();
-      out(`Question: ${req.question}`);
+      out(pretty ? `${s.cyan("?")} ${s.bold(req.question)}` : `Question: ${req.question}`);
       const options = req.options ?? [];
-      options.forEach((o, i) => out(`  ${i + 1}) ${o.label}`));
+      options.forEach((o, i) => out(pretty ? `  ${s.cyan(`${i + 1})`)} ${o.label}` : `  ${i + 1}) ${o.label}`));
       const allowFree = req.allowFreeText !== false;
       const hint =
         options.length > 0
           ? `Answer (1-${options.length}${allowFree ? " or text" : ""}, empty to cancel): `
           : "Answer (empty to cancel): ";
-      const line = await reader.readLine(hint, signal);
+      const line = await ensureReader().readLine(hint, signal);
       if (line === undefined || signal.aborted) return { kind: "cancelled" };
       const t = line.trim();
       if (t === "") return { kind: "cancelled" };
@@ -225,309 +350,546 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     }
   };
 
-  // Background review notices never interleave with a turn being rendered.
-  let notices: ReturnType<typeof createNotices> | undefined;
-  let host: SessionHost;
-  try {
-    host = await createSessionHost({
-      deps,
-      loaded,
-      session: {
-        mode: "interactive",
-        allow: values.allow ?? [],
-        allowAll: values["allow-all"] === true,
-        ...(values.model !== undefined ? { model: values.model } : {}),
-        ...(parseSessionMode(values.mode) !== undefined ? { sessionMode: parseSessionMode(values.mode) } : {}),
-        // A session resumed from another folder runs in its own folder (tools, memory, rules).
-        ...(resume?.replay.header.cwd ? { cwd: resume.replay.header.cwd } : {}),
-        ...(resume ? { resume } : {}),
-      },
-      transport: {
-        ask,
-        askUser,
-        notice: (line) => notices?.push(line),
-        warn,
-        emit: (event) => renderer?.listener(event),
-      },
-      features: { checkpoints: true, review: true, steering: true },
-    });
-  } catch (e) {
-    reader.close();
-    throw e;
-  }
-  const { session } = host;
-
-  const { agent } = session;
-  const noArgs = (name: string, fn: () => { handled: true; output?: string; exit?: boolean } | Promise<{ handled: true; output?: string; exit?: boolean }>) =>
-    (cmdArgs: string) =>
-      cmdArgs !== ""
-        ? { handled: true, output: `/${name} takes no arguments (got "${cmdArgs}"). Type /help for the list.` }
-        : fn();
-  const sessionCwd = resume?.replay.header.cwd || deps.cwd;
-  host.commands.register("exit", noArgs("exit", () => ({ handled: true, exit: true })), { description: "Leave the chat", builtin: true });
-  host.commands.register("quit", noArgs("quit", () => ({ handled: true, exit: true })), { description: "Leave the chat", builtin: true });
-  host.commands.register(
-    "help",
-    noArgs("help", () => {
-      const extra = host.commands.list().filter((c) => !CHAT_COMMAND_NAMES.has(c.name));
-      const customBlock = extra.length > 0 ? `\nCustom commands:\n${formatRegistryHelp(extra)}` : "";
-      return { handled: true, output: `${CHAT_COMMANDS_HELP}${customBlock}` };
-    }),
-    { description: "Show this help", builtin: true },
-  );
-  host.commands.register(
-    "compact",
-    noArgs("compact", async () => {
-      const done = await agent.compactNow();
-      return {
-        handled: true,
-        output: done ? "Conversation compacted." : "Nothing to compact (compaction is off, or the history is already short).",
-      };
-    }),
-    { description: "Compact the earlier conversation", builtin: true },
-  );
-  host.commands.register(
-    "undo",
-    noArgs("undo", async () => {
-      try {
-        const r = await session.undo();
-        return {
-          handled: true,
-          output:
-            `Undid to checkpoint "${r.label}" (${r.ref.slice(0, 8)}); removed ${r.removedUntracked} untracked file(s).` +
-            (r.safetyRef ? ` A safety checkpoint of the undone state was kept (${r.safetyRef.slice(0, 8)}).` : ""),
-        };
-      } catch (e) {
-        return { handled: true, output: `Undo failed: ${errorMessage(e)}` };
-      }
-    }),
-    { description: "Restore workspace to before the last prompt", builtin: true },
-  );
-  host.commands.register(
-    "checkpoints",
-    noArgs("checkpoints", async () => {
-      const list = await session.listCheckpoints();
-      if (list.length === 0) return { handled: true, output: "No checkpoints yet for this session." };
-      return { handled: true, output: list.map((c, i) => `${i + 1}. ${c.ref.slice(0, 8)}  ${c.label}`).join("\n") };
-    }),
-    { description: "List workspace checkpoints", builtin: true },
-  );
-  host.commands.register(
-    "sessions",
-    noArgs("sessions", async () => {
-      const page = await listStoredSessions(loaded.home, { cwd: sessionCwd, offset: 0, limit: 50 });
-      if (page.sessions.length === 0) return { handled: true, output: "No sessions for this folder yet." };
-      return {
-        handled: true,
-        output: `${page.sessions.map(formatListedSession).join("\n")}\nResume one with: karsa chat --resume <id>`,
-      };
-    }),
-    { description: "List this folder's sessions", builtin: true },
-  );
-  host.commands.register(
-    "dequeue",
-    noArgs("dequeue", () => {
-      const n = agent.clearFollowUps();
-      return { handled: true, output: n === 0 ? "No queued follow-ups." : `Cleared ${n} queued follow-up(s).` };
-    }),
-    { description: "Cancel queued follow-up prompts", builtin: true },
-  );
-  host.commands.register(
-    "queue",
-    async (cmdArgs) => {
-      if (cmdArgs === "") return { handled: true, output: "Usage: /queue <message>" };
-      void host.followUp(cmdArgs).catch((e) => warn(`queued follow-up failed: ${errorMessage(e)}`));
-      return { handled: true, output: "(follow-up queued)" };
-    },
-    { description: "Queue a follow-up prompt", argumentHint: "<text>", builtin: true },
-  );
-
-  // Live steering while a turn runs on an interactive terminal (never on piped stdin, where
-  // buffered lines like "/exit" belong to the main prompt loop).
-  const runTurnWithSteering = async (start: () => Promise<unknown>): Promise<void> => {
-    if (deps.stdin.isTTY !== true) {
-      await start();
-      return;
-    }
-    let active = true;
-    let paused = 0;
-    let steerCtl: AbortController | undefined;
-    const pump = () => {
-      if (!active || paused > 0 || steerCtl !== undefined || leaving) return;
-      const ctl = new AbortController();
-      steerCtl = ctl;
-      void reader.readLine("", ctl.signal).then((typed) => {
-        if (steerCtl === ctl) steerCtl = undefined;
-        if (typed === undefined || ctl.signal.aborted || !active) return;
-        const trimmed = typed.trim();
-        if (trimmed !== "") {
-          const s = parseSlashInput(trimmed);
-          if (s?.name === "queue" && s.args !== "") {
-            void host.followUp(s.args).catch((e) => warn(`queued follow-up failed: ${errorMessage(e)}`));
-            reader.print("(follow-up queued)", deps.stdout);
-          } else if (s?.name === "dequeue") {
-            const n = agent.clearFollowUps();
-            reader.print(n === 0 ? "No queued follow-ups." : `Cleared ${n} queued follow-up(s).`, deps.stdout);
-          } else {
-            host.steer(trimmed);
-            reader.print("(steer queued)", deps.stdout);
-          }
-        }
-        pump();
-      });
-    };
-    steerPause = () => {
-      paused++;
-      steerCtl?.abort();
-      steerCtl = undefined;
-    };
-    steerResume = () => {
-      paused = Math.max(0, paused - 1);
-      pump();
-    };
-    pump();
-    try {
-      await start();
-    } finally {
-      active = false;
-      steerCtl?.abort();
-      steerPause = undefined;
-      steerResume = undefined;
-    }
-  };
-  renderer = createRenderer({
-    text: deps.stdout,
-    info: deps.stdout,
-    color: deps.stdout.isTTY === true && deps.env.NO_COLOR === undefined,
-    describe: session.describe,
-    costOf: session.costOf,
-    ...(session.contextWindow !== undefined ? { contextWindow: session.contextWindow } : {}),
-    maxTurns: loaded.config.limits.maxTurns,
-    ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
-    ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
-    showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,
-    now: deps.now,
-  });
-  notices = createNotices({
-    isBusy: () => agent.running,
-    emit: (line) => reader.print(line, deps.stderr),
-  });
-  const noticeQueue = notices;
-
   let leaving = false;
   let exitCode = 0;
-  const onInterrupt = (signal?: NodeJS.Signals) => {
-    if (signal === "SIGTERM" || signal === "SIGHUP") {
-      // A service stop or a closed terminal: leave (after stopping a running turn), not just cancel it.
-      if (agent.running) agent.abort();
-      leaving = true;
-      exitCode = signal === "SIGTERM" ? 143 : 129;
-      reader.close();
-      return;
-    }
-    if (agent.running) {
-      agent.abort();
-    } else {
-      leaving = true;
-      exitCode = 130;
-      reader.close();
-    }
-  };
-  const offReader = reader.onInterrupt(onInterrupt);
-  const offDeps = deps.interrupts?.(onInterrupt);
-
-  out(`Karsa chat. Model: ${session.model}.${session.memory.label ? ` Memory: ${session.memory.label}.` : ""}`);
-  if (resume) out(`Resumed session ${session.sessionId} (${session.resumedMessages} messages).`);
-  out("Type /help for commands, /exit to leave.");
-
   let failure: unknown;
+
   try {
-    while (!leaving) {
-      noticeQueue.flush();
-      const line = await reader.readLine("> ");
-      if (line === undefined) break;
-      const text = line.trim();
-      if (text === "") continue;
-      // Only registered commands are intercepted; an unknown `/word` gets a hint unless it is an existing path.
-      const slash = parseSlashInput(text);
-      let promptText = text;
-      if (slash !== undefined) {
-        if (host.commands.has(slash.name)) {
-          const res = await host.runCommand(slash.name, slash.args);
-          if (res.output !== undefined && res.output !== "") out(res.output);
-          if (res.exit) break;
-          if (res.prompt === undefined) continue;
-          promptText = res.prompt;
-        } else if (!(await pathExists(`/${slash.raw}`))) {
-          out(
-            `Unknown command /${slash.raw}. Type /help for the list. (To send a line that starts with / as plain text, begin it with another word.)`,
-          );
-          continue;
-        }
+    while (!leaving && failure === undefined) {
+      if (resume && resume.skippedLines.length > 0) {
+        const lines = resume.skippedLines.slice(0, 5).map((n) => `line ${n}`).join(", ");
+        warn(
+          `skipped ${resume.skippedLines.length} corrupt line(s) in the session log (${lines}${resume.skippedLines.length > 5 ? ", ..." : ""}); the rest was loaded, nothing was deleted.`,
+        );
       }
-      const image = parseImageLine(promptText);
-      if (image !== undefined) {
-        // The size limit is the strictest of the primary and fallback providers (Anthropic: 5 MB).
-        const maxBytes = imageByteLimitForConfig(loaded.config);
-        // Relative image paths belong to the SESSION's folder (a resumed session runs in its own
-        // header cwd), not to wherever this chat process happened to be launched.
-        const filePath = isAbsolute(image.path) ? image.path : resolve(sessionCwd, image.path);
-        try {
-          const info = await stat(filePath);
-          if (!info.isFile()) throw new Error("not a file");
-          if (info.size > maxBytes) {
-            throw new Error(`the file is ${(info.size / (1024 * 1024)).toFixed(1)} MB; images are limited to ${maxBytes / (1024 * 1024)} MB`);
+
+      let notices: ReturnType<typeof createNotices> | undefined;
+      let lastCompactDropped = 0;
+      let host: SessionHost;
+      try {
+        host = await createSessionHost({
+          deps,
+          loaded,
+          session: {
+            mode: "interactive",
+            allow: values.allow ?? [],
+            allowAll: values["allow-all"] === true,
+            ...(values.model !== undefined ? { model: values.model } : {}),
+            ...(parseSessionMode(values.mode) !== undefined ? { sessionMode: parseSessionMode(values.mode) } : {}),
+            // A session resumed from another folder runs in its own folder (tools, memory, rules).
+            ...(resume?.replay.header.cwd ? { cwd: resume.replay.header.cwd } : {}),
+            ...(resume ? { resume } : {}),
+          },
+          transport: {
+            ask,
+            askUser,
+            notice: (line) => notices?.push(line),
+            warn,
+            emit: (event) => {
+              if (event.type === "compaction") lastCompactDropped = event.droppedMessages;
+              renderer?.listener(event);
+            },
+          },
+          features: { checkpoints: true, review: true, steering: true },
+        });
+      } catch (e) {
+        releaseReader();
+        throw e;
+      }
+
+      const { session } = host;
+      const { agent } = session;
+      const sessionCwd = resume?.replay.header.cwd || deps.cwd;
+      let switchTo: StoredSession | undefined;
+
+      const noArgs =
+        (
+          name: string,
+          fn: () => { handled: true; output?: string; exit?: boolean } | Promise<{ handled: true; output?: string; exit?: boolean }>,
+        ) =>
+        (cmdArgs: string) =>
+          cmdArgs !== ""
+            ? { handled: true, output: `/${name} takes no arguments (got "${cmdArgs}"). Type /help for the list.` }
+            : fn();
+
+      host.commands.register("exit", noArgs("exit", () => ({ handled: true, exit: true })), { description: "Leave the chat", builtin: true });
+      host.commands.register("quit", noArgs("quit", () => ({ handled: true, exit: true })), { description: "Leave the chat", builtin: true });
+      host.commands.register(
+        "help",
+        noArgs("help", () => {
+          const extra = host.commands.list().filter((c) => !CHAT_COMMAND_NAMES.has(c.name));
+          const customBlock = extra.length > 0 ? `\nCustom commands:\n${formatRegistryHelp(extra)}` : "";
+          return { handled: true, output: `${CHAT_COMMANDS_HELP}${customBlock}` };
+        }),
+        { description: "Show this help", builtin: true },
+      );
+      host.commands.register(
+        "compact",
+        noArgs("compact", async () => {
+          const cfgEnabled = loaded.config.compaction?.enabled ?? DEFAULT_COMPACTION.enabled;
+          if (!cfgEnabled) {
+            return { handled: true, output: "Compaction is disabled in config.toml ([compaction] enabled = false)." };
           }
-          const data = await readFile(filePath);
-          // The media type comes from the file's own bytes, not from its extension; a bad image is
-          // refused here, before it can enter the history (where every later prompt would resend it).
-          const checked = sniffImageBytes(data, maxBytes);
-          if ("error" in checked) throw new Error(checked.error);
-          await runTurnWithSteering(() =>
-            agent.promptContent([
-              { type: "image", data: data.toString("base64"), mediaType: checked.mediaType },
-              { type: "text", text: image.caption ?? "What is in this image?" },
-            ]),
-          );
-        } catch (e) {
-          if (e instanceof CliError) throw e;
-          out(`Could not send the image ${image.path}: ${errorMessage(e)}`);
-          continue;
+          const beforeMsgs = agent.messages.length;
+          const beforeTok = Math.round(estimateMessagesChars(agent.messages) / 4);
+          lastCompactDropped = 0;
+          const done = await agent.compactNow();
+          if (done) {
+            const afterTok = Math.round(estimateMessagesChars(agent.messages) / 4);
+            return {
+              handled: true,
+              output: `Conversation compacted. (dropped ${lastCompactDropped} messages, ~${beforeTok.toLocaleString("en-US")} -> ~${afterTok.toLocaleString("en-US")} tokens)`,
+            };
+          }
+          const keepRecent = loaded.config.compaction?.keepRecent ?? DEFAULT_COMPACTION_SETTINGS.keepRecent;
+          if (beforeMsgs <= keepRecent) {
+            return {
+              handled: true,
+              output: `Nothing to compact yet: history has ${beforeMsgs} message${beforeMsgs === 1 ? "" : "s"} (keeps the newest ${keepRecent}).`,
+            };
+          }
+          return { handled: true, output: "Nothing to compact (compacting would not shrink the history)." };
+        }),
+        { description: "Compact the earlier conversation", builtin: true },
+      );
+      host.commands.register(
+        "undo",
+        noArgs("undo", async () => {
+          try {
+            const r = await session.undo();
+            return {
+              handled: true,
+              output:
+                `Undid to checkpoint "${r.label}" (${r.ref.slice(0, 8)}); removed ${r.removedUntracked} untracked file(s).` +
+                (r.safetyRef ? ` A safety checkpoint of the undone state was kept (${r.safetyRef.slice(0, 8)}).` : ""),
+            };
+          } catch (e) {
+            return { handled: true, output: `Undo failed: ${errorMessage(e)}` };
+          }
+        }),
+        { description: "Restore workspace to before the last prompt", builtin: true },
+      );
+      host.commands.register(
+        "checkpoints",
+        noArgs("checkpoints", async () => {
+          const list = await session.listCheckpoints();
+          if (list.length === 0) return { handled: true, output: "No checkpoints yet for this session." };
+          return { handled: true, output: list.map((c, i) => `${i + 1}. ${c.ref.slice(0, 8)}  ${c.label}`).join("\n") };
+        }),
+        { description: "List workspace checkpoints", builtin: true },
+      );
+      host.commands.register(
+        "sessions",
+        noArgs("sessions", async () => {
+          const page = await listStoredSessions(loaded.home, { cwd: sessionCwd, offset: 0, limit: 50 });
+          if (page.sessions.length === 0) return { handled: true, output: "No sessions for this folder yet." };
+          return {
+            handled: true,
+            output: `${page.sessions.map(formatListedSession).join("\n")}\nResume one with: /resume <id>  (or just /resume to pick interactively)`,
+          };
+        }),
+        { description: "List this folder's sessions", builtin: true },
+      );
+      host.commands.register(
+        "resume",
+        async (cmdArgs) => {
+          let ref = cmdArgs.trim();
+          if (ref === "") {
+            let page = await listStoredSessions(loaded.home, { cwd: sessionCwd, offset: 0, limit: 50 });
+            let crossProject = false;
+            if (page.sessions.length === 0) {
+              page = await listStoredSessions(loaded.home, { offset: 0, limit: 50 });
+              crossProject = true;
+            }
+            const candidates: ListedSession[] = page.sessions.filter((item) => item.sessionId !== session.sessionId);
+            if (candidates.length === 0) {
+              return { handled: true, output: "No other saved sessions found yet." };
+            }
+            if (!rawTty) {
+              return {
+                handled: true,
+                output: `${candidates.map(formatListedSession).join("\n")}\nResume one with: /resume <id> (or /resume last)`,
+              };
+            }
+            releaseReader();
+            try {
+              const items = candidates.map((item) => {
+                const age = formatShortAge(item.updatedAt, deps.now());
+                const title = item.title ? item.title.slice(0, 56) : "(untitled)";
+                const proj = crossProject ? ` · ${shortCwd(item.cwd, deps.homedir)}` : "";
+                return { value: item.sessionId, label: `${item.sessionId}  ${title}`, hint: `${age}${proj}` };
+              });
+              ref = await interactiveSelect(deps.stdin, deps.stdout, "Resume which session?", items, 0, color);
+            } catch (e) {
+              if (e instanceof PromptCancelledError) return { handled: true, output: "Resume cancelled." };
+              throw e;
+            }
+          }
+          try {
+            switchTo = await loadSessionForChat(loaded.home, sessionCwd, ref);
+            return { handled: true, exit: true };
+          } catch (e) {
+            return { handled: true, output: `Could not resume "${ref}": ${errorMessage(e)}` };
+          }
+        },
+        { description: "Resume an earlier session", argumentHint: "[id|last]", builtin: true },
+      );
+      host.commands.register(
+        "skills",
+        async (cmdArgs) => {
+          const tokens = splitCommandArgs(cmdArgs);
+          const sub = tokens[0]?.toLowerCase() ?? "list";
+          if (sub === "list") {
+            const trust = resolveFolderTrust({ cwd: sessionCwd, home: loaded.home, deps, onWarning: () => {} });
+            const hasProj = existsSync(projectSkillsDir(sessionCwd));
+            const list = await listInstalledSkills({
+              home: loaded.home,
+              cwd: sessionCwd,
+              projectTrusted: trust.trusted,
+              ...(deps.platform ? { platform: deps.platform } : {}),
+            });
+            return { handled: true, output: formatSkillsList(list, { untrustedProjectSkills: !trust.trusted && hasProj }) };
+          }
+          if (sub === "add") {
+            const force = tokens.includes("--force");
+            const src = tokens.slice(1).find((t) => t !== "--force");
+            if (!src) return { handled: true, output: "Usage: /skills add <folder|SKILL.md|https://...> [--force]" };
+            try {
+              const installed = await installSkillSource({ source: src, home: loaded.home, cwd: sessionCwd, force });
+              return {
+                handled: true,
+                output: `Installed skill "${installed.name}" to ${installed.dest}. It is available via skill_view right away (and in the <skills> index on new sessions).`,
+              };
+            } catch (e) {
+              return { handled: true, output: `Could not add skill: ${errorMessage(e)}` };
+            }
+          }
+          if (sub === "remove") {
+            const name = tokens[1];
+            if (!name) return { handled: true, output: "Usage: /skills remove <name>" };
+            try {
+              const removed = removeUserSkill(loaded.home, name);
+              return { handled: true, output: `Removed skill "${name}" (${removed}).` };
+            } catch (e) {
+              return { handled: true, output: `Could not remove skill: ${errorMessage(e)}` };
+            }
+          }
+          if (sub === "view") {
+            const name = tokens[1];
+            if (!name) return { handled: true, output: "Usage: /skills view <name>" };
+            const trust = resolveFolderTrust({ cwd: sessionCwd, home: loaded.home, deps, onWarning: () => {} });
+            const list = await listInstalledSkills({
+              home: loaded.home,
+              cwd: sessionCwd,
+              projectTrusted: trust.trusted,
+              ...(deps.platform ? { platform: deps.platform } : {}),
+            });
+            const skill = list.find((item) => item.name === name);
+            if (!skill) return { handled: true, output: `Skill "${name}" not found.` };
+            try {
+              const content = await readFile(skill.file, "utf8");
+              const lines = content.split(/\r?\n/);
+              const preview = lines.slice(0, 40).join("\n");
+              const more = lines.length > 40 ? `\n… (${lines.length - 40} more lines in ${skill.file})` : "";
+              return { handled: true, output: `[${skill.scope}] ${skill.file}\n${preview}${more}` };
+            } catch (e) {
+              return { handled: true, output: `Could not read ${skill.file}: ${errorMessage(e)}` };
+            }
+          }
+          return { handled: true, output: "Usage: /skills [list | add <path|url> [--force] | view <name> | remove <name>]" };
+        },
+        { description: "List, add, view, or remove skills", argumentHint: "[subcmd]", builtin: true },
+      );
+      host.commands.register(
+        "mcp",
+        async (cmdArgs) => {
+          const tokens = splitCommandArgs(cmdArgs);
+          const sub = tokens[0]?.toLowerCase() ?? "list";
+          const current = await loadCliConfig(deps);
+          const trust = resolveFolderTrust({ cwd: sessionCwd, home: current.home, deps, onWarning: () => {} });
+          const activeMcpTools = session.tools.map((t) => t.name).filter((n) => n.startsWith("mcp__"));
+          if (sub === "list") {
+            const info = await collectMcpEntries({ config: current.config, cwd: sessionCwd, trusted: trust.trusted });
+            return { handled: true, output: formatMcpEntries(info, activeMcpTools) };
+          }
+          if (sub === "add") {
+            const name = tokens[1];
+            const rest = tokens.slice(2);
+            const sep = rest.indexOf("--");
+            const payload = sep >= 0 ? rest.slice(sep + 1) : rest;
+            if (!name || payload.length === 0) {
+              return { handled: true, output: "Usage: /mcp add <name> <https://url | command [args...]>" };
+            }
+            try {
+              const isUrl = payload.length === 1 && /^https?:\/\//i.test(payload[0]!);
+              const spec = buildMcpAddSpec(isUrl ? { name, url: payload[0]! } : { name, commandArgs: payload });
+              await upsertMcpServer(current.path, current.config, name, spec);
+              return {
+                handled: true,
+                output: `Added MCP server "${name}" (${describeMcpServer(spec)}). Run /resume or restart chat to connect it.`,
+              };
+            } catch (e) {
+              return { handled: true, output: `Could not add MCP server: ${errorMessage(e)}` };
+            }
+          }
+          if (sub === "remove") {
+            const name = tokens[1];
+            if (!name) return { handled: true, output: "Usage: /mcp remove <name>" };
+            const res = await removeMcpServer(current.path, current.config, name);
+            return {
+              handled: true,
+              output: res.removed
+                ? `Removed MCP server "${name}". Restart or /resume to disconnect its tools.`
+                : `MCP server "${name}" not found.`,
+            };
+          }
+          if (sub === "enable" || sub === "disable") {
+            const name = tokens[1];
+            if (!name) return { handled: true, output: `Usage: /mcp ${sub} <name>` };
+            const enabled = sub === "enable";
+            const res = await setMcpServerEnabled(current.path, current.config, name, enabled);
+            return {
+              handled: true,
+              output: res.found
+                ? `${enabled ? "Enabled" : "Disabled"} MCP server "${name}". Restart or /resume to apply.`
+                : `MCP server "${name}" not found.`,
+            };
+          }
+          return { handled: true, output: "Usage: /mcp [list | add <name> <url|cmd...> | enable/disable/remove <name>]" };
+        },
+        { description: "List, add, toggle, or remove MCP servers", argumentHint: "[subcmd]", builtin: true },
+      );
+      host.commands.register(
+        "dequeue",
+        noArgs("dequeue", () => {
+          const n = agent.clearFollowUps();
+          return { handled: true, output: n === 0 ? "No queued follow-ups." : `Cleared ${n} queued follow-up(s).` };
+        }),
+        { description: "Cancel queued follow-up prompts", builtin: true },
+      );
+      host.commands.register(
+        "queue",
+        async (cmdArgs) => {
+          if (cmdArgs === "") return { handled: true, output: "Usage: /queue <message>" };
+          void host.followUp(cmdArgs).catch((e) => warn(`queued follow-up failed: ${errorMessage(e)}`));
+          return { handled: true, output: "(follow-up queued)" };
+        },
+        { description: "Queue a follow-up prompt", argumentHint: "<text>", builtin: true },
+      );
+
+      // Live steering while a turn runs on an interactive terminal (never on piped stdin, where
+      // buffered lines like "/exit" belong to the main prompt loop).
+      const runTurnWithSteering = async (start: () => Promise<unknown>): Promise<void> => {
+        if (deps.stdin.isTTY !== true) {
+          await start();
+          return;
+        }
+        let active = true;
+        let paused = 0;
+        let steerCtl: AbortController | undefined;
+        const pump = () => {
+          if (!active || paused > 0 || steerCtl !== undefined || leaving || switchTo !== undefined) return;
+          const ctl = new AbortController();
+          steerCtl = ctl;
+          void ensureReader().readLine("", ctl.signal).then((typed) => {
+            if (steerCtl === ctl) steerCtl = undefined;
+            if (typed === undefined || ctl.signal.aborted || !active) return;
+            const trimmed = typed.trim();
+            if (trimmed !== "") {
+              const sl = parseSlashInput(trimmed);
+              if (sl?.name === "queue" && sl.args !== "") {
+                void host.followUp(sl.args).catch((e) => warn(`queued follow-up failed: ${errorMessage(e)}`));
+                readerProxy.print("(follow-up queued)", deps.stdout);
+              } else if (sl?.name === "dequeue") {
+                const n = agent.clearFollowUps();
+                readerProxy.print(n === 0 ? "No queued follow-ups." : `Cleared ${n} queued follow-up(s).`, deps.stdout);
+              } else {
+                host.steer(trimmed);
+                readerProxy.print("(steer queued)", deps.stdout);
+              }
+            }
+            pump();
+          });
+        };
+        steerPause = () => {
+          paused++;
+          steerCtl?.abort();
+          steerCtl = undefined;
+        };
+        steerResume = () => {
+          paused = Math.max(0, paused - 1);
+          pump();
+        };
+        pump();
+        try {
+          await start();
+        } finally {
+          active = false;
+          steerCtl?.abort();
+          steerPause = undefined;
+          steerResume = undefined;
+        }
+      };
+
+      renderer = createRenderer({
+        text: deps.stdout,
+        info: deps.stdout,
+        color,
+        pretty,
+        describe: session.describe,
+        costOf: session.costOf,
+        ...(session.contextWindow !== undefined ? { contextWindow: session.contextWindow } : {}),
+        maxTurns: loaded.config.limits.maxTurns,
+        ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
+        ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
+        showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,
+        now: deps.now,
+      });
+      notices = createNotices({
+        isBusy: () => agent.running,
+        emit: (line) => readerProxy.print(line, deps.stderr),
+      });
+      const noticeQueue = notices;
+
+      onInterruptRef = (signal?: NodeJS.Signals) => {
+        if (signal === "SIGTERM" || signal === "SIGHUP") {
+          if (agent.running) agent.abort();
+          leaving = true;
+          exitCode = signal === "SIGTERM" ? 143 : 129;
+          releaseReader();
+          return;
+        }
+        if (agent.running) {
+          agent.abort();
+        } else {
+          leaving = true;
+          exitCode = 130;
+          releaseReader();
+        }
+      };
+      const offDeps = deps.interrupts?.((sig) => onInterruptRef(sig));
+      ensureReader();
+
+      if (pretty) {
+        const mcpCount = session.tools.filter((t) => t.name.startsWith("mcp__")).length;
+        const metaParts = [`session ${session.sessionId}`];
+        if (session.memory.label) metaParts.push(session.memory.label);
+        if (mcpCount > 0) metaParts.push(`${mcpCount} mcp tool${mcpCount === 1 ? "" : "s"}`);
+        if (session.planMode) metaParts.push("plan mode");
+        out(renderBanner("Karsa Chat", `${session.model} · ${shortCwd(sessionCwd, deps.homedir)}`, true));
+        out(s.dim(`  ${metaParts.join(" · ")}`));
+        out(s.dim("  /help · /resume · /compact · /skills · /mcp · /exit"));
+        if (resume) {
+          out(s.green(`  ✓ Resumed ${session.sessionId} (${session.resumedMessages} messages)`));
+          for (const line of previewResumedMessages(resume.replay.messages)) out(s.dim(line));
         }
         out("");
-        noticeQueue.flush();
+      } else {
+        out(`Karsa chat. Model: ${session.model}.${session.memory.label ? ` Memory: ${session.memory.label}.` : ""}`);
+        if (resume) out(`Resumed session ${session.sessionId} (${session.resumedMessages} messages).`);
+        out("Type /help for commands, /exit to leave.");
+      }
+
+      const promptLabel = pretty ? `${s.cyan(s.bold("❯"))} ` : "> ";
+
+      try {
+        while (!leaving && switchTo === undefined) {
+          noticeQueue.flush();
+          const line = await ensureReader().readLine(promptLabel);
+          if (line === undefined) {
+            leaving = true;
+            break;
+          }
+          const text = line.trim();
+          if (text === "") continue;
+          const slash = parseSlashInput(text);
+          let promptText = text;
+          if (slash !== undefined) {
+            if (host.commands.has(slash.name)) {
+              const res = await host.runCommand(slash.name, slash.args);
+              if (res.output !== undefined && res.output !== "") out(res.output);
+              if (switchTo !== undefined) break;
+              if (res.exit) {
+                leaving = true;
+                break;
+              }
+              if (res.prompt === undefined) continue;
+              promptText = res.prompt;
+            } else if (!(await pathExists(`/${slash.raw}`))) {
+              out(
+                `Unknown command /${slash.raw}. Type /help for the list. (To send a line that starts with / as plain text, begin it with another word.)`,
+              );
+              continue;
+            }
+          }
+          const image = parseImageLine(promptText);
+          if (image !== undefined) {
+            const maxBytes = imageByteLimitForConfig(loaded.config);
+            const filePath = isAbsolute(image.path) ? image.path : resolve(sessionCwd, image.path);
+            try {
+              const info = await stat(filePath);
+              if (!info.isFile()) throw new Error("not a file");
+              if (info.size > maxBytes) {
+                throw new Error(`the file is ${(info.size / (1024 * 1024)).toFixed(1)} MB; images are limited to ${maxBytes / (1024 * 1024)} MB`);
+              }
+              const data = await readFile(filePath);
+              const checked = sniffImageBytes(data, maxBytes);
+              if ("error" in checked) throw new Error(checked.error);
+              await runTurnWithSteering(() =>
+                agent.promptContent([
+                  { type: "image", data: data.toString("base64"), mediaType: checked.mediaType },
+                  { type: "text", text: image.caption ?? "What is in this image?" },
+                ]),
+              );
+            } catch (e) {
+              if (e instanceof CliError) throw e;
+              out(`Could not send the image ${image.path}: ${errorMessage(e)}`);
+              continue;
+            }
+            out("");
+            noticeQueue.flush();
+            continue;
+          }
+          try {
+            await runTurnWithSteering(() => agent.prompt(promptText));
+          } catch (e) {
+            throw new CliError(errorMessage(e));
+          }
+          out("");
+          noticeQueue.flush();
+        }
+      } catch (e) {
+        failure = e;
+      } finally {
+        offDeps?.();
+        renderer?.dispose?.();
+      }
+
+      const switching = switchTo !== undefined && failure === undefined && !leaving;
+      const skip = new AbortController();
+      const offSkip = deps.interrupts?.(() => skip.abort());
+      try {
+        await host.close({
+          skipReview: failure !== undefined || switching,
+          skip: skip.signal,
+          onWait: () => void deps.stderr.write(`${EXIT_REVIEW_NOTICE}\n`),
+        });
+      } finally {
+        offSkip?.();
+      }
+      noticeQueue.flush();
+
+      if (switching) {
+        resume = switchTo;
         continue;
       }
-      try {
-        await runTurnWithSteering(() => agent.prompt(promptText));
-      } catch (e) {
-        throw new CliError(errorMessage(e));
-      }
-      out("");
-      noticeQueue.flush();
+      break;
     }
-  } catch (e) {
-    failure = e;
   } finally {
-    offReader();
-    offDeps?.();
-    reader.close();
+    releaseReader();
   }
 
-  // The last review before the session ends; a second Ctrl+C skips it.
-  const skip = new AbortController();
-  const offSkip = deps.interrupts?.(() => skip.abort());
-  try {
-    await host.close({
-      skipReview: failure !== undefined,
-      skip: skip.signal,
-      onWait: () => void deps.stderr.write(`${EXIT_REVIEW_NOTICE}\n`),
-    });
-  } finally {
-    offSkip?.();
-  }
-  noticeQueue.flush();
   if (failure !== undefined) throw failure;
-  if (leaving) out("");
+  if (leaving && exitCode === 130) out("");
   return exitCode;
 }

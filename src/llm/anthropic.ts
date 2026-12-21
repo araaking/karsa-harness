@@ -55,6 +55,8 @@ export interface AnthropicOptions extends TimeoutOptions {
   eagerInputStreaming?: boolean;
   /** Sent as `output_config.effort` when set; nothing is sent otherwise. */
   effort?: AnthropicEffort;
+  /** Extra request headers; they win over the defaults. */
+  headers?: Record<string, string>;
 }
 
 const DEFAULT_BASE_URL = "https://api.anthropic.com";
@@ -281,6 +283,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
         accept: "text/event-stream",
         "x-api-key": options.apiKey,
         "anthropic-version": version,
+        ...options.headers,
       };
       const payload = JSON.stringify(body);
 

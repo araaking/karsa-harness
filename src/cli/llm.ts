@@ -31,8 +31,33 @@ function timeouts(llm: LlmConfig): { connectTimeoutMs?: number; idleTimeoutMs?: 
   };
 }
 
+/** True when `baseUrl` points at Vercel AI Gateway (which supports `x-session-affinity` for cache locality). */
+export function isVercelAiGateway(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "ai-gateway.vercel.sh";
+  } catch {
+    return false;
+  }
+}
+
+/** Extra headers for a session's LLM requests (currently `x-session-affinity` on Vercel AI Gateway). */
+export function sessionAffinityHeaders(
+  baseUrl: string | undefined,
+  sessionAffinity: string | undefined,
+): Record<string, string> | undefined {
+  if (!sessionAffinity || !isVercelAiGateway(baseUrl)) return undefined;
+  return { "x-session-affinity": sessionAffinity };
+}
+
 /** `fetch` is a test seam. */
-export function buildLlmClient(llm: LlmConfig, apiKey: string, fetch?: FetchFn): LlmClient {
+export function buildLlmClient(
+  llm: LlmConfig,
+  apiKey: string,
+  fetch?: FetchFn,
+  extra?: { sessionAffinity?: string },
+): LlmClient {
+  const headers = sessionAffinityHeaders(llm.baseUrl, extra?.sessionAffinity);
   if (llm.provider === "anthropic") {
     const options: AnthropicOptions = {
       apiKey,
@@ -41,6 +66,7 @@ export function buildLlmClient(llm: LlmConfig, apiKey: string, fetch?: FetchFn):
       ...(llm.autoCache !== undefined ? { autoCache: llm.autoCache } : {}),
       ...(llm.eagerInputStreaming !== undefined ? { eagerInputStreaming: llm.eagerInputStreaming } : {}),
       ...(llm.effort !== undefined ? { effort: llm.effort } : {}),
+      ...(headers ? { headers } : {}),
       ...timeouts(llm),
       ...(fetch ? { fetch } : {}),
     };
@@ -50,6 +76,7 @@ export function buildLlmClient(llm: LlmConfig, apiKey: string, fetch?: FetchFn):
     baseUrl: llm.baseUrl ?? "",
     apiKey,
     ...(llm.maxTokensParam !== undefined ? { maxTokensParam: llm.maxTokensParam } : {}),
+    ...(headers ? { headers } : {}),
     ...timeouts(llm),
     ...(fetch ? { fetch } : {}),
   };

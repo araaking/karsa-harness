@@ -16,6 +16,7 @@ import { setupCommand, SETUP_HELP } from "./setup";
 import { trajectoryCommand, TRAJECTORY_HELP } from "./trajectory";
 import { trustCommand, TRUST_HELP } from "./trust";
 import { skillsCommand, SKILLS_HELP } from "./skills";
+import { mcpCommand, MCP_HELP } from "./mcp";
 
 export const VERSION: string = pkg.version;
 
@@ -34,7 +35,8 @@ Commands:
   serve       Start the web UI (karsa serve --port 8787)
   telegram    Run the Telegram bot (needs [telegram] in the config)
   trust       Trust this folder's AGENTS.md and project skills (karsa trust [--revoke] [folder])
-  skills      List skill snapshots or undo the last curator run (karsa skills undo)
+  skills      List, add, remove skills, or undo curator snapshots (karsa skills list|add|remove)
+  mcp         Manage MCP servers in config.toml (karsa mcp list|add|remove|enable|disable)
 
 Options:
   -h, --help       Show help (also: karsa <command> --help)
@@ -58,6 +60,7 @@ const COMMANDS: Record<string, { run: Command; help: string }> = {
   telegram: { run: telegramCommand, help: TELEGRAM_HELP },
   trust: { run: trustCommand, help: TRUST_HELP },
   skills: { run: skillsCommand, help: SKILLS_HELP },
+  mcp: { run: mcpCommand, help: MCP_HELP },
 };
 
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {

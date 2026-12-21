@@ -44,6 +44,8 @@ export interface LlmChainInputs {
   config: Config;
   deps: Pick<CliDeps, "env" | "createLlmClient">;
   apiKey: string;
+  /** Opaque per-session id sent as `x-session-affinity` to Vercel AI Gateway for cache locality. */
+  sessionAffinity?: string;
   onWarning: (message: string) => void;
 }
 
@@ -61,8 +63,11 @@ export interface LlmChain {
 
 /** The primary client plus configured fallbacks; a fallback whose key variable is unset is skipped with a warning. */
 export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
-  const { config, deps, apiKey, onWarning } = inputs;
-  const buildClient = deps.createLlmClient ?? buildLlmClient;
+  const { config, deps, apiKey, onWarning, sessionAffinity } = inputs;
+  const buildClient =
+    deps.createLlmClient ??
+    ((llm: Config["llm"], key: string) =>
+      buildLlmClient(llm, key, undefined, sessionAffinity ? { sessionAffinity } : undefined));
   const primary: LlmClient = buildClient(config.llm, apiKey);
   const fallbackEntries: FallbackEntry[] = [];
   if (config.llm.fallbacks !== undefined && config.llm.fallbacks.length > 0) {

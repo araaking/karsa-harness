@@ -49,6 +49,7 @@ export {
   compactionSplitIndex,
   compactionSplitIndexByTokens,
   effectiveKeepRecent,
+  estimateMessagesChars,
   compactionText,
   COMPACTION_SUMMARY_TEMPLATE,
   DEFAULT_COMPACTION_SETTINGS,

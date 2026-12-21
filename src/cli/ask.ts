@@ -9,6 +9,8 @@ export interface TerminalAskOptions {
   out: OutStream;
   /** Called before the question, so streamed text does not run into it. */
   breakLine?: () => void;
+  /** Colour ANSI accents on interactive TTYs. Default false. */
+  color?: boolean;
 }
 
 type Option = PermissionRequest["options"][number];
@@ -40,13 +42,20 @@ export function offeredLetters(options: PermissionRequest["options"]): string[] 
 }
 
 export function createTerminalAsk(opts: TerminalAskOptions): AskPermission {
+  const c = (code: string, s: string) => (opts.color ? `\x1b[${code}m${s}\x1b[0m` : s);
   return async (req, signal) => {
     opts.breakLine?.();
     const say = (s: string) => void opts.out.write(`${s}\n`);
-    say(`Permission needed (${req.tool}): ${req.summary}`);
-    req.options.forEach((o, i) => say(`  ${i + 1}) ${o.name}`));
+    say(
+      opts.color
+        ? `${c("33", "⚠")} ${c("1", `Permission needed (${req.tool})`)}: ${c("2", req.summary)}`
+        : `Permission needed (${req.tool}): ${req.summary}`,
+    );
+    req.options.forEach((o, i) => say(opts.color ? `  ${c("36", `${i + 1})`)} ${o.name}` : `  ${i + 1}) ${o.name}`));
     const letters = offeredLetters(req.options);
-    const prompt = `Choose 1-${req.options.length} or ${letters.join("/")}: `;
+    const prompt = opts.color
+      ? `${c("36", "?")} Choose 1-${req.options.length} or ${letters.join("/")}: `
+      : `Choose 1-${req.options.length} or ${letters.join("/")}: `;
     const list = letters.length > 1 ? `${letters.slice(0, -1).join(", ")} or ${letters[letters.length - 1]}` : letters.join("");
     for (;;) {
       const answer = await opts.reader.readLine(prompt, signal);

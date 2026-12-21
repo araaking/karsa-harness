@@ -2,7 +2,7 @@
 // memory -> tools -> gate -> agent. `openSession` only composes the focused factories in
 // `session-*.ts`; front-ends that need the whole lifecycle (review, close) use `createSessionHost`.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import {
   configPath,
@@ -87,18 +87,20 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   const { config, home } = loaded;
   const cwd = opts.cwd ?? deps.cwd;
 
+  const resume = opts.resume;
+  const sessionId = resume ? resume.replay.header.id : (deps.newSessionId ?? (() => randomUUID().slice(0, 8)))();
+  const dir = resume ? resume.dir : sessionDir(home, cwd, sessionId, deps.now());
+  // Opaque, stable affinity key per session so Vercel AI Gateway pins requests to the warm cache worker.
+  const sessionAffinity = `karsa_${createHash("sha256").update(`${cwd}\0${sessionId}`).digest("hex").slice(0, 24)}`;
+
   const hiddenEnv = secretEnvNames(config);
   const apiKey = resolveApiKey(config, deps.env);
-  const chain = buildLlmChain({ config, deps, apiKey, onWarning });
+  const chain = buildLlmChain({ config, deps, apiKey, sessionAffinity, onWarning });
   const { llm, primary, buildClient, wrapFallbacks } = chain;
   const model = opts.model ?? config.llm.model;
   const subagentCfg: SubagentConfig = config.subagent ?? { ...DEFAULT_SUBAGENT };
   let currentMode: SessionModeName = opts.sessionMode ?? config.mode?.default ?? DEFAULT_MODE.default;
   let planMode = false;
-
-  const resume = opts.resume;
-  const sessionId = resume ? resume.replay.header.id : (deps.newSessionId ?? (() => randomUUID().slice(0, 8)))();
-  const dir = resume ? resume.dir : sessionDir(home, cwd, sessionId, deps.now());
 
   let memory: MemorySession | undefined;
   let configuredMcp: McpTools | undefined;
