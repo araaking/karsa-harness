@@ -24,9 +24,16 @@ import {
   type LlmProviderName,
 } from "../config";
 import { listModelIds } from "../llm";
-import { createMemoryProvider, defaultMemoryProviderName, memoryProviderNames, type MemoryProvider } from "../memory";
+import {
+  createMemoryProvider,
+  defaultMemoryProviderName,
+  memoryProviderDescriptions,
+  memoryProviderNames,
+  type MemoryProvider,
+} from "../memory";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { createPrompter } from "./io";
+import { PromptCancelledError, renderBanner, renderStep, style } from "./prompt-ui";
 
 export const SETUP_HELP = `Usage: karsa setup [options]
 
@@ -199,8 +206,14 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     }
   }
 
-  const prompter = createPrompter(deps.stdin, deps.stdout);
+  const color = deps.stdout.isTTY === true && deps.env.NO_COLOR === undefined;
+  const s = style(color);
+  const prompter = createPrompter(deps.stdin, deps.stdout, { color });
   try {
+    if (!yes) {
+      out(renderBanner("Karsa Setup", "API keys stay in your environment (never saved).", color));
+      out(renderStep(1, 3, "Memory", color));
+    }
     // 1. Memory provider.
     const memoryName = await chooseMemory(values.memory, yes, existing, prompter);
     const memorySettings = existing?.memory.settings ?? {};
@@ -226,6 +239,7 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     }
 
     // 2. LLM.
+    if (!yes) out(renderStep(2, 3, "LLM provider", color));
     const llm = await resolveLlm(flags, existing, yes, prompter, deps);
     const keyMissing = llm.apiKeyEnv !== "" && (deps.env[llm.apiKeyEnv] ?? "") === "";
     if (keyMissing) {
@@ -233,6 +247,7 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     }
 
     // 3. Write the config.
+    if (!yes) out(renderStep(3, 3, "Save config", color));
     const config = buildConfig(existing, llm, memoryName, memorySettings);
     if (existing !== undefined && existing.llm.provider !== llm.provider && Object.keys(pickExtras(existing.llm)).length > 0) {
       warn(
@@ -267,10 +282,10 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     } catch (e) {
       throw new CliError(`Could not write ${path}: ${errorMessage(e)}`);
     }
-    out(`Config written to ${path}.`);
+    out(`${s.green("✓")} Config written to ${path}.`);
     if (backup !== undefined) out(`The previous config was saved as ${backup}.`);
     out("");
-    out("Next steps:");
+    out(s.bold("Next steps:"));
     if (keyMissing) {
       const isWin = (deps.platform ?? process.platform) === "win32";
       if (isWin) {
@@ -283,6 +298,9 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     out("  karsa doctor   check that everything is in place");
     out("  karsa chat     start chatting");
     return 0;
+  } catch (e) {
+    if (e instanceof PromptCancelledError) return 130;
+    throw e;
   } finally {
     prompter.close();
   }
@@ -297,7 +315,12 @@ async function chooseMemory(
   if (flag !== undefined) return flag;
   const fallback = existing?.memory.provider ?? defaultMemoryProviderName;
   if (yes) return fallback;
-  return prompter.choose("Memory provider?", memoryProviderNames, memoryProviderNames.includes(fallback) ? fallback : defaultMemoryProviderName);
+  return prompter.choose(
+    "Memory provider?",
+    memoryProviderNames,
+    memoryProviderNames.includes(fallback) ? fallback : defaultMemoryProviderName,
+    memoryProviderDescriptions,
+  );
 }
 
 type Prompter = ReturnType<typeof createPrompter>;

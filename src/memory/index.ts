@@ -18,6 +18,13 @@ export const defaultMemoryProviderName = "ingatan";
 
 export const memoryProviderNames: readonly string[] = Object.keys(factories);
 
+/** Short human-readable descriptions shown by `karsa setup`. */
+export const memoryProviderDescriptions: Readonly<Record<string, string>> = {
+  ingatan: "Local shared memory via Ingatan MCP",
+  mcp: "Connect your own MCP memory server",
+  none: "No memory (fastest way to start)",
+};
+
 export function createMemoryProvider(name: string, settings: Record<string, unknown> = {}): MemoryProvider {
   const factory = Object.hasOwn(factories, name) ? factories[name] : undefined;
   if (!factory) {

@@ -3,6 +3,7 @@
 import { createInterface } from "node:readline";
 import type { SetupIO } from "../memory";
 import type { InStream, OutStream } from "./deps";
+import { interactiveSelect, isRawTty, renderDone, style, type SelectItem } from "./prompt-ui";
 
 export interface LineReader {
   /**
@@ -112,26 +113,94 @@ export interface Prompter extends SetupIO {
   /** Free text; an empty answer gives `def`; end of input gives `def` too. */
   input(question: string, def?: string): Promise<string>;
   /** Asks until the answer is one of `choices` (case-insensitive); end of input gives the default. */
-  choose(question: string, choices: readonly string[], def: string): Promise<string>;
+  choose(question: string, choices: readonly string[], def: string, descriptions?: Readonly<Record<string, string>>): Promise<string>;
   /**
-   * Numbered picker: prints `choices` as a numbered list and accepts a number, an exact
-   * choice (case-insensitive), or empty/end of input for `def` (which must be one of them).
+   * Picker: on a TTY uses arrow keys (plus live search for long lists); otherwise prints a numbered
+   * list and accepts a number, an exact choice (case-insensitive), or empty/end of input for `def`.
    */
   pick(question: string, choices: readonly string[], def: string): Promise<string>;
   close(): void;
 }
 
-export function createPrompter(stdin: InStream, stdout: OutStream): Prompter {
+export interface PrompterOptions {
+  /** ANSI colour output. Default: `stdout.isTTY === true`. */
+  color?: boolean;
+  /** Enable raw-mode arrow-key pickers. Default: both streams are TTYs and `stdin.setRawMode` exists. */
+  interactive?: boolean;
+}
+
+export function createPrompter(stdin: InStream, stdout: OutStream, opts: PrompterOptions = {}): Prompter {
+  const color = opts.color ?? stdout.isTTY === true;
+  const interactive = opts.interactive ?? isRawTty(stdin, stdout);
+  const s = style(color);
   let reader: LineReader | undefined;
+  const releaseReader = (): void => {
+    if (reader) {
+      reader.close();
+      reader = undefined;
+    }
+  };
   const read = (prompt: string): Promise<string | undefined> => {
     reader ??= createLineReader(stdin, stdout);
     return reader.readLine(prompt);
   };
   const say = (msg: string) => void stdout.write(`${msg}\n`);
 
+  const askSelect = async (question: string, items: readonly SelectItem[], defValue: string): Promise<string> => {
+    releaseReader();
+    const defIdx = Math.max(0, items.findIndex((item) => item.value === defValue));
+    return interactiveSelect(stdin, stdout, question, items, defIdx, color);
+  };
+
+  const askNumbered = async (
+    question: string,
+    items: readonly SelectItem[],
+    defValue: string,
+    promptLabel: string,
+    acceptValue: boolean,
+  ): Promise<string> => {
+    say(question);
+    const width = String(items.length).length;
+    items.forEach((item, i) => {
+      const hint = item.hint ? ` — ${item.hint}` : "";
+      const defTag = item.value === defValue ? " (default)" : "";
+      say(`  ${`${i + 1}`.padStart(width)}. ${item.label}${hint}${defTag}`);
+    });
+    for (;;) {
+      const answer = await read(promptLabel);
+      if (answer === undefined) {
+        stdout.write("\n");
+        return defValue;
+      }
+      const t = answer.trim();
+      if (t === "") return defValue;
+      if (/^\d+$/.test(t)) {
+        const n = Number(t);
+        if (n >= 1 && n <= items.length) return items[n - 1]!.value;
+      }
+      const hit = items.find(
+        (item) =>
+          item.label.toLowerCase() === t.toLowerCase() || (acceptValue && item.value.toLowerCase() === t.toLowerCase()),
+      );
+      if (hit !== undefined) return hit.value;
+      say(`Please enter a number between 1 and ${items.length}.`);
+    }
+  };
+
   const prompter: Prompter = {
     info: say,
     async confirm(question, defaultYes) {
+      if (interactive) {
+        const picked = await askSelect(
+          question,
+          [
+            { value: "yes", label: "Yes" },
+            { value: "no", label: "No" },
+          ],
+          defaultYes ? "yes" : "no",
+        );
+        return picked === "yes";
+      }
       for (;;) {
         const answer = await read(`${question} ${defaultYes ? "[Y/n]" : "[y/N]"} `);
         if (answer === undefined) {
@@ -146,52 +215,36 @@ export function createPrompter(stdin: InStream, stdout: OutStream): Prompter {
       }
     },
     async input(question, def) {
-      const answer = await read(def !== undefined && def !== "" ? `${question} [${def}] ` : `${question} `);
+      const q = def !== undefined && def !== "" ? `${question} [${def}] ` : `${question} `;
+      const answer = await read(interactive ? `${s.cyan("?")} ${s.bold(q)}` : q);
       if (answer === undefined) {
         stdout.write("\n");
         return def ?? "";
       }
       const t = answer.trim();
-      return t === "" ? (def ?? "") : t;
+      const value = t === "" ? (def ?? "") : t;
+      if (interactive) say(renderDone(question, value === "" ? "(empty)" : value, color));
+      return value;
     },
-    async choose(question, choices, def) {
-      for (;;) {
-        const answer = await read(`${question} (${choices.join(", ")}) [${def}] `);
-        if (answer === undefined) {
-          stdout.write("\n");
-          return def;
-        }
-        const t = answer.trim().toLowerCase();
-        if (t === "") return def;
-        const hit = choices.find((c) => c.toLowerCase() === t);
-        if (hit !== undefined) return hit;
-        say(`Please choose one of: ${choices.join(", ")}.`);
+    async choose(question, choices, def, descriptions) {
+      const items: SelectItem[] = choices.map((c) => {
+        const hint = descriptions?.[c];
+        return { value: c, label: c, ...(hint !== undefined ? { hint } : {}) };
+      });
+      if (interactive) {
+        return askSelect(question, items, def);
       }
+      return askNumbered(question, items, def, `Choice [1-${choices.length}] or name [${def}]: `, true);
     },
     async pick(question, choices, def) {
-      say(question);
-      const width = String(choices.length).length;
-      choices.forEach((choice, i) => say(`  ${`${i + 1}`.padStart(width)}. ${choice}`));
-      const prompt = `Choice [1-${choices.length}] (default: ${def}): `;
-      for (;;) {
-        const answer = await read(prompt);
-        if (answer === undefined) {
-          stdout.write("\n");
-          return def;
-        }
-        const t = answer.trim();
-        if (t === "") return def;
-        if (/^\d+$/.test(t)) {
-          const n = Number(t);
-          if (n >= 1 && n <= choices.length) return choices[n - 1]!;
-        }
-        const hit = choices.find((c) => c.toLowerCase() === t.toLowerCase());
-        if (hit !== undefined) return hit;
-        say(`Please enter a number between 1 and ${choices.length}.`);
+      const items: SelectItem[] = choices.map((choice) => ({ value: choice, label: choice }));
+      if (interactive) {
+        return askSelect(question, items, def);
       }
+      return askNumbered(question, items, def, `Choice [1-${choices.length}] (default: ${def}): `, false);
     },
     close() {
-      reader?.close();
+      releaseReader();
     },
   };
   return prompter;
