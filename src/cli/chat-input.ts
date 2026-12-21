@@ -1,6 +1,7 @@
-// Raw-mode interactive chat input with a live slash-command dropdown (no Enter needed).
-// Typing `/` immediately displays matching commands below the prompt; ↑/↓ picks, Tab completes,
-// Enter runs, and Esc dismisses. Falls back to readline automatically on non-TTY streams.
+// Raw-mode interactive chat composer (inspired by Agy / Claude Code):
+// top/bottom hairline rules, dim placeholder, Shift+Tab permission cycling, live `/` command
+// dropdown below the bottom rule, compact footer bar, and Ctrl+V clipboard image paste.
+// Collapses to a single clean `❯ <text>` line in scrollback on Enter.
 
 import type { InStream, OutStream } from "./deps";
 
@@ -16,10 +17,16 @@ export interface SlashMenuItem {
 
 export interface ChatInputOptions {
   stdin: InStream;
-  stdout: OutStream;
+  stdout: OutStream & { columns?: number };
   prompt: string;
   color: boolean;
   history: string[];
+  /** Subtle hint shown inside the empty input line. */
+  placeholder?: string;
+  /** Compact status line shown below the bottom rule when no dropdown or notice is visible. */
+  getFooter?: () => string;
+  /** Called on Shift+Tab to cycle permission mode; returns the new mode label for a brief notice. */
+  onCyclePermissionMode?: () => string;
   getSlashItems: (line: string) => SlashMenuItem[];
   onInterrupt: () => void;
   /** Optional handler for Ctrl+V clipboard image paste; returns the saved path or an error. */
@@ -42,6 +49,7 @@ type ChatKey =
   | { type: "home" }
   | { type: "end" }
   | { type: "tab" }
+  | { type: "shift_tab" }
   | { type: "enter" }
   | { type: "esc" }
   | { type: "backspace" }
@@ -63,6 +71,11 @@ export function parseChatKeyChunk(chunk: string): ChatKey[] {
       if ((next === "[" || next === "O") && (third === "A" || third === "B" || third === "C" || third === "D")) {
         const map = { A: "up", B: "down", C: "right", D: "left" } as const;
         out.push({ type: map[third] });
+        i += 2;
+        continue;
+      }
+      if (next === "[" && third === "Z") {
+        out.push({ type: "shift_tab" });
         i += 2;
         continue;
       }
@@ -106,7 +119,7 @@ export function parseChatKeyChunk(chunk: string): ChatKey[] {
 }
 
 /**
- * Reads one line on a raw-mode TTY with live slash-command dropdown below the prompt.
+ * Reads one line inside a framed Agy-style composer on a raw-mode TTY.
  * Resolves to the entered line, or `undefined` on EOF / Ctrl+C on an empty prompt.
  */
 export function readChatLine(opts: ChatInputOptions): Promise<string | undefined> {
@@ -115,6 +128,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
   const dim = (s: string) => (color ? `\x1b[2m${s}\x1b[0m` : s);
   const cyan = (s: string) => (color ? `\x1b[36m${s}\x1b[0m` : s);
   const boldCyan = (s: string) => (color ? `\x1b[1;36m${s}\x1b[0m` : s);
+  const placeholder = opts.placeholder ?? "Ask anything, or type / for commands…";
 
   let buf = "";
   let cursor = 0;
@@ -122,9 +136,14 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
   let menuIndex = 0;
   let histIdx = history.length;
   let savedDraft = "";
-  let drawnBelow = 0;
+  let drawnFrame = false;
   let statusNotice: string | undefined;
   let pasting = false;
+
+  const ruleWidth = (): number => {
+    const cols = typeof stdout.columns === "number" && Number.isFinite(stdout.columns) ? stdout.columns : 76;
+    return Math.max(40, Math.min(cols, 120));
+  };
 
   const currentItems = (): SlashMenuItem[] => {
     if (menuDismissed || !buf.startsWith("/")) return [];
@@ -136,8 +155,8 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
     if (items.length === 0) menuIndex = 0;
     else if (menuIndex >= items.length) menuIndex = items.length - 1;
 
-    // Clear previous prompt line and any dropdown lines below it.
-    let frame = `\r\x1b[J${prompt}${buf}`;
+    const rule = dim("─".repeat(ruleWidth()));
+    const lineContent = buf === "" ? dim(placeholder) : buf;
 
     const below: string[] = [];
     if (items.length > 0) {
@@ -157,18 +176,27 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
         below.push(`  ${marker} ${label}${hint}`);
       }
       if (items.length > MAX_MENU_ROWS) {
-        below.push(dim(`    (${menuIndex + 1}/${items.length} · ↑/↓ move · Tab fill · Enter run · Esc hide)`));
+        below.push(dim(`    ${menuIndex + 1}/${items.length} · ↑/↓ move · Tab fill · Enter run · Esc hide`));
       }
     } else if (statusNotice) {
       below.push(`  ${dim(statusNotice)}`);
+    } else if (opts.getFooter) {
+      const footer = opts.getFooter();
+      if (footer !== "") below.push(`  ${footer}`);
     }
 
+    // Move back to top rule before redrawing the entire framed composer cleanly.
+    let frame = drawnFrame ? "\x1b[1A\r\x1b[J" : "\r\x1b[J";
+    frame += `${rule}\n`;
+    frame += `${prompt}${lineContent}\n`;
+    frame += rule;
     if (below.length > 0) {
-      frame += `\n${below.join("\n")}\x1b[${below.length}A`;
+      frame += `\n${below.join("\n")}`;
     }
-    // Reposition cursor accurately without miscounting wide glyphs or ANSI codes.
-    frame += `\r${prompt}${buf.slice(0, cursor)}`;
-    drawnBelow = below.length;
+    // Move up from the bottom line back to the input line, then place cursor cleanly.
+    const upLines = 1 + below.length;
+    frame += `\x1b[${upLines}A\r${prompt}${buf.slice(0, cursor)}`;
+    drawnFrame = true;
     stdout.write(frame);
   };
 
@@ -188,8 +216,10 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
         // Ignore already-closed stream teardown errors.
       }
       rawIn.pause?.();
-      stdout.write(`\r\x1b[J${finalText !== undefined ? `${prompt}${finalText}` : ""}\n`);
-      drawnBelow = 0;
+      // Collapse the composer box back into one clean transcript line in scrollback.
+      const clearPrefix = drawnFrame ? "\x1b[1A\r\x1b[J" : "\r\x1b[J";
+      stdout.write(`${clearPrefix}${finalText !== undefined ? `${prompt}${finalText}` : ""}\n`);
+      drawnFrame = false;
     };
 
     const submit = (value: string) => {
@@ -224,6 +254,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
               cursor = 0;
               menuDismissed = false;
               menuIndex = 0;
+              statusNotice = undefined;
               dirty = true;
             } else {
               cleanup();
@@ -245,6 +276,13 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
               dirty = true;
             }
             break;
+          case "shift_tab":
+            if (opts.onCyclePermissionMode) {
+              const next = opts.onCyclePermissionMode();
+              statusNotice = `Permission mode: ${next}`;
+              dirty = true;
+            }
+            break;
           case "up":
             if (items.length > 0) {
               menuIndex = (menuIndex - 1 + items.length) % items.length;
@@ -255,6 +293,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
               buf = history[histIdx]!;
               cursor = buf.length;
               menuDismissed = true;
+              statusNotice = undefined;
               dirty = true;
             }
             break;
@@ -267,6 +306,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
               buf = histIdx === history.length ? savedDraft : history[histIdx]!;
               cursor = buf.length;
               menuDismissed = true;
+              statusNotice = undefined;
               dirty = true;
             }
             break;
@@ -326,6 +366,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
               cursor--;
               menuDismissed = false;
               menuIndex = 0;
+              statusNotice = undefined;
               dirty = true;
             }
             break;
@@ -334,6 +375,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
               buf = buf.slice(0, cursor) + buf.slice(cursor + 1);
               menuDismissed = false;
               menuIndex = 0;
+              statusNotice = undefined;
               dirty = true;
             }
             break;
@@ -377,6 +419,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
               cursor = start;
               menuDismissed = false;
               menuIndex = 0;
+              statusNotice = undefined;
               dirty = true;
             }
             break;
@@ -404,7 +447,6 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
     rawIn.on("data", onData);
     rawIn.on("end", onEnd);
     rawIn.on("close", onEnd);
-    void drawnBelow;
     render();
   });
 }

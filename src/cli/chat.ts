@@ -1069,6 +1069,28 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
               prompt: promptLabel,
               color,
               history: promptHistory,
+              placeholder: "Ask anything · / commands · Ctrl+V image · Shift+Tab mode",
+              getFooter: () => {
+                const modeTag =
+                  session.permissionMode === "auto"
+                    ? s.yellow(`perm:${session.permissionMode}`)
+                    : session.permissionMode === "auto-edit"
+                      ? s.cyan(`perm:${session.permissionMode}`)
+                      : session.permissionMode === "strict"
+                        ? s.green(`perm:${session.permissionMode}`)
+                        : s.dim("perm:ask");
+                const planTag = session.planMode ? ` ${s.dim("·")} ${s.yellow("plan")}` : "";
+                const folder = s.dim(shortCwd(sessionCwd, deps.homedir));
+                const model = s.dim(session.model);
+                const hint = s.dim("Shift+Tab cycle mode");
+                return `${folder} ${s.dim("·")} ${model} ${s.dim("·")} ${modeTag}${planTag} ${s.dim("·")} ${hint}`;
+              },
+              onCyclePermissionMode: () => {
+                const idx = PERMISSION_MODES.indexOf(session.permissionMode);
+                const next = PERMISSION_MODES[(idx + 1) % PERMISSION_MODES.length]!;
+                session.setPermissionMode(next);
+                return next;
+              },
               getSlashItems: (input) => buildSlashMenuItems(input, host.commands.list()),
               onInterrupt: () => onInterruptRef(),
               onPasteImage: async () => {

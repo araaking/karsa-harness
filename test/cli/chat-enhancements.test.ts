@@ -495,8 +495,11 @@ describe("slash command completion and picker", () => {
       if (!pred()) throw new Error(`Timed out waiting. Output so far:\n${buf}`);
     };
 
-    await waitFor(() => buf.includes("Karsa Chat"));
-    // No Enter pressed: typing "/" alone must immediately show the dropdown below the prompt.
+    await waitFor(() => buf.includes("Karsa Chat") && buf.includes("────") && buf.includes("perm:ask"));
+    // Shift+Tab cycles permission mode right from the composer bar.
+    stdin.write("\x1b[Z");
+    await waitFor(() => buf.includes("Permission mode: auto-edit"));
+    // No Enter pressed: typing "/" alone must immediately show the dropdown below the bottom rule.
     stdin.write("/");
     await waitFor(() => buf.includes("/compact") && buf.includes("/help") && buf.includes("Show this help"));
     stdin.write("help");
