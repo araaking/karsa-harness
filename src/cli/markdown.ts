@@ -28,9 +28,17 @@ export function createMarkdownStream(writeOut: (chunk: string) => void): Markdow
   let inHeading = false;
   let sawContent = false; // Suppresses empty leading newlines (e.g. "\n\n" before a tool call).
   let prevChar = "\n";
+  let pendingOut = "";
 
   const emit = (s: string) => {
-    if (s !== "") writeOut(s);
+    if (s !== "") pendingOut += s;
+  };
+  const drain = () => {
+    if (pendingOut !== "") {
+      const chunk = pendingOut;
+      pendingOut = "";
+      writeOut(chunk);
+    }
   };
 
   const resetInlineStyles = () => {
@@ -327,6 +335,7 @@ export function createMarkdownStream(writeOut: (chunk: string) => void): Markdow
           emitInline(ch);
         }
       }
+      drain();
     },
     flush(endWithNewline = false) {
       if (inCodeHeader) {
@@ -362,6 +371,7 @@ export function createMarkdownStream(writeOut: (chunk: string) => void): Markdow
         inCodeBlock = false;
         sawContent = false;
       }
+      drain();
     },
   };
 }

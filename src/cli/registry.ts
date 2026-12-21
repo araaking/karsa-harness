@@ -1,7 +1,8 @@
 // models.dev catalog cache: `<home>/cache/models-dev.json` stores the compact parsed catalog
 // (`{ version: 1, fetchedAt, models }`) so startup never double-parses multi-MB JSON blobs, while
 // remaining backwards-compatible with legacy `{ fetchedAt, body }` caches. Fresh (< 24h) cache
-// wins; stale cache triggers one refresh attempt when a fetcher is wired. Loading never throws.
+// wins; stale cache returns immediately and triggers one non-blocking background refresh
+// (stale-while-revalidate). Only a cold start with no cache waits for a fetch. Loading never throws.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -52,7 +53,6 @@ function readCache(home: string): { fetchedAt: number; registry: ModelRegistry }
 
 function writeCacheAtomic(path: string, fetchedAt: number, registry: ModelRegistry): void {
   const dir = dirname(path);
-  mkdirSync(dir, { recursive: true });
   const payload: CompactCacheFile = {
     version: 1,
     fetchedAt,
@@ -60,6 +60,7 @@ function writeCacheAtomic(path: string, fetchedAt: number, registry: ModelRegist
   };
   const tmp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
+    mkdirSync(dir, { recursive: true });
     writeFileSync(tmp, JSON.stringify(payload), "utf8");
     renameSync(tmp, path);
   } catch {
@@ -69,36 +70,71 @@ function writeCacheAtomic(path: string, fetchedAt: number, registry: ModelRegist
   }
 }
 
+const inFlightRefreshes = new Map<string, Promise<void>>();
+
+/** Returns the active background refresh promise for `home`, if one is running. */
+export function pendingRegistryRefresh(home: string): Promise<void> | undefined {
+  return inFlightRefreshes.get(modelRegistryCachePath(home));
+}
+
+function startBackgroundRefresh(
+  cachePath: string,
+  fetcher: () => Promise<string>,
+  now: () => number,
+): void {
+  if (inFlightRefreshes.has(cachePath)) return;
+  const task = (async () => {
+    try {
+      const body = await fetcher();
+      if (body.trim() !== "" && existsSync(dirname(cachePath))) {
+        const parsed = parseModelsDevRegistry(body);
+        if (parsed.size > 0) writeCacheAtomic(cachePath, now(), parsed);
+      }
+    } catch {
+      // keep serving the stale cache
+    }
+  })().finally(() => {
+    inFlightRefreshes.delete(cachePath);
+  });
+  inFlightRefreshes.set(cachePath, task);
+}
+
 export function registryCacheExists(home: string): boolean {
   return existsSync(modelRegistryCachePath(home));
 }
 
 /**
- * The registry to price/size models with. `fetcher` (production only) refreshes a stale or
- * missing cache; injected fetchers in tests script the body. Returns an empty registry when
- * nothing is available — callers then use the built-in tables.
+ * The registry to price/size models with. Fresh cache returns immediately; stale cache returns
+ * immediately while refreshing in the background (stale-while-revalidate). Only a missing cache
+ * awaits `fetcher` (production only). Returns an empty registry when nothing is available —
+ * callers then use the built-in tables.
  */
 export async function loadModelRegistry(
   home: string,
   fetcher: (() => Promise<string>) | undefined,
   now: () => number = Date.now,
 ): Promise<ModelRegistry> {
+  const cachePath = modelRegistryCachePath(home);
   const cached = readCache(home);
   const fresh = cached !== undefined && now() - cached.fetchedAt < REGISTRY_FRESH_MS;
   if (fresh) return cached.registry;
+  if (cached !== undefined) {
+    if (fetcher !== undefined) startBackgroundRefresh(cachePath, fetcher, now);
+    return cached.registry;
+  }
   if (fetcher !== undefined) {
     try {
       const body = await fetcher();
       if (body.trim() !== "") {
         const parsed = parseModelsDevRegistry(body);
         if (parsed.size > 0) {
-          writeCacheAtomic(modelRegistryCachePath(home), now(), parsed);
+          writeCacheAtomic(cachePath, now(), parsed);
           return parsed;
         }
       }
     } catch {
-      // fall through to stale cache / empty
+      // fall through to empty
     }
   }
-  return cached !== undefined ? cached.registry : new Map();
+  return new Map();
 }

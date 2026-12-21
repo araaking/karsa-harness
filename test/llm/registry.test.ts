@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { loadModelRegistry } from "../../src/cli/registry";
-import { registryCacheExists } from "../../src/cli/registry";
+import { loadModelRegistry, pendingRegistryRefresh, registryCacheExists } from "../../src/cli/registry";
 import { mergePriceOverrides } from "../../src/cli/llm";
 import { modelRegistryCachePath } from "../../src/config";
 import {
@@ -112,6 +111,37 @@ describe("loadModelRegistry cache", () => {
     expect(modelRegistryCachePath(tmp.dir)).toContain("models-dev.json");
   });
 
+  test("stale cache returns immediately without waiting for refresh, then updates in background", async () => {
+    let t = 1_000_000;
+    const now = () => t;
+    await loadModelRegistry(tmp.dir, async () => legacy, now);
+    t += 25 * 60 * 60 * 1000; // >24h later: stale
+
+    let resolveFetch!: (body: string) => void;
+    let calls = 0;
+    const slowFetcher = () => {
+      calls++;
+      return new Promise<string>((resolve) => {
+        resolveFetch = resolve;
+      });
+    };
+
+    const stale = await loadModelRegistry(tmp.dir, slowFetcher, now);
+    expect(stale.size).toBe(2);
+    expect(calls).toBe(1);
+    // Duplicate stale load reuses the single in-flight refresh.
+    await loadModelRegistry(tmp.dir, slowFetcher, now);
+    expect(calls).toBe(1);
+
+    resolveFetch(newer);
+    await pendingRegistryRefresh(tmp.dir);
+    expect(pendingRegistryRefresh(tmp.dir)).toBeUndefined();
+
+    const updated = await loadModelRegistry(tmp.dir, slowFetcher, now);
+    expect(updated.has("m-new")).toBe(true);
+    expect(calls).toBe(1); // fresh now: no new fetch
+  });
+
   test("stale cache refetches; fetcher failure falls back to stale cache, then empty", async () => {
     let t = 1_000_000;
     const now = () => t;
@@ -121,6 +151,7 @@ describe("loadModelRegistry cache", () => {
       throw new Error("offline");
     };
     const stale = await loadModelRegistry(tmp.dir, failing, now);
+    await pendingRegistryRefresh(tmp.dir);
     expect(stale.size).toBe(2);
     const empty = await loadModelRegistry(join2(tmp.dir), failing, now);
     expect(empty.size).toBe(0);
