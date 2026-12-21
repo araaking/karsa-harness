@@ -1,7 +1,19 @@
-// Zero-dependency inline terminal UI helpers for interactive prompts (used by `karsa setup`).
-// Falls back to plain text automatically when stdout/stdin is not a raw-mode TTY.
+// Zero-dependency terminal UI helpers for interactive prompts (used by `chat` and `setup`).
+// Uses full-width hairline framing and full-width active highlight rows on raw-mode TTYs,
+// and falls back to plain text automatically when stdout/stdin is not a TTY.
 
 import type { InStream, OutStream } from "./deps";
+import {
+  getColumns,
+  hairline,
+  highlightRow,
+  renderHeaderBlock,
+  subscribeResize,
+  truncateVisible,
+  visibleLength,
+  wrapText,
+  type TtyOutStream,
+} from "./tui";
 
 export interface SelectItem {
   value: string;
@@ -9,10 +21,32 @@ export interface SelectItem {
   hint?: string;
 }
 
+export interface InteractiveSelectOptions {
+  /** Optional muted line directly beneath the title (e.g. folder path or "Choose action"). */
+  subtitle?: string;
+  /** Optional prose description wrapped neatly above the options. */
+  body?: string;
+  /** Optional custom key hint line below the options. */
+  footer?: string;
+  /** Render full-width top/bottom hairline rules. Default: true. */
+  framed?: boolean;
+  /** Erase the selector without printing a `✓ ...` summary line on finish. Default: false. */
+  clearOnDone?: boolean;
+  /** Force numbered options (`1. `, `2. `). Defaults to true for short non-search lists (<= 9). */
+  numbered?: boolean;
+  /** Show `[default]` tag beside the default item. Default: true when not `clearOnDone`. */
+  showDefaultTag?: boolean;
+  /** Accent color for the title bar. Default: "cyan". */
+  accent?: "cyan" | "amber";
+}
+
 export class PromptCancelledError extends Error {
-  constructor() {
-    super("Setup cancelled.");
+  readonly reason: "ctrl_c" | "escape";
+
+  constructor(reason: "ctrl_c" | "escape" = "ctrl_c") {
+    super(reason === "escape" ? "Cancelled." : "Setup cancelled.");
     this.name = "PromptCancelledError";
+    this.reason = reason;
   }
 }
 
@@ -33,23 +67,20 @@ export const style = (color: boolean) => ({
   cyan: (s: string) => paint(color, "36", s),
   green: (s: string) => paint(color, "32", s),
   yellow: (s: string) => paint(color, "33", s),
+  red: (s: string) => paint(color, "31", s),
 });
 
 export function isRawTty(stdin: InStream, stdout: OutStream): boolean {
   return stdin.isTTY === true && stdout.isTTY === true && typeof (stdin as RawInStream).setRawMode === "function";
 }
 
-export function renderBanner(title: string, subtitle: string, color: boolean): string {
-  const s = style(color);
-  const inner = Math.max(title.length, subtitle.length) + 4;
-  const line = "─".repeat(inner);
-  const pad = (t: string) => `  ${t}${" ".repeat(inner - t.length - 2)}`;
-  return [
-    s.cyan(`╭${line}╮`),
-    `${s.cyan("│")}${s.bold(pad(title))}${s.cyan("│")}`,
-    `${s.cyan("│")}${s.dim(pad(subtitle))}${s.cyan("│")}`,
-    s.cyan(`╰${line}╯`),
-  ].join("\n");
+export function renderBanner(title: string, subtitle: string, color: boolean, width?: number): string {
+  return renderHeaderBlock({
+    title,
+    lines: subtitle ? [subtitle] : [],
+    color,
+    ...(width !== undefined ? { width } : {}),
+  });
 }
 
 export function renderStep(step: number, total: number, title: string, color: boolean): string {
@@ -67,6 +98,7 @@ type KeyToken =
   | { type: "up" }
   | { type: "down" }
   | { type: "enter" }
+  | { type: "esc" }
   | { type: "backspace" }
   | { type: "ctrl_c" }
   | { type: "char"; ch: string };
@@ -89,7 +121,14 @@ export function parseKeyChunk(chunk: string): KeyToken[] {
         let j = i + 2;
         while (j < chunk.length && !/[A-Za-z~]/.test(chunk[j]!)) j++;
         i = j;
+        continue;
       }
+      // Ignore other two-byte SS3/meta sequences except standalone Esc.
+      if (next === "O" && third !== undefined) {
+        i += 2;
+        continue;
+      }
+      tokens.push({ type: "esc" });
       continue;
     }
     if (ch === "\x03") {
@@ -106,8 +145,9 @@ export function parseKeyChunk(chunk: string): KeyToken[] {
 }
 
 /**
- * Renders an inline arrow-key picker on a raw-mode TTY and resolves with the selected item's value.
- * Lists longer than 8 entries also support live type-to-filter search and a scrolling viewport.
+ * Renders a full-width framed arrow-key selector (Codex-style highlight bar) on a raw-mode TTY
+ * and resolves with the selected item's value. Lists longer than 8 entries also support live
+ * type-to-filter search and a scrolling viewport.
  */
 export function interactiveSelect(
   stdin: InStream,
@@ -116,12 +156,18 @@ export function interactiveSelect(
   items: readonly SelectItem[],
   defaultIndex: number,
   color: boolean,
+  opts: InteractiveSelectOptions = {},
 ): Promise<string> {
   if (items.length === 0) return Promise.resolve("");
   const rawIn = stdin as RawInStream;
+  const ttyOut = stdout as TtyOutStream;
   const s = style(color);
   const allowSearch = items.length > SEARCH_THRESHOLD;
   const allowDigits = !allowSearch && items.length <= 9;
+  const numbered = opts.numbered ?? allowDigits;
+  const framed = opts.framed ?? true;
+  const showDefaultTag = opts.showDefaultTag ?? !opts.clearOnDone;
+  const accentColor = opts.accent === "amber" ? s.yellow : s.cyan;
   const safeDefault = defaultIndex >= 0 && defaultIndex < items.length ? defaultIndex : 0;
 
   let query = "";
@@ -137,38 +183,68 @@ export function interactiveSelect(
 
   const render = (): void => {
     if (drawnLines > 0) stdout.write(`\x1b[${drawnLines}A\r\x1b[J`);
+    const width = getColumns(ttyOut);
+    const rule = hairline(width, color);
     const rows = filtered();
     if (cursor >= rows.length) cursor = Math.max(0, rows.length - 1);
     const lines: string[] = [];
-    const header = `${s.cyan("?")} ${s.bold(question)}`;
-    const hintParts = ["↑/↓ move", "Enter select"];
-    if (allowDigits) hintParts.push(`1-${items.length} jump`);
-    if (allowSearch) hintParts.push("type to filter");
-    lines.push(`${header} ${s.dim(`(${hintParts.join(", ")})`)}`);
 
-    if (allowSearch && query !== "") {
-      lines.push(`  ${s.dim("Filter:")} ${query}`);
+    if (framed) lines.push(rule);
+    lines.push(truncateVisible(s.bold(opts.accent === "amber" ? accentColor(question) : question), width));
+    if (opts.subtitle) {
+      for (const wl of wrapText(opts.subtitle, width)) {
+        lines.push(s.dim(wl));
+      }
     }
+    if (opts.body) {
+      lines.push("");
+      for (const wl of wrapText(opts.body, width)) {
+        lines.push(wl);
+      }
+    }
+    if (allowSearch && query !== "") {
+      lines.push(truncateVisible(`${s.dim("Filter:")} ${query}`, width));
+    }
+    lines.push("");
 
     if (rows.length === 0) {
-      lines.push(`  ${s.dim("(no matching options)")}`);
+      lines.push(s.dim("  (no matching options)"));
     } else {
       const start =
         rows.length <= VIEWPORT ? 0 : Math.max(0, Math.min(cursor - Math.floor(VIEWPORT / 2), rows.length - VIEWPORT));
       const end = Math.min(rows.length, start + VIEWPORT);
-      if (start > 0) lines.push(`  ${s.dim(`… ${start} more above`)}`);
+      if (start > 0) lines.push(s.dim(`  … ${start} more above`));
       for (let i = start; i < end; i++) {
         const { item, origIdx } = rows[i]!;
         const active = i === cursor;
-        const marker = active ? s.cyan("❯") : " ";
-        const numPrefix = allowDigits ? s.dim(`${origIdx + 1}. `) : "";
-        const label = active ? s.bold(s.cyan(item.label)) : item.label;
-        const hint = item.hint ? ` ${s.dim(`— ${item.hint}`)}` : "";
-        const defTag = origIdx === safeDefault ? ` ${s.dim("[default]")}` : "";
-        lines.push(`  ${marker} ${numPrefix}${label}${hint}${defTag}`);
+        const marker = active ? "›" : " ";
+        const numPrefix = numbered ? `${origIdx + 1}. ` : "";
+        const hintPlain = item.hint ? ` — ${item.hint}` : "";
+        const defPlain = showDefaultTag && origIdx === safeDefault ? " [default]" : "";
+        if (active) {
+          const rowText = `${marker} ${numPrefix}${item.label}${hintPlain}${defPlain}`;
+          lines.push(highlightRow(rowText, width, color, "blue"));
+        } else {
+          const prefix = `  ${numbered ? s.dim(numPrefix) : ""}`;
+          const hint = item.hint ? ` ${s.dim(`— ${item.hint}`)}` : "";
+          const defTag = defPlain ? ` ${s.dim("[default]")}` : "";
+          lines.push(truncateVisible(`${prefix}${item.label}${hint}${defTag}`, width));
+        }
       }
-      if (end < rows.length) lines.push(`  ${s.dim(`… ${rows.length - end} more below`)}`);
+      if (end < rows.length) lines.push(s.dim(`  … ${rows.length - end} more below`));
     }
+
+    lines.push("");
+    let footer = opts.footer;
+    if (!footer) {
+      const hintParts = ["↑/↓ move", "enter select"];
+      if (allowDigits) hintParts.push(`1-${items.length} jump`);
+      if (allowSearch) hintParts.push("type to filter");
+      hintParts.push("esc cancel");
+      footer = hintParts.join(" · ");
+    }
+    lines.push(truncateVisible(s.dim(footer), width));
+    if (framed) lines.push(rule);
 
     stdout.write(`${lines.join("\n")}\n`);
     drawnLines = lines.length;
@@ -177,10 +253,12 @@ export function interactiveSelect(
   return new Promise<string>((resolve, reject) => {
     const prevRaw = rawIn.isRaw === true;
     let done = false;
+    let offResize: (() => void) | undefined;
 
     const cleanup = (finalLine?: string) => {
       if (done) return;
       done = true;
+      offResize?.();
       rawIn.removeListener("data", onData);
       rawIn.removeListener("end", onEnd);
       rawIn.removeListener("close", onEnd);
@@ -196,13 +274,13 @@ export function interactiveSelect(
     };
 
     const finish = (item: SelectItem) => {
-      cleanup(renderDone(question, item.label, color));
+      cleanup(opts.clearOnDone ? undefined : renderDone(question, item.label, color));
       resolve(item.value);
     };
 
-    const cancel = () => {
-      cleanup(`${s.yellow("!")} ${s.dim("Cancelled.")}`);
-      reject(new PromptCancelledError());
+    const cancel = (reason: "ctrl_c" | "escape") => {
+      cleanup(opts.clearOnDone ? undefined : `${s.yellow("!")} ${s.dim("Cancelled.")}`);
+      reject(new PromptCancelledError(reason));
     };
 
     const onEnd = () => {
@@ -217,7 +295,11 @@ export function interactiveSelect(
       let dirty = false;
       for (const tok of tokens) {
         if (tok.type === "ctrl_c") {
-          cancel();
+          cancel("ctrl_c");
+          return;
+        }
+        if (tok.type === "esc") {
+          cancel("escape");
           return;
         }
         const rows = filtered();
@@ -271,6 +353,9 @@ export function interactiveSelect(
     rawIn.on("data", onData);
     rawIn.on("end", onEnd);
     rawIn.on("close", onEnd);
+    offResize = subscribeResize(ttyOut, () => {
+      if (!done) render();
+    });
     render();
   });
 }
@@ -322,7 +407,7 @@ export function interactiveSecret(
 
     const cancel = () => {
       cleanup(`${s.yellow("!")} ${s.dim("Cancelled.")}`);
-      reject(new PromptCancelledError());
+      reject(new PromptCancelledError("ctrl_c"));
     };
 
     const onEnd = () => finish();
@@ -333,6 +418,10 @@ export function interactiveSecret(
       let dirty = false;
       for (const tok of tokens) {
         if (tok.type === "ctrl_c") {
+          cancel();
+          return;
+        }
+        if (tok.type === "esc") {
           cancel();
           return;
         }

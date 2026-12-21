@@ -7,6 +7,32 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Changed & Added — Terminal UI redesign (2026-12-21)
+
+- Added shared zero-dependency TUI layout primitives (`src/cli/tui.ts`): live terminal width without
+  a 120-column cap, resize subscription, ANSI-safe measurement/truncation/wrapping, horizontal
+  input windowing, edge-to-edge hairline rules, split left/right rows, full-width blue selection
+  highlight rows, left-bar callouts, and the 4-row half-block pixel **K** header mark.
+- Redesigned `karsa chat` header, composer, and slash dropdown (`src/cli/chat.ts`,
+  `src/cli/chat-input.ts`): replaced the narrow rounded banner box with the side-by-side logo and
+  metadata block, switched the composer rules to full terminal width with resize redraws, added a
+  right-aligned live meta row (`session`, then `ctx % · $cost · session`) above the top rule, split
+  the footer between colored permission mode badges (left) and model/`cwd` (right), aligned the
+  live `/` dropdown in two columns with full-width active highlight and page counter, and aligned
+  `/help` output into two columns on pretty TTYs.
+- Added an interactive full-width **Folder access** trust prompt on raw-TTY `karsa chat` startup
+  when an untrusted folder contains `AGENTS.md`, `.agents/skills`, or `.agents/mcp.toml`
+  (`inspectProjectTrustFiles` in `src/cli/session-toolset.ts`): `Trust and continue`,
+  `Continue without trusting` (shows a single calm `│ Untrusted folder` callout instead of stderr
+  warning spam), or `Exit` (`Esc`). Non-TTY runs keep the existing warning behavior.
+- Unified interactive pickers (`src/cli/prompt-ui.ts`) with full-width hairline framing,
+  highlight bars, `Esc` cancellation, and resize redraws across permission prompts, `ask_user`,
+  `/resume`, `/perm`, `/`, and `karsa setup` (whose banner also uses the new logo header).
+- Added a subtle vertical gutter (`│`) to pretty diff blocks and an `onUsageUpdate` callback in
+  `src/cli/render.ts` for live composer context/cost display, while leaving non-TTY output plain.
+- Added unit and raw-TTY tests for TUI primitives, full-width composer/resize, and all three
+  `Folder access` choices in `test/cli/tui.test.ts`.
+
 ### Added & Fixed — Installer & setup UX (2026-12-21)
 
 - Added cross-platform installer scripts (`scripts/install.ps1` for Windows PowerShell/CMD/Git Bash

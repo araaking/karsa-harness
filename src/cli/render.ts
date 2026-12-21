@@ -7,6 +7,14 @@ import type { Usage } from "../llm";
 import type { OutStream } from "./deps";
 import { createMarkdownStream, type MarkdownStream } from "./markdown";
 
+export interface RenderUsageSnapshot {
+  calls: number;
+  lastContext?: number;
+  contextWindow?: number;
+  cost?: number;
+  cacheHitPct?: number;
+}
+
 export interface RenderOptions {
   /** Where assistant text is streamed. Leave out to not stream it (the caller prints the final text). */
   text?: OutStream;
@@ -27,6 +35,8 @@ export interface RenderOptions {
   memoryLabel?: string;
   /** Stream the model's thinking (dimmed, on the info stream) as it arrives. Default false. */
   showThinking?: boolean;
+  /** Called after each turn ends so the composer can display live context % / cost. */
+  onUsageUpdate?: (snapshot: RenderUsageSnapshot) => void;
   now: () => number;
 }
 
@@ -256,6 +266,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
   function renderDiffs(details: unknown): void {
     const diffs = extractDiffs(details);
     if (diffs.length === 0) return;
+    const gutter = dim("│");
     let shown = 0;
     let hidden = 0;
     for (const d of diffs) {
@@ -263,19 +274,19 @@ export function createRenderer(opts: RenderOptions): Renderer {
       const newLines = d.newText !== undefined ? d.newText.split(/\r?\n/) : [];
       for (const l of oldLines) {
         if (shown < MAX_DIFF_LINES) {
-          line(`    ${red(`- ${l}`)}`);
+          line(`  ${gutter} ${red(`- ${l}`)}`);
           shown++;
         } else hidden++;
       }
       for (const l of newLines) {
         if (shown < MAX_DIFF_LINES) {
-          line(`    ${green(`+ ${l}`)}`);
+          line(`  ${gutter} ${green(`+ ${l}`)}`);
           shown++;
         } else hidden++;
       }
       if (d.truncated) hidden++;
     }
-    if (hidden > 0) line(dim(`    … ${hidden} more diff line${hidden === 1 ? "" : "s"}`));
+    if (hidden > 0) line(`  ${gutter} ${dim(`… ${hidden} more diff line${hidden === 1 ? "" : "s"}`)}`);
   }
 
   const listener = (event: AgentEvent): void => {
@@ -403,6 +414,16 @@ export function createRenderer(opts: RenderOptions): Renderer {
         });
         if (sentence) line(red(pretty ? `  ! ${sentence}` : sentence));
         line(pretty ? status() : dim(status()));
+        if (opts.onUsageUpdate) {
+          const promptTotal = usage.input + usage.cacheRead;
+          opts.onUsageUpdate({
+            calls,
+            ...(lastContext !== undefined ? { lastContext } : {}),
+            ...(opts.contextWindow !== undefined ? { contextWindow: opts.contextWindow } : {}),
+            ...(cost !== undefined ? { cost } : {}),
+            ...(promptTotal > 0 ? { cacheHitPct: Math.round((usage.cacheRead / promptTotal) * 100) } : {}),
+          });
+        }
         break;
       }
       default:

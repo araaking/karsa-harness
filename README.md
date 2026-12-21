@@ -70,7 +70,7 @@ Status: **v0.4, eksperimental.** Paket npm masih `0.0.0` dan belum diterbitkan; 
 - Loop guard & reflect-loop: panggilan identik beruntun diingatkan (sejak ke-3, lebih tegas sejak ke-8) di hasil tool-nya sendiri; model menerima status line ephemeral per turn; dan `[verify] command` (di folder terpercaya) otomatis menjalankan lint/typecheck setelah `write`/`edit`.
 - Keandalan model & workspace: chain fallback `[[llm.fallback]]` dengan cooldown otomatis, cache registri `models.dev` (`cache/models-dev.json`) di atas tabel harga/jendela bawaan, multi-edit & fuzzy indentasi di `edit`, checkpoint shadow-git per prompt di `chat` (`/undo`), dan snapshot otomatis pustaka skill sebelum kurator (`karsa skills snapshots` / `undo`).
 - Diet token: schema tool dikirim dalam bentuk ter-minify (deskripsi per-field dibuang — hemat ~30% token schema di setiap panggilan model), output `grep`/`glob`/`ls` dibatasi, dan `karsa doctor` menampilkan estimasi token schema tool per panggilan. Tool sebanyak apa pun tetap ringan: tidak ada dependensi baru, pencarian jalan in-process.
-- Folder terpercaya: `AGENTS.md` proyek dan `.agents/skills` hanya dimuat dari folder yang kamu trust (`karsa trust [folder]`, cabut dengan `--revoke`; atau `KARSA_TRUST_PROJECT=1` per run). Folder lain dilewati dengan satu peringatan — membuka repo hasil clone tidak lagi menyuntikkan instruksi.
+- Folder terpercaya: `AGENTS.md` proyek, `.agents/skills`, dan `.agents/mcp.toml` hanya dimuat dari folder yang kamu trust (`karsa trust [folder]`, cabut dengan `--revoke`; atau `KARSA_TRUST_PROJECT=1` per run). Di TTY interaktif, `karsa chat` menampilkan prompt **Folder access** (`Trust and continue`, `Continue without trusting`, atau `Exit`); di non-TTY folder lain dilewati dengan satu peringatan — membuka repo hasil clone tidak lagi menyuntikkan instruksi.
 - Skills (`SKILL.md`) yang dimuat bertahap lewat `skill_view`, dikelola lewat `skill_manage` (create/patch/write_file/delete/import URL), dengan kondisi `platforms:`/`tools:` dan kurator berkala.
 - Review latar belakang single-flight (memori + skill, model bisa dipisah lewat `[review]`) yang berjalan berkala dan sekali saat keluar dari `chat`.
 - Mode `minimal` / `standard` / `parallel`, tool paralel opt-in, thinking opsional, dan gambar dalam prompt maupun hasil tool MCP.
@@ -118,7 +118,7 @@ src/
   acp/          jsonrpc, params, content, updates, permission, replay, server
   mcp/          klien MCP generik (stdio / http / sse)
   cli/          main, setup, doctor, chat, run, acp, sessions, trajectory,
-                web (serve), telegram, subagent, render, ask, ...
+                web (serve), telegram, subagent, render, ask, tui, ...
 test/           unit + integrasi + e2e (CLI asli sebagai subproses)
 docs/PLAN.md    sumber kebenaran rencana & status
 scripts/smoke-llm.ts   smoke test manual ke provider sungguhan
@@ -339,7 +339,7 @@ karsa run -p "..." --json               # stream event JSON
 karsa run -p "..." --allow "npm test"   # izinkan prefix perintah ini
 ```
 
-`karsa run` bersifat unattended: yang seharusnya bertanya akan ditolak dan model diberi tahu. Di dalam chat: `/sessions`, `/compact`, `/undo`, `/help`. `/undo` yang diulang mundur satu checkpoint lagi; file yang di-gitignore dan file rahasia tidak ikut dipulihkan. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
+`karsa run` bersifat unattended: yang seharusnya bertanya akan ditolak dan model diberi tahu. Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer full-width (ikut menyesuaikan saat resize) dengan info live `ctx % · $cost` di kanan atas garis, footer kiri/kanan (badge mode izin via `Shift+Tab`, model/`cwd`), dropdown `/` interaktif, serta picker full-width untuk izin, `ask_user`, `/resume`, `/perm`, dan prompt **Folder access**. Di dalam chat: `/sessions`, `/compact`, `/undo`, `/perm`, `/plan`, `/resume`, `/new`, `/paste`, `/help`. `/undo` yang diulang mundur satu checkpoint lagi; file yang di-gitignore dan file rahasia tidak ikut dipulihkan. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
 
 #### Izin
 
@@ -521,7 +521,7 @@ Status: **v0.4, experimental.** The npm package is still `0.0.0` and unpublished
 - Loop guard & reflect-loop: consecutively identical calls are flagged in their own tool result (from the 3rd, more firmly from the 8th) without blocking; the model gets an ephemeral per-turn status line; and `[verify] command` (in trusted folders) automatically runs lint/typecheck checks after `write`/`edit`.
 - Model & workspace resilience: `[[llm.fallback]]` provider/model chain with cooldown, `models.dev` pricing & context-window cache (`cache/models-dev.json`) layered above built-in tables, multi-edit & unique indent fuzzy fallback in `edit`, per-prompt shadow-git checkpoints in `chat` (`/undo`), and automatic skill snapshots before curator runs (`karsa skills snapshots` / `undo`).
 - Token diet: tool schemas go out minified (per-field descriptions stripped — ~30% fewer schema tokens on every model call), `grep`/`glob`/`ls` output is capped, and `karsa doctor` reports the estimated per-call schema tokens. Many tools stay cheap: no new dependencies, search runs in-process.
-- Trusted folders: project `AGENTS.md` and `.agents/skills` load only from folders you trust (`karsa trust [folder]`, revoke with `--revoke`; or `KARSA_TRUST_PROJECT=1` per run). Other folders are skipped with one warning — opening a cloned repo no longer injects instructions.
+- Trusted folders: project `AGENTS.md`, `.agents/skills`, and `.agents/mcp.toml` load only from folders you trust (`karsa trust [folder]`, revoke with `--revoke`; or `KARSA_TRUST_PROJECT=1` per run). On an interactive TTY, `karsa chat` presents a **Folder access** prompt (`Trust and continue`, `Continue without trusting`, or `Exit`); in non-TTY runs other folders are skipped with one warning — opening a cloned repo no longer injects instructions.
 - Skills (`SKILL.md`) loaded on demand via `skill_view`, managed via `skill_manage` (create/patch/write_file/delete/import URL), with `platforms:`/`tools:` conditions and a periodic curator.
 - Single-flight background review (memory + skills, separately configurable model via `[review]`) running periodically and once on `chat` exit.
 - `minimal` / `standard` / `parallel` modes, opt-in parallel tool execution, optional thinking display, and images in prompts and MCP tool results.
@@ -569,7 +569,7 @@ src/
   acp/          jsonrpc, params, content, updates, permission, replay, server
   mcp/          generic MCP client (stdio / http / sse)
   cli/          main, setup, doctor, chat, run, acp, sessions, trajectory,
-                web (serve), telegram, subagent, render, ask, ...
+                web (serve), telegram, subagent, render, ask, tui, ...
 test/           unit + integration + e2e (real CLI as a subprocess)
 docs/PLAN.md    source of truth for the plan & status
 scripts/smoke-llm.ts   manual smoke test against a real provider
@@ -790,7 +790,7 @@ karsa run -p "..." --json               # JSON event stream
 karsa run -p "..." --allow "npm test"   # allow this command prefix
 ```
 
-`karsa run` cannot ask, so anything that would ask is denied and the model is told. Inside chat: `/sessions`, `/compact`, `/undo`, `/help`. Repeating `/undo` goes one checkpoint further back; gitignored and secret files are not restored. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
+`karsa run` cannot ask, so anything that would ask is denied and the model is told. On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-width resize-aware composer with live right-aligned `ctx % · $cost` metadata above the top rule, a split left/right footer (permission mode badges cycled with `Shift+Tab`, model/`cwd`), a highlighted `/` dropdown, and unified full-width pickers for permissions, `ask_user`, `/resume`, `/perm`, and the **Folder access** trust prompt. Inside chat: `/sessions`, `/compact`, `/undo`, `/perm`, `/plan`, `/resume`, `/new`, `/paste`, `/help`. Repeating `/undo` goes one checkpoint further back; gitignored and secret files are not restored. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
 
 #### Permissions
 

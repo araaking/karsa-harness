@@ -505,7 +505,7 @@ describe("slash command completion and picker", () => {
     stdin.write("help");
     await waitFor(() => buf.includes("❯") && buf.includes("/help"));
     stdin.write("\r");
-    await waitFor(() => buf.includes("Show this list"));
+    await waitFor(() => buf.includes("Commands") && buf.includes("Shortcuts: Shift+Tab"));
     stdin.write("/exit\r");
     expect(await done).toBe(0);
   });

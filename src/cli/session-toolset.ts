@@ -2,8 +2,8 @@
 // tools + extra (MCP / front-end) tools + the subagent tool, filtered by mode. Switching mode is a
 // pure recomputation (`buildToolset(mode)`), not an in-place patch.
 
-import { statSync } from "node:fs";
-import { projectSkillsDir, skillsDir, type Config, type SessionModeName } from "../config";
+import { existsSync, statSync } from "node:fs";
+import { projectMcpPath, projectSkillsDir, skillsDir, type Config, type SessionModeName } from "../config";
 import type { Tool } from "../core";
 import { findGitRoot, findProjectInstructions } from "../prompt";
 import { createSkills, SKILL_MANAGE_TOOL, SKILLS_LIST_TOOL, SKILL_VIEW_TOOL, type Skills } from "../skills";
@@ -22,6 +22,24 @@ export interface FolderTrust {
   root: string;
   /** `root`, quoted when it contains whitespace (for `karsa trust <root>` hints). */
   quotedRoot: string;
+}
+
+/** Which project-supplied files exist in `cwd` that require folder trust before loading. */
+export function inspectProjectTrustFiles(cwd: string): {
+  instructions: boolean;
+  skills: boolean;
+  mcp: boolean;
+  any: boolean;
+} {
+  const instructions = findProjectInstructions(cwd) !== undefined;
+  let skills = false;
+  try {
+    skills = statSync(projectSkillsDir(cwd)).isDirectory();
+  } catch {
+    skills = false;
+  }
+  const mcp = existsSync(projectMcpPath(cwd));
+  return { instructions, skills, mcp, any: instructions || skills || mcp };
 }
 
 /**

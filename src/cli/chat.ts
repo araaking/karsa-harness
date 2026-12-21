@@ -6,7 +6,17 @@ import { readFile, stat } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { DEFAULT_COMPACTION, PERMISSION_MODES, projectSkillsDir, sessionOutputsDir, type PermissionMode } from "../config";
+import pkg from "../../package.json";
+import {
+  DEFAULT_COMPACTION,
+  PERMISSION_MODES,
+  isFolderTrusted,
+  projectSkillsDir,
+  sessionOutputsDir,
+  setFolderTrusted,
+  type PermissionMode,
+} from "../config";
+import { findGitRoot } from "../prompt";
 import {
   DEFAULT_COMPACTION_SETTINGS,
   estimateMessagesChars,
@@ -32,8 +42,8 @@ import {
   upsertMcpServer,
 } from "./mcp";
 import { createNotices } from "./notices";
-import { interactiveSelect, isRawTty, PromptCancelledError, renderBanner, style } from "./prompt-ui";
-import { createRenderer } from "./render";
+import { interactiveSelect, isRawTty, PromptCancelledError, style } from "./prompt-ui";
+import { createRenderer, type RenderUsageSnapshot } from "./render";
 import { createSessionHost, type SessionHost } from "./session-host";
 import { loadCliConfig, parseSessionMode } from "./session";
 import { formatListedSession, listStoredSessions, type ListedSession } from "./acp-store";
@@ -43,8 +53,9 @@ import {
   parseBranchAt,
   type StoredSession,
 } from "./session-store";
-import { resolveFolderTrust } from "./session-toolset";
+import { inspectProjectTrustFiles, resolveFolderTrust } from "./session-toolset";
 import { formatSkillsList, installSkillSource, listInstalledSkills, removeUserSkill } from "./skills";
+import { getColumns, renderCallout, renderHeaderBlock, type TtyOutStream } from "./tui";
 
 export const CHAT_HELP = `Usage: karsa chat [options]
 
@@ -395,8 +406,71 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
   const rawTty = isRawTty(deps.stdin, deps.stdout);
   const s = style(color);
   const out = (line: string) => void deps.stdout.write(`${line}\n`);
-  const warn = (m: string) =>
-    void deps.stderr.write(pretty ? `${s.yellow("⚠")} ${s.dim(m)}\n` : `warning: ${m}\n`);
+  const ttyOut = deps.stdout as TtyOutStream;
+  let suppressUntrustedWarning = false;
+  const warn = (m: string) => {
+    if (suppressUntrustedWarning && m.includes("not trusted")) return;
+    deps.stderr.write(pretty ? `${s.yellow("│")} ${s.dim(m)}\n` : `warning: ${m}\n`);
+  };
+  const promptedTrustRoots = new Set<string>();
+  const untrustedSkippedRoots = new Set<string>();
+  const ensureFolderTrustPrompt = async (targetCwd: string): Promise<"ok" | "exit" | "interrupt"> => {
+    if (!rawTty || deps.env.KARSA_TRUST_PROJECT === "1") return "ok";
+    const root = findGitRoot(targetCwd) ?? targetCwd;
+    if (promptedTrustRoots.has(root)) return "ok";
+    if (isFolderTrusted(loaded.home, root, deps.platform)) return "ok";
+    const found = inspectProjectTrustFiles(targetCwd);
+    if (!found.any) return "ok";
+    promptedTrustRoots.add(root);
+    const itemsFound: string[] = [];
+    if (found.instructions) itemsFound.push("AGENTS.md");
+    if (found.skills) itemsFound.push(".agents/skills");
+    if (found.mcp) itemsFound.push(".agents/mcp.toml");
+    const listed =
+      itemsFound.length > 1
+        ? `${itemsFound.slice(0, -1).join(", ")} and ${itemsFound[itemsFound.length - 1]}`
+        : itemsFound[0]!;
+    releaseReader();
+    try {
+      const choice = await interactiveSelect(
+        deps.stdin,
+        deps.stdout,
+        "Folder access",
+        [
+          { value: "trust", label: "Trust and continue" },
+          { value: "skip", label: "Continue without trusting" },
+          { value: "exit", label: "Exit" },
+        ],
+        0,
+        color,
+        {
+          subtitle: root,
+          body: `Trust this folder? Karsa can load its ${listed}. Project settings can affect agent behavior and MCP commands. Continue only if you trust these files. Your trust decision will be saved.`,
+          footer: "enter continue · esc exit",
+          framed: true,
+          clearOnDone: true,
+          numbered: true,
+          showDefaultTag: false,
+          accent: "amber",
+        },
+      );
+      if (choice === "exit") return "exit";
+      if (choice === "trust") {
+        try {
+          setFolderTrusted(loaded.home, root, true, deps.platform);
+        } catch (e) {
+          warn(`Could not save folder trust: ${errorMessage(e)}`);
+          untrustedSkippedRoots.add(root);
+        }
+        return "ok";
+      }
+      untrustedSkippedRoots.add(root);
+      return "ok";
+    } catch (e) {
+      if (e instanceof PromptCancelledError) return e.reason === "ctrl_c" ? "interrupt" : "exit";
+      throw e;
+    }
+  };
 
   const loaded = await loadCliConfig(deps);
   if (values.list === true) {
@@ -463,11 +537,25 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     try {
       if (rawTty && !signal.aborted) {
         renderer?.breakLine();
-        out(`${s.yellow("⚠")} ${s.bold(`Permission needed (${req.tool})`)}: ${s.dim(req.summary)}`);
         releaseReader();
         const items = req.options.map((o) => ({ value: o.id, label: o.name }));
         try {
-          const picked = await interactiveSelect(deps.stdin, deps.stdout, "Choose action", items, 0, color);
+          const picked = await interactiveSelect(
+            deps.stdin,
+            deps.stdout,
+            `Permission needed (${req.tool})`,
+            items,
+            0,
+            color,
+            {
+              subtitle: "Choose action",
+              body: req.summary,
+              footer: "enter select · esc cancel",
+              framed: true,
+              accent: "amber",
+              showDefaultTag: false,
+            },
+          );
           return { outcome: "selected", optionId: picked };
         } catch (e) {
           if (e instanceof PromptCancelledError) {
@@ -486,10 +574,30 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     steerPause?.();
     try {
       renderer?.breakLine();
-      out(pretty ? `${s.cyan("?")} ${s.bold(req.question)}` : `Question: ${req.question}`);
       const options = req.options ?? [];
-      options.forEach((o, i) => out(pretty ? `  ${s.cyan(`${i + 1})`)} ${o.label}` : `  ${i + 1}) ${o.label}`));
       const allowFree = req.allowFreeText !== false;
+      if (rawTty && !signal.aborted && options.length > 0) {
+        releaseReader();
+        const items = options.map((o) => ({ value: `opt:${o.id}`, label: o.label }));
+        if (allowFree) items.push({ value: "__custom__", label: "Type a custom answer…" });
+        try {
+          const picked = await interactiveSelect(deps.stdin, deps.stdout, req.question, items, 0, color, {
+            footer: "enter select · esc cancel",
+            framed: true,
+            showDefaultTag: false,
+          });
+          if (picked !== "__custom__") return { kind: "option", id: picked.slice("opt:".length) };
+        } catch (e) {
+          if (e instanceof PromptCancelledError) return { kind: "cancelled" };
+          throw e;
+        }
+        const typed = await ensureReader().readLine(pretty ? `${s.cyan("❯")} Answer: ` : "Answer (empty to cancel): ", signal);
+        if (typed === undefined || signal.aborted) return { kind: "cancelled" };
+        const t = typed.trim();
+        return t === "" ? { kind: "cancelled" } : { kind: "text", text: t };
+      }
+      out(pretty ? `${s.cyan("?")} ${s.bold(req.question)}` : `Question: ${req.question}`);
+      options.forEach((o, i) => out(pretty ? `  ${s.cyan(`${i + 1})`)} ${o.label}` : `  ${i + 1}) ${o.label}`));
       const hint =
         options.length > 0
           ? `Answer (1-${options.length}${allowFree ? " or text" : ""}, empty to cancel): `
@@ -518,6 +626,21 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
 
   try {
     while (!leaving && failure === undefined) {
+      const targetCwd = resume?.replay.header.cwd || deps.cwd;
+      const trustGate = await ensureFolderTrustPrompt(targetCwd);
+      if (trustGate === "exit") {
+        leaving = true;
+        break;
+      }
+      if (trustGate === "interrupt") {
+        leaving = true;
+        exitCode = 130;
+        break;
+      }
+      const targetRoot = findGitRoot(targetCwd) ?? targetCwd;
+      const skippedTrustForThisRoot = untrustedSkippedRoots.has(targetRoot);
+      suppressUntrustedWarning = skippedTrustForThisRoot;
+
       if (resume && resume.skippedLines.length > 0) {
         const lines = resume.skippedLines.slice(0, 5).map((n) => `line ${n}`).join(", ");
         warn(
@@ -583,8 +706,25 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         "help",
         noArgs("help", () => {
           const extra = host.commands.list().filter((c) => !CHAT_COMMAND_NAMES.has(c.name));
-          const customBlock = extra.length > 0 ? `\nCustom commands:\n${formatRegistryHelp(extra)}` : "";
-          return { handled: true, output: `${CHAT_COMMANDS_HELP}${customBlock}` };
+          if (!pretty) {
+            const customBlock = extra.length > 0 ? `\nCustom commands:\n${formatRegistryHelp(extra)}` : "";
+            return { handled: true, output: `${CHAT_COMMANDS_HELP}${customBlock}` };
+          }
+          const builtins = host.commands.list().filter((c) => CHAT_COMMAND_NAMES.has(c.name));
+          const allRows = [...builtins, ...extra];
+          const labelW = Math.min(36, Math.max(...allRows.map((c) => c.name.length + 1 + (c.argumentHint ? c.argumentHint.length + 1 : 0)), 12));
+          const fmtRow = (c: { name: string; description: string; argumentHint?: string }) => {
+            const lbl = `/${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ""}`;
+            const pad = " ".repeat(Math.max(2, labelW - lbl.length + 2));
+            return `  ${s.cyan(lbl)}${pad}${s.dim(c.description)}`;
+          };
+          const lines: string[] = [s.bold("Commands"), ...builtins.map(fmtRow)];
+          if (extra.length > 0) lines.push("", s.bold("Custom commands"), ...extra.map(fmtRow));
+          lines.push(
+            "",
+            s.dim("Shortcuts: Shift+Tab cycle permission mode · Ctrl+V paste image · Ctrl+C stop turn / exit"),
+          );
+          return { handled: true, output: lines.join("\n") };
         }),
         { description: "Show this help", builtin: true },
       );
@@ -692,7 +832,11 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
                 const proj = crossProject ? ` · ${shortCwd(item.cwd, deps.homedir)}` : "";
                 return { value: item.sessionId, label: `${item.sessionId}  ${title}`, hint: `${age}${proj}` };
               });
-              ref = await interactiveSelect(deps.stdin, deps.stdout, "Resume which session?", items, 0, color);
+              ref = await interactiveSelect(deps.stdin, deps.stdout, "Resume which session?", items, 0, color, {
+                subtitle: crossProject ? "Showing sessions across all projects" : `Sessions in ${shortCwd(sessionCwd, deps.homedir)}`,
+                footer: "↑/↓ move · type to filter · enter resume · esc cancel",
+                framed: true,
+              });
             } catch (e) {
               if (e instanceof PromptCancelledError) return { handled: true, output: "Resume cancelled." };
               throw e;
@@ -866,6 +1010,11 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
                 items,
                 defIdx,
                 color,
+                {
+                  subtitle: `Current: ${session.permissionMode} · tip: press Shift+Tab in the composer to cycle`,
+                  footer: "↑/↓ move · 1-4 jump · enter select · esc cancel",
+                  framed: true,
+                },
               )) as PermissionMode;
               session.setPermissionMode(picked);
               return { handled: true, output: `Permission mode set to ${picked} — ${PERMISSION_MODE_DESC[picked]}.` };
@@ -969,6 +1118,8 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         }
       };
 
+      let lastUsage: RenderUsageSnapshot | undefined;
+      let sessionCostUsd: number | undefined = 0;
       renderer = createRenderer({
         text: deps.stdout,
         info: deps.stdout,
@@ -981,6 +1132,11 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
         ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
         showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,
+        onUsageUpdate: (snap) => {
+          lastUsage = snap;
+          if (snap.cost === undefined || sessionCostUsd === undefined) sessionCostUsd = undefined;
+          else sessionCostUsd += snap.cost;
+        },
         now: deps.now,
       });
       notices = createNotices({
@@ -1009,18 +1165,51 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
       ensureReader();
 
       if (pretty) {
+        const cols = getColumns(ttyOut);
         const mcpCount = session.tools.filter((t) => t.name.startsWith("mcp__")).length;
-        const metaParts = [`session ${session.sessionId}`];
-        if (session.memory.label) metaParts.push(session.memory.label);
-        if (mcpCount > 0) metaParts.push(`${mcpCount} mcp tool${mcpCount === 1 ? "" : "s"}`);
-        if (session.permissionMode !== "ask") metaParts.push(`perm ${session.permissionMode}`);
-        if (session.planMode) metaParts.push("plan mode");
-        out(renderBanner("Karsa Chat", `${session.model} · ${shortCwd(sessionCwd, deps.homedir)}`, true));
-        out(s.dim(`  ${metaParts.join(" · ")}`));
-        out(s.dim("  /help · /new · /resume · /compact · /skills · /mcp · /exit"));
+        const line2Parts = [session.model];
+        if (session.memory.label) line2Parts.push(session.memory.label);
+        if (mcpCount > 0) line2Parts.push(`${mcpCount} mcp tool${mcpCount === 1 ? "" : "s"}`);
+        const line3Parts = [`session ${session.sessionId}`];
+        if (session.mode !== "standard") line3Parts.push(`mode ${session.mode}`);
+        if (session.planMode) line3Parts.push("plan mode");
+        out("");
+        out(
+          renderHeaderBlock({
+            title: "Karsa Chat",
+            badge: `v${pkg.version}`,
+            lines: [
+              s.dim(line2Parts.join(" · ")),
+              s.dim(line3Parts.join(" · ")),
+              s.dim(shortCwd(sessionCwd, deps.homedir)),
+            ],
+            color: true,
+            width: cols,
+          }),
+        );
+        if (skippedTrustForThisRoot) {
+          out("");
+          out(
+            renderCallout(
+              "amber",
+              "Untrusted folder",
+              [`Project instructions/skills skipped for this session. Run \`karsa trust ${shortCwd(targetRoot, deps.homedir)}\` anytime.`],
+              true,
+              cols,
+            ),
+          );
+        }
         if (resume) {
-          out(s.green(`  ✓ Resumed ${session.sessionId} (${session.resumedMessages} messages)`));
-          for (const line of previewResumedMessages(resume.replay.messages)) out(s.dim(line));
+          out("");
+          out(
+            renderCallout(
+              "green",
+              `Resumed ${session.sessionId} (${session.resumedMessages} messages)`,
+              previewResumedMessages(resume.replay.messages).map((l) => l.trim()),
+              true,
+              cols,
+            ),
+          );
         }
         out("");
       } else {
@@ -1070,20 +1259,31 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
               color,
               history: promptHistory,
               placeholder: "Ask anything · / commands · Ctrl+V image · Shift+Tab mode",
-              getFooter: () => {
-                const modeTag =
-                  session.permissionMode === "auto"
-                    ? s.yellow(`perm:${session.permissionMode}`)
-                    : session.permissionMode === "auto-edit"
-                      ? s.cyan(`perm:${session.permissionMode}`)
-                      : session.permissionMode === "strict"
-                        ? s.green(`perm:${session.permissionMode}`)
-                        : s.dim("perm:ask");
-                const planTag = session.planMode ? ` ${s.dim("·")} ${s.yellow("plan")}` : "";
-                const folder = s.dim(shortCwd(sessionCwd, deps.homedir));
-                const model = s.dim(session.model);
-                const hint = s.dim("Shift+Tab cycle mode");
-                return `${folder} ${s.dim("·")} ${model} ${s.dim("·")} ${modeTag}${planTag} ${s.dim("·")} ${hint}`;
+              getMetaRight: () => {
+                if (lastUsage && lastUsage.lastContext !== undefined && lastUsage.contextWindow !== undefined) {
+                  const pct = Math.round((lastUsage.lastContext / lastUsage.contextWindow) * 100);
+                  const pctColored = pct >= 85 ? s.red(`ctx ${pct}%`) : pct >= 60 ? s.yellow(`ctx ${pct}%`) : s.dim(`ctx ${pct}%`);
+                  const costTag = sessionCostUsd !== undefined && sessionCostUsd > 0 ? `${s.dim(" · ")}${s.dim(`$${sessionCostUsd.toFixed(4)}`)}` : "";
+                  return `${pctColored}${costTag}${s.dim(` · ${session.sessionId}`)}`;
+                }
+                return s.dim(`session ${session.sessionId}${session.memory.label ? ` · ${session.memory.label}` : ""}`);
+              },
+              getFooterLeft: () => {
+                const planTag = session.planMode ? `${s.dim(" · ")}${s.yellow("plan")}` : "";
+                if (session.permissionMode === "auto") {
+                  return `${s.yellow("▸▸ perm:auto")} ${s.dim("· shift+tab")}${planTag}`;
+                }
+                if (session.permissionMode === "auto-edit") {
+                  return `${s.cyan("▸ perm:auto-edit")} ${s.dim("· shift+tab")}${planTag}`;
+                }
+                if (session.permissionMode === "strict") {
+                  return `${s.green("● perm:strict")} ${s.dim("· shift+tab")}${planTag}`;
+                }
+                return `${s.dim("/help · perm:ask · shift+tab mode")}${planTag}`;
+              },
+              getFooterRight: () => {
+                const cols = getColumns(ttyOut);
+                return s.dim(cols >= 100 ? `${shortCwd(sessionCwd, deps.homedir)} · ${session.model}` : session.model);
               },
               onCyclePermissionMode: () => {
                 const idx = PERMISSION_MODES.indexOf(session.permissionMode);

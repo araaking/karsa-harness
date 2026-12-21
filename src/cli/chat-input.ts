@@ -1,9 +1,22 @@
-// Raw-mode interactive chat composer (inspired by Agy / Claude Code):
-// top/bottom hairline rules, dim placeholder, Shift+Tab permission cycling, live `/` command
-// dropdown below the bottom rule, compact footer bar, and Ctrl+V clipboard image paste.
-// Collapses to a single clean `❯ <text>` line in scrollback on Enter.
+// Raw-mode interactive chat composer (inspired by Antigravity CLI, Claude Code & Codex):
+// edge-to-edge top/bottom hairline rules, optional right-aligned meta bar above the top rule,
+// dim placeholder, horizontal scrolling for long lines, Shift+Tab permission cycling,
+// split left/right status footer, live highlighted `/` command dropdown, Ctrl+V image paste,
+// and resize redraws. Collapses to a single clean `❯ <text>` line in scrollback on Enter.
 
-import type { InStream, OutStream } from "./deps";
+import type { InStream } from "./deps";
+import {
+  getColumns,
+  hairline,
+  highlightRow,
+  rightAlignRow,
+  splitRow,
+  subscribeResize,
+  truncateVisible,
+  visibleLength,
+  windowLine,
+  type TtyOutStream,
+} from "./tui";
 
 export interface SlashMenuItem {
   name: string;
@@ -17,13 +30,19 @@ export interface SlashMenuItem {
 
 export interface ChatInputOptions {
   stdin: InStream;
-  stdout: OutStream & { columns?: number };
+  stdout: TtyOutStream;
   prompt: string;
   color: boolean;
   history: string[];
   /** Subtle hint shown inside the empty input line. */
   placeholder?: string;
-  /** Compact status line shown below the bottom rule when no dropdown or notice is visible. */
+  /** Optional subtle right-aligned line shown directly above the top hairline rule. */
+  getMetaRight?: () => string;
+  /** Left side of the split footer below the bottom rule. */
+  getFooterLeft?: () => string;
+  /** Right side of the split footer below the bottom rule (flush right). */
+  getFooterRight?: () => string;
+  /** Legacy single-string footer fallback when split getters are not provided. */
   getFooter?: () => string;
   /** Called on Shift+Tab to cycle permission mode; returns the new mode label for a brief notice. */
   onCyclePermissionMode?: () => string;
@@ -119,7 +138,7 @@ export function parseChatKeyChunk(chunk: string): ChatKey[] {
 }
 
 /**
- * Reads one line inside a framed Agy-style composer on a raw-mode TTY.
+ * Reads one line inside a full-width framed composer on a raw-mode TTY.
  * Resolves to the entered line, or `undefined` on EOF / Ctrl+C on an empty prompt.
  */
 export function readChatLine(opts: ChatInputOptions): Promise<string | undefined> {
@@ -127,7 +146,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
   const rawIn = stdin as RawInStream;
   const dim = (s: string) => (color ? `\x1b[2m${s}\x1b[0m` : s);
   const cyan = (s: string) => (color ? `\x1b[36m${s}\x1b[0m` : s);
-  const boldCyan = (s: string) => (color ? `\x1b[1;36m${s}\x1b[0m` : s);
+  const promptWidth = visibleLength(prompt);
   const placeholder = opts.placeholder ?? "Ask anything, or type / for commands…";
 
   let buf = "";
@@ -137,13 +156,9 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
   let histIdx = history.length;
   let savedDraft = "";
   let drawnFrame = false;
-  let statusNotice: string | undefined;
+  let cursorRowFromTop = 0;
+  let statusNotice: { text: string; tone: "cyan" | "amber" } | undefined;
   let pasting = false;
-
-  const ruleWidth = (): number => {
-    const cols = typeof stdout.columns === "number" && Number.isFinite(stdout.columns) ? stdout.columns : 76;
-    return Math.max(40, Math.min(cols, 120));
-  };
 
   const currentItems = (): SlashMenuItem[] => {
     if (menuDismissed || !buf.startsWith("/")) return [];
@@ -151,12 +166,26 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
   };
 
   const render = (): void => {
+    const width = getColumns(stdout);
     const items = currentItems();
     if (items.length === 0) menuIndex = 0;
     else if (menuIndex >= items.length) menuIndex = items.length - 1;
 
-    const rule = dim("─".repeat(ruleWidth()));
-    const lineContent = buf === "" ? dim(placeholder) : buf;
+    const metaRaw = opts.getMetaRight?.() ?? "";
+    const metaLine = metaRaw !== "" ? rightAlignRow(metaRaw, width) : undefined;
+    const rule = hairline(width, color);
+    const inputMax = Math.max(8, width - promptWidth);
+
+    let lineContent: string;
+    let cursorOffset = 0;
+    if (buf === "") {
+      lineContent = dim(truncateVisible(placeholder, inputMax));
+      cursorOffset = 0;
+    } else {
+      const win = windowLine(buf, cursor, inputMax);
+      lineContent = win.visible;
+      cursorOffset = win.cursorCol;
+    }
 
     const below: string[] = [];
     if (items.length > 0) {
@@ -165,48 +194,85 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
           ? 0
           : Math.max(0, Math.min(menuIndex - Math.floor(MAX_MENU_ROWS / 2), items.length - MAX_MENU_ROWS));
       const end = Math.min(items.length, start + MAX_MENU_ROWS);
+      const labelCol = Math.min(
+        30,
+        Math.max(...items.slice(start, end).map((it) => visibleLength(it.label)), 10),
+      );
       for (let i = start; i < end; i++) {
         const item = items[i]!;
         const active = i === menuIndex;
-        const marker = active ? cyan("❯") : " ";
-        const label = active ? boldCyan(item.label) : item.label;
+        const pad = " ".repeat(Math.max(0, labelCol - visibleLength(item.label)));
         const rawDesc = item.description ?? "";
-        const desc = rawDesc.length > 44 ? `${rawDesc.slice(0, 41)}...` : rawDesc;
-        const hint = desc ? `  ${dim(desc)}` : "";
-        below.push(`  ${marker} ${label}${hint}`);
+        const descBudget = Math.max(0, width - 4 - labelCol - 2);
+        const descPlain = rawDesc && descBudget >= 8 ? truncateVisible(rawDesc, descBudget) : "";
+        if (active) {
+          const row = `❯ ${item.label}${pad}${descPlain ? `  ${descPlain}` : ""}`;
+          below.push(highlightRow(row, width, color, "blue"));
+        } else {
+          const row = `  ${item.label}${pad}${descPlain ? `  ${dim(descPlain)}` : ""}`;
+          below.push(truncateVisible(row, width));
+        }
       }
       if (items.length > MAX_MENU_ROWS) {
-        below.push(dim(`    ${menuIndex + 1}/${items.length} · ↑/↓ move · Tab fill · Enter run · Esc hide`));
+        below.push(
+          splitRow(
+            dim("  ↑/↓ move · Tab fill · Enter run · Esc hide"),
+            dim(`${menuIndex + 1}/${items.length}`),
+            width,
+          ),
+        );
+      } else {
+        below.push(dim(truncateVisible("  ↑/↓ move · Tab fill · Enter run · Esc hide", width)));
       }
-    } else if (statusNotice) {
-      below.push(`  ${dim(statusNotice)}`);
-    } else if (opts.getFooter) {
-      const footer = opts.getFooter();
-      if (footer !== "") below.push(`  ${footer}`);
+    } else {
+      const rightRaw = opts.getFooterRight?.() ?? "";
+      if (statusNotice) {
+        const dot = statusNotice.tone === "amber" ? (color ? `\x1b[33m●\x1b[0m` : "●") : cyan("●");
+        const left = `${dot} ${statusNotice.tone === "amber" ? statusNotice.text : dim(statusNotice.text)}`;
+        below.push(splitRow(left, rightRaw, width));
+      } else if (opts.getFooterLeft || opts.getFooterRight) {
+        const leftRaw = opts.getFooterLeft?.() ?? "";
+        if (leftRaw !== "" || rightRaw !== "") {
+          below.push(splitRow(leftRaw, rightRaw, width));
+        }
+      } else if (opts.getFooter) {
+        const footer = opts.getFooter();
+        if (footer !== "") below.push(truncateVisible(footer, width));
+      }
     }
 
-    // Move back to top rule before redrawing the entire framed composer cleanly.
-    let frame = drawnFrame ? "\x1b[1A\r\x1b[J" : "\r\x1b[J";
-    frame += `${rule}\n`;
-    frame += `${prompt}${lineContent}\n`;
-    frame += rule;
-    if (below.length > 0) {
-      frame += `\n${below.join("\n")}`;
-    }
-    // Move up from the bottom line back to the input line, then place cursor cleanly.
-    const upLines = 1 + below.length;
-    frame += `\x1b[${upLines}A\r${prompt}${buf.slice(0, cursor)}`;
+    const lines: string[] = [];
+    if (metaLine !== undefined) lines.push(metaLine);
+    lines.push(rule);
+    lines.push(`${prompt}${lineContent}`);
+    lines.push(rule);
+    for (const row of below) lines.push(row);
+
+    const inputRow = metaLine !== undefined ? 2 : 1;
+    const clearPrefix = drawnFrame
+      ? cursorRowFromTop > 0
+        ? `\x1b[${cursorRowFromTop}A\r\x1b[J`
+        : "\r\x1b[J"
+      : "\r\x1b[J";
+
+    const upFromBottom = lines.length - 1 - inputRow;
+    const moveUp = upFromBottom > 0 ? `\x1b[${upFromBottom}A` : "";
+    const cursorMove = `\r${promptWidth + cursorOffset > 0 ? `\x1b[${promptWidth + cursorOffset}C` : ""}`;
+
+    stdout.write(`${clearPrefix}${lines.join("\n")}${moveUp}${cursorMove}`);
     drawnFrame = true;
-    stdout.write(frame);
+    cursorRowFromTop = inputRow;
   };
 
   return new Promise<string | undefined>((resolve) => {
     const prevRaw = rawIn.isRaw === true;
     let done = false;
+    let offResize: (() => void) | undefined;
 
     const cleanup = (finalText?: string) => {
       if (done) return;
       done = true;
+      offResize?.();
       rawIn.removeListener("data", onData);
       rawIn.removeListener("end", onEnd);
       rawIn.removeListener("close", onEnd);
@@ -217,9 +283,14 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
       }
       rawIn.pause?.();
       // Collapse the composer box back into one clean transcript line in scrollback.
-      const clearPrefix = drawnFrame ? "\x1b[1A\r\x1b[J" : "\r\x1b[J";
+      const clearPrefix = drawnFrame
+        ? cursorRowFromTop > 0
+          ? `\x1b[${cursorRowFromTop}A\r\x1b[J`
+          : "\r\x1b[J"
+        : "\r\x1b[J";
       stdout.write(`${clearPrefix}${finalText !== undefined ? `${prompt}${finalText}` : ""}\n`);
       drawnFrame = false;
+      cursorRowFromTop = 0;
     };
 
     const submit = (value: string) => {
@@ -274,12 +345,15 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
             if (items.length > 0) {
               menuDismissed = true;
               dirty = true;
+            } else if (statusNotice) {
+              statusNotice = undefined;
+              dirty = true;
             }
             break;
           case "shift_tab":
             if (opts.onCyclePermissionMode) {
               const next = opts.onCyclePermissionMode();
-              statusNotice = `Permission mode: ${next}`;
+              statusNotice = { text: `Permission mode: ${next}`, tone: next === "auto" ? "amber" : "cyan" };
               dirty = true;
             }
             break;
@@ -392,7 +466,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
           case "ctrl_v":
             if (opts.onPasteImage && !pasting) {
               pasting = true;
-              statusNotice = "Reading image from clipboard...";
+              statusNotice = { text: "Reading image from clipboard…", tone: "cyan" };
               render();
               void opts.onPasteImage().then((res) => {
                 pasting = false;
@@ -402,9 +476,9 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
                   const insert = `image:${quoted} `;
                   buf = buf.slice(0, cursor) + insert + buf.slice(cursor);
                   cursor += insert.length;
-                  statusNotice = `Attached clipboard image (${res.path})`;
+                  statusNotice = { text: `Attached clipboard image (${res.path})`, tone: "cyan" };
                 } else {
-                  statusNotice = res.error;
+                  statusNotice = { text: res.error, tone: "amber" };
                 }
                 render();
               });
@@ -447,6 +521,9 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
     rawIn.on("data", onData);
     rawIn.on("end", onEnd);
     rawIn.on("close", onEnd);
+    offResize = subscribeResize(stdout, () => {
+      if (!done) render();
+    });
     render();
   });
 }
