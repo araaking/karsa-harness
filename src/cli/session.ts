@@ -30,6 +30,7 @@ import {
 import { createAskUserTool, createLiveGroups, createTools, liveBashGroups } from "../tools";
 import type { McpTools } from "../mcp";
 import { CliError, errorMessage, type CliDeps } from "./deps";
+import { imageByteLimitForConfig } from "./llm";
 import { connectConfiguredMcpServers } from "./mcp-config";
 import { createSubagentTool, SUBAGENT_TOOL, type RunSubagent } from "./subagent";
 import { checkpointsOffError, createCheckpointController } from "./session-checkpoints";
@@ -125,6 +126,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       baseEnv: shellBaseEnv(deps.env, hiddenEnv),
       ...(resume ? { resumeMessages: resume.replay.messages } : {}),
       fileState: opts.fileState ?? createFileStateStore(), // per session; empty again after a resume
+      maxImageBytes: imageByteLimitForConfig(config),
     });
     const overridesByName = new Map((opts.toolOverrides ?? []).map((t) => [t.name, t]));
     const base = created.map((t) => overridesByName.get(t.name) ?? t);

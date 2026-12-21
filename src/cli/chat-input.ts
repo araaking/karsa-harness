@@ -22,6 +22,8 @@ export interface ChatInputOptions {
   history: string[];
   getSlashItems: (line: string) => SlashMenuItem[];
   onInterrupt: () => void;
+  /** Optional handler for Ctrl+V clipboard image paste; returns the saved path or an error. */
+  onPasteImage?: () => Promise<{ path: string } | { error: string }>;
 }
 
 interface RawInStream extends InStream {
@@ -47,6 +49,7 @@ type ChatKey =
   | { type: "ctrl_c" }
   | { type: "ctrl_d" }
   | { type: "ctrl_u" }
+  | { type: "ctrl_v" }
   | { type: "ctrl_w" }
   | { type: "char"; ch: string };
 
@@ -92,6 +95,7 @@ export function parseChatKeyChunk(chunk: string): ChatKey[] {
     else if (ch === "\x01") out.push({ type: "home" });
     else if (ch === "\x05") out.push({ type: "end" });
     else if (ch === "\x15") out.push({ type: "ctrl_u" });
+    else if (ch === "\x16") out.push({ type: "ctrl_v" });
     else if (ch === "\x17") out.push({ type: "ctrl_w" });
     else if (ch === "\t") out.push({ type: "tab" });
     else if (ch === "\r" || ch === "\n") out.push({ type: "enter" });
@@ -119,6 +123,8 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
   let histIdx = history.length;
   let savedDraft = "";
   let drawnBelow = 0;
+  let statusNotice: string | undefined;
+  let pasting = false;
 
   const currentItems = (): SlashMenuItem[] => {
     if (menuDismissed || !buf.startsWith("/")) return [];
@@ -153,6 +159,8 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
       if (items.length > MAX_MENU_ROWS) {
         below.push(dim(`    (${menuIndex + 1}/${items.length} · ↑/↓ move · Tab fill · Enter run · Esc hide)`));
       }
+    } else if (statusNotice) {
+      below.push(`  ${dim(statusNotice)}`);
     }
 
     if (below.length > 0) {
@@ -335,7 +343,29 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
               cursor = 0;
               menuDismissed = false;
               menuIndex = 0;
+              statusNotice = undefined;
               dirty = true;
+            }
+            break;
+          case "ctrl_v":
+            if (opts.onPasteImage && !pasting) {
+              pasting = true;
+              statusNotice = "Reading image from clipboard...";
+              render();
+              void opts.onPasteImage().then((res) => {
+                pasting = false;
+                if (done) return;
+                if ("path" in res) {
+                  const quoted = /\s/.test(res.path) ? `"${res.path}"` : res.path;
+                  const insert = `image:${quoted} `;
+                  buf = buf.slice(0, cursor) + insert + buf.slice(cursor);
+                  cursor += insert.length;
+                  statusNotice = `Attached clipboard image (${res.path})`;
+                } else {
+                  statusNotice = res.error;
+                }
+                render();
+              });
             }
             break;
           case "ctrl_w": {
@@ -356,6 +386,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
             cursor += tok.ch.length;
             menuDismissed = false;
             menuIndex = 0;
+            statusNotice = undefined;
             dirty = true;
             break;
         }

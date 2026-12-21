@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { parseImageLine } from "../../src/cli/chat";
+import { readClipboardImage } from "../../src/cli/clipboard";
+import { createReadTool } from "../../src/tools/read";
 import { replaySession, type SessionEntry } from "../../src/core";
 import { makeAgent } from "../support/agent-helpers";
 import { textReply } from "../support/fake-llm";
@@ -69,6 +71,88 @@ describe("parseImageLine", () => {
     expect(parseImageLine("just a png.")).toBeUndefined();
     expect(parseImageLine("image:notes.txt")).toBeUndefined();
     expect(parseImageLine("hello there")).toBeUndefined();
+  });
+
+  test("pasted/dragged paths with captions, quotes, escaped spaces, and file:// URLs", () => {
+    expect(parseImageLine("/var/folders/tmp/shot.png ini apa?")).toEqual({
+      path: "/var/folders/tmp/shot.png",
+      caption: "ini apa?",
+    });
+    expect(parseImageLine("'/Users/a/Screen Shot.png' cek ini")).toEqual({
+      path: "/Users/a/Screen Shot.png",
+      caption: "cek ini",
+    });
+    expect(parseImageLine("/Users/a/Screen\\ Shot.png lihat")).toEqual({
+      path: "/Users/a/Screen Shot.png",
+      caption: "lihat",
+    });
+    expect(parseImageLine("file:///tmp/demo.webp caption")).toEqual({
+      path: "/tmp/demo.webp",
+      caption: "caption",
+    });
+    expect(parseImageLine("shot.png is broken")).toBeUndefined();
+  });
+});
+
+describe("read tool views images and clipboard helper", () => {
+  let sb: Sandbox;
+  beforeEach(async () => {
+    sb = await makeSandbox();
+    await writeTestConfig(sb);
+  });
+  afterEach(async () => {
+    await sb.cleanup();
+  });
+
+  test("read returns an image content block for valid png/jpeg and refuses oversized/non-image binary", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+    const path = join(sb.cwd, "ui.png");
+    await Bun.write(path, png);
+    const tool = createReadTool({ cwd: sb.cwd, maxImageBytes: 1024 });
+    const res = await tool.execute("r1", { path: "ui.png" }, new AbortController().signal);
+    expect(res.isError).toBeUndefined();
+    expect(res.content).toContainEqual({ type: "image", data: png.toString("base64"), mediaType: "image/png" });
+
+    const tinyTool = createReadTool({ cwd: sb.cwd, maxImageBytes: 4 });
+    const tooBig = await tinyTool.execute("r2", { path: "ui.png" }, new AbortController().signal);
+    expect(tooBig.isError).toBe(true);
+
+    await Bun.write(join(sb.cwd, "blob.bin"), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    const bin = await tool.execute("r3", { path: "blob.bin" }, new AbortController().signal);
+    expect(bin.isError).toBe(true);
+  });
+
+  test("pasted existing absolute path with caption attaches the image in chat", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const abs = join(sb.root, "pasted.png");
+    await Bun.write(abs, png);
+    const h = makeHarness(sb, {
+      turns: [textReply("saw pasted")],
+      stdin: scriptedStdin([`${abs} apa ini?`, "/exit"]),
+    });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    const sent = h.llm.requests[0]!.messages[0]!;
+    expect(sent.content).toContainEqual({ type: "image", data: png.toString("base64"), mediaType: "image/png" });
+    expect(sent.content).toContainEqual({ type: "text", text: "apa ini?" });
+  });
+
+  test("readClipboardImage extracts PNG bytes on linux and reports cleanly when empty", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const outDir = join(sb.root, "clip");
+    const ok = readClipboardImage(outDir, {
+      platform: "linux",
+      now: () => 12345,
+      exec: () => ({ status: 0, stdout: png, stderr: "" }),
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.mediaType).toBe("image/png");
+
+    const empty = readClipboardImage(outDir, {
+      platform: "linux",
+      now: () => 12346,
+      exec: () => ({ status: 1, stdout: Buffer.alloc(0), stderr: "" }),
+    });
+    expect(empty.ok).toBe(false);
   });
 });
 

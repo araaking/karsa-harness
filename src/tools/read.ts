@@ -1,7 +1,8 @@
 import { chmod, mkdir, open, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { hashContent, type FileStateStore } from "../core/file-state";
+import { MAX_IMAGE_BYTES_DEFAULT, sniffImageBytes, sniffImageKind } from "../core/images";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { MAX_BYTES, MAX_LINES, byteLength, sliceBytesStart, splitLines } from "./truncate";
 import { errnoCode, errorMessage, errorResult, looksBinary, resolvePath, safeFileName, textResult, validate } from "./util";
@@ -15,12 +16,20 @@ const schema = Type.Object({
 /** Files larger than this are refused rather than loaded whole. */
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
-export function createReadTool(options: { cwd: string; outputsDir?: string; fileState?: FileStateStore }): Tool {
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+
+export function createReadTool(options: {
+  cwd: string;
+  outputsDir?: string;
+  fileState?: FileStateStore;
+  maxImageBytes?: number;
+}): Tool {
+  const maxImageBytes = options.maxImageBytes ?? MAX_IMAGE_BYTES_DEFAULT;
   return {
     name: "read",
     readOnly: true,
     description:
-      "Read a text file. Returns the raw text without line-number prefixes, at most 2000 lines or 50 KB per call. " +
+      "Read a text file (or view a png/jpg/gif/webp image). Returns raw text without line-number prefixes, at most 2000 lines or 50 KB per call. " +
       "Use offset (1-based line) and limit to read further.",
     parameters: schema,
     describe(params): ToolDescription {
@@ -68,7 +77,20 @@ export function createReadTool(options: { cwd: string; outputsDir?: string; file
       } catch (e) {
         return errorResult(`Cannot read ${abs}: ${errorMessage(e)}`);
       }
-      if (looksBinary(buf)) return errorResult(`${abs} looks like a binary file; read only handles text.`);
+      if (looksBinary(buf) || IMAGE_EXTS.has(extname(abs).toLowerCase())) {
+        if (sniffImageKind(buf.subarray(0, 16)) !== undefined) {
+          const checked = sniffImageBytes(buf, maxImageBytes);
+          if ("error" in checked) return errorResult(`Cannot view image ${abs}: ${checked.error}`);
+          return {
+            content: [
+              { type: "text", text: `Image ${abs} (${checked.mediaType}, ${checked.bytes} bytes)` },
+              { type: "image", data: buf.toString("base64"), mediaType: checked.mediaType },
+            ],
+            details: { path: abs, mediaType: checked.mediaType, bytes: checked.bytes, image: true },
+          };
+        }
+        if (looksBinary(buf)) return errorResult(`${abs} looks like a binary file; read only handles text or png/jpg/gif/webp images.`);
+      }
       // What the model is about to see: remember it, so edit/write can tell whether the file moved on since.
       options.fileState?.recordRead(abs, { mtimeMs, size: buf.length }, hashContent(buf));
 

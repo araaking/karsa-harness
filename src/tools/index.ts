@@ -33,13 +33,20 @@ export interface CreateToolsOptions {
    * model has not read, or that changed on disk since it did. Omitted = no check.
    */
   fileState?: FileStateStore;
+  /** Maximum decoded size for image files returned by `read` (default 20 MB; 5 MB for Anthropic). */
+  maxImageBytes?: number;
 }
 
 export function createTools(options: CreateToolsOptions): Tool[] {
   const { cwd, outputsDir } = options;
   const todoSeed = options.resumeMessages ? todoEntriesFromMessages(options.resumeMessages) : undefined;
   return [
-    createReadTool({ cwd, outputsDir, ...(options.fileState ? { fileState: options.fileState } : {}) }),
+    createReadTool({
+      cwd,
+      outputsDir,
+      ...(options.fileState ? { fileState: options.fileState } : {}),
+      ...(options.maxImageBytes !== undefined ? { maxImageBytes: options.maxImageBytes } : {}),
+    }),
     createWriteTool({ cwd, ...(options.fileState ? { fileState: options.fileState } : {}) }),
     createEditTool({ cwd, ...(options.fileState ? { fileState: options.fileState } : {}) }),
     createBashTool({ cwd, outputsDir, ...options.bash, baseEnv: options.baseEnv }),

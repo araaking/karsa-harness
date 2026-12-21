@@ -3,9 +3,10 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { basename, dirname, extname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { DEFAULT_COMPACTION, projectSkillsDir } from "../config";
+import { DEFAULT_COMPACTION, projectSkillsDir, sessionOutputsDir } from "../config";
 import {
   DEFAULT_COMPACTION_SETTINGS,
   estimateMessagesChars,
@@ -19,6 +20,7 @@ import { formatRegistryHelp, parseSlashInput } from "./commands";
 import { CliError, errorMessage, type CliDeps } from "./deps";
 import { createTerminalAsk } from "./ask";
 import { readChatLine, type SlashMenuItem } from "./chat-input";
+import { readClipboardImage } from "./clipboard";
 import { createLineReader, type LineReader } from "./io";
 import {
   buildMcpAddSpec,
@@ -77,8 +79,9 @@ In the chat:
                         further back (gitignored and secret files are not restored)
   /plan [on|off]        Toggle read-only plan mode (mutating tools are blocked)
   /queue <text>         Queue a follow-up prompt (or /dequeue to cancel queued follow-ups)
-  image:<path>          Send an image file (png, jpg, gif, webp) to the model, optionally
-                        followed by a caption: image:shot.png what changed here?
+  /paste [caption]      Attach an image from your clipboard (also Ctrl+V at the prompt)
+  image:<path>          Send an image file (png, jpg, gif, webp), or just paste/drag its path:
+                        /path/to/shot.png what changed here?
   /exit, /quit          Leave
   Ctrl+C                Stops the running turn; at the prompt it leaves
 
@@ -99,6 +102,7 @@ export const CHAT_COMMANDS_HELP = `Commands:
                         further back; gitignored and secret files are not restored)
   /plan                 Toggle read-only plan mode (/plan on|off|status)
   /queue <msg>          Queue a follow-up prompt (/dequeue clears queued follow-ups)
+  /paste [caption]      Send an image from your clipboard (also Ctrl+V on TTY; or paste a path)
   /exit                 Leave the chat (also /quit, or Ctrl+C at the prompt)
 Ctrl+C while the model is working stops that turn.
 Anything else you type is sent to the model (while running in a terminal, lines you type steer the turn).`;
@@ -124,23 +128,78 @@ const IMAGE_MEDIA: Record<string, string> = {
   ".webp": "image/webp",
 };
 
+function normalizeImagePath(raw: string): string {
+  let p = raw.trim();
+  if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
+    p = p.slice(1, -1);
+  }
+  if (/^file:\/\//i.test(p)) {
+    try {
+      p = fileURLToPath(p);
+    } catch {
+      // Leave unchanged so the caller reports a clear file error.
+    }
+  }
+  // Unescape shell-escaped spaces from terminal drag-and-drop (`/path/my\ shot.png`).
+  p = p.replace(/\\ /g, " ");
+  return p;
+}
+
+function splitLeadingPath(input: string): { rawPath: string; caption?: string } | undefined {
+  if (input.startsWith('"') || input.startsWith("'")) {
+    const q = input[0]!;
+    const close = input.indexOf(q, 1);
+    if (close <= 1) return undefined;
+    const rawPath = input.slice(0, close + 1);
+    const caption = input.slice(close + 1).trim();
+    return { rawPath, ...(caption ? { caption } : {}) };
+  }
+  // Consume non-whitespace plus `\ ` escaped spaces (macOS/Linux drag-and-drop).
+  const m = /^((?:\\ |\S)+)(?:\s+([\s\S]*))?$/.exec(input);
+  if (!m) return undefined;
+  const rawPath = m[1]!;
+  const caption = m[2]?.trim();
+  return { rawPath, ...(caption ? { caption } : {}) };
+}
+
+function looksLikeExplicitPath(raw: string): boolean {
+  return (
+    raw.startsWith("/") ||
+    raw.startsWith("./") ||
+    raw.startsWith("../") ||
+    raw.startsWith("~/") ||
+    raw.startsWith("file://") ||
+    raw.startsWith('"') ||
+    raw.startsWith("'") ||
+    /^[A-Za-z]:[\\/]/.test(raw)
+  );
+}
+
 /**
- * A chat line that means "send this image": `image:<path> [caption…]`, or a bare single-token
- * path ending in an image extension. Anything else is a normal prompt.
+ * A chat line that means "send this image":
+ * - `image:<path> [caption…]`
+ * - a bare single-token path ending in an image extension (`shot.png`, `C:\pics\a.jpg`)
+ * - a pasted/dragged path (`/path/shot.png`, `~/shot.png`, `file:///...`, quoted, or `\ ` escaped)
+ *   optionally followed by a caption.
  */
 export function parseImageLine(line: string): { path: string; caption?: string } | undefined {
   const t = line.trim();
   if (t.toLowerCase().startsWith("image:")) {
     const rest = t.slice("image:".length).trim();
     if (rest === "") return undefined;
-    const m = /^("[^"]+"|\S+)(?:\s+([\s\S]*))?$/.exec(rest);
-    if (!m) return undefined;
-    const path = (m[1] as string).replace(/^"|"$/g, "");
+    const split = splitLeadingPath(rest);
+    if (!split) return undefined;
+    const path = normalizeImagePath(split.rawPath);
     if (!IMAGE_MEDIA[extname(path).toLowerCase()]) return undefined;
-    return { path, ...(m[2]?.trim() ? { caption: m[2].trim() } : {}) };
+    return { path, ...(split.caption ? { caption: split.caption } : {}) };
   }
-  if (/^\S+$/.test(t) && IMAGE_MEDIA[extname(t).toLowerCase()]) return { path: t };
-  return undefined;
+  const split = splitLeadingPath(t);
+  if (!split) return undefined;
+  const path = normalizeImagePath(split.rawPath);
+  if (!IMAGE_MEDIA[extname(path).toLowerCase()]) return undefined;
+  // Bare relative filenames without caption stay supported; unprefixed paths WITH caption require a path shape.
+  if (split.caption && !looksLikeExplicitPath(split.rawPath)) return undefined;
+  return { path, ...(split.caption ? { caption: split.caption } : {}) };
 }
 
 /** The chat's built-in slash commands (lower case). */
@@ -159,6 +218,7 @@ export const CHAT_COMMAND_NAMES: ReadonlySet<string> = new Set([
   "plan",
   "queue",
   "dequeue",
+  "paste",
 ]);
 
 /** Re-export of the shared slash-line parser. */
@@ -758,6 +818,25 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         { description: "Cancel queued follow-up prompts", builtin: true },
       );
       host.commands.register(
+        "paste",
+        async (cmdArgs) => {
+          const maxBytes = imageByteLimitForConfig(loaded.config);
+          const clipped = readClipboardImage(sessionOutputsDir(session.dir), {
+            maxBytes,
+            now: deps.now,
+            ...(deps.platform ? { platform: deps.platform } : {}),
+          });
+          if (!clipped.ok) return { handled: true, output: clipped.error };
+          const quoted = /\s/.test(clipped.path) ? `"${clipped.path}"` : clipped.path;
+          const caption = cmdArgs.trim();
+          return {
+            handled: true,
+            prompt: `image:${quoted}${caption ? ` ${caption}` : ""}`,
+          };
+        },
+        { description: "Send an image from clipboard", argumentHint: "[caption]", builtin: true },
+      );
+      host.commands.register(
         "queue",
         async (cmdArgs) => {
           if (cmdArgs === "") return { handled: true, output: "Usage: /queue <message>" };
@@ -922,6 +1001,15 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
               history: promptHistory,
               getSlashItems: (input) => buildSlashMenuItems(input, host.commands.list()),
               onInterrupt: () => onInterruptRef(),
+              onPasteImage: async () => {
+                const maxBytes = imageByteLimitForConfig(loaded.config);
+                const clipped = readClipboardImage(sessionOutputsDir(session.dir), {
+                  maxBytes,
+                  now: deps.now,
+                  ...(deps.platform ? { platform: deps.platform } : {}),
+                });
+                return clipped.ok ? { path: clipped.path } : { error: clipped.error };
+              },
             });
           } else {
             line = await ensureReader().readLine(promptLabel);
@@ -980,31 +1068,41 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
           }
           const image = parseImageLine(promptText);
           if (image !== undefined) {
+            const explicitPrefix = promptText.trimStart().toLowerCase().startsWith("image:");
             const maxBytes = imageByteLimitForConfig(loaded.config);
-            const filePath = isAbsolute(image.path) ? image.path : resolve(sessionCwd, image.path);
-            try {
-              const info = await stat(filePath);
-              if (!info.isFile()) throw new Error("not a file");
-              if (info.size > maxBytes) {
-                throw new Error(`the file is ${(info.size / (1024 * 1024)).toFixed(1)} MB; images are limited to ${maxBytes / (1024 * 1024)} MB`);
+            const expanded =
+              image.path.startsWith("~/") && deps.homedir ? join(deps.homedir, image.path.slice(2)) : image.path;
+            const filePath = isAbsolute(expanded) ? expanded : resolve(sessionCwd, expanded);
+            const exists = await pathExists(filePath);
+            // If an unprefixed pasted path+caption doesn't exist on disk (e.g. quoting a remote path),
+            // let the message go to the model as plain text instead of blocking the prompt.
+            if (!exists && !explicitPrefix && image.caption !== undefined) {
+              // fall through to normal text prompt
+            } else {
+              try {
+                const info = await stat(filePath);
+                if (!info.isFile()) throw new Error("not a file");
+                if (info.size > maxBytes) {
+                  throw new Error(`the file is ${(info.size / (1024 * 1024)).toFixed(1)} MB; images are limited to ${maxBytes / (1024 * 1024)} MB`);
+                }
+                const data = await readFile(filePath);
+                const checked = sniffImageBytes(data, maxBytes);
+                if ("error" in checked) throw new Error(checked.error);
+                await runTurnWithSteering(() =>
+                  agent.promptContent([
+                    { type: "image", data: data.toString("base64"), mediaType: checked.mediaType },
+                    { type: "text", text: image.caption ?? "What is in this image?" },
+                  ]),
+                );
+              } catch (e) {
+                if (e instanceof CliError) throw e;
+                out(`Could not send the image ${image.path}: ${errorMessage(e)}`);
+                continue;
               }
-              const data = await readFile(filePath);
-              const checked = sniffImageBytes(data, maxBytes);
-              if ("error" in checked) throw new Error(checked.error);
-              await runTurnWithSteering(() =>
-                agent.promptContent([
-                  { type: "image", data: data.toString("base64"), mediaType: checked.mediaType },
-                  { type: "text", text: image.caption ?? "What is in this image?" },
-                ]),
-              );
-            } catch (e) {
-              if (e instanceof CliError) throw e;
-              out(`Could not send the image ${image.path}: ${errorMessage(e)}`);
+              out("");
+              noticeQueue.flush();
               continue;
             }
-            out("");
-            noticeQueue.flush();
-            continue;
           }
           try {
             await runTurnWithSteering(() => agent.prompt(promptText));
