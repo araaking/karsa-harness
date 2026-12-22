@@ -11,17 +11,21 @@
 //                                      # they land in your config file; Karsa's own secrets are never passed through)
 //   context_tool = "brief"              # optional: called once per session for the context block
 //   tool_prefix = "memory"              # optional tool name prefix (default "memory")
+//   cwd = "project"                     # optional: "project" or "home" (an empty folder in the
+//                                      # Karsa home). Default: the project only when it is trusted
 //
 // Its tools are exposed as `<prefix>__<tool>`. Annotations follow the MCP defaults: `readOnlyHint`
 // marks a tool read-only; a tool is irreversible (never allowed by default, never offered to a
 // background review) when `destructiveHint` is true, or when it has no `destructiveHint` and is not
 // read-only.
 
+import { mkdir } from "node:fs/promises";
+import type { McpCwd } from "../config";
 import { filterSecretEnv } from "../core/secret-env";
 import type { Tool } from "../core/types";
 import { errorMessage } from "../shared/errors";
 import { openStdioMcp } from "./stdio-mcp";
-import type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "./types";
+import type { Check, MemoryProvider, MemorySession, ServerFolders, SetupIO, SetupOptions, StartContext } from "./types";
 
 const START_TIMEOUT_MS = 35_000;
 const CALL_TIMEOUT_MS = 60_000;
@@ -32,6 +36,7 @@ interface GenericSettings {
   env: Record<string, string>;
   contextTool?: string;
   toolPrefix: string;
+  cwd?: McpCwd;
 }
 
 function asStringArray(v: unknown): string[] {
@@ -55,7 +60,8 @@ function readSettings(settings: Record<string, unknown>): GenericSettings {
     typeof settings.tool_prefix === "string" && /^[A-Za-z0-9_-]+$/.test(settings.tool_prefix.trim())
       ? settings.tool_prefix.trim()
       : "memory";
-  return { command, args: asStringArray(settings.args), env: asStringEnv(settings.env), contextTool, toolPrefix: prefix };
+  const cwd = settings.cwd === "project" || settings.cwd === "home" ? settings.cwd : undefined;
+  return { command, args: asStringArray(settings.args), env: asStringEnv(settings.env), contextTool, toolPrefix: prefix, cwd };
 }
 
 function sanitizePart(name: string): string {
@@ -184,6 +190,14 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
     return { ...cfg, command: cfg.command };
   }
 
+  /** A server started in a folder the user does not trust could run that folder's code. */
+  async function startDir(cwd: string, folders: ServerFolders | undefined): Promise<string> {
+    const where = cfg.cwd ?? (folders?.trusted === false ? "home" : "project");
+    if (where === "project" || folders === undefined) return cwd;
+    await mkdir(folders.neutralDir, { recursive: true, mode: 0o700 });
+    return folders.neutralDir;
+  }
+
   return {
     name: "mcp",
 
@@ -209,7 +223,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
           `After setup, put this in ~/.karsa/config.toml so later runs find it:\n  [memory.mcp]\n  command = ${JSON.stringify(effective.command)}${argsLine}`,
         );
       }
-      const conn = await connect(requireCommand(effective), opts.cwd, opts.env);
+      const conn = await connect(requireCommand(effective), await startDir(opts.cwd, opts.folders), opts.env);
       try {
         const names = conn.tools.map((t) => t.name).join(", ") || "(no tools)";
         io.info(`Connected to the memory server "${effective.command}": ${conn.tools.length} tool(s): ${names}.`);
@@ -218,7 +232,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
       }
     },
 
-    async doctor(): Promise<Check[]> {
+    async doctor(at): Promise<Check[]> {
       if (cfg.command === undefined) {
         return [
           {
@@ -229,7 +243,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
         ];
       }
       try {
-        const conn = await connect(requireCommand(), process.cwd());
+        const conn = await connect(requireCommand(), await startDir(at?.cwd ?? process.cwd(), at?.folders));
         try {
           const checks: Check[] = [
             {
@@ -264,7 +278,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
     },
 
     async start(ctx: StartContext): Promise<MemorySession> {
-      const conn = await connect(requireCommand(), ctx.cwd, ctx.env);
+      const conn = await connect(requireCommand(), await startDir(ctx.cwd, ctx.folders), ctx.env);
       const taken = new Set<string>();
       const prefix = cfg.toolPrefix;
       const exposed: { tool: Tool; raw: string }[] = [];

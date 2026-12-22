@@ -12,7 +12,7 @@ import { findSessionFolder, findStoredSessionDirAnywhere, listStoredSessions, re
 import { deleteCheckpoints } from "../../store/checkpoints";
 import { errorMessage, type CliDeps } from "../../deps";
 import { imageByteLimitForConfig } from "../../session/llm";
-import { loadConfiguredMcpServers } from "../../session/mcp-config";
+import { loadConfiguredMcpServers, mcpStartDir } from "../../session/mcp-config";
 import { createMcpTextCap } from "../../session/mcp-output";
 import { EXIT_REVIEW_NOTICE } from "../../ui/notices";
 import { secretEnvNames, shellBaseEnv, type LoadedConfig } from "../../session/session";
@@ -114,9 +114,13 @@ export function createHost(ctx: HostContext): SessionHost {
         allowAll: false,
         ...(ctx.model !== undefined ? { model: ctx.model } : {}),
         cwd: params.cwd,
-        connectExtraMcp: ({ outputsDir, takenNames }) =>
+        connectExtraMcp: async ({ outputsDir, takenNames }) =>
           connectMcpServers(clientServers, {
-            cwd: params.cwd,
+            cwd: await mcpStartDir({
+              cwd: params.cwd,
+              home,
+              trusted: resolveFolderTrust({ cwd: params.cwd, home, deps, onWarning: () => {} }).trusted,
+            }),
             env: filterSecretEnv(shellBaseEnv(deps.env, secretEnvNames(loaded.config))),
             onWarning: warn,
             clientVersion: pkg.version,

@@ -3,8 +3,9 @@
 // pure recomputation (`buildToolset(mode)`), not an in-place patch.
 
 import { existsSync, statSync } from "node:fs";
-import { projectMcpPath, projectSkillsDir, skillsDir, type Config, type SessionModeName } from "../../config";
+import { mcpNeutralDir, projectMcpPath, projectSkillsDir, skillsDir, type Config, type SessionModeName } from "../../config";
 import type { Tool } from "../../core";
+import type { ServerFolders } from "../../memory";
 import { findGitRoot, findProjectInstructions, projectRulesDir } from "../../prompt";
 import { createSkills, SKILL_MANAGE_TOOL, SKILLS_LIST_TOOL, SKILL_VIEW_TOOL, type Skills } from "../../skills";
 import { isFolderTrusted } from "../../config";
@@ -66,6 +67,12 @@ export function resolveFolderTrust(opts: {
     }
   }
   return { trusted, root, quotedRoot };
+}
+
+/** What `doctor` and `setup` tell a memory provider about where a server of the user's may start. */
+export function serverFolders(deps: Pick<CliDeps, "cwd" | "env" | "platform">, home: string): ServerFolders {
+  const { trusted } = resolveFolderTrust({ cwd: deps.cwd, home, deps, onWarning: () => {} });
+  return { trusted, neutralDir: mcpNeutralDir(home) };
 }
 
 export interface Toolset {

@@ -11,6 +11,7 @@ import { createTools, isShFallback, resolveShell, SH_FALLBACK_WARNING } from "..
 import { errorMessage, type CliDeps } from "../deps";
 import { loadModelRegistry, pendingRegistryRefresh, registryCacheExists } from "../store/models-cache";
 import { makeMemoryProvider } from "../session/config-loader";
+import { serverFolders } from "../session/session-toolset";
 
 export const DOCTOR_HELP = `Usage: karsa doctor
 
@@ -156,7 +157,7 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
   } else {
     try {
       const provider = makeMemoryProvider(deps, config);
-      const results = await provider.doctor();
+      const results = await provider.doctor({ cwd: deps.cwd, folders: serverFolders(deps, home) });
       if (results.length === 0) add("memory", "skip", `provider ${provider.name} has no checks`);
       for (const r of results) add(`memory/${r.name}`, r.status, r.detail);
     } catch (e) {

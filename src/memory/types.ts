@@ -15,6 +15,14 @@ export interface Check {
   detail: string;
 }
 
+/** Where a user-chosen memory server may start. Without it: the project folder. */
+export interface ServerFolders {
+  /** Whether the user trusts the project folder; when not, such a server starts in `neutralDir`. */
+  trusted: boolean;
+  /** A folder that holds nothing of the project; created by whoever starts a server there. */
+  neutralDir: string;
+}
+
 export interface SetupOptions {
   /** Accept defaults without asking. */
   yes: boolean;
@@ -23,12 +31,14 @@ export interface SetupOptions {
   options: Record<string, string | boolean>;
   /** The environment memory child processes are built from. Default: the process env. */
   env?: Record<string, string | undefined>;
+  folders?: ServerFolders;
 }
 
 export interface MemoryProvider {
   name: string;
   setup(io: SetupIO, opts: SetupOptions): Promise<void>;
-  doctor(): Promise<Check[]>;
+  /** `at`: the folder `doctor` is run in. Default: the process cwd. */
+  doctor(at?: { cwd: string; folders?: ServerFolders }): Promise<Check[]>;
   start(ctx: StartContext): Promise<MemorySession>;
 }
 
@@ -52,4 +62,5 @@ export interface StartContext {
   onWarning?: (message: string) => void;
   /** The environment memory child processes are built from. Default: the process env. */
   env?: Record<string, string | undefined>;
+  folders?: ServerFolders;
 }

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -111,6 +112,40 @@ describe("generic MCP memory provider", () => {
     } finally {
       await session.stop();
     }
+  });
+
+  // A folder the user has not trusted must not be where the server starts (a bun-based one would run
+  // its bunfig.toml preload).
+  test.each([
+    ["untrusted folder", false, undefined, "neutral"],
+    ["trusted folder", true, undefined, "project"],
+    ['cwd = "project" in an untrusted folder', false, "project", "project"],
+    ['cwd = "home" in a trusted folder', true, "home", "neutral"],
+  ] as const)("where the server starts: %s", async (_name, trusted, setting, expected) => {
+    const cwd = realpathSync(await tempCwd());
+    const neutralDir = join(cwd, "karsa-home", "mcp-cwd");
+    const provider = createGenericMcpMemoryProvider({
+      ...SETTINGS,
+      args: [...SETTINGS.args, "--probe-cwd"],
+      ...(setting !== undefined ? { cwd: setting } : {}),
+    });
+    const where = expected === "project" ? cwd : neutralDir;
+    const session = await provider.start({ cwd, sessionId: "s1", folders: { trusted, neutralDir } });
+    try {
+      expect((await session.contextProvider!.blocks())[0]).toContain(`cwd=${where}\n`);
+    } finally {
+      await session.stop();
+    }
+    // `karsa doctor` and `karsa setup` start it too.
+    const at = { cwd, folders: { trusted, neutralDir } };
+    expect((await provider.doctor(at))[0]!.status).toBe("pass");
+    expect(existsSync(neutralDir)).toBe(expected === "neutral");
+    const said: string[] = [];
+    await provider.setup(
+      { info: (m) => said.push(m), confirm: async () => true, input: async (_q, def) => def ?? "" },
+      { yes: true, cwd, options: {}, folders: at.folders },
+    );
+    expect(said.join("\n")).toContain("Connected to the memory server");
   });
 
   test("doctor connects and lists what it found", async () => {

@@ -34,6 +34,7 @@ import {
   type MemoryProvider,
 } from "../../memory";
 import { CliError, errorMessage, type CliDeps } from "../deps";
+import { serverFolders } from "../session/session-toolset";
 import { envFilePath, saveEnvVar } from "../store/env-file";
 import { createPrompter } from "../ui/io";
 import { PromptCancelledError, renderBanner, renderStep, style } from "../ui/prompt-ui";
@@ -235,7 +236,7 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
         ...(values.semantic === true ? { semantic: true } : {}),
       };
       try {
-        await provider.setup(prompter, { yes, cwd: deps.cwd, options, env: { ...deps.env } });
+        await provider.setup(prompter, { yes, cwd: deps.cwd, options, env: { ...deps.env }, folders: serverFolders(deps, home) });
       } catch (e) {
         throw new CliError(`Memory setup failed: ${errorMessage(e)}\nNo config was written.`);
       }

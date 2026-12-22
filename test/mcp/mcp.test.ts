@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runCli } from "../../src/cli/cli";
+import { connectConfiguredMcpServers } from "../../src/cli/session/mcp-config";
+import { openSession } from "../../src/cli/session/session";
+import { parseConfig, setFolderTrusted, type McpServerConfig } from "../../src/config";
 import { connectMcpServers, mapCallResult, mcpToolName, sanitizePart, type McpStdioServer, type McpTools } from "../../src/mcp";
+import type { ServerFolders } from "../../src/memory";
+import { capture, configToml, fakeMemory, KEY_NAME, KEY_VALUE, makeHarness, makeSandbox, writeTestConfig } from "../cli/helpers";
+import { FakeLlmClient } from "../support/fake-llm";
 
 const SERVER = join(import.meta.dir, "fake-server.ts");
 
@@ -353,4 +363,126 @@ describe("connecting to a stdio server", () => {
     expect(r.tools).toEqual([]);
     await r.stop();
   });
+});
+
+// A bun-based server started in an untrusted project would load that project's bunfig.toml and .env.
+describe("where a configured server starts", () => {
+  const who = async (tools: McpTools["tools"], name: string, env?: string): Promise<{ cwd: string; value: string | null }> => {
+    const res = await byName(tools, name).execute("c", env === undefined ? {} : { env });
+    return JSON.parse((res.content[0] as { text: string }).text);
+  };
+  const roots: string[] = [];
+  afterEach(async () => {
+    while (roots.length > 0) await rm(roots.pop()!, { recursive: true, force: true });
+  });
+
+  async function folders() {
+    const root = realpathSync(await mkdtemp(join(tmpdir(), "karsa-mcpcwd-")));
+    roots.push(root);
+    const project = join(root, "project");
+    const home = join(root, "home");
+    await mkdir(project);
+    await mkdir(home);
+    // What `karsa setup` writes: a server started in the home itself would read it.
+    await writeFile(join(home, ".env"), "KARSA_PROBE_STORED_KEY=sk-stored-by-setup\n");
+    return { project, home, neutral: join(home, "mcp-cwd") };
+  }
+
+  async function connectIn(trusted: boolean, extra: Partial<McpServerConfig> = {}) {
+    const dirs = await folders();
+    const env: Record<string, string | undefined> = { ...process.env };
+    delete env.KARSA_PROBE_STORED_KEY;
+    const r = await connectConfiguredMcpServers({
+      config: { mcp: { enabled: true, servers: { s: { command: process.execPath, args: [SERVER], ...extra } } } },
+      cwd: dirs.project,
+      home: dirs.home,
+      trust: { trusted, root: dirs.project, quotedRoot: dirs.project },
+      env,
+      hiddenEnv: [],
+      onWarning: () => {},
+    });
+    open.push(r);
+    return { ...dirs, got: await who(r.tools, "mcp__s__who", "KARSA_PROBE_STORED_KEY") };
+  }
+
+  test("untrusted folder: an empty folder in the Karsa home, not the project and not the home with its .env", async () => {
+    const { got, neutral } = await connectIn(false);
+    expect(got.cwd).toBe(neutral);
+    expect(got.value).toBeNull();
+  });
+
+  test("trusted folder: the project, as before", async () => {
+    const { got, project } = await connectIn(true);
+    expect(got.cwd).toBe(project);
+  });
+
+  test('cwd = "project" wins in an untrusted folder', async () => {
+    const { got, project } = await connectIn(false, { cwd: "project" });
+    expect(got.cwd).toBe(project);
+  });
+
+  test('cwd = "home" wins in a trusted folder', async () => {
+    const { got, neutral } = await connectIn(true, { cwd: "home" });
+    expect(got.cwd).toBe(neutral);
+  });
+
+  test("a session applies the folder's trust, to its servers and to what it tells the memory provider", async () => {
+    const sb = await makeSandbox();
+    roots.push(sb.root);
+    const toml = configToml({
+      memory: "fake",
+      extra: `[mcp.servers.s]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(SERVER)}]\n`,
+    });
+    const config = parseConfig(toml, { defaultMemoryProvider: "none" });
+    const mem = fakeMemory({ name: "fake" });
+    const openIn = async () => {
+      const session = await openSession({
+        mode: "unattended",
+        allow: [],
+        allowAll: false,
+        deps: {
+          cwd: sb.cwd,
+          env: { KARSA_HOME: sb.home, [KEY_NAME]: KEY_VALUE, PATH: process.env.PATH },
+          stdout: capture(),
+          stderr: capture(),
+          stdin: process.stdin,
+          now: () => 0,
+          createLlmClient: () => new FakeLlmClient([]),
+          createMemoryProvider: () => mem.provider,
+        },
+        loaded: { config, home: sb.home, path: join(sb.home, "config.toml") },
+        onWarning: () => {},
+      });
+      try {
+        return await who(session.tools.slice(), "mcp__s__who");
+      } finally {
+        await session.stop();
+      }
+    };
+    const neutralDir = join(sb.home, "mcp-cwd");
+    expect((await openIn()).cwd).toBe(realpathSync(neutralDir));
+    expect(mem.calls.start.at(-1)?.folders).toEqual({ trusted: false, neutralDir });
+    await setFolderTrusted(sb.home, sb.cwd, true);
+    expect((await openIn()).cwd).toBe(realpathSync(sb.cwd));
+    expect(mem.calls.start.at(-1)?.folders).toEqual({ trusted: true, neutralDir });
+  }, 30_000);
+
+  test("`karsa doctor` and `karsa setup` tell the memory provider the same", async () => {
+    const sb = await makeSandbox();
+    roots.push(sb.root);
+    await writeTestConfig(sb, { memory: "fake" });
+    const mem = fakeMemory({ name: "fake" });
+    const seen: (ServerFolders | undefined)[] = [];
+    mem.provider.doctor = async (at) => {
+      seen.push(at?.folders);
+      return [];
+    };
+    const env = { KARSA_TRUST_PROJECT: "0" };
+    const expected = { trusted: false, neutralDir: join(sb.home, "mcp-cwd") };
+    expect(await runCli(["doctor"], makeHarness(sb, { memory: mem, env }).deps)).toBeLessThanOrEqual(1);
+    expect(seen).toEqual([expected]);
+    const h = makeHarness(sb, { memory: mem, env });
+    expect(await runCli(["setup", "--yes", "--memory", "fake"], h.deps), h.err.text()).toBe(0);
+    expect(mem.calls.setup.at(-1)?.opts.folders).toEqual(expected);
+  }, 30_000);
 });

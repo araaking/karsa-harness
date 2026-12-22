@@ -1,12 +1,19 @@
 // Where Karsa keeps its files. Pure functions: the environment is passed in, never read here.
 
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
+import { ConfigError } from "../shared/errors";
 
-/** `KARSA_HOME` when set and not empty, else `<homedir>/.karsa`. */
+/**
+ * `KARSA_HOME` when set and not empty, else `<homedir>/.karsa`. A relative `KARSA_HOME` is refused:
+ * it would be looked up in the folder Karsa is started in, which could then supply the whole config.
+ */
 export function resolveHome(env: Readonly<Record<string, string | undefined>>, homedir: string): string {
   const fromEnv = env.KARSA_HOME;
-  if (fromEnv !== undefined && fromEnv.trim() !== "") return fromEnv;
+  if (fromEnv !== undefined && fromEnv.trim() !== "") {
+    if (!isAbsolute(fromEnv)) throw new ConfigError(`KARSA_HOME must be an absolute path (got "${fromEnv}").`);
+    return fromEnv;
+  }
   return join(homedir, ".karsa");
 }
 
@@ -112,6 +119,14 @@ export function projectSkillsDir(cwd: string): string {
 /** `<project>/.agents/mcp.toml`: project-scoped MCP servers (loaded only in trusted folders). */
 export function projectMcpPath(cwd: string): string {
   return join(cwd, ".agents", "mcp.toml");
+}
+
+/**
+ * `<home>/mcp-cwd/`: an empty folder where MCP servers start when they must not start in the project.
+ * Not `<home>` itself: Bun (and `dotenv`) would load its `.env`, which holds API keys, into a server.
+ */
+export function mcpNeutralDir(home: string): string {
+  return join(home, "mcp-cwd");
 }
 
 /** `<home>/commands/`: user markdown slash commands. */

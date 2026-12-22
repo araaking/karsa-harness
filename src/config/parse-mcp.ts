@@ -2,7 +2,7 @@
 
 import { parse } from "smol-toml";
 import { isEnvVarName } from "../shared/env-name";
-import { MCP_TRANSPORTS, type McpServerConfig, type McpConfig } from "./schema";
+import { MCP_CWDS, MCP_TRANSPORTS, type McpServerConfig, type McpConfig } from "./schema";
 import {
   ConfigError,
   type Table,
@@ -20,7 +20,7 @@ import {
 } from "./toml";
 
 function parseMcpServer(t: Table, sec: string): McpServerConfig {
-  rejectUnknown(t, sec, ["command", "args", "env", "url", "transport", "enabled", "timeout_s", "headers"]);
+  rejectUnknown(t, sec, ["command", "args", "env", "url", "transport", "enabled", "timeout_s", "headers", "cwd"]);
   const command = optString(t, sec, "command");
   const url = optString(t, sec, "url");
   const transport = optEnum(t, sec, "transport", MCP_TRANSPORTS);
@@ -50,6 +50,8 @@ function parseMcpServer(t: Table, sec: string): McpServerConfig {
   const env = stringTable(t, sec, "env");
   const headers = stringTable(t, sec, "headers");
   if (headers !== undefined && url === undefined) fail(`${sec}.headers`, "only applies to a url (http/sse) server.");
+  const cwd = optEnum(t, sec, "cwd", MCP_CWDS);
+  if (cwd !== undefined && command === undefined) fail(`${sec}.cwd`, "only applies to a command (stdio) server.");
   for (const [name, value] of Object.entries(headers ?? {})) {
     // Never echo the value: it may be a pasted token.
     if (value.startsWith("env:") && !isEnvVarName(value.slice(4))) {
@@ -65,6 +67,7 @@ function parseMcpServer(t: Table, sec: string): McpServerConfig {
     ...(enabled !== undefined ? { enabled } : {}),
     ...(timeoutS !== undefined ? { timeoutS } : {}),
     ...(headers !== undefined ? { headers } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
   };
 }
 

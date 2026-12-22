@@ -2,7 +2,7 @@
 // FakeLlmClient as the model. Nothing here touches the real ~/.karsa or ~/.ingatan.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { createLineSource } from "../../src/cli/frontends/acp/acp-lines";
 import { runCli, MAIN_HELP } from "../../src/cli/cli";
@@ -844,6 +844,18 @@ describe("acp: servers handed over by the client", () => {
     const result = JSON.stringify(h.llm.requests[1]!.messages.at(-1));
     expect(result).toContain('\\"value\\":null');
     expect(result).not.toContain("ghp_not_for_servers");
+  });
+
+  test("in a folder the user has not trusted they do not start in it", async () => {
+    const { peer } = await start({
+      turns: [toolCallTurn([{ id: "w1", name: "mcp__fake__who", args: {} }]), textReply("ok")],
+      env: { KARSA_TRUST_PROJECT: "0" },
+    });
+    peer.handlers["session/request_permission"] = allow;
+    const { sessionId } = await sessionNew(peer, [handed("fake")]);
+    await prompt(peer, sessionId);
+    const done = peer.updates().find((u) => u.toolCallId === "w1" && u.status === "completed");
+    expect(JSON.parse(done.content[0].content.text).cwd).toBe(realpathSync(join(sb.home, "mcp-cwd")));
   });
 
   test("a server that is also configured in Karsa is connected once", async () => {

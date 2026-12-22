@@ -7,6 +7,29 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Security — launcher and environment isolation (F0-01: BUG-61, BUG-62, IMP-23, IMP-24)
+
+**Action needed:** if you installed `karsa` with `scripts/install.ps1`, or `~/.bun/bin/karsa` is a shim
+script, run the installer again. `karsa update` does not rewrite shims (`karsa` now warns when it is
+started without the flags). Verified on Linux only; Windows and macOS are untested.
+
+- **A repository could run code on any `karsa` command** (BUG-61): Bun loaded the `preload` of the
+  working folder's `bunfig.toml` before any Karsa code. Every launcher now starts Bun with
+  `--no-env-file --config=…`: the shebang (`env -S`), the `install.sh` shim, and the `install.ps1`
+  shims (with the empty `scripts/empty-bunfig.toml`). `install.sh` rewrites older Karsa shims and
+  writes a shim where `env` has no `-S`; `install.ps1` removes Bun's own `karsa.exe` / `karsa.bunx`
+  launcher (decision K16: `package.json` is unchanged).
+- **A repository's `.env` was taken as your environment** (BUG-62): it could redirect the config
+  (and your API key) through `KARSA_HOME`, or run code through `BASH_ENV`. It is no longer read.
+  **Breaking:** an API key kept in a project `.env` is not picked up any more; export it or put it in
+  `<home>/.env`.
+- A relative `KARSA_HOME` is refused (IMP-24).
+- **MCP servers do not start in an untrusted folder** (IMP-23, decision K3): stdio servers from the
+  config, from an ACP client, and the generic memory server start in `<home>/mcp-cwd`, an empty
+  folder, unless the folder is trusted or the server says `cwd = "project"` (new key, also
+  `[memory.mcp] cwd`). It is a subfolder rather than the Karsa home itself, so that a server never
+  loads `<home>/.env` with your keys. The `ingatan` provider still starts in the project.
+
 ### Fixed, Changed & Added — Whole-harness audit (2026-12-21)
 
 **Behaviour that changed (read this when you upgrade)**

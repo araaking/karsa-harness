@@ -39,15 +39,33 @@ bun install --production --frozen-lockfile
 printf 'To develop Karsa, run `bun install` in %s to get the dev dependencies.\n' "$REPO_ROOT"
 
 printf 'Linking karsa...\n'
-bun link || printf 'warning: bun link failed; falling back to a wrapper shim.\n' >&2
+LINKED=1
+bun link || { LINKED=0; printf 'warning: bun link failed; falling back to a wrapper shim.\n' >&2; }
 
+# Every way to start Karsa must keep Bun from reading the current folder's bunfig.toml and .env.
+# The link of `bun link` does that through the `env -S` shebang of src/cli/main.ts, which some `env`
+# (BusyBox) does not understand; the wrapper shim passes the flags itself.
 mkdir -p "$BUN_BIN"
-if [ ! -e "$BUN_BIN/karsa" ] && ! command -v karsa >/dev/null 2>&1; then
-  SHIM="$BUN_BIN/karsa"
+SHIM="$BUN_BIN/karsa"
+HAS_ENV_S=1
+env -S true >/dev/null 2>&1 || HAS_ENV_S=0
+WRITE_SHIM=0
+if [ -L "$SHIM" ]; then
+  if [ "$LINKED" -eq 0 ] || [ "$HAS_ENV_S" -eq 0 ]; then WRITE_SHIM=1; fi
+elif [ -e "$SHIM" ]; then
+  # A wrapper from an earlier install is rewritten; anybody else's file is left alone.
+  if grep -q 'src/cli/main\.ts' "$SHIM"; then WRITE_SHIM=1; fi
+elif [ "$HAS_ENV_S" -eq 0 ] || ! command -v karsa >/dev/null 2>&1; then
+  WRITE_SHIM=1
+fi
+
+if [ "$WRITE_SHIM" -eq 1 ]; then
   escaped_entry=$(printf '%s' "$ENTRY" | sed "s/'/'\\\\''/g")
   bun_bin_path=$(command -v bun)
   escaped_bun=$(printf '%s' "$bun_bin_path" | sed "s/'/'\\\\''/g")
-  printf '#!/usr/bin/env sh\nexec '\''%s'\'' run '\''%s'\'' "$@"\n' "$escaped_bun" "$escaped_entry" > "$SHIM"
+  # Never write through the link: that would overwrite src/cli/main.ts.
+  rm -f "$SHIM"
+  printf '#!/usr/bin/env sh\nexec '\''%s'\'' --no-env-file --config=/dev/null run '\''%s'\'' "$@"\n' "$escaped_bun" "$escaped_entry" > "$SHIM"
   chmod +x "$SHIM"
   printf 'Created wrapper shim at %s\n' "$SHIM"
 fi

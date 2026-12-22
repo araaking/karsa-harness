@@ -3,6 +3,7 @@
 import { isEnvVarName } from "../shared/env-name";
 import {
   type ConfigRule,
+  MCP_CWDS,
   MODES,
   PERMISSION_MODES,
   LOOP_GUARD_MODES,
@@ -117,6 +118,7 @@ const SETTING_TYPES: Record<SettingType, { is: (v: unknown) => boolean; name: st
   number: { is: (v) => typeof v === "number" || typeof v === "bigint", name: "a number" },
   strings: { is: (v) => Array.isArray(v) && v.every((x) => typeof x === "string"), name: "an array of strings" },
   table: { is: (v) => isTable(v) && Object.values(v).every((x) => typeof x === "string"), name: "a table of string values" },
+  cwd: { is: (v) => (MCP_CWDS as readonly unknown[]).includes(v), name: MCP_CWDS.map((c) => `"${c}"`).join(" or ") },
 };
 
 function checkSettings(table: Table, prefix: string, keys: Readonly<Record<string, SettingType>>): void {

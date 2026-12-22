@@ -178,6 +178,11 @@ export const MCP_TRANSPORTS = ["stdio", "http", "sse"] as const;
 
 export type McpTransport = (typeof MCP_TRANSPORTS)[number];
 
+/** Where a stdio server starts: the project folder, or the empty folder `<home>/mcp-cwd`. */
+export const MCP_CWDS = ["project", "home"] as const;
+
+export type McpCwd = (typeof MCP_CWDS)[number];
+
 export interface McpServerConfig {
   command?: string;
   args?: string[];
@@ -186,6 +191,8 @@ export interface McpServerConfig {
   transport?: McpTransport;
   enabled?: boolean;
   timeoutS?: number;
+  /** Default: the project in a trusted folder, else `<home>/mcp-cwd`. */
+  cwd?: McpCwd;
   /** HTTP headers of a `url` server. A value `env:NAME` is read from the environment variable NAME. */
   headers?: Record<string, string>;
 }
@@ -262,7 +269,7 @@ export const DEFAULT_INSTRUCTIONS: InstructionsConfig = { files: ["AGENTS.md", "
 
 export const DEFAULT_NOTIFY: NotifyConfig = { bell: false, minSeconds: 20 };
 
-export type SettingType = "string" | "boolean" | "number" | "strings" | "table";
+export type SettingType = "string" | "boolean" | "number" | "strings" | "table" | "cwd";
 
 export interface ParseOptions {
   /** Provider used when `[memory] provider` is absent. config knows no providers itself. */

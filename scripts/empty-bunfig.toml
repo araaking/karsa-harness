@@ -1,0 +1,2 @@
+# Deliberately empty. The Windows shims of scripts/install.ps1 pass this file as `--config`, so that
+# Bun does not read the bunfig.toml of the folder Karsa is started in. Do not add settings.

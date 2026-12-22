@@ -17,6 +17,7 @@ import {
   type Config,
 } from "../../src/config";
 import { costOf } from "../../src/llm";
+import { memoryConfigOptions } from "../../src/memory";
 
 const OPTS = { defaultMemoryProvider: "default-mem" };
 
@@ -235,6 +236,12 @@ describe("paths", () => {
     expect(resolveHome({}, join("/home", "me"))).toBe(join("/home", "me", ".karsa"));
   });
 
+  // A relative home would be looked up in whatever folder Karsa is started in.
+  test.each([".h", "./.h", "h/.karsa", "~/.karsa", "../x"])("home: a relative KARSA_HOME (%s) is refused", (value) => {
+    expect(() => resolveHome({ KARSA_HOME: value }, "/home/me")).toThrow(ConfigError);
+    expect(() => resolveHome({ KARSA_HOME: value }, "/home/me")).toThrow(/KARSA_HOME must be an absolute path/);
+  });
+
   test("config path", () => {
     expect(configPath("/h")).toBe(join("/h", "config.toml"));
   });
@@ -345,6 +352,19 @@ env = { K = "v" }
     expect(c.notify).toEqual({ bell: true, command: "say done", minSeconds: 0 });
     expect(c.mcp?.servers.web?.headers).toEqual({ Authorization: "env:WEB_TOKEN", "X-Plain": "1" });
     expect(parseConfig(stringifyConfig(c), opts)).toEqual(c);
+  });
+
+  test("where a stdio MCP server starts: [mcp.servers.<name>] cwd, and [memory.mcp] cwd", () => {
+    const c = parseConfig(`${MINIMAL}[mcp.servers.a]\ncommand = "c"\ncwd = "project"\n[mcp.servers.b]\ncommand = "c"\ncwd = "home"\n`, OPTS);
+    expect(c.mcp?.servers.a?.cwd).toBe("project");
+    expect(c.mcp?.servers.b?.cwd).toBe("home");
+    expect(parseConfig(stringifyConfig(c), OPTS)).toEqual(c);
+    expect(failingKey('[mcp.servers.a]\ncommand = "c"\ncwd = "/tmp"\n')).toBe("mcp.servers.a.cwd");
+    expect(failingKey('[mcp.servers.a]\nurl = "https://x.example"\ncwd = "project"\n')).toBe("mcp.servers.a.cwd");
+    const memory = { ...OPTS, ...memoryConfigOptions };
+    const text = (cwd: string) => `${MINIMAL}[memory]\nprovider = "mcp"\n[memory.mcp]\ncommand = "c"\ncwd = ${cwd}\n`;
+    expect(parseConfig(text('"project"'), memory).memory.settings.mcp?.cwd).toBe("project");
+    expect(() => parseConfig(text('"/tmp"'), memory)).toThrow(/memory\.mcp\.cwd must be "project" or "home"/);
   });
 
   test("bad values name the key", () => {

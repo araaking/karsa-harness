@@ -163,6 +163,8 @@ Versi ini diuji di **Linux** (suite penuh dan terminal sungguhan); versi sebelum
 
 ### Instalasi
 
+> **Peringatan untuk Windows dan macOS:** jangan jalankan `karsa` di folder yang tidak kamu percaya. Perbaikan yang mencegah Bun memuat `bunfig.toml` (bisa menjalankan kode) dan `.env` milik folder kerja baru diverifikasi di Linux.
+
 Dari sumber (belum ada paket npm yang diterbitkan):
 
 ```powershell
@@ -186,14 +188,16 @@ sh scripts/install.sh
 
 Skrip installer otomatis menanam path absolut `bun` ke shim `karsa`:
 - **Windows:** menulis `karsa.cmd` + shim Git Bash `karsa` di `%USERPROFILE%\.bun\bin`, mengganti shim `karsa.exe`+`karsa.bunx` yang error `bun is not installed in %PATH%`, dan menambahkan `%USERPROFILE%\.bun\bin` ke User `PATH`.
-- **Linux / macOS:** menulis `~/.bun/bin/karsa` bila `karsa` belum tersedia di `PATH`, dan menampilkan perintah `export PATH=...` bila `~/.bun/bin` belum masuk `PATH` shell.
+- **Linux / macOS:** memakai link buatan `bun link`; menulis shim `~/.bun/bin/karsa` bila `karsa` belum tersedia di `PATH`, bila `env` tidak mengenal `-S` (mis. BusyBox), atau bila ada shim lama buatan Karsa (ditimpa). Perintah `export PATH=...` ditampilkan bila `~/.bun/bin` belum masuk `PATH` shell.
+
+Semua peluncur menjalankan Bun dengan `--no-env-file --config=...`, sehingga `bunfig.toml` dan `.env` di folder tempat kamu menjalankan `karsa` **tidak** dibaca. `karsa` memperingatkan di stderr bila dijalankan tanpa flag itu (mis. shim dari versi lama): jalankan ulang skrip installer.
 
 Atau manual:
 
 ```powershell
 bun install
-bun run src/cli/main.ts <command>   # dari folder repo
-bun link                            # di Windows, `bun link` saja kadang tidak membuat shim; pakai install.ps1
+bun run src/cli/main.ts <command>   # hanya dari folder repo: `bun run` tidak memakai flag di atas
+bun link                            # Linux/macOS; di Windows pakai install.ps1
 karsa <command>
 ```
 
@@ -206,6 +210,8 @@ Contoh di dokumen ini memakai `karsa`.
 ### Konfigurasi
 
 File config: `config.toml` di folder home Karsa (`~/.karsa`, atau `$KARSA_HOME`). Kunci tak dikenal adalah error — typo ketahuan lebih awal. `config.toml` **tidak pernah** menyimpan nilai API key — hanya nama env var. Saat menjalankan `karsa setup` di terminal interaktif, key yang belum ada bisa langsung di-paste (bertopeng `•`) dan disimpan terpisah di `~/.karsa/.env` (mode `0600` di POSIX); env var shell yang sudah terisi tetap diprioritaskan.
+
+`.env` di folder proyek **tidak** dibaca: API key diambil dari shell atau dari `<home>/.env`. Kalau sebelumnya kamu menaruh key di `.env` proyek, pindahkan ke salah satu dari keduanya.
 
 Server kompatibel OpenAI:
 
@@ -288,12 +294,14 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[memory.ingatan] auto_recall` / `recall_budget_tokens` / `directive_capture` | `true` / `1200` / `true` | Ingatan yang relevan ikut di setiap prompt / batas tokennya / simpan "ingat: …" dari promptmu |
 | `[memory.mcp] command`/`args`/`env` | command wajib | Server memori MCP generik |
 | `[memory.mcp] context_tool` / `tool_prefix` | — / `"memory"` | Tool konteks sesi / prefix nama tool (`<prefix>__<tool>`) |
+| `[memory.mcp] cwd` | menurut trust | `"project"` atau `"home"`, sama seperti `[mcp.servers.<nama>] cwd` |
 | `[[permissions.rules]]` | — | `action`, `resource` (wildcard `*`), `effect`: `allow`/`deny`/`ask` |
 | `[permissions] default_mode` | `"ask"` | `strict`, `ask`, `auto-edit`, atau `auto` (sama dengan `/perm`) |
 | `[mcp] enabled` | `true` | `false` mematikan semua server MCP dari config |
 | `[mcp.servers.<nama>] command`/`args`/`env` | — | Server stdio; nilai env `env:NAMA` dibaca dari environment variable `NAMA` |
 | `[mcp.servers.<nama>] url`/`transport`/`headers` | — / `"http"` / — | Server jarak jauh (`http` atau `sse`); nilai header juga boleh `env:NAMA` |
 | `[mcp.servers.<nama>] enabled` / `timeout_s` | `true` / `60` | Nyala/mati per server / batas waktu satu permintaan |
+| `[mcp.servers.<nama>] cwd` | menurut trust | Folder awal server stdio: `"project"` (folder kerja) atau `"home"` (`<home>/mcp-cwd`, folder kosong). Tanpa key ini: folder kerja bila dipercaya, selain itu `<home>/mcp-cwd` |
 | `[pricing."<model-id>"]` | tabel bawaan kecil | `input`, `output` (USD/juta token, wajib), `cache_read`, `cache_write` |
 | `[skills] enabled` | `true` | `false` = tanpa indeks & tool skills |
 | `[review] enabled` | `true` | Review latar belakang & kurator |
@@ -319,7 +327,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | Variabel | Dipakai untuk |
 |---|---|
 | Nama di `[llm] api_key_env` | API key model (mis. `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`) — hanya namanya yang masuk config |
-| `KARSA_HOME` | Mengganti folder home Karsa (default `~/.karsa`) |
+| `KARSA_HOME` | Mengganti folder home Karsa (default `~/.karsa`); harus path absolut |
 | `INGATAN_AGENT` | Di-set Karsa ke `karsa` untuk proses anak ingatan; `INGATAN_BUSINESS` tidak pernah di-set Karsa |
 | Nama di `[telegram] token_env` | Token bot Telegram (default `TELEGRAM_BOT_TOKEN`) |
 | `KARSA_WEB_TOKEN` | Token Web UI bila `--token` tidak diberikan (tanpa keduanya, token acak dibuat dan dicetak di URL) |
@@ -452,6 +460,8 @@ karsa mcp list | enable <nama> | disable <nama> | remove <nama>
 
 Tool-nya muncul sebagai `mcp__<server>__<tool>` di sesi berikutnya dan bertanya izin seperti tool lain. Proyek terpercaya boleh membawa `.agents/mcp.toml` dengan bentuk yang sama, tetapi nilai `env:NAMA` di berkas itu tidak dibaca. Hasil di atas 2.000 baris atau 50 KB dipotong untuk model; teks lengkapnya tersimpan di folder sesi.
 
+Di folder yang **tidak** dipercaya, server stdio (juga server dari klien ACP dan server memori `provider = "mcp"`) tidak dijalankan di folder kerja melainkan di `<home>/mcp-cwd`, karena server berbasis Bun atau dotenv akan memuat `bunfig.toml`/`.env` folder itu. Server yang butuh path relatif terhadap proyek (seperti `.` pada contoh di atas): `karsa trust <folder>`, atau set `cwd = "project"` di tabel server itu.
+
 #### Review latar belakang
 
 Review adalah percakapan model pendek yang terpisah, berjalan di latar belakang (maksimal satu; prompt baru membatalkannya): berkala setiap interval setelah chat diam 25 detik, dan sekali saat keluar dari `chat` bila sesi itu berisi minimal 3 prompt atau 5 panggilan tool (ditunggu maks. `exit_timeout_s`, Ctrl+C melewatinya). Review hanya bisa memakai `read` terbatas, tool skill, dan tool memori non-destruktif — tidak ada `write`/`edit`/`bash`. Ingatan yang ditulisnya diberi tanda `[src:review]`, paling banyak 3 per review. Setiap review skill ke-`curator_interval` menjadi run **kurator** yang mengonsolidasikan pustaka skill. `karsa run` tidak pernah mereview. Hasil tercatat sebagai notifikasi satu baris di stderr dan log `reviews/<n>.jsonl` per sesi.
@@ -507,6 +517,7 @@ Web UI: daftar sesi, chat SSE streaming, izin dan `ask_user` sebagai tombol. API
 | `config.toml` | Konfigurasi |
 | `.env` | API key yang di-paste saat setup (hanya pemilik yang bisa membaca, POSIX) |
 | `trust.json` | Folder terpercaya (instruksi, rules, skills, perintah, MCP proyek, & `[verify]`) |
+| `mcp-cwd/` | Folder kosong tempat server MCP dijalankan bila folder kerja tidak dipercaya |
 | `commands/<nama>.md` | Perintah slash buatanmu |
 | `cache/models-dev.json` | Cache harga & jendela konteks dari `models.dev` (segar 24 jam) |
 | `checkpoints/<sessionId>/` | Repo shadow-git per sesi untuk `/undo`; dihapus setelah 14 hari atau di luar 20 sesi terbaru |
@@ -708,6 +719,8 @@ This version is tested on **Linux** (full suite and a real terminal); earlier ve
 
 ### Installation
 
+> **Warning for Windows and macOS:** do not run `karsa` in a folder you do not trust. The fix that keeps Bun from loading the working folder's `bunfig.toml` (which can run code) and `.env` has been verified on Linux only.
+
 From source (no published npm package yet):
 
 ```powershell
@@ -731,14 +744,16 @@ sh scripts/install.sh
 
 The installer scripts embed the absolute path to `bun` inside the `karsa` shim:
 - **Windows:** writes `karsa.cmd` plus a POSIX `karsa` shim for Git Bash in `%USERPROFILE%\.bun\bin`, replaces a broken Bun-generated `karsa.exe`+`karsa.bunx` pair (the `bun is not installed in %PATH%` error), and adds `%USERPROFILE%\.bun\bin` to your User `PATH`.
-- **Linux / macOS:** writes `~/.bun/bin/karsa` if `karsa` is not yet on `PATH`, and prints an `export PATH=...` hint if `~/.bun/bin` is not in your shell's `PATH`.
+- **Linux / macOS:** keeps the link made by `bun link`; writes a `~/.bun/bin/karsa` shim when `karsa` is not yet on `PATH`, when `env` has no `-S` (BusyBox, for instance), or when an older Karsa shim is there (it is rewritten). Prints an `export PATH=...` hint if `~/.bun/bin` is not in your shell's `PATH`.
+
+Every launcher starts Bun with `--no-env-file --config=...`, so the `bunfig.toml` and `.env` of the folder you run `karsa` in are **not** read. `karsa` warns on stderr when it was started without those flags (a shim from an older version, for instance): run the installer script again.
 
 Or manually:
 
 ```powershell
 bun install
-bun run src/cli/main.ts <command>   # from the repo folder
-bun link                            # on Windows, `bun link` alone may not create a shim; prefer install.ps1
+bun run src/cli/main.ts <command>   # from the repo folder only: `bun run` does not pass the flags above
+bun link                            # Linux/macOS; on Windows use install.ps1
 karsa <command>
 ```
 
@@ -751,6 +766,8 @@ Examples below use `karsa`.
 ### Configuration
 
 Config file: `config.toml` in the Karsa home folder (`~/.karsa`, or `$KARSA_HOME`). Unknown keys are an error, so a typo is caught early. `config.toml` **never** stores key values — only the variable name. During interactive `karsa setup`, an unset key can be pasted directly (masked as `•`) and saved separately in `~/.karsa/.env` (`0600` on POSIX); any non-empty shell env var still takes precedence.
+
+A project's `.env` is **not** read: API keys come from your shell or from `<home>/.env`. If you kept a key in a project `.env`, move it to one of those.
 
 OpenAI-compatible server:
 
@@ -833,12 +850,14 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[memory.ingatan] auto_recall` / `recall_budget_tokens` / `directive_capture` | `true` / `1200` / `true` | Add relevant memories to each prompt / their token budget / save "remember: …" from your prompt |
 | `[memory.mcp] command`/`args`/`env` | command required | Generic MCP memory server |
 | `[memory.mcp] context_tool` / `tool_prefix` | — / `"memory"` | Session context tool / tool-name prefix (`<prefix>__<tool>`) |
+| `[memory.mcp] cwd` | by trust | `"project"` or `"home"`, like `[mcp.servers.<name>] cwd` |
 | `[[permissions.rules]]` | — | `action`, `resource` (`*` wildcards), `effect`: `allow`/`deny`/`ask` |
 | `[permissions] default_mode` | `"ask"` | `strict`, `ask`, `auto-edit`, or `auto` (the same as `/perm`) |
 | `[mcp] enabled` | `true` | `false` turns every configured MCP server off |
 | `[mcp.servers.<name>] command`/`args`/`env` | — | Stdio server; an env value `env:NAME` is read from the environment variable `NAME` |
 | `[mcp.servers.<name>] url`/`transport`/`headers` | — / `"http"` / — | Remote server (`http` or `sse`); header values may be `env:NAME` too |
 | `[mcp.servers.<name>] enabled` / `timeout_s` | `true` / `60` | On/off per server / limit for one request |
+| `[mcp.servers.<name>] cwd` | by trust | Where a stdio server starts: `"project"` (the working folder) or `"home"` (`<home>/mcp-cwd`, an empty folder). Without it: the working folder when trusted, else `<home>/mcp-cwd` |
 | `[pricing."<model-id>"]` | small built-in table | `input`, `output` (USD per million tokens, required), `cache_read`, `cache_write` |
 | `[skills] enabled` | `true` | `false` removes the index and skill tools |
 | `[review] enabled` | `true` | Background review & curator |
@@ -864,7 +883,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | Variable | Used for |
 |---|---|
 | Name in `[llm] api_key_env` | Model API key (e.g. `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`) — only its name enters config |
-| `KARSA_HOME` | Overrides the Karsa home folder (default `~/.karsa`) |
+| `KARSA_HOME` | Overrides the Karsa home folder (default `~/.karsa`); must be an absolute path |
 | `INGATAN_AGENT` | Set by Karsa to `karsa` for ingatan child processes; Karsa never sets `INGATAN_BUSINESS` |
 | Name in `[telegram] token_env` | Telegram bot token (default `TELEGRAM_BOT_TOKEN`) |
 | `KARSA_WEB_TOKEN` | Web UI token when `--token` is not given (without either, a random one is made and printed in the URL) |
@@ -997,6 +1016,8 @@ karsa mcp list | enable <name> | disable <name> | remove <name>
 
 Their tools appear as `mcp__<server>__<tool>` from the next session on and ask for permission like any other tool. A trusted project may carry an `.agents/mcp.toml` of the same shape, but `env:NAME` values in that file are not read. Results over 2,000 lines or 50 KB are cut for the model; the full text is kept in the session folder.
 
+In a folder that is **not** trusted, stdio servers (those an ACP client hands over and the `provider = "mcp"` memory server too) do not start in the working folder but in `<home>/mcp-cwd`, because a server run by Bun or using dotenv would load that folder's `bunfig.toml`/`.env`. For a server that needs paths relative to the project (like the `.` above): `karsa trust <folder>`, or set `cwd = "project"` in its table.
+
 #### Background review
 
 Review is a separate, short model conversation running in the background (at most one; a new prompt cancels it): at the configured intervals once the chat has been quiet for 25 seconds, and once on `chat` exit when the session had at least 3 prompts or 5 tool calls (waited up to `exit_timeout_s`; Ctrl+C skips it). Review tools are limited to bounded `read`, the skill tools, and non-destructive memory tools — no `write`/`edit`/`bash`. The memories it writes are marked `[src:review]`, at most 3 per review. Every `curator_interval`-th skill review becomes a **curator** run consolidating the skill library. `karsa run` never reviews. Results are a one-line stderr notice plus a per-session `reviews/<n>.jsonl` log.
@@ -1052,6 +1073,7 @@ Web UI: session list, SSE-streamed chat, permission and `ask_user` buttons. The 
 | `config.toml` | Configuration |
 | `.env` | API keys pasted during setup (owner-only on POSIX) |
 | `trust.json` | Trusted folders (project instructions, rules, skills, commands, MCP servers, & `[verify]`) |
+| `mcp-cwd/` | Empty folder where MCP servers start when the working folder is not trusted |
 | `commands/<name>.md` | Your own slash commands |
 | `cache/models-dev.json` | Cached pricing & context windows from `models.dev` (24h fresh) |
 | `checkpoints/<sessionId>/` | Per-session shadow-git repo for `/undo`; deleted after 14 days or beyond the newest 20 sessions |

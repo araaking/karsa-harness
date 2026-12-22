@@ -2,7 +2,7 @@ import { errorMessage } from "../shared/errors";
 import { createNoneProvider, createNoneSession } from "./none";
 import type { MemoryProvider, MemorySession, StartContext } from "./types";
 
-export type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "./types";
+export type { Check, MemoryProvider, MemorySession, ServerFolders, SetupIO, SetupOptions, StartContext } from "./types";
 export { createNoneProvider, createNoneSession } from "./none";
 
 /** Stands in for a provider until it is first used, so an unused one (and the MCP SDK) is never loaded. */
@@ -12,7 +12,7 @@ function lazyProvider(name: string, load: () => Promise<MemoryProvider>): Memory
   return {
     name,
     setup: async (io, opts) => (await real()).setup(io, opts),
-    doctor: async () => (await real()).doctor(),
+    doctor: async (at) => (await real()).doctor(at),
     start: async (ctx) => (await real()).start(ctx),
   };
 }
@@ -46,7 +46,7 @@ const settingTypes = {
     recall_budget_tokens: "number",
     directive_capture: "boolean",
   },
-  mcp: { command: "string", args: "strings", env: "table", context_tool: "string", tool_prefix: "string" },
+  mcp: { command: "string", args: "strings", env: "table", context_tool: "string", tool_prefix: "string", cwd: "cwd" },
 } as const;
 
 /** What `loadConfig` and `parseConfig` need to know about memory providers. */

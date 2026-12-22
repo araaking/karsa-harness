@@ -26,6 +26,8 @@ export interface McpStdioServer {
   args: string[];
   /** Extra variables for this server, on top of the base environment. */
   env: Record<string, string>;
+  /** Working directory of this server. Default: `ConnectOptions.cwd`. */
+  cwd?: string;
   /** Overrides `ConnectOptions.trustAnnotations` for this server (its provenance). */
   trusted?: boolean;
   /** Optional per-server timeout override (ms) for start and tool calls. */
@@ -51,7 +53,7 @@ function isRemote(server: McpServerInput): server is McpRemoteServer {
 }
 
 export interface ConnectOptions {
-  /** Working directory of the servers (the session's). */
+  /** Working directory of the servers that name none. The caller decides it (it may not trust the project). */
   cwd: string;
   /** Base environment of every server. The caller decides what is in it (for example without the LLM key). */
   env: Readonly<Record<string, string | undefined>>;
@@ -137,7 +139,7 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
     const stdio = new StdioClientTransport({
       command: server.command,
       args: server.args,
-      cwd: options.cwd,
+      cwd: server.cwd ?? options.cwd,
       env,
       stderr: "pipe",
     });

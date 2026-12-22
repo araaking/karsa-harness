@@ -4,7 +4,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
-  DEFAULT_MODE, DEFAULT_SUBAGENT, permissionsPath,
+  DEFAULT_MODE, DEFAULT_SUBAGENT, mcpNeutralDir, permissionsPath,
   sessionDir, sessionLogPath, sessionOutputsDir, type PermissionMode, type SessionModeName, type SubagentConfig,
 } from "../../config";
 import { createFileSink, createFileStateStore, type Agent, type FileSink } from "../../core";
@@ -86,9 +86,13 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const takenNames = (opts.extraTools ?? []).map((t) => t.name);
     // Overlap memory subprocess spawn, MCP server handshakes, and model registry load.
     const [memRes, mcpRes, modelRes, extraRes] = await Promise.allSettled([
-      startMemory(provider, { cwd, sessionId, onWarning, env: deps.env }, onWarning),
+      startMemory(
+        provider,
+        { cwd, sessionId, onWarning, env: deps.env, folders: { trusted: trust.trusted, neutralDir: mcpNeutralDir(home) } },
+        onWarning,
+      ),
       connectConfiguredMcpServers({
-        config, cwd, trust, env: deps.env, hiddenEnv, onWarning,
+        config, cwd, home, trust, env: deps.env, hiddenEnv, onWarning,
         outputsDir, maxImageBytes: imageByteLimitForConfig(config), takenNames,
       }),
       resolveModelInfo({ config, home, deps, model, onWarning }),
