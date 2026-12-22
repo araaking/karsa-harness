@@ -23,6 +23,7 @@ export function startProgress(
   let elapsed = 0;
   let status: { id: number; text: string } | undefined;
   let line: Promise<void> = Promise.resolve();
+  let waiting = false;
   let stopped: Promise<void> | undefined;
   // Progress is cosmetic: a failed call is not worth a warning every few seconds.
   const quietly = (method: string, payload: object): Promise<unknown> =>
@@ -34,6 +35,8 @@ export function startProgress(
   const typing = () => void quietly("sendChatAction", { action: "typing" });
 
   async function updateStatus(): Promise<void> {
+    waiting = false;
+    if (stopped !== undefined) return;
     const text = tool === undefined ? "Still working…" : `Still working… (tool: ${tool})`;
     if (status === undefined) {
       const sent = (await quietly("sendMessage", { text })) as { message_id?: unknown } | undefined;
@@ -48,7 +51,11 @@ export function startProgress(
   const cancel = timers.every(TYPING_EVERY_MS, () => {
     typing();
     elapsed += TYPING_EVERY_MS;
-    if (elapsed >= STATUS_AFTER_MS) line = line.then(updateStatus);
+    // One update may wait behind the one in flight: a slow API must not build up a backlog.
+    if (elapsed >= STATUS_AFTER_MS && !waiting) {
+      waiting = true;
+      line = line.then(updateStatus);
+    }
   });
 
   return () => {

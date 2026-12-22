@@ -26,6 +26,8 @@ export interface TelegramSessionLike {
     followUp?(text: string): Promise<PromptResult>;
   };
   dispatchLine?(text: string): Promise<Dispatched>;
+  /** Slash commands of the session itself (custom ones included), without the leading `/`. */
+  commandNames?(): readonly string[];
   close(): Promise<void>;
 }
 
@@ -62,18 +64,25 @@ export interface TelegramHandlerOptions {
 const HELP_TEXT =
   "Karsa bot. Commands:\n/new start a new session\n/sessions list sessions\n/resume <id> continue one\n/compact [what to keep] compact the conversation\n/plan [on|off] toggle read-only plan mode\n/queue <text> queue a follow-up while running\n/cancel stop the current turn\n/help this list\nAnything else is a prompt (while running, steers the turn). Permission questions: reply with a number or y/a/s/n.";
 
+/** The commands the bot knows itself; a session adds its own (`commandNames`). */
+const BOT_COMMANDS = ["start", "help", "new", "sessions", "resume", "cancel", "compact", "plan", "queue"];
+
+const QUEUE_USAGE = "Usage: /queue <text>";
+
 const NO_MEDIA_TEXT = "Photos and captions are not supported yet. Send your message as text.";
 
 export function asRecord(v: unknown): Record<string, unknown> | undefined {
   return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
 }
 
+const textOf = (m: Message): string => m.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+
 /** The last assistant text among the messages this turn added (history may have been compacted). */
 function assistantTextSince(messages: readonly Message[], before: ReadonlySet<Message>): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!;
     if (m.role === "assistant" && !before.has(m)) {
-      return m.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+      return textOf(m);
     }
   }
   return "";
@@ -81,6 +90,7 @@ function assistantTextSince(messages: readonly Message[], before: ReadonlySet<Me
 
 export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHandler {
   const sessions = new Map<number, TelegramSessionLike>();
+  const replies = new WeakMap<TelegramSessionLike, { cycles: number; sent: Promise<void> }>();
   const chains = new Map<number, Promise<void>>();
   const progress = new Set<() => Promise<void>>();
   const closed = new AbortController();
@@ -115,11 +125,46 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
     await closeSession(chatId);
     const fresh = await opts.openSessionFor(chatId, resumeRef);
     sessions.set(chatId, fresh);
+    watchReplies(chatId, fresh);
     return fresh;
+  }
+
+  /** What to send when one prompt cycle is over: its text, and why it stopped if that was not normal. */
+  function replyText(text: string, result: PromptResult): string {
+    const explanation = explainStop(result.stopReason, {
+      ...(result.detail !== undefined ? { detail: result.detail } : {}),
+      ...(result.error !== undefined ? { error: result.error } : {}),
+      maxTurns: opts.maxTurns,
+      ...(opts.maxCostUsd !== undefined ? { maxCostUsd: opts.maxCostUsd } : {}),
+    });
+    return [text, explanation ?? ""].filter((s) => s !== "").join("\n");
+  }
+
+  /**
+   * One `prompt()` runs a cycle per queued follow-up, and a follow-up queued during `/compact` runs
+   * with no caller waiting here. So replies are sent per cycle, from the agent's events.
+   */
+  function watchReplies(chatId: number, session: TelegramSessionLike): void {
+    if (session.agent.subscribe === undefined) return;
+    const state = { cycles: 0, sent: Promise.resolve() };
+    replies.set(session, state);
+    let text = "";
+    session.agent.subscribe((event) => {
+      if (event.type === "agent_start") text = "";
+      else if (event.type === "message_end" && event.message.role === "assistant") text = textOf(event.message);
+      else if (event.type === "agent_end") {
+        state.cycles++;
+        const reply = replyText(text, event);
+        // Not awaited here: a slow Telegram must not hold up the agent.
+        if (reply.trim() !== "") state.sent = state.sent.then(() => say(chatId, reply));
+      }
+    });
   }
 
   async function runTurn(chatId: number, session: TelegramSessionLike, text: string): Promise<void> {
     const before = new Set(session.agent.messages);
+    const state = replies.get(session);
+    const cycles = state?.cycles;
     const stop = startProgress(opts.api, chatId, session.agent, timers);
     progress.add(stop);
     let result: PromptResult;
@@ -132,17 +177,20 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
       progress.delete(stop);
       await stop();
     }
-    const explanation = explainStop(result.stopReason, {
-      ...(result.detail !== undefined ? { detail: result.detail } : {}),
-      ...(result.error !== undefined ? { error: result.error } : {}),
-      maxTurns: opts.maxTurns,
-      ...(opts.maxCostUsd !== undefined ? { maxCostUsd: opts.maxCostUsd } : {}),
-    });
-    const reply = [assistantTextSince(session.agent.messages, before), explanation ?? ""].filter((s) => s !== "").join("\n");
+    // Wait for the replies already under way, so the next message is answered after them.
+    if (state !== undefined && state.cycles !== cycles) return state.sent;
+    // An agent without events: one reply for the whole prompt.
+    const reply = replyText(assistantTextSince(session.agent.messages, before), result);
     if (reply.trim() !== "") await say(chatId, reply);
   }
 
   async function handleCommand(chatId: number, text: string): Promise<void> {
+    const slash = parseSlashInput(text);
+    // With no turn running, a queued text is simply the next prompt (as in chat).
+    if (slash?.name === "queue") {
+      if (slash.args === "") return sendText(chatId, QUEUE_USAGE);
+      return runTurn(chatId, await openFor(chatId), slash.args);
+    }
     const [cmd, ...rest] = text.split(/\s+/);
     switch (cmd) {
       case "/start":
@@ -178,7 +226,7 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
         // Compacting must not be what opens a session.
         if (!sessions.has(chatId)) return sendText(chatId, "No active session to compact.");
     }
-    if (parseSlashInput(text) !== undefined) {
+    if (slash !== undefined) {
       const session = await openFor(chatId);
       const next = await session.dispatchLine?.(text);
       if (next?.kind === "prompt") return runTurn(chatId, session, next.text);
@@ -195,18 +243,30 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
     await runTurn(chatId, await openFor(chatId), text);
   }
 
+  function knownCommands(chatId: number): ReadonlySet<string> {
+    return new Set([...BOT_COMMANDS, ...(sessions.get(chatId)?.commandNames?.() ?? [])]);
+  }
+
   /** Messages that act at once, ahead of a running prompt. True when `text` was one. */
   async function handleNow(chatId: number, text: string): Promise<boolean> {
     if (questions.answer(chatId, text)) return true;
-    if (text === "/cancel") {
+    const slash = parseSlashInput(text);
+    if (slash?.name === "cancel") {
       sessions.get(chatId)?.agent.abort();
       await say(chatId, "Cancelling…");
       return true;
     }
     const live = sessions.get(chatId);
     if (!live?.agent.running) return false;
-    const slash = parseSlashInput(text);
-    if (slash?.name === "queue" && slash.args !== "" && live.agent.followUp) {
+    if (slash?.name === "help" || slash?.name === "start" || slash?.name === "sessions") {
+      await handleCommand(chatId, `/${slash.name}`).catch((e) => report(`handling a message failed: ${errorMessage(e)}`));
+      return true;
+    }
+    if (slash?.name === "queue" && live.agent.followUp) {
+      if (slash.args === "") {
+        await say(chatId, QUEUE_USAGE);
+        return true;
+      }
       void live.agent.followUp(slash.args).catch((e) => report(`follow-up failed: ${errorMessage(e)}`));
       await say(chatId, "(follow-up queued)");
       return true;
@@ -215,6 +275,11 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
       live.agent.steer(text);
       await say(chatId, "(steer queued)");
       return true;
+    }
+    // Anything else waits for the turn, and the turn may be waiting for an answer: say so.
+    if (slash !== undefined && questions.open(chatId) && knownCommands(chatId).has(slash.name)) {
+      // Not awaited: a later message must not get into the chat's queue ahead of this one.
+      void say(chatId, `/${slash.name} runs after the current turn. Answer the question above, or send /cancel.`);
     }
     return false;
   }
@@ -271,7 +336,11 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
     askUserFor: (chatId) => (req, signal) =>
       questions.ask<AskUserAnswer>(
         chatId,
-        { message: questionMessage(req), parse: (text) => parseQuestionReply(text, req), cancelled: { kind: "cancelled" } },
+        {
+          message: questionMessage(req),
+          parse: (text) => parseQuestionReply(text, req, knownCommands(chatId)),
+          cancelled: { kind: "cancelled" },
+        },
         signal,
       ),
     sendText,

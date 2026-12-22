@@ -7,6 +7,20 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Fixed — Telegram replies, commands and timeouts (F0-08: BUG-52, BUG-58, IMP-06)
+
+- **`/queue` lost the answer to the running prompt.** Only the last reply of a run was sent. Every prompt and
+  queued follow-up now gets its own, in order, as soon as it is done, including one queued during `/compact`.
+  A `/queue` sent with nothing running (or while the session is still opening) is now run as the next prompt,
+  as in chat, instead of being answered with "Unknown command".
+- **A command sent while `ask_user` was waiting became the answer**, or cancelled a question with options
+  only. A known command is no longer an answer: `/help` and `/sessions` reply at once, `/queue` queues,
+  `/cancel` cancels, and the others say they run after the turn. Other text starting with `/` (a path) still
+  answers.
+- **A Bot API request that never got a reply held up its chat.** Each request now gives up after 30 s
+  (the long poll after 45 s), and request errors no longer risk quoting the URL, which holds the bot token.
+  A slow status line no longer builds up a backlog of requests.
+
 ### Fixed — stale-file checks per agent and partial reads (F0-07: BUG-51, IMP-05)
 
 - **A sub-agent's or review's read could let the main agent overwrite your edit.** All agents of a session

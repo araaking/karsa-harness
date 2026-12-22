@@ -19,7 +19,13 @@ import { loadSessionForChat, looksLikePath } from "../../store/session-store";
 import { createTelegramApi, pollUpdates, retryDelayMs, sleep } from "./telegram-api";
 import { asRecord, createTelegramHandler, type TelegramHandler, type TelegramSessionLike } from "./telegram-handler";
 
-export { createTelegramApi, GET_UPDATES_TIMEOUT_MS, pollUpdates, type TelegramApiLike } from "./telegram-api";
+export {
+  createTelegramApi,
+  GET_UPDATES_TIMEOUT_MS,
+  pollUpdates,
+  REQUEST_TIMEOUT_MS,
+  type TelegramApiLike,
+} from "./telegram-api";
 export {
   createTelegramHandler,
   type TelegramHandler,
@@ -103,6 +109,7 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
       sessionId: host.session.sessionId,
       agent: host.session.agent,
       dispatchLine: (line) => host.dispatchLine(line),
+      commandNames: () => host.commands.names(),
       close: () => host.close({ skip: abortCtl.signal }),
     };
   };

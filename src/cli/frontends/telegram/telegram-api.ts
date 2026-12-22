@@ -1,22 +1,47 @@
 // The Telegram Bot API over fetch: requests, the long poll, and sending long replies.
 
+import { errorMessage } from "../../deps";
 import { splitTelegramText } from "./telegram-text";
 
 export interface TelegramApiLike {
   request(method: string, payload: unknown, signal?: AbortSignal): Promise<unknown>;
 }
 
+/** Client-side cap on one request: a hung connection must not hold up that chat's queue. */
+export const REQUEST_TIMEOUT_MS = 30_000;
+
+/** The same for one long-poll, with headroom over the up to 30 s the server waits. */
+export const GET_UPDATES_TIMEOUT_MS = 45_000;
+
 /** The real Bot API over fetch. */
-export function createTelegramApi(token: string, fetchFn: typeof fetch = fetch): TelegramApiLike {
+export function createTelegramApi(
+  token: string,
+  fetchFn: typeof fetch = fetch,
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
+): TelegramApiLike {
   return {
     async request(method, payload, signal) {
-      const res = await fetchFn(`https://api.telegram.org/bot${token}/${method}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
-        ...(signal !== undefined ? { signal } : {}),
-      });
-      const body = (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined;
+      const limitMs = method === "getUpdates" ? GET_UPDATES_TIMEOUT_MS : timeoutMs;
+      const limit = AbortSignal.timeout(limitMs);
+      const bounded = signal !== undefined ? AbortSignal.any([signal, limit]) : limit;
+      let res: Response;
+      let body: Record<string, unknown> | undefined;
+      try {
+        res = await fetchFn(`https://api.telegram.org/bot${token}/${method}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: bounded,
+        });
+        body = (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined;
+        bounded.throwIfAborted(); // a body cut off by an abort is not an empty success
+      } catch (e) {
+        // A new error on purpose: fetch errors can carry the URL, and the URL holds the bot token.
+        const reason = limit.aborted
+          ? `no answer within ${limitMs / 1000} s`
+          : errorMessage(e).replaceAll(`bot${token}`, "bot<token>");
+        throw new Error(`Telegram ${method} failed: ${reason}`);
+      }
       if (!res.ok || body?.ok === false) {
         const err = new Error(
           `Telegram ${method} failed: ${String(body?.description ?? `HTTP ${res.status}`)}`,
@@ -79,9 +104,6 @@ export async function sendTelegramText(
   }
   if (failure !== undefined) throw failure;
 }
-
-/** Client-side cap on one long-poll (the server side waits up to 30 s): a half-open TCP connection must not stall the bot. */
-export const GET_UPDATES_TIMEOUT_MS = 45_000;
 
 /** One `getUpdates` long-poll that is abandoned after `timeoutMs` even if the connection hangs silently. */
 export function pollUpdates(
