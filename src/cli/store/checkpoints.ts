@@ -21,7 +21,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { checkpointsDir } from "../../config";
 import { isSecretPath } from "../../core";
 import { findGitRoot } from "../../prompt";
-import { CHECKPOINT_LIMITS, gitBounded, removeStaleLock, runGit, runGitInit } from "./checkpoint-git";
+import { CHECKPOINT_LIMITS, gitBounded, removeStaleLock, runGit, runGitInit, runningGit } from "./checkpoint-git";
 
 export { CHECKPOINT_LIMITS };
 
@@ -297,12 +297,15 @@ function exclusive<T>(store: CheckpointStore, work: () => Promise<T>): Promise<T
   return run;
 }
 
-/** Resolves when no work is running or queued on the shadow repo. */
+/** Resolves when nothing is queued on the shadow repo and no git process of it is running. */
 export async function repoIdle(store: CheckpointStore): Promise<void> {
-  for (let tail = repoQueue.get(store.gitDir); tail !== undefined; ) {
-    await tail;
-    const next = repoQueue.get(store.gitDir);
-    tail = next === tail ? undefined : next;
+  let settled: Promise<unknown> | undefined;
+  for (;;) {
+    const tail = repoQueue.get(store.gitDir);
+    const processes = runningGit(store);
+    if (tail === settled && processes.length === 0) return;
+    await Promise.all([tail, ...processes]);
+    settled = tail;
   }
 }
 

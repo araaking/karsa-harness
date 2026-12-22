@@ -479,6 +479,11 @@ describe("what is stored and restored", () => {
     void diffWorkspace(store, "HEAD", 0).then(() => (counted = true));
     await controller.settle();
     expect(counted).toBe(true);
+
+    let listed = false;
+    void listCheckpoints(store).then(() => (listed = true));
+    await controller.settle();
+    expect(listed).toBe(true);
   }, 60_000);
 });
 

@@ -1,7 +1,7 @@
 // Runs git for the shadow checkpoint repo: hooks, fsmonitor, global/system config and the caller's
 // GIT_* variables are all neutralised, so only the shadow repo's own settings apply.
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { CheckpointStore } from "./checkpoints";
@@ -49,6 +49,28 @@ function cleanGitEnv(store: CheckpointStore): Record<string, string | undefined>
   return { ...env, ...GIT_ENV };
 }
 
+/** The git processes running now, by shadow repo. Each entry resolves when its process is gone. */
+const running = new Map<string, Set<Promise<void>>>();
+
+/** The git processes still running on this shadow repo. */
+export function runningGit(store: CheckpointStore): Promise<void>[] {
+  return [...(running.get(store.gitDir) ?? [])];
+}
+
+function track(store: CheckpointStore, child: ChildProcess): ChildProcess {
+  const mine = running.get(store.gitDir) ?? new Set();
+  running.set(store.gitDir, mine);
+  const gone = new Promise<void>((resolve) => {
+    child.once("close", () => resolve());
+    child.once("error", () => resolve());
+  }).then(() => {
+    mine.delete(gone);
+    if (mine.size === 0 && running.get(store.gitDir) === mine) running.delete(store.gitDir);
+  });
+  mine.add(gone);
+  return child;
+}
+
 export function removeStaleLock(store: CheckpointStore): void {
   const lock = join(store.gitDir, "index.lock");
   try {
@@ -70,12 +92,12 @@ const argsFor = (store: CheckpointStore, args: string[]): string[] => [
 
 export function runGit(store: CheckpointStore, args: string[], timeoutMs = store.limits?.gitTimeoutMs ?? 120_000): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", argsFor(store, args), {
+    const child = track(store, spawn("git", argsFor(store, args), {
       cwd: store.cwd,
       env: cleanGitEnv(store),
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-    });
+    }));
     let out = "";
     let err = "";
     const timer = setTimeout(() => {
@@ -105,11 +127,11 @@ export function runGit(store: CheckpointStore, args: string[], timeoutMs = store
 
 export function runGitInit(store: CheckpointStore, folder: string, timeoutMs = 30_000): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", ["init", "-q", folder], {
+    const child = track(store, spawn("git", ["init", "-q", folder], {
       env: cleanGitEnv(store),
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-    });
+    }));
     let err = "";
     const timer = setTimeout(() => {
       child.kill();
@@ -138,12 +160,12 @@ export function gitBounded(
   onChunk: (chunk: string) => boolean,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", argsFor(store, args), {
+    const child = track(store, spawn("git", argsFor(store, args), {
       cwd: store.cwd,
       env: cleanGitEnv(store),
       windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
-    });
+    }));
     let finished = false;
     const done = (fn: () => void): void => {
       if (finished) return;
