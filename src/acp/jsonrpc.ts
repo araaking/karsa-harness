@@ -43,6 +43,8 @@ export interface RequestContext {
   id: RequestId;
   /** Aborts when the peer sends `$/cancel_request` for this request, or when the input ends. */
   signal: AbortSignal;
+  /** Runs `task` once a successful response was written (for what the peer can only use after it). */
+  afterResponse(task: () => unknown): void;
 }
 
 export interface ConnectionOptions {
@@ -136,17 +138,29 @@ export function createConnection(options: ConnectionOptions): Connection {
     }
     const controller = new AbortController();
     inflight.set(id, controller);
+    const later: (() => unknown)[] = [];
+    const afterResponse = (task: () => unknown): void => void later.push(task);
     // The handler is called synchronously, so whatever it does before its first await happens before
     // the next line is read (a `session/cancel` right after a `session/prompt` finds the prompt running).
     const run = (async () => {
+      let answered = false;
       try {
-        const result = await options.onRequest(method, params, { id, signal: controller.signal });
+        const result = await options.onRequest(method, params, { id, signal: controller.signal, afterResponse });
         await send({ jsonrpc: "2.0", id, result: result === undefined ? {} : result });
+        answered = true;
       } catch (err) {
         if (err instanceof RpcError) await errorResponse(id, err.code, err.message, err.data);
         else await errorResponse(id, ErrorCode.InternalError, errorMessage(err));
       } finally {
         inflight.delete(id);
+      }
+      if (!answered) return;
+      for (const task of later) {
+        try {
+          await task();
+        } catch (err) {
+          diag(`work after the response to ${method} failed: ${errorMessage(err)}`);
+        }
       }
     })();
     track(run);

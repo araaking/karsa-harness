@@ -60,6 +60,8 @@ export class AcpPeer {
   readonly handlers: Record<string, (params: any) => unknown | Promise<unknown>> = {};
   /** Requests received from the agent, in order. */
   readonly incoming: Msg[] = [];
+  /** Method of every request sent with `request`, by id (to check its result against the schema). */
+  readonly sent = new Map<number | string, string>();
   private buffer = "";
   private nextId = 1;
   private readonly waiting = new Map<number | string, (m: Msg) => void>();
@@ -127,6 +129,7 @@ export class AcpPeer {
   /** Sends a request; resolves with the whole response message. */
   request(method: string, params?: unknown): Promise<Msg> {
     const id = this.nextId++;
+    this.sent.set(id, method);
     const p = new Promise<Msg>((resolve) => this.waiting.set(id, resolve));
     this.write({ jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) });
     return p;

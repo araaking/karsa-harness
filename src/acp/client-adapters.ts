@@ -14,6 +14,18 @@ export function asRecord(v: unknown): Record<string, unknown> | undefined {
   return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
 }
 
+/** Update kinds an agent may send only when the client advertised them under `session`. */
+export interface ClientFeatures {
+  compaction: boolean;
+  notices: boolean;
+}
+
+export function clientFeatures(caps: unknown): ClientFeatures {
+  const session = asRecord(asRecord(caps)?.session);
+  // `{}` advertises support; absent or null does not.
+  return { compaction: asRecord(session?.compaction) !== undefined, notices: asRecord(session?.notices) !== undefined };
+}
+
 /** Builds the client-fs delegate when the client advertised it in `initialize`. */
 export function clientFsFor({ conn, capabilities }: ClientLink, slot: Slot): ClientFs | null {
   const fs = asRecord(capabilities()?.fs);

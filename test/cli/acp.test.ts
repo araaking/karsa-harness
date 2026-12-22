@@ -9,6 +9,7 @@ import { runCli, MAIN_HELP } from "../../src/cli/cli";
 import type { InStream } from "../../src/cli/deps";
 import { errorTurn, maxTokensTurn, refusalTurn, textReply, toolCallTurn, waitUntilAborted, type Turn } from "../support/fake-llm";
 import { AcpPeer, summarize, tick, until, type Msg } from "../acp/helpers";
+import { schemaProblems } from "../acp/schema";
 import { KEY_NAME, KEY_VALUE, fakeMemory, makeHarness, makeSandbox, writeTestConfig, type ConfigOptions, type FakeMemory, type Sandbox } from "./helpers";
 
 const FAKE_SERVER = join(import.meta.dir, "..", "mcp", "fake-server.ts");
@@ -26,6 +27,8 @@ afterEach(async () => {
     await Promise.race([o.exit, tick(15_000)]);
   }
   await sb.cleanup();
+  // Whatever a test did, everything the real agent sent conforms to the ACP v1 schema.
+  expect(opened.flatMap((o) => schemaProblems(o.peer))).toEqual([]);
 });
 
 interface StartOptions {
@@ -37,6 +40,8 @@ interface StartOptions {
   clientCapabilities?: unknown;
   /** Skip the initialize call. */
   noInit?: boolean;
+  /** Extra command-line arguments after `acp`. */
+  args?: string[];
 }
 
 async function start(o: StartOptions = {}) {
@@ -51,7 +56,7 @@ async function start(o: StartOptions = {}) {
     ...(o.env ? { env: o.env } : {}),
   });
   h.deps.stdout = peer.stdout;
-  const exit = runCli(["acp"], h.deps);
+  const exit = runCli(["acp", ...(o.args ?? [])], h.deps);
   opened.push({ peer, exit });
   let init: Msg | undefined;
   if (!o.noInit) init = await peer.request("initialize", { protocolVersion: 1, clientCapabilities: o.clientCapabilities ?? {} });
@@ -112,6 +117,22 @@ describe("acp: initialize", () => {
     await until(() => peer.messages.filter((m) => m.error).length >= 2, "two errors");
     expect(peer.messages.filter((m) => m.error).map((m) => m.error!.code)).toEqual([-32700, -32600]);
     expect((await peer.request("session/list", {})).error).toBeUndefined();
+  });
+});
+
+describe("acp: a --model outside the configured list", () => {
+  test("is the current value and one of the options, and can be picked again", async () => {
+    const { peer } = await start({ args: ["--model", "other-model"] });
+    const { sessionId, configOptions } = await sessionNew(peer);
+    const option = configOptions.find((o: any) => o.id === "model");
+    expect(option.currentValue).toBe("other-model");
+    const choices = option.options.map((o: any) => o.value);
+    expect(choices).toContain(option.currentValue);
+    const configured = choices.find((v: string) => v !== "other-model");
+    for (const value of [configured, "other-model"]) {
+      const res = await peer.call("session/set_config_option", { sessionId, configId: "model", value });
+      expect(res.configOptions.find((o: any) => o.id === "model").currentValue).toBe(value);
+    }
   });
 });
 
@@ -473,6 +494,19 @@ describe("acp: MCP servers from the client", () => {
     expect(names.some((n) => n.startsWith("mcp__broken__") || n.startsWith("mcp__web__"))).toBe(false);
     expect(h.err.text()).toContain('MCP server "broken" was skipped');
     expect(h.err.text()).toContain('MCP server "web" was skipped');
+    expect(h.out.text()).toBe("");
+    expect(peer.badLines).toEqual([]);
+    expect(peer.updates().filter((u) => u.sessionUpdate === "notice")).toEqual([]); // not advertised
+  });
+
+  test("a client that advertised session.notices gets the warning as a notice too; stderr keeps it", async () => {
+    const { peer, h } = await start({ clientCapabilities: { session: { notices: {} } } });
+    const { sessionId } = await sessionNew(peer, [{ name: "broken", command: process.execPath, args: [FAKE_SERVER, "--fail-start"], env: [] }]);
+    const notices = () => peer.updates(sessionId).filter((u) => u.sessionUpdate === "notice");
+    await until(() => notices().length > 0, "the notice", 10_000);
+    expect(notices()[0]).toMatchObject({ severity: "warning" });
+    expect(`${notices()[0].title} ${notices()[0].description ?? ""}`).toContain('MCP server "broken" was skipped');
+    expect(h.err.text()).toContain('MCP server "broken" was skipped');
     expect(h.out.text()).toBe("");
     expect(peer.badLines).toEqual([]);
   });

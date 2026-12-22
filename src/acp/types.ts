@@ -57,10 +57,12 @@ export interface AcpModel {
   name?: string;
 }
 
+/** A `SessionConfigOption` of ACP v1; only the `select` kind is used. `category` is a UX hint. */
 export interface ConfigOptionDef {
   id: string;
   name: string;
-  type: "enum";
+  type: "select";
+  category?: "mode" | "model" | "thought_level";
   currentValue: string;
   options: { value: string; name: string }[];
 }
@@ -124,6 +126,11 @@ export interface OpenParams {
   additionalDirectories?: string[];
   /** Client-supplied system prompt (unstable ACP field); replaces the static one. */
   systemPrompt?: string;
+  /**
+   * A warning of this session. Sent as a `notice` update when the client advertised
+   * `session.notices` (else dropped here: the wiring layer also writes it to stderr).
+   */
+  onWarning?(message: string): void;
   /** Plan updates to forward as `plan` / `plan_update` notifications. */
   onPlan?(entries: PlanEntryUpdate[], planId?: string): void | Promise<void>;
 }

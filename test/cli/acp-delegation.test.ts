@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../../src/cli/cli";
 import { AcpPeer, tick } from "../acp/helpers";
+import { schemaProblems } from "../acp/schema";
 import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
 import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 
@@ -23,6 +24,8 @@ afterEach(async () => {
     await Promise.race([o.exit, tick(15_000)]);
   }
   await sb.cleanup();
+  // The fs and terminal requests (and everything else sent) conform to the ACP v1 schema.
+  expect(opened.flatMap((o) => schemaProblems(o.peer))).toEqual([]);
 });
 
 async function start(turns: Turn[], clientCapabilities: unknown) {
@@ -178,7 +181,10 @@ describe("acp session controls over the wire", () => {
     const { sessionId, modes } = await sessionNew(peer);
     expect(modes.currentModeId).toBe("standard");
     expect(await peer.call("session/set_mode", { sessionId, modeId: "minimal" })).toEqual({});
-    expect(peer.updates(sessionId).at(-1)).toMatchObject({ sessionUpdate: "current_mode_update", currentModeId: "minimal" });
+    const [current, options] = peer.updates(sessionId).slice(-2);
+    expect(current).toEqual({ sessionUpdate: "current_mode_update", currentModeId: "minimal" });
+    expect(options).toMatchObject({ sessionUpdate: "config_option_update" });
+    expect(options.configOptions.find((o: any) => o.id === "mode").currentValue).toBe("minimal");
     expect((await prompt(peer, sessionId)).result).toEqual({ stopReason: "end_turn" });
     expect(h.llm.requests[0]!.tools.map((t) => t.name)).not.toContain("write");
     expect(h.llm.requests[0]!.tools.map((t) => t.name)).toContain("read");

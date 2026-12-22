@@ -66,7 +66,7 @@ export function createHost(ctx: HostContext): SessionHost {
   const { deps, home, warn } = ctx;
 
   /** The client's servers, without those Karsa already connects from its own config. */
-  async function clientMcpInputs(loaded: LoadedConfig, params: OpenParams): Promise<McpServerInput[]> {
+  async function clientMcpInputs(loaded: LoadedConfig, params: OpenParams, warn: (m: string) => void): Promise<McpServerInput[]> {
     const inputs = mcpServerInputs(params.mcpServers, warn);
     if (inputs.length === 0) return inputs;
     // Warnings are left to the session, which loads the same files again.
@@ -86,6 +86,11 @@ export function createHost(ctx: HostContext): SessionHost {
       throw new RpcError(ErrorCode.InternalError, ctx.startupError ?? "Karsa could not load its configuration.");
     }
     const loaded = ctx.loaded;
+    // A warning of this session goes to stderr, and to a client that shows notices.
+    const sessionWarn = (message: string): void => {
+      warn(message);
+      params.onWarning?.(message);
+    };
     const stored =
       sessionId !== undefined
         ? await (async () => {
@@ -95,7 +100,7 @@ export function createHost(ctx: HostContext): SessionHost {
         : undefined;
 
     await requireFolder(params.cwd);
-    const clientServers = await clientMcpInputs(loaded, params);
+    const clientServers = await clientMcpInputs(loaded, params, sessionWarn);
     // When the client advertised its fs/terminal, those tools run over ACP instead of locally. Each
     // agent of the session gets its own set, recording into its own view of what it has read.
     const toolOverrides = (fileState: FileStateStore): Tool[] => [
@@ -121,7 +126,7 @@ export function createHost(ctx: HostContext): SessionHost {
               trusted: resolveFolderTrust({ cwd: params.cwd, home, deps, onWarning: () => {} }).trusted,
             }),
             env: filterSecretEnv(shellBaseEnv(deps.env, secretEnvNames(loaded.config))),
-            onWarning: warn,
+            onWarning: sessionWarn,
             clientVersion: pkg.version,
             capText: createMcpTextCap(() => outputsDir),
             maxImageBytes: imageByteLimitForConfig(loaded.config),
@@ -143,7 +148,7 @@ export function createHost(ctx: HostContext): SessionHost {
         ask: params.ask,
         ...(params.askUser ? { askUser: params.askUser } : {}),
         notice: (line) => ctx.stderr(`${line}\n`),
-        warn,
+        warn: sessionWarn,
       },
       features: { checkpoints: false, review: true, steering: true },
     });
@@ -179,7 +184,7 @@ export function createHost(ctx: HostContext): SessionHost {
       })),
       setTitle: async (title) => {
         currentTitle = title;
-        await saveStoredTitle(session.dir, title).catch((e) => warn(`could not save session title: ${errorMessage(e)}`));
+        await saveStoredTitle(session.dir, title).catch((e) => sessionWarn(`could not save session title: ${errorMessage(e)}`));
       },
       dispatchLine: (text) => host.dispatchLine(text),
       setMode: (mode) => session.setMode(mode as SessionModeName),

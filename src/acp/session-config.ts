@@ -2,7 +2,7 @@
 
 import type { Entry } from "./entry";
 import { ErrorCode, invalidParams, RpcError, type Connection } from "./jsonrpc";
-import { MODE_IDS, type ConfigOptionDef, type HostSession } from "./types";
+import { MODE_IDS, type AcpModel, type ConfigOptionDef, type HostSession } from "./types";
 
 const MODE_NAMES: Record<string, string> = { minimal: "Minimal (read-only)", standard: "Standard", parallel: "Parallel" };
 
@@ -16,12 +16,29 @@ export function modesBlock(session: HostSession): unknown {
   };
 }
 
-export function modelsBlock(session: HostSession): unknown {
+/**
+ * The models to offer: the host's list, plus the one the session opened with and the one in use (a
+ * `--model` outside the list), so the current value is always an option and can be picked again.
+ */
+function selectableModels(entry: Entry): readonly AcpModel[] | undefined {
+  const listed = entry.session.availableModels;
+  // No list leaves the choice to the host; an empty one means there is nothing to pick.
+  if (listed === undefined || listed.length === 0) return listed;
+  const out = [...listed];
+  for (const id of [entry.openedModel, entry.session.model]) {
+    if (id !== undefined && !out.some((m) => m.modelId === id)) out.push({ modelId: id });
+  }
+  return out;
+}
+
+export function modelsBlock(entry: Entry): unknown {
+  const { session } = entry;
   if (session.setModel === undefined) return undefined;
+  const listed = selectableModels(entry);
   // An explicitly empty list means "nothing selectable here" — advertise nothing rather than
   // an empty availableModels array with a stray currentModelId.
-  if (session.availableModels !== undefined && session.availableModels.length === 0) return undefined;
-  const available = session.availableModels ?? (session.model !== undefined ? [{ modelId: session.model }] : []);
+  if (listed !== undefined && listed.length === 0) return undefined;
+  const available = listed ?? (session.model !== undefined ? [{ modelId: session.model }] : []);
   if (available.length === 0) return undefined;
   return {
     availableModels: available.map((m) => ({ modelId: m.modelId, ...(m.name !== undefined ? { name: m.name } : {}) })),
@@ -36,24 +53,28 @@ export function configOptionsOf(entry: Entry): ConfigOptionDef[] {
     out.push({
       id: "mode",
       name: "Mode",
-      type: "enum",
+      type: "select",
+      category: "mode",
       currentValue: session.mode ?? "standard",
       options: MODE_IDS.map((id) => ({ value: id, name: MODE_NAMES[id] ?? id })),
     });
   }
-  if (session.setModel !== undefined && session.availableModels !== undefined && session.availableModels.length > 0) {
+  const models = selectableModels(entry);
+  if (session.setModel !== undefined && models !== undefined && models.length > 0) {
     out.push({
       id: "model",
       name: "Model",
-      type: "enum",
-      currentValue: session.model ?? session.availableModels[0]!.modelId,
-      options: session.availableModels.map((m) => ({ value: m.modelId, name: m.name ?? m.modelId })),
+      type: "select",
+      category: "model",
+      currentValue: session.model ?? models[0]!.modelId,
+      options: models.map((m) => ({ value: m.modelId, name: m.name ?? m.modelId })),
     });
   }
   out.push({
     id: "thinking",
     name: "Show thinking",
-    type: "enum",
+    type: "select",
+    category: "thought_level",
     currentValue: entry.translator.showThinkingOn ? "on" : "off",
     options: [
       { value: "off", name: "Off" },
@@ -65,13 +86,21 @@ export function configOptionsOf(entry: Entry): ConfigOptionDef[] {
 
 /** The modes/models/configOptions fields of a session/new|load|resume response. */
 export function sessionExtras(entry: Entry): Record<string, unknown> {
-  const models = modelsBlock(entry.session);
+  const models = modelsBlock(entry);
   const modes = modesBlock(entry.session);
   return {
     ...(modes !== undefined ? { modes } : {}),
     ...(models !== undefined ? { models } : {}),
     configOptions: configOptionsOf(entry),
   };
+}
+
+/** Tells the client every option again, so its pickers follow a change made by any method. */
+async function sendConfigOptions(conn: Connection, entry: Entry): Promise<void> {
+  await conn.notify("session/update", {
+    sessionId: entry.id,
+    update: { sessionUpdate: "config_option_update", configOptions: configOptionsOf(entry) },
+  });
 }
 
 export async function applyMode(conn: Connection, entry: Entry, modeId: string): Promise<void> {
@@ -86,10 +115,11 @@ export async function applyMode(conn: Connection, entry: Entry, modeId: string):
     sessionId: entry.id,
     update: { sessionUpdate: "current_mode_update", currentModeId: modeId },
   });
+  await sendConfigOptions(conn, entry);
 }
 
 export async function applyModel(conn: Connection, entry: Entry, modelId: string): Promise<void> {
-  const available = entry.session.availableModels;
+  const available = selectableModels(entry);
   // An explicitly provided list (even empty) bounds what may be picked; only an ABSENT list
   // leaves the choice to the host.
   if (available !== undefined && !available.some((m) => m.modelId === modelId)) {
@@ -101,10 +131,8 @@ export async function applyModel(conn: Connection, entry: Entry, modelId: string
     throw new RpcError(ErrorCode.MethodNotFound, "session/set_model is not supported by this session.");
   }
   await entry.session.setModel(modelId);
-  await conn.notify("session/update", {
-    sessionId: entry.id,
-    update: { sessionUpdate: "current_model_update", currentModelId: modelId },
-  });
+  // v1 has no update kind of its own for the model: it is a config option.
+  await sendConfigOptions(conn, entry);
 }
 
 export async function applyConfigOption(conn: Connection, entry: Entry, configId: string, value: string): Promise<void> {
@@ -124,6 +152,7 @@ export async function applyConfigOption(conn: Connection, entry: Entry, configId
       // must not already claim the new state.
       await entry.session.setShowThinking?.(on);
       entry.translator.setShowThinking(on);
+      await sendConfigOptions(conn, entry);
       break;
     }
     default:

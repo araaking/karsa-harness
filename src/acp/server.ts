@@ -9,7 +9,7 @@
 
 import type { ConversationItem } from "../core";
 import { errorMessage } from "../shared/errors";
-import type { ClientLink } from "./client-adapters";
+import { clientFeatures, type ClientLink } from "./client-adapters";
 import { promptToParts } from "./content";
 import { cancel, type Entry, type Slot } from "./entry";
 import {
@@ -63,6 +63,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
   };
 
   function register(session: HostSession, cwd: string, slot: Slot, additionalDirectories?: string[]): Entry {
+    const features = clientFeatures(clientCapabilities);
     const translator = new TurnTranslator({
       tools: session.tools,
       cwd,
@@ -70,6 +71,8 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
       usage: () => ({ lastCall: session.agent.lastCallUsage, cost: session.agent.cost }),
       send: (update) => conn.notify("session/update", { sessionId: session.id, update }),
       ...(session.showThinking !== undefined ? { showThinking: session.showThinking } : {}),
+      clientAdvertisesCompaction: features.compaction,
+      clientAdvertisesNotices: features.notices,
       // ACP: supplying `plan` (e.g. `{}`) or `true` in clientCapabilities enables plan_update/plan_removed;
       // `{ plan: false }` explicitly disables it.
       ...(clientCapabilities?.plan === true ||
@@ -86,6 +89,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
       cwd,
       ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
       session,
+      ...(session.model !== undefined ? { openedModel: session.model } : {}),
       translator,
       unsubscribe: session.agent.subscribe(translator.listener),
       running: false,
@@ -96,6 +100,16 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     };
     entries.set(session.id, entry);
     return entry;
+  }
+
+  /** Sends the warnings collected while the session opened, and from now on each one as it comes. */
+  function deliverWarnings(entry: Entry, slot: Slot): void {
+    const deliver = (message: string): void => {
+      if (entry.closing) return; // the session is gone for the client
+      void entry.translator.notice(redact(message)).catch((err) => diag(`sending a notice failed: ${errorMessage(err)}`));
+    };
+    for (const message of slot.warnings?.splice(0) ?? []) deliver(message);
+    slot.warn = deliver;
   }
 
   async function closeEntry(entry: Entry): Promise<void> {
@@ -140,7 +154,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     };
   }
 
-  async function newSession(params: unknown): Promise<unknown> {
+  async function newSession(params: unknown, ctx: RequestContext): Promise<unknown> {
     const p = asParams(params);
     const cwd = absolutePath(reqString(p, "cwd"), "cwd");
     const mcpServers = parseMcpServers(p.mcpServers);
@@ -155,6 +169,8 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
     );
     const entry = register(session, cwd, slot, additionalDirectories);
     await sendAvailableCommands(entry);
+    // A new session's id reaches the client with the response, so its notices follow it.
+    ctx.afterResponse(() => deliverWarnings(entry, slot));
     return { sessionId: session.id, ...sessionExtras(entry) };
   }
 
@@ -194,6 +210,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
       );
       const entry = register(session, cwd, slot, additionalDirectories);
       if (replay) await sendReplay(entry, conversation);
+      deliverWarnings(entry, slot);
       await sendAvailableCommands(entry);
       return sessionExtras(entry);
     } finally {
@@ -362,7 +379,7 @@ export function createAcpServer(options: AcpServerOptions): AcpServer {
   const handlers: Record<string, Handler> = {
     initialize: (p) => initialize(p),
     authenticate: (p) => authenticate(p),
-    "session/new": (p) => newSession(p),
+    "session/new": (p, ctx) => newSession(p, ctx),
     "session/load": (p) => openStored(p, true),
     "session/resume": (p) => openStored(p, false),
     "session/list": (p) => list(p),

@@ -45,6 +45,22 @@ entries are keyed by commit until the first release.
 - **A variable mapped into an MCP server with `env = { X = "env:NAME" }` reached the model's shell and the
   other MCP servers.** `NAME` is now hidden there, as with `headers`, and its value is masked in ACP errors.
   `bash.env_passthrough` cannot bring it back. System variables (`PATH`, `HOME`, …) are not hidden.
+### Fixed — ACP v1 conformance (F0-10: BUG-55)
+
+- **Strict ACP clients could drop the mode and model pickers.** Config options went out as `type: "enum"`,
+  which v1 does not have. They are now `select`, with a `category` (`mode`, `model`, `thought_level`).
+- Every change of mode, model or thinking is followed by `config_option_update` with the full list.
+  `current_model_update`, which v1 does not have, is no longer sent. `session/set_model` and the `models`
+  field stay for older clients.
+- A model outside the configured list (`--model`) was shown as the current value of a picker that did not
+  offer it. It is now one of the options and can be picked again after switching away.
+- `compaction_update` now carries a `compactionId` and goes only to a client that advertised
+  `session.compaction`.
+- A client that advertised `session.notices` also gets a session's warnings (a skipped MCP server, an
+  untrusted folder) as `notice` updates. stderr still gets them.
+- `elicitation/create` now says `mode: "form"` and is used only when the client advertised
+  `elicitation.form`. A client that advertised `elicitation: {}` is now asked with
+  `session/request_permission`.
 
 ### Fixed — stale-file checks per agent and partial reads (F0-07: BUG-51, IMP-05)
 
