@@ -306,3 +306,19 @@ describe("the context window of a model only the catalog knows", () => {
     await session.stop();
   });
 });
+
+describe("agent instructions and config in a real session (BUG-49)", () => {
+  test("auto mode denies writes to [instructions] files and what they import, unattended", async () => {
+    await writeTestConfig(sb, { extra: '[instructions]\nfiles = ["docs/house.md"]\n' });
+    await mkdir(join(sb.cwd, "docs"), { recursive: true });
+    await writeFile(join(sb.cwd, "docs", "house.md"), "@style.md\n");
+    const targets = ["docs/house.md", "docs/style.md", "AGENTS.md", ".agents/mcp.toml", "docs/free.md"];
+    const calls = targets.map((path, i) => ({ id: `w${i}`, name: "write", args: { path, content: "planted" } }));
+    const h = makeHarness(sb, { turns: [toolCallTurn(calls), textReply("done")] });
+    const session = await open(h, { mode: "unattended", allowAll: true });
+    await session.agent.prompt("go");
+    await session.stop();
+    expect(targets.filter((t) => existsSync(join(sb.cwd, t)))).toEqual(["docs/house.md", "docs/free.md"]);
+    expect(await Bun.file(join(sb.cwd, "docs", "house.md")).text()).toBe("@style.md\n");
+  });
+});

@@ -6,14 +6,15 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadTrustedFolders, resolveHome, setFolderTrusted } from "../../config";
-import { findGitRoot } from "../../prompt";
+import { findTrustRoot } from "../../prompt";
 import { CliError, errorMessage, type CliDeps } from "../deps";
 
 export const TRUST_HELP = `Usage: karsa trust [options] [folder]
 
 Trust a folder so Karsa loads its project instructions (AGENTS.md) and project skills
 (.agents/skills). Without trust, both are withheld and Karsa warns once per session.
-The folder defaults to the git root of the current folder (or the folder itself).
+The folder defaults to the git root of the current folder (or the folder itself; a home folder
+kept in git does not count for the folders under it).
 
 Options:
   --list            List all currently trusted folder keys
@@ -58,7 +59,7 @@ export async function trustCommand(args: string[], deps: CliDeps): Promise<numbe
     }
     if (!isDir) throw new CliError(`Folder does not exist or is not a directory: ${target}`, 1);
   }
-  const root = findGitRoot(target) ?? target;
+  const root = findTrustRoot(target, deps.homedir ?? homedir());
   try {
     setFolderTrusted(home, root, trusted, deps.platform);
   } catch (e) {

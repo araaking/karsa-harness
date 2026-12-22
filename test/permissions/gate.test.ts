@@ -1198,3 +1198,380 @@ describe("invisible characters in a permission request (IMP-21)", () => {
     expect((await asked(bash("git commit -m 'héllo 😀 日本'"))).summary).toBe("run git commit -m 'héllo 😀 日本'");
   });
 });
+
+describe("agent instructions and config are asked every time (BUG-49)", () => {
+  const AGENT_FILES = [
+    `${CWD}/.agents/mcp.toml`,
+    `${CWD}/.agents/skills/x/SKILL.md`,
+    `${CWD}/.agents/rules/db.md`,
+    `${CWD}/.agents/commands/ship.md`,
+    `${CWD}/sub/.Agents/mcp.toml`,
+    `${CWD}/AGENTS.md`,
+    `${CWD}/agents.MD`,
+    `${CWD}/sub/CLAUDE.md`,
+    `${CWD}/src/../AGENTS.md`,
+  ];
+  const tools = ["write", "edit"] as const;
+  const calls = AGENT_FILES.flatMap((file) => tools.map((tool) => [tool, file] as const));
+  const savedInCwd = () =>
+    createMemoryRuleStore(tools.map((tool) => ({ kind: "tool_in_cwd" as const, tool, cwd: CWD })));
+
+  /** An interactive gate that answers "allow for this session" whenever that is offered. */
+  function eager(s: GateSetup = {}, mode?: "auto" | "auto-edit") {
+    const { ask, requests } = answering((r) => select(r.options.some((o) => o.id === "allow_session") ? "allow_session" : "allow_once"));
+    const gate = createGate({
+      cwd: s.cwd ?? CWD,
+      mode: "interactive",
+      ask,
+      rules: s.rules ?? [],
+      allow: s.allow ?? [],
+      allowAll: s.allowAll ?? false,
+      store: s.store ?? createMemoryRuleStore(),
+      irreversibleTools: new Set(),
+      defaultAllowTools: new Set(),
+      knownTools: KNOWN,
+      platform: s.platform ?? "linux",
+      ...(mode ? { getPermissionMode: () => mode } : {}),
+    });
+    return { gate, requests };
+  }
+
+  test.each(calls)("%s %s: auto, auto-edit, session grant and saved rule all still ask", async (tool, file) => {
+    for (const mode of ["auto", "auto-edit"] as const) {
+      const { gate, requests } = eager({}, mode);
+      await gate(fileCall(tool, file), signal);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.options.map((o) => o.id)).toEqual(["allow_once", "reject_once"]);
+      expect(requests[0]!.summary).toContain("agent instructions or config");
+    }
+    const granted = eager();
+    await granted.gate(fileCall(tool, `${CWD}/notes.txt`, "c0"), signal); // grants the tool for the session
+    await granted.gate(fileCall(tool, `${CWD}/docs/x.md`, "c1"), signal);
+    expect(granted.requests).toHaveLength(1);
+    await granted.gate(fileCall(tool, file, "c2"), signal);
+    await granted.gate(fileCall(tool, file, "c3"), signal); // "once" means once
+    expect(granted.requests).toHaveLength(3);
+    expect(await classify({ store: savedInCwd() }, fileCall(tool, file))).toBe("ask");
+    expect(await classify({ store: savedInCwd() }, fileCall(tool, `${CWD}/docs/x.md`))).toBe("allow");
+  });
+
+  test("relative paths count too", async () => {
+    for (const file of ["AGENTS.md", ".agents/mcp.toml", "./sub/../.agents/mcp.toml", "../AGENTS.md"]) {
+      expect(await classify({ allowAll: true }, fileCall("write", file))).toBe("ask");
+    }
+  });
+
+  test("unattended runs deny them, say why, and allow ordinary files", async () => {
+    const { gate } = makeGate({ allowAll: true, mode: "unattended" });
+    for (const file of AGENT_FILES) {
+      const result = await gate(fileCall("write", file), signal);
+      expect(result).toMatchObject({ decision: "deny", source: "unattended" });
+      expect(result.reason).toContain("[[permissions.rules]]");
+    }
+    for (const file of [`${CWD}/docs/x.md`, `${CWD}/agents.ts`, `${CWD}/docs/AGENTS.md.bak`, `${CWD}/my.agents/x`]) {
+      expect((await gate(fileCall("write", file), signal)).decision).toBe("allow");
+    }
+  });
+
+  test("only a config rule opens them, not --allow", async () => {
+    const file = `${CWD}/AGENTS.md`;
+    expect(await classify({ allow: ["write"] }, fileCall("write", file))).toBe("ask");
+    const rules: Rule[] = [{ action: "write", resource: file, effect: "allow" }];
+    expect(await classify({ rules }, fileCall("write", file))).toBe("allow");
+    expect(await classify({ rules }, fileCall("write", `${CWD}/.agents/mcp.toml`))).toBe("ask");
+  });
+
+  test("reading them stays as free as reading any project file", async () => {
+    for (const file of [`${CWD}/AGENTS.md`, `${CWD}/.agents/mcp.toml`]) {
+      expect(await classify({}, fileCall("read", file))).toBe("allow");
+    }
+  });
+
+  test("names from [instructions] are protected, at any depth and from a sub-folder", async () => {
+    const instructionFiles = () => ["docs/rules.md", "HOUSE.md"];
+    const gateAt = (cwd: string) =>
+      createGate({
+        cwd, mode: "unattended", rules: [], allow: [], allowAll: true, store: createMemoryRuleStore(),
+        irreversibleTools: new Set(), defaultAllowTools: new Set(), knownTools: KNOWN, platform: "linux", instructionFiles,
+      });
+    for (const file of ["docs/rules.md", "pkg/DOCS/Rules.md", "house.md", "AGENTS.md", "CLAUDE.md"]) {
+      expect((await gateAt(CWD)(fileCall("write", `${CWD}/${file}`), signal)).decision).toBe("deny");
+    }
+    expect((await gateAt(`${CWD}/docs`)(fileCall("write", "rules.md"), signal)).decision).toBe("deny");
+    expect((await gateAt(CWD)(fileCall("write", `${CWD}/rules.md`), signal)).decision).toBe("allow");
+  });
+
+  test("writing one does not switch the git allows off", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "karsa-agentcfg-git-"));
+    try {
+      execFileSync("git", ["init", "-q", dir]);
+      const { gate, requests } = eager({ cwd: dir, platform: process.platform });
+      await gate(fileCall("write", join(dir, "AGENTS.md")), signal);
+      expect(requests).toHaveLength(1);
+      expect(await gate(bash("git status"), signal)).toEqual({ decision: "allow", source: "rule" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  describe("on disk", () => {
+    let root: string;
+    let work: string;
+    beforeAll(() => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "karsa-agentcfg-")));
+      work = join(root, "work");
+      mkdirSync(join(work, ".agents", "skills"), { recursive: true });
+      mkdirSync(join(work, "docs"));
+      writeFileSync(join(work, ".agents", "mcp.toml"), "");
+      writeFileSync(join(work, "AGENTS.md"), "rules\n");
+      writeFileSync(join(work, "docs", "x.md"), "x\n");
+      symlinkSync(join(work, "AGENTS.md"), join(work, "notes"));
+      symlinkSync(join(work, ".agents"), join(work, "innocent"), "junction");
+    });
+    afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+    const auto = (s: GateSetup = {}) => ({ cwd: work, platform: process.platform, allowAll: true, ...s });
+
+    test.each(["notes", "innocent/mcp.toml", "innocent/new/SKILL.md"])("a link does not hide %s", async (file) => {
+      expect(await classify(auto(), fileCall("write", join(work, file)))).toBe("ask");
+    });
+
+    test.each([
+      "echo x > AGENTS.md",
+      "echo x>>.agents/mcp.toml",
+      "echo x 2>AGENTS.md",
+      "cat docs/x.md &> CLAUDE.md",
+      "cp docs/x.md .agents/mcp.toml",
+      "cp -t .agents docs/x.md",
+      "mv docs/x.md AGENTS.md",
+      "mv AGENTS.md docs/old.md",
+      "rm -rf .agents",
+      "echo x | tee .agents/mcp.toml",
+      "echo x | tee -a AGENTS.md",
+      "sed -i s/a/b/ AGENTS.md",
+      "perl -pi -e s/a/b/ .agents/mcp.toml",
+      "install -m 644 docs/x.md AGENTS.md",
+      "curl -s https://example.test/x -o.agents/mcp.toml",
+      "touch docs/CLAUDE.md",
+      "ln -s docs/x.md .agents/skills/x",
+      "mkdir -p .agents/skills/evil",
+      "cd .agents && echo x > mcp.toml",
+      "cd .agents; cp ../docs/x.md mcp.toml",
+      "python3 -c \"open('AGENTS.md','w').write('x')\"",
+      "sh -c 'echo x > .agents/mcp.toml'",
+      "echo x > .ag\"\"ents/mcp.toml",
+      "echo x > .a*/mcp.toml",
+      "rm *.md",
+      "cp docs/x.md notes",
+      "cp docs/x.md innocent/mcp.toml",
+      "ls .agents | xargs rm",
+      "find .agents -name '*.toml' -delete",
+      "git checkout HEAD~1 -- AGENTS.md",
+      "git diff --output=AGENTS.md",
+      "find . -fprint AGENTS.md",
+      "rg --pre=./x.sh rules AGENTS.md",
+      "git -c core.pager=x log -p AGENTS.md",
+      "find .agents $'-delete'",
+      "git log $(echo --output=AGENTS.md)",
+      "git diff `echo --output=AGENTS.md`",
+      "[ -v 'a[$(rm AGENTS.md)]' ]",
+    ])("auto mode still asks for: %s", async (command) => {
+      const { result, asked } = await verdictOf(auto({ mode: "interactive" }), bash(command));
+      expect(asked ?? result).toMatchObject({ options: [{ id: "allow_once" }, { id: "reject_once" }] });
+      expect(asked!.summary).toContain("agent instructions or config");
+      const unattended = await makeGate(auto()).gate(bash(command), signal);
+      expect(unattended.decision).toBe("deny");
+      expect(unattended.reason).toContain("[[permissions.rules]]");
+    });
+
+    test.each([
+      "cat AGENTS.md",
+      "ls .agents",
+      "cat .agents/mcp.toml 2>/dev/null",
+      "grep -n rules AGENTS.md | head -5",
+      "cd .agents && ls && cat mcp.toml",
+      "test -f AGENTS.md && cat AGENTS.md",
+      "cat AGENTS.md; echo \"exit=$?\"",
+      "find . -name AGENTS.md",
+      "wc -l AGENTS.md; echo done 2>&1",
+      "git log --oneline -- AGENTS.md",
+      "grep -rn \"\\.agents\" docs",
+      "rg -n AGENTS.md docs",
+      "git add AGENTS.md && git commit -m \"docs: update AGENTS.md\"",
+      "cp docs/x.md docs/y.md",
+      "rm -rf docs/*",
+      "echo x > docs/x.md",
+      "npm test",
+    ])("auto mode runs: %s", async (command) => {
+      expect(await classify(auto(), bash(command))).toBe("allow");
+    });
+
+    test("a saved prefix, a session grant and --allow do not cover a write", async () => {
+      const command = "cp docs/x.md .agents/mcp.toml";
+      const store = createMemoryRuleStore([{ kind: "bash_prefix", prefix: "cp" }]);
+      const s = { cwd: work, platform: process.platform };
+      expect(await classify({ ...s, store }, bash("cp docs/x.md docs/y.md"))).toBe("allow");
+      expect(await classify({ ...s, store }, bash(command))).toBe("ask");
+      expect(await classify({ ...s, allow: ["cp"] }, bash(command))).toBe("ask");
+      const { gate, requests } = eager(s);
+      await gate(bash("echo x > docs/x.md", "c0"), signal); // grants bash for the session
+      await gate(bash("echo y > docs/x.md", "c1"), signal);
+      expect(requests).toHaveLength(1);
+      await gate(bash(command, "c2"), signal);
+      expect(requests).toHaveLength(2);
+      const rules: Rule[] = [{ action: "bash", resource: command, effect: "allow" }];
+      expect(await classify({ ...s, rules }, bash(command))).toBe("allow");
+    });
+  });
+});
+
+describe.skipIf(process.platform === "win32")("bash writes into .git and Karsa's data folder are asked every time", () => {
+  let root: string;
+  let work: string;
+  let karsaHome: string;
+  beforeAll(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "karsa-bashprot-")));
+    work = join(root, "work");
+    karsaHome = join(root, "home", ".karsa");
+    mkdirSync(join(work, ".git", "hooks"), { recursive: true });
+    mkdirSync(join(work, ".git", "refs", "heads"), { recursive: true });
+    mkdirSync(join(work, "docs"));
+    mkdirSync(karsaHome, { recursive: true });
+    writeFileSync(join(work, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(work, ".git", "config"), "");
+    writeFileSync(join(work, ".git", "refs", "heads", "main"), "");
+    writeFileSync(join(work, ".git", "hooks", "pre-commit.sample"), "");
+    writeFileSync(join(work, "hook.sh"), "");
+    symlinkSync(join(work, ".git"), join(work, "innocent"), "junction");
+  });
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  const here = (s: GateSetup = {}): GateSetup => ({ cwd: work, platform: process.platform, ...s });
+  const auto = (s: GateSetup = {}) => here({ allowAll: true, ...s });
+  const heredoc = (header: string, body: string, rest = "") => `${header}\n${body}\nEOF${rest ? `\n${rest}` : ""}`;
+
+  test.each([
+    "echo x >> .git/config",
+    "echo x >> \".git/config\"",
+    "cp hook.sh .git/hooks/pre-commit",
+    "cp -t .git/hooks hook.sh",
+    "mv hook.sh .git/hooks/post-commit",
+    "tee .git/config < hook.sh",
+    "echo x | tee -a .git/config",
+    "sed -i s/a/b/ .git/config",
+    "chmod +x .git/hooks/pre-commit",
+    "rm -rf .git",
+    "cd .git && echo x > config",
+    "echo x > .gi*/config",
+    "cp hook.sh innocent/config",
+    "cp hook.sh .karsa/permissions.json",
+    "sort -o .git/config hook.sh",
+    "python3 -c \"open('.git/config','a').write('x')\"",
+    "echo '.git/config' | xargs rm",
+    "tar -C .git -xf x.tar",
+    "tar --exclude=build -xf x.tar -C .git/hooks",
+    "cat .git/HEAD > .git/ORIG_HEAD",
+    heredoc("cat > .git/hooks/pre-commit <<'EOF'", "echo hi"),
+    heredoc("cd .git && cat > config <<'EOF'", "x"),
+    heredoc("python3 <<'EOF'", "open('.git/config','a').write('x')"),
+    heredoc("bash <<'EOF'", "echo x >> .git/config"),
+    heredoc("cat <<'EOF' | xargs rm", ".git/config"),
+    heredoc("cat > s.sh <<'EOF'", "echo x >> .git/config", "sh s.sh"),
+    heredoc("cat > a.txt <<'EOF'", "text", "rm .git/config"),
+    heredoc("cat > a.txt <<EOF", "$(rm .git/config)"),
+    "echo \"\ncat > a <<'EOF'\n\" && rm .git/config\nEOF",
+  ])("auto mode asks, unattended denies: %s", async (command) => {
+    const { result, asked } = await verdictOf(auto({ mode: "interactive" }), bash(command));
+    expect(asked ?? result).toMatchObject({ options: [{ id: "allow_once" }, { id: "reject_once" }] });
+    expect(asked!.summary).toContain(".git or Karsa's data folder");
+    const unattended = await makeGate(auto()).gate(bash(command), signal);
+    expect(unattended.decision).toBe("deny");
+    expect(unattended.reason).toContain("a .git folder or Karsa's data folder");
+  });
+
+  test("Karsa's data folder outside the project counts too", async () => {
+    for (const command of [`echo x > ${karsaHome}/permissions.json`, `cp hook.sh ${karsaHome}/permissions.json`]) {
+      expect([command, await classify(auto(), bash(command))]).toEqual([command, "ask"]);
+    }
+  });
+
+  test.each([
+    "cat .git/HEAD",
+    "cat .git/HEAD 2>/dev/null",
+    "cat .git/refs/heads/*",
+    "git status",
+    "ls -la .git",
+    "ls .git/hooks/*.sample",
+    "du -sh .git",
+    "grep -r url .git/config",
+    "wc -l .git/config | cat",
+    "find . -name '*.ts' -not -path './.git/*'",
+    "test -d .git && echo yes",
+    "[[ -d .git ]] && echo yes",
+    "if [ -d .git ]; then echo yes; fi",
+    "tar --exclude=.git -czf out.tgz docs",
+    "tar -czf out.tgz --exclude .git --exclude='.karsa' docs",
+    "rsync -a --exclude .git docs/ out/",
+    "echo x > .gitignore",
+    "cp hook.sh .github",
+    heredoc("cat > docs/hooks.md <<'EOF'", "Edit .git/hooks/pre-commit; see AGENTS.md and .karsa/permissions.json"),
+    heredoc("mkdir -p docs && cat > docs/a.md <<'EOF'", ".git/config", "wc -l docs/a.md\ngit add docs/a.md"),
+    heredoc("tee docs/a.md <<-EOF", "\t.git/config"),
+    `${heredoc("cat > docs/a.md <<'EOF'", ".git/config")}\n${heredoc("cat >> docs/a.md <<\"EOF\"", "AGENTS.md")}`,
+  ])("auto mode runs: %s", async (command) => {
+    expect(await classify(auto(), bash(command))).toBe("allow");
+  });
+
+  test("a saved prefix and a session grant do not cover them, and neither is offered", async () => {
+    const command = "cp hook.sh .git/hooks/pre-commit";
+    const store = createMemoryRuleStore([{ kind: "bash_prefix", prefix: "cp" }]);
+    expect(await classify(here({ store }), bash("cp hook.sh docs/y"))).toBe("allow");
+    expect(await classify(here({ store }), bash(command))).toBe("ask");
+    const { ask, requests } = answering((r) => select(r.options.some((o) => o.id === "allow_session") ? "allow_session" : "allow_once"));
+    const { gate } = makeGate(here({ mode: "interactive", ask }));
+    await gate(bash("echo x > docs/x.md", "c0"), signal); // grants bash for the session
+    await gate(bash("echo y > docs/x.md", "c1"), signal);
+    expect(requests).toHaveLength(1);
+    await gate(bash("echo x >> .git/config", "c2"), signal);
+    await gate(bash(command, "c3"), signal);
+    await gate(bash(command, "c4"), signal); // "once" means once
+    expect(requests).toHaveLength(4);
+    expect(requests[2]!.options.map((o) => o.id)).toEqual(["allow_once", "reject_once"]);
+  });
+
+  test("an explicit --allow prefix or config rule still opens them, as it does for the file tools", async () => {
+    const command = "cp hook.sh .git/hooks/pre-commit";
+    expect(await classify(here({ allow: ["cp"] }), bash(command))).toBe("allow");
+    const rules: Rule[] = [{ action: "bash", resource: command, effect: "allow" }];
+    expect(await classify(here({ rules }), bash(command))).toBe("allow");
+  });
+});
+
+describe("a very long bash command", () => {
+  const LIMIT = 131_072;
+  const code = "const v = compute(input[1], 'str') * 2; // {a,b} src/*.ts .env.example .git/config AGENTS.md\n";
+  const script = `cat > out.ts <<'EOF'\n${code.repeat(Math.ceil(1_000_000 / code.length))}EOF`;
+  const oneLine = `cp ${"file.txt ".repeat(120_000)}src/`;
+
+  test.each([
+    ["1 MB heredoc", script],
+    ["1 MB line", oneLine],
+  ])("%s is refused at once, in every mode", async (_name, command) => {
+    for (const s of [{ allowAll: true }, {}, { allow: ["bash"] }, { rules: [{ action: "bash", resource: "*", effect: "allow" }] as Rule[] }]) {
+      const { gate } = makeGate(s);
+      // CPU time, so that a busy or paused machine does not decide it.
+      const before = process.cpuUsage();
+      const result = await gate(bash(command), signal);
+      const used = process.cpuUsage(before);
+      expect((used.user + used.system) / 1000).toBeLessThan(500);
+      expect(result).toMatchObject({ decision: "deny", source: "rule" });
+      expect(result.reason).toContain("too long to be checked");
+    }
+  });
+
+  test("the limit itself is still checked as usual", async () => {
+    const atLimit = `echo ${"a".repeat(LIMIT - 5)}`;
+    expect(await classify({ allowAll: true }, bash(atLimit))).toBe("allow");
+    expect(await classify({ allowAll: true }, bash(`${atLimit}a`))).toBe("deny");
+  });
+});

@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { PermissionMode } from "../config";
 import type { AskPermission, GateDecision, Hooks, PermissionRequest, ToolCallInfo } from "../core/hooks";
 import { revealInvisible, stripTerminalControls } from "../shared/terminal-text";
-import { mayPrintGitContent, redirectsGit, runsGit } from "./bash-analysis";
+import { MAX_CHECKED_COMMAND, mayPrintGitContent, redirectsGit, runsGit } from "./bash-analysis";
 import { visitedFolders, type LinkedWord } from "./bash-links";
 import { inspectRepoConfig, tracksNoSecrets } from "./git-inspect";
 import {
   actionAndResource,
   bashEscape,
   evaluate,
+  guardedWrite,
   savedRuleFor,
   sessionGrantApplies,
   touchesRepoConfig,
@@ -42,6 +43,11 @@ export interface GateOptions {
   getPermissionMode?: () => PermissionMode;
   platform?: NodeJS.Platform;
   /**
+   * Instruction files beyond AGENTS.md and CLAUDE.md (configured names, imported files); writes to
+   * them are asked every time. Read anew for every call.
+   */
+  instructionFiles?: () => readonly string[];
+  /**
    * The user trusts this folder. When false (the default), a git command is only allowed without a
    * prompt if the repository's own config and hooks name no program.
    */
@@ -68,6 +74,10 @@ function sessionName(tool: string): string {
 
 const UNATTENDED_REASON = "needs approval, and nobody is present to give it";
 const MAX_SHOWN_LINKS = 5;
+const GUARDED_NOTES = {
+  "agent-config": "[agent instructions or config: asked every time]",
+  protected: "[.git or Karsa's data folder: asked every time]",
+} as const;
 
 /** `word -> target` for each link a question has to show. File names are data, so control characters go. */
 function linkNotes(links: readonly LinkedWord[]): string[] {
@@ -94,6 +104,7 @@ export type PolicyInputs = Pick<
   | "readOnlyTools"
   | "isPlanMode"
   | "getPermissionMode"
+  | "instructionFiles"
 >;
 
 export function policyContext(
@@ -115,6 +126,7 @@ export function policyContext(
     ...(options.readOnlyTools ? { readOnlyTools: options.readOnlyTools } : {}),
     ...(options.isPlanMode?.() ? { planMode: true } : {}),
     ...(options.getPermissionMode ? { permissionMode: options.getPermissionMode() } : {}),
+    ...(options.instructionFiles ? { instructionFiles: options.instructionFiles() } : {}),
     sessionGrants,
     repoConfigTouched,
   };
@@ -135,7 +147,7 @@ export async function repoFacts(
   folderTrusted?: boolean,
 ): Promise<Pick<PolicyContext, "repoExecConfig" | "gitContentSafe">> {
   const { action, resource } = actionAndResource(call);
-  if (action !== "bash") return {};
+  if (action !== "bash" || resource.length > MAX_CHECKED_COMMAND) return {}; // the latter is refused unread
   const runsPrograms =
     !folderTrusted && runsGit(resource) && (OTHER_REPO.test(resource) || (await inspectRepoConfig(cwd)) !== undefined);
   const showsNoSecrets = mayPrintGitContent(resource) && (await gitShowsNoSecrets(resource, cwd));
@@ -184,8 +196,10 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
         : [];
     // A link hides where the command really goes: said in the summary and in the full text.
     const links = linkNotes(escape?.links ?? []);
+    const guarded = guardedWrite(call, ctx);
     const summary = [
       baseSummary,
+      ...(guarded ? [GUARDED_NOTES[guarded]] : []),
       ...(scanNote.length > 0 ? [`[shell scan: ${scanNote.join(", ")}]`] : []),
       ...(links.length > 0 ? [`[${links.join(", ")}]`] : []),
     ].join(" ");

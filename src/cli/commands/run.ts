@@ -12,6 +12,7 @@ import { CliError, errorMessage, type CliDeps, type InStream } from "../deps";
 import { createRenderer } from "../ui/render";
 import { loadCliConfig, parseSessionMode } from "../session/config-loader";
 import type { LoadedConfig, Session } from "../session/session";
+import { instructionFileReader } from "../session/session-gate";
 import { createSessionHost } from "../session/session-host";
 import { loadSessionForChat } from "../store/session-store";
 
@@ -166,6 +167,7 @@ async function explainDenied(
       knownTools: new Set(tools.map((t) => t.name)),
       readOnlyTools: new Set(tools.filter((t) => t.readOnly === true).map((t) => t.name)),
       getPermissionMode: () => session.permissionMode,
+      instructionFiles: instructionFileReader(cwd, session.config.instructions.files, deps.homedir),
     });
     const { allowWith } = explain(call, { ...policy, ...(await repoFacts(call, cwd, session.trust.trusted)) });
     out.push({

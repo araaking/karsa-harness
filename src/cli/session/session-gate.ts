@@ -5,10 +5,16 @@
 import type { PermissionMode } from "../../config";
 import type { AskPermission, GateDecision, Hooks, Tool, ToolCallInfo } from "../../core";
 import { createFileRuleStore, createGate, type GateOptions } from "../../permissions";
+import { projectInstructionFiles } from "../../prompt";
 import { SKILLS_LIST_TOOL, SKILL_VIEW_TOOL } from "../../skills";
 import { ASK_USER_TOOL } from "../../tools";
 import { errorMessage } from "../deps";
 import type { CheckpointController } from "./session-checkpoints";
+
+/** The instruction files the gate protects: the configured names and what the loaded file is made of. */
+export function instructionFileReader(cwd: string, names: readonly string[], homedir?: string): () => string[] {
+  return () => [...names, ...projectInstructionFiles(cwd, names, homedir)];
+}
 
 export interface SessionGateInputs {
   cwd: string;
@@ -30,6 +36,9 @@ export interface SessionGateInputs {
   isPlanMode?: (() => boolean) | undefined;
   getPermissionMode?: (() => PermissionMode) | undefined;
   folderTrusted: boolean;
+  /** `[instructions] files`. */
+  instructionNames: readonly string[];
+  homedir?: string | undefined;
   onWarning: (message: string) => void;
 }
 
@@ -38,6 +47,7 @@ export function buildSessionGate(inputs: SessionGateInputs): NonNullable<Hooks["
   const baseGate = createGate({
     cwd: inputs.cwd,
     folderTrusted: inputs.folderTrusted,
+    instructionFiles: instructionFileReader(inputs.cwd, inputs.instructionNames, inputs.homedir),
     ...(inputs.additionalCwds !== undefined ? { additionalCwds: inputs.additionalCwds } : {}),
     mode: inputs.mode,
     ...(inputs.ask ? { ask: inputs.ask } : {}),

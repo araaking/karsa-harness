@@ -9,6 +9,7 @@ import { stripTerminalControls } from "../../shared/terminal-text";
 import { ASK_USER_TOOL, createTools } from "../../tools";
 import { loadCliConfig, parsePermissionMode, parseSessionMode } from "../session/config-loader";
 import { CliError, type CliDeps } from "../deps";
+import { instructionFileReader } from "../session/session-gate";
 import { filterToolsForMode, resolveFolderTrust } from "../session/session-toolset";
 
 export const PERM_HELP = `Usage: karsa perm test [options] "<command>"
@@ -96,6 +97,7 @@ export async function permCommand(args: string[], deps: CliDeps): Promise<number
       defaultAllowTools: new Set(),
       knownTools: new Set([...tools.map((t) => t.name), ASK_USER_TOOL]),
       getPermissionMode: () => permissionMode,
+      instructionFiles: instructionFileReader(cwd, config.instructions.files, deps.homedir),
     });
     decision = explain(call, { ...ctx, ...(await repoFacts(call, cwd, trust.trusted)) });
   }

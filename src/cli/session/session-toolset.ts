@@ -3,10 +3,19 @@
 // pure recomputation (`buildToolset(mode)`), not an in-place patch.
 
 import { existsSync, statSync } from "node:fs";
-import { mcpNeutralDir, projectMcpPath, projectSkillsDir, skillsDir, type Config, type SessionModeName } from "../../config";
+import { homedir as osHomedir } from "node:os";
+import {
+  mcpNeutralDir,
+  projectCommandsDir,
+  projectMcpPath,
+  projectSkillsDir,
+  skillsDir,
+  type Config,
+  type SessionModeName,
+} from "../../config";
 import type { Tool } from "../../core";
 import type { ServerFolders } from "../../memory";
-import { findGitRoot, findProjectInstructions, projectRulesDir } from "../../prompt";
+import { findProjectInstructions, findTrustRoot, projectRulesDir } from "../../prompt";
 import { createSkills, SKILL_MANAGE_TOOL, SKILLS_LIST_TOOL, SKILL_VIEW_TOOL, type Skills } from "../../skills";
 import { isFolderTrusted } from "../../config";
 import type { CliDeps } from "../deps";
@@ -19,7 +28,7 @@ export function filterToolsForMode(tools: readonly Tool[], mode: SessionModeName
 
 export interface FolderTrust {
   trusted: boolean;
-  /** Git root (or cwd) the trust decision is about. */
+  /** Git root (or cwd) the trust decision is about; see `findTrustRoot`. */
   root: string;
   /** `root`, quoted when it contains whitespace (for `karsa trust <root>` hints). */
   quotedRoot: string;
@@ -28,40 +37,46 @@ export interface FolderTrust {
 const isFolder = (path: string): boolean => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
 
 /** Which project-supplied files exist in `cwd` that require folder trust before loading. */
-export function inspectProjectTrustFiles(cwd: string): {
+export function inspectProjectTrustFiles(
+  cwd: string,
+  homedir: string = osHomedir(),
+): {
   instructions: boolean;
   rules: boolean;
   skills: boolean;
+  commands: boolean;
   mcp: boolean;
   any: boolean;
 } {
-  const instructions = findProjectInstructions(cwd) !== undefined;
-  const rules = isFolder(projectRulesDir(findGitRoot(cwd) ?? cwd));
+  const instructions = findProjectInstructions(cwd, undefined, homedir) !== undefined;
+  const rules = isFolder(projectRulesDir(findTrustRoot(cwd, homedir)));
   const skills = isFolder(projectSkillsDir(cwd));
+  const commands = isFolder(projectCommandsDir(cwd));
   const mcp = existsSync(projectMcpPath(cwd));
-  return { instructions, rules, skills, mcp, any: instructions || rules || skills || mcp };
+  return { instructions, rules, skills, commands, mcp, any: instructions || rules || skills || commands || mcp };
 }
 
 /**
- * Folder trust: a project's own AGENTS.md, .agents/rules and .agents/skills are instructions, so they are loaded
+ * Folder trust: a project's own AGENTS.md, .agents/rules, skills and commands are instructions, so they are loaded
  * only from trusted folders (or with KARSA_TRUST_PROJECT=1 for this run). Warns once when
  * something would have been loaded.
  */
 export function resolveFolderTrust(opts: {
   cwd: string;
   home: string;
-  deps: Pick<CliDeps, "env" | "platform">;
+  deps: Pick<CliDeps, "env" | "platform" | "homedir">;
   onWarning: (message: string) => void;
 }): FolderTrust {
   const { cwd, home, deps, onWarning } = opts;
-  const root = findGitRoot(cwd) ?? cwd;
+  const homedir = deps.homedir ?? osHomedir();
+  const root = findTrustRoot(cwd, homedir);
   const quotedRoot = /\s/.test(root) ? `"${root}"` : root;
   const trusted = deps.env.KARSA_TRUST_PROJECT === "1" || isFolderTrusted(home, root, deps.platform);
   if (!trusted) {
-    const found = inspectProjectTrustFiles(cwd);
-    if (found.instructions || found.rules || found.skills) {
+    const found = inspectProjectTrustFiles(cwd, homedir);
+    if (found.instructions || found.rules || found.skills || found.commands) {
       onWarning(
-        `Project instructions/skills in ${root} are not loaded because this folder is not trusted. ` +
+        `Project instructions/skills/commands in ${root} are not loaded because this folder is not trusted. ` +
           `Run \`karsa trust ${quotedRoot}\` to trust it, or set KARSA_TRUST_PROJECT=1 for this run.`,
       );
     }
@@ -70,7 +85,7 @@ export function resolveFolderTrust(opts: {
 }
 
 /** What `doctor` and `setup` tell a memory provider about where a server of the user's may start. */
-export function serverFolders(deps: Pick<CliDeps, "cwd" | "env" | "platform">, home: string): ServerFolders {
+export function serverFolders(deps: Pick<CliDeps, "cwd" | "env" | "platform" | "homedir">, home: string): ServerFolders {
   const { trusted } = resolveFolderTrust({ cwd: deps.cwd, home, deps, onWarning: () => {} });
   return { trusted, neutralDir: mcpNeutralDir(home) };
 }

@@ -3,6 +3,7 @@ import path from "node:path";
 import type { PermissionMode } from "../config";
 import type { ToolCallInfo } from "../core/hooks";
 import {
+  changesNoFile,
   commandHasPrefix,
   extractPrefix,
   gitPrintsContent,
@@ -11,14 +12,24 @@ import {
   isCompound,
   isReadOnlyCommand,
   listedOperands,
+  MAX_CHECKED_COMMAND,
   mayPrintGitContent,
   mentionsSecretPath,
   readOnlyOperands,
   runsGit,
   tokenize,
+  writingText,
 } from "./bash-analysis";
-import { bashLinks, type LinkedWord } from "./bash-links";
-import { isProtected, isProtectedTarget } from "./protected";
+import { bashLinks, bashPaths, type LinkedWord } from "./bash-links";
+import {
+  guardedNames,
+  isAgentConfigPath,
+  isAgentConfigTarget,
+  isProtected,
+  isProtectedTarget,
+  namesAgentConfig,
+  namesProtected,
+} from "./protected";
 import { isInsideCwd, resolveConfigRules, resolveRealTarget, type MatchContext, type Platform, type Rule } from "./rules";
 import { blockingFindings, hasScanFindings } from "./shell-scan";
 import type { SavedRule } from "./store";
@@ -60,6 +71,8 @@ export interface PolicyContext {
    * it runs in tracks a secret-looking file. Without it only an explicit allow covers such a command.
    */
   gitContentSafe?: boolean;
+  /** Instruction files beyond AGENTS.md and CLAUDE.md: the configured names and the files they import. */
+  instructionFiles?: readonly string[];
 }
 
 export type Verdict =
@@ -88,6 +101,10 @@ export interface Decision {
 }
 
 export const REPO_EXEC_REASON = "this git repository can run its own programs and the folder is not trusted";
+export const AGENT_CONFIG_REASON =
+  "it may change agent instructions or config (.agents/, AGENTS.md, CLAUDE.md, [instructions] files), which only a one-time answer or a [[permissions.rules]] entry allows";
+export const PROTECTED_WRITE_REASON =
+  "it may write into a .git folder or Karsa's data folder, which no session grant, saved rule or auto mode covers";
 const OUTSIDE_REASON = "a file argument leads outside the working folder or to a secret file";
 const GIT_CONTENT_REASON = "this prints file contents and the repository tracks secret-looking files (or they could not be listed)";
 
@@ -138,6 +155,29 @@ const PLAN_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
 export const PLAN_MODE_DENY_REASON = "plan mode: describe the plan; do not change anything";
 
 type Folders = Pick<PolicyContext, "cwd" | "platform">;
+
+/** Where a write is never covered by a shortcut: agent instructions and config, or `.git` and Karsa's data folder. */
+export type GuardedWrite = "agent-config" | "protected";
+
+/**
+ * Which of these this call may write into. A bash command counts when it names such a path (through a
+ * pattern or a link too) and some part of it may change files. Agent config, the stricter of the two
+ * (no `--allow` flag opens it either), wins when both apply.
+ */
+export function guardedWrite(call: ToolCallInfo, ctx: Folders & Pick<PolicyContext, "instructionFiles">): GuardedWrite | undefined {
+  const { action, resource } = actionAndResource(call);
+  const { cwd, platform, instructionFiles: names = [] } = ctx;
+  if (WRITE_ACTIONS.has(action)) {
+    if (isAgentConfigTarget(resource, cwd, platform, names)) return "agent-config";
+    return isProtectedTarget(resource, cwd, platform) ? "protected" : undefined;
+  }
+  if (action !== "bash") return undefined;
+  const written = writingText(resource);
+  if (changesNoFile(written)) return undefined;
+  const paths = bashPaths(written, cwd, platform, guardedNames(names));
+  if (paths.some((file) => namesAgentConfig(file, cwd, platform, names))) return "agent-config";
+  return paths.some((file) => namesProtected(file, cwd, platform)) ? "protected" : undefined;
+}
 
 const endsAtSecret = (link: LinkedWord): boolean => link.target === undefined || isSecretPath(link.target);
 
@@ -226,21 +266,19 @@ function readWithheld(resource: string, ctx: PolicyContext): string | undefined 
 /** Whether a session grant for this tool may cover this call (the grant itself is checked by the caller). */
 export function sessionGrantApplies(
   call: ToolCallInfo,
-  ctx: Pick<PolicyContext, "irreversibleTools" | "repoExecConfig" | "gitContentSafe"> & Partial<Folders>,
+  ctx: Pick<PolicyContext, "irreversibleTools" | "repoExecConfig" | "gitContentSafe" | "instructionFiles"> & Partial<Folders>,
 ): boolean {
   if (ctx.irreversibleTools.has(call.name)) return false;
   if (isGuardedSkillCall(call)) return false;
   const { action, resource } = actionAndResource(call);
+  const { cwd, platform, instructionFiles = [] } = ctx;
+  if (cwd !== undefined && platform !== undefined) {
+    if (guardedWrite(call, { cwd, platform, instructionFiles }) !== undefined) return false;
+  } else if (WRITE_ACTIONS.has(action) && (isAgentConfigPath(resource, instructionFiles) || isProtected(resource))) return false;
   if (action === "bash" && hasScanFindings(resource)) return false; // suspicious shapes are confirmed one by one
   if (action === "bash") return secretReach(resource, ctx) === undefined && !(ctx.repoExecConfig && runsGit(resource));
   if (action === "read" || action === "write" || action === "edit") {
-    const protectedWrite = WRITE_ACTIONS.has(action);
-    if (ctx.cwd !== undefined && ctx.platform !== undefined) {
-      if (protectedWrite && isProtectedTarget(resource, ctx.cwd, ctx.platform)) return false;
-      return !targetIsSecret(resource, ctx.cwd, ctx.platform);
-    }
-    if (protectedWrite && isProtected(resource)) return false;
-    return !isSecretPath(resource);
+    return cwd !== undefined && platform !== undefined ? !targetIsSecret(resource, cwd, platform) : !isSecretPath(resource);
   }
   return true;
 }
@@ -253,6 +291,12 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
   const { action, resource } = actionAndResource(call);
   const irreversible = ctx.irreversibleTools.has(call.name);
   const match: MatchContext = { cwd: ctx.cwd, platform: ctx.platform };
+
+  // 0. A command too long to analyse is refused before anything looks at it.
+  if (action === "bash" && resource.length > MAX_CHECKED_COMMAND) {
+    const why = `this command is too long to be checked (${resource.length} characters, at most ${MAX_CHECKED_COMMAND}); write long text with the write tool, or split the command`;
+    return { step: "hard-deny", verdict: deny(why) };
+  }
 
   // 1. Hard deny, then the shell scan's blocking findings (download-and-run shapes and
   // redirections onto secret files). A block wins over every allow below, config included.
@@ -298,11 +342,16 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
   const isStrict = mode === "strict";
 
   // 3. --allow flags and auto / --allow-all. (A skill delete still asks: neither a session grant nor
-  // auto covers it; an explicit tool allow or config rule still can.)
-  if (ctx.allow.some((v) => matchesAllowFlag(v, call, action, resource, ctx))) return { step: "allow-flag", verdict: allow("explicit") };
-  // auto / --allow-all does not cover a write into `.git/` or Karsa's data folder, nor a command that
-  // reaches a secret file: those always ask.
-  const protectedWrite = WRITE_ACTIONS.has(action) && isProtectedTarget(resource, ctx.cwd, ctx.platform);
+  // auto covers it; an explicit tool allow or config rule still can. Only a config rule, not a flag,
+  // opens a change to agent config.)
+  const guarded = guardedWrite(call, ctx);
+  const agentConfig = guarded === "agent-config";
+  if (!agentConfig && ctx.allow.some((v) => matchesAllowFlag(v, call, action, resource, ctx))) {
+    return { step: "allow-flag", verdict: allow("explicit") };
+  }
+  // auto / --allow-all does not cover a write into `.git/`, Karsa's data folder or agent config, nor a
+  // command that reaches a secret file: those always ask.
+  const protectedWrite = guarded !== undefined;
   const auto = (ctx.allowAll || mode === "auto") && !isStrict;
   const secretCommand = auto && action === "bash" ? secretReach(resource, ctx) : undefined;
   if (auto && !irreversible && !isGuardedSkillCall(call) && !protectedWrite && !secretCommand) {
@@ -311,7 +360,7 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
 
   // 4. Saved "always" rules. Skipped in `strict` mode; warned bash shapes never ride on saved prefixes.
   const scanFlagged = action === "bash" && hasScanFindings(resource);
-  if (!isStrict && !scanFlagged && ctx.saved.some((r) => matchesSaved(r, call, action, resource, ctx))) {
+  if (!isStrict && !scanFlagged && !protectedWrite && ctx.saved.some((r) => matchesSaved(r, call, action, resource, ctx))) {
     return { step: "saved-rule", verdict: allow("saved") };
   }
 
@@ -349,11 +398,13 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
 
   // 7. Ask.
   let reason = withheld;
-  if (action === "bash" && ctx.repoExecConfig && runsGit(resource)) reason = REPO_EXEC_REASON;
+  // First: the hints below name `--allow`, which does not open these.
+  if (agentConfig) reason = AGENT_CONFIG_REASON;
+  else if (action === "bash" && ctx.repoExecConfig && runsGit(resource)) reason = REPO_EXEC_REASON;
   else if (secretCommand !== undefined) {
     const prefix = extractPrefix(resource);
     reason = `${secretCommand}, which auto mode does not cover; allow it with ${prefix && !isCompound(resource) ? `--allow "${prefix.join(" ")}" or ` : ""}a [[permissions.rules]] entry for bash`;
-  }
+  } else if (action === "bash" && protectedWrite) reason = PROTECTED_WRITE_REASON;
   return { step: "default", verdict: { kind: "ask", ...(reason !== undefined ? { reason } : {}) } };
 }
 
@@ -407,6 +458,7 @@ export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule 
   const { action, resource } = actionAndResource(call);
   if (ctx.irreversibleTools.has(call.name)) return null;
   if (isGuardedSkillCall(call)) return null; // never offered: a delete is confirmed every time
+  if (guardedWrite(call, ctx) !== undefined) return null; // nor for `.git`, Karsa's data folder or agent config
   if (action === "bash" && hasScanFindings(resource)) return null; // never offered for scanned shapes
   if (action === "bash") {
     // A saved prefix never covers these, so it is not offered.
@@ -416,10 +468,7 @@ export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule 
     return prefix ? { kind: "bash_prefix", prefix: prefix.join(" ") } : null;
   }
   if (action === "read") return null;
-  if (action === "write" || action === "edit") {
-    if (isProtectedTarget(resource, ctx.cwd, ctx.platform)) return null; // `.git/**` is confirmed one call at a time
-    return { kind: "tool_in_cwd", tool: call.name, cwd: ctx.cwd };
-  }
+  if (action === "write" || action === "edit") return { kind: "tool_in_cwd", tool: call.name, cwd: ctx.cwd };
   return { kind: "tool", tool: call.name };
 }
 

@@ -2,10 +2,11 @@
 // over the budget keeps whole sections and lists the rest, so nothing disappears without a trace.
 
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { homedir as osHomedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isSecretPath, realExistingSync } from "../core";
 import type { ContextProvider } from "../core/hooks";
-import { findGitRoot } from "./environment";
+import { findGitRoot, findTrustRoot } from "./environment";
 
 export const MAX_INSTRUCTIONS_CHARS = 40_000;
 export const INSTRUCTION_FILES: readonly string[] = ["AGENTS.md", "CLAUDE.md"];
@@ -40,12 +41,18 @@ function readable(root: string, candidate: string): string | undefined {
 
 /**
  * Nearest instruction file from cwd upward, stopping at the git root; cwd only when there is no git
- * root. In each folder the first name of `files` that exists wins.
+ * root (or it is a git-managed home folder above). In each folder the first name of `files` that
+ * exists wins.
  */
-export function findProjectInstructions(cwd: string, files: readonly string[] = INSTRUCTION_FILES): string | undefined {
+export function findProjectInstructions(
+  cwd: string,
+  files: readonly string[] = INSTRUCTION_FILES,
+  homedir: string = osHomedir(),
+): string | undefined {
   const realCwd = realExistingSync(cwd);
   if (realCwd === undefined) return undefined;
-  const root = findGitRoot(realCwd);
+  const gitRoot = findGitRoot(realCwd);
+  const root = gitRoot !== undefined && findTrustRoot(realCwd, homedir) === gitRoot ? gitRoot : undefined;
   const boundary = root ?? realCwd;
   let dir = root === undefined ? resolve(cwd) : realCwd;
   for (;;) {
@@ -68,17 +75,44 @@ interface Part {
   lines: string[];
 }
 
+/** The import lines of a file: those outside code fences. */
+function importLines(lines: readonly string[]): { index: number; target: string }[] {
+  const found: { index: number; target: string }[] = [];
+  let fenced = false;
+  for (const [index, line] of lines.entries()) {
+    if (FENCE_RE.test(line)) fenced = !fenced;
+    const target = fenced ? undefined : IMPORT_RE.exec(line)?.[1];
+    if (target !== undefined) found.push({ index, target });
+  }
+  return found;
+}
+
+/**
+ * The files behind the project instructions, for the permission gate: the instruction file, what it
+ * imports (a file not made yet included) and where links among them lead.
+ */
+export function projectInstructionFiles(cwd: string, files?: readonly string[], homedir?: string): string[] {
+  const path = findProjectInstructions(cwd, files, homedir);
+  if (path === undefined) return [];
+  let imported: string[] = [];
+  try {
+    imported = importLines(readFileSync(path, "utf8").split("\n")).map((i) => resolve(dirname(path), i.target));
+  } catch {
+    // Unreadable now: the file itself is still named.
+  }
+  return [path, ...imported].flatMap((file) => {
+    const real = realExistingSync(file);
+    return real === undefined || real === file ? [file] : [file, real];
+  });
+}
+
 /** The file as parts, with each import line (one level deep) replaced by the imported file. */
 function expand(path: string, boundary: string): Part[] {
   const loaded = new Set([realExistingSync(path)]);
   const lines = readFileSync(path, "utf8").split("\n");
   const parts: Part[] = [];
   let start = 0;
-  let fenced = false;
-  for (const [i, line] of lines.entries()) {
-    if (FENCE_RE.test(line)) fenced = !fenced;
-    const target = fenced ? undefined : IMPORT_RE.exec(line)?.[1];
-    if (target === undefined) continue;
+  for (const { index: i, target } of importLines(lines)) {
     const candidate = resolve(dirname(path), target);
     const real = readable(boundary, candidate);
     if (real === undefined || loaded.has(real)) continue;
@@ -174,6 +208,7 @@ export function createProjectInstructionsProvider({
   trusted = false,
   files = INSTRUCTION_FILES,
   maxChars = MAX_INSTRUCTIONS_CHARS,
+  homedir = osHomedir(),
 }: {
   cwd: string;
   /** Must be `true` for a project's instructions to load (fail-closed by default). */
@@ -181,14 +216,15 @@ export function createProjectInstructionsProvider({
   /** File names looked for in each folder; the first that exists wins. */
   files?: readonly string[];
   maxChars?: number;
+  /** A git-managed home folder is not the root of its sub-folders. Default `os.homedir()`. */
+  homedir?: string | undefined;
 }): ContextProvider {
   return {
     async blocks() {
       if (!trusted) return [];
-      const path = findProjectInstructions(cwd, files);
+      const path = findProjectInstructions(cwd, files, homedir);
       if (path === undefined) return [];
-      const real = realExistingSync(cwd)!;
-      const root = findGitRoot(real) ?? real;
+      const root = findTrustRoot(realExistingSync(cwd)!, homedir);
       let parts: Part[];
       try {
         parts = expand(path, root);

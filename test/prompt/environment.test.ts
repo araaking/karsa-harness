@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createEnvironmentProvider, findGitRoot } from "../../src/prompt";
+import { createEnvironmentProvider, findGitRoot, findTrustRoot } from "../../src/prompt";
 
 const dirs: string[] = [];
 function tmp(): string {
@@ -53,5 +53,44 @@ describe("environment provider", () => {
     const root = tmp();
     writeFileSync(join(root, ".git"), "gitdir: elsewhere");
     expect(findGitRoot(root)).toBe(root);
+  });
+});
+
+describe("trust root (IMP-29)", () => {
+  test("a git-managed home is the root of nothing but itself", () => {
+    const home = tmp();
+    mkdirSync(join(home, ".git"));
+    const download = join(home, "Downloads", "x");
+    mkdirSync(download, { recursive: true });
+    expect(findTrustRoot(download, home)).toBe(download);
+    expect(findTrustRoot(home, home)).toBe(home);
+  });
+
+  test("a project inside it keeps its own git root", () => {
+    const home = tmp();
+    mkdirSync(join(home, ".git"));
+    const project = join(home, "code", "p");
+    mkdirSync(join(project, ".git"), { recursive: true });
+    mkdirSync(join(project, "src"));
+    expect(findTrustRoot(join(project, "src"), home)).toBe(project);
+  });
+
+  test("a git root elsewhere and a folder without git are as before", () => {
+    const home = tmp();
+    const root = tmp();
+    mkdirSync(join(root, ".git"));
+    mkdirSync(join(root, "a"));
+    expect(findTrustRoot(join(root, "a"), home)).toBe(root);
+    const plain = tmp();
+    if (findGitRoot(plain) === undefined) expect(findTrustRoot(plain, home)).toBe(plain);
+  });
+
+  test("a linked spelling of home is still home", () => {
+    const home = tmp();
+    mkdirSync(join(home, ".git"));
+    mkdirSync(join(home, "x"));
+    const alias = join(tmp(), "alias");
+    symlinkSync(home, alias, "junction");
+    expect(findTrustRoot(join(home, "x"), alias)).toBe(join(home, "x"));
   });
 });

@@ -33,6 +33,8 @@ export interface ContextInputs {
   projectTrusted: boolean;
   /** `[instructions]` of the config: file names and character budget. */
   instructions?: { files: readonly string[]; maxChars: number } | undefined;
+  /** The user's home folder, which is not the project root of the folders under it. */
+  homedir?: string | undefined;
   memoryProvider?: ContextProvider | undefined;
 }
 
@@ -52,7 +54,9 @@ export function createContextProviderSet(inputs: ContextInputs): (skills: Skills
       now: () => new Date(inputs.now()),
       ...(inputs.platform ? { platform: inputs.platform } : {}),
     }),
-    createProjectInstructionsProvider({ cwd: inputs.cwd, trusted: inputs.projectTrusted, ...inputs.instructions }),
+    createProjectInstructionsProvider({
+      cwd: inputs.cwd, trusted: inputs.projectTrusted, homedir: inputs.homedir, ...inputs.instructions,
+    }),
   ];
   if (inputs.memoryProvider) fixed.push(inputs.memoryProvider);
   return (skills) => (skills ? [...fixed, skills.contextProvider] : [...fixed]);

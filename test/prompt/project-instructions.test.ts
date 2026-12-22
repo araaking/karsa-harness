@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createProjectInstructionsProvider, MAX_INSTRUCTIONS_CHARS } from "../../src/prompt";
+import { createProjectInstructionsProvider, findProjectInstructions, MAX_INSTRUCTIONS_CHARS, projectInstructionFiles } from "../../src/prompt";
 
 const dirs: string[] = [];
 function tmp(): string {
@@ -173,5 +173,41 @@ describe("over the budget", () => {
       expect(block.includes(`## ${name}`) || block.includes(`- ${name} (AGENTS.md:${lineOf(name)})`)).toBe(true);
     }
     expect(block.indexOf("## GIT OPERATIONS")).toBeLessThan(block.indexOf("## BOUNDARIES"));
+  });
+});
+
+describe("the files behind the instructions", () => {
+  test("names the loaded file, what it imports (made or not) and where links lead", () => {
+    const root = tmp();
+    mkdirSync(join(root, ".git"));
+    mkdirSync(join(root, "docs"));
+    writeFileSync(join(root, "docs", "real.md"), "@rules.md\n@later.md\n```\n@fenced.md\n```\n");
+    writeFileSync(join(root, "docs", "rules.md"), "x");
+    symlinkSync(join(root, "docs", "real.md"), join(root, "AGENTS.md"));
+    const files = projectInstructionFiles(root);
+    // Imports resolve from the folder the instruction file is found in, not from a link's target.
+    expect(files).toContain(join(root, "AGENTS.md"));
+    expect(files).toContain(join(root, "docs", "real.md"));
+    expect(files).toContain(join(root, "rules.md"));
+    expect(files).toContain(join(root, "later.md"));
+    expect(files).not.toContain(join(root, "fenced.md"));
+  });
+
+  test("none without an instruction file", () => {
+    const root = tmp();
+    mkdirSync(join(root, ".git"));
+    expect(projectInstructionFiles(root)).toEqual([]);
+  });
+
+  test("a git-managed home does not lend its instructions to a sub-folder", async () => {
+    const home = tmp();
+    mkdirSync(join(home, ".git"));
+    writeFileSync(join(home, "AGENTS.md"), "home rules");
+    const sub = join(home, "Downloads");
+    mkdirSync(sub);
+    const blocks = (cwd: string) => createProjectInstructionsProvider({ cwd, trusted: true, homedir: home }).blocks();
+    expect(await blocks(sub)).toEqual([]);
+    expect((await blocks(home))[0]).toContain("home rules");
+    expect(findProjectInstructions(sub, undefined, home)).toBeUndefined();
   });
 });

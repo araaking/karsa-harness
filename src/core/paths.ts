@@ -23,7 +23,7 @@ export function isSecretPath(p: string): boolean {
 }
 
 /** Lowercased, trailing dots/spaces removed (Windows ignores them), to compare one path segment. */
-function segmentKey(seg: string): string {
+export function segmentKey(seg: string): string {
   return seg.replace(/[. ]+$/, "").toLowerCase();
 }
 

@@ -15,7 +15,7 @@ export type {
   TurnSnapshot,
 } from "./hooks";
 export { CONTEXT_LIMIT_FRACTION, estimateToolSpecsTokens, INTERRUPTED_TEXT, minifyToolParameters } from "./loop";
-export { isProtectedPath, isSecretPath, realExistingSync } from "./paths";
+export { isProtectedPath, isSecretPath, realExistingSync, segmentKey } from "./paths";
 export {
   conversationItems,
   parseSessionLog,

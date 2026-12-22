@@ -169,10 +169,11 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       tools: toolset.all, memoryTools: memorySession.tools, skillsEnabled: toolset.skills !== undefined,
       gateObserver: opts.gateObserver, checkpoints, isPlanMode: () => planMode,
       getPermissionMode: () => currentPermissionMode, folderTrusted: trust.trusted, onWarning,
+      instructionNames: config.instructions.files, homedir: deps.homedir,
     });
     const providersFor = createContextProviderSet({
       cwd, additionalCwds: opts.additionalCwds, shellPath: config.bash.shell, env: deps.env, now: deps.now,
-      platform: deps.platform, projectTrusted: trust.trusted, instructions: config.instructions,
+      platform: deps.platform, projectTrusted: trust.trusted, instructions: config.instructions, homedir: deps.homedir,
       memoryProvider: memorySession.contextProvider,
     });
     const agentRef: { agent?: Agent } = {};

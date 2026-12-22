@@ -67,7 +67,7 @@ function printUntrusted(ui: ChatUi, root: string): void {
     renderCallout(
       "amber",
       "Untrusted folder",
-      [`Project instructions/skills skipped for this session. Run \`karsa trust ${shortCwd(root, ui.deps.homedir)}\` anytime.`],
+      [`Project instructions/skills/commands skipped for this session. Run \`karsa trust ${shortCwd(root, ui.deps.homedir)}\` anytime.`],
       true,
       getColumns(ui.deps.stdout as TtyOutStream),
     ),

@@ -7,6 +7,33 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Security — agent instructions and config, folder trust (F0-03: BUG-49, BUG-71, IMP-29)
+
+**Behaviour that changes:** writing agent instructions or config always asks (and `karsa run` denies it),
+bash writes into `.git` or Karsa's data folder always ask, a bash command over 131,072 characters is
+refused, and a `$HOME` kept in git no longer covers the folders under it.
+
+- **Edit permission could become code execution** (BUG-49): under `auto-edit`, `auto`, a session grant or
+  a saved folder rule the model could write `.agents/mcp.toml` (spawned at the next start in a trusted
+  folder), skills, rules, commands or `AGENTS.md` without a question. Writes into any `.agents/` folder,
+  `AGENTS.md`, `CLAUDE.md`, the `[instructions] files` and the files they `@import` now offer only *Allow
+  once*; no session grant, saved rule, `auto`, `--allow-all` or `--allow` flag covers them, and unattended
+  runs deny them. A `[[permissions.rules]]` allow entry opens them (decision K2). Bash commands that name
+  them (also through a link or glob) and may change files are asked the same way. This is best effort,
+  not a sandbox: a script or `git checkout` can still change these files.
+- **Bash could write into `.git` or Karsa's data folder without a question** (same escalation as BUG-49):
+  `echo x >> .git/config`, `cp f .git/hooks/pre-commit` or a write into `~/.karsa` ran under `auto`,
+  `--allow-all`, a session grant or a saved prefix. They now ask every time and unattended runs deny
+  them, like the file tools; a config rule or an `--allow` flag still opens them. Reading (`cat
+  .git/HEAD`, `git status`) is unchanged.
+- **A bash command longer than 131,072 characters is refused** without being analysed (a 1 MB heredoc
+  took several seconds to check); Linux cannot start one that long anyway. Use the `write` tool for long
+  text. The body of a heredoc that only goes into a file is no longer read as a list of write targets.
+- A project with only `.agents/commands` now gets the trust prompt and the warning (BUG-71).
+- **A `$HOME` kept in git was the trust root of every folder without its own `.git`** (IMP-29): such a
+  folder is now trusted, and reads its `AGENTS.md`, on its own. **Action needed** if you relied on
+  trusting `$HOME`: run `karsa trust` in those folders.
+
 ### Security — launcher and environment isolation (F0-01: BUG-61, BUG-62, IMP-23, IMP-24)
 
 **Action needed:** if you installed `karsa` with `scripts/install.ps1`, or `~/.bun/bin/karsa` is a shim

@@ -2,7 +2,7 @@
 
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
-import { findGitRoot } from "../../../prompt";
+import { findTrustRoot } from "../../../prompt";
 import { stripTerminalControls } from "../../../shared/terminal-text";
 import { formatListedSession, listStoredSessions } from "../../store/session-list";
 import { createChatAsk } from "./chat-ask";
@@ -285,7 +285,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         ui.exitCode = 130;
         break;
       }
-      const targetRoot = findGitRoot(targetCwd) ?? targetCwd;
+      const targetRoot = findTrustRoot(targetCwd, deps.homedir);
       const skippedTrustRoot = trust.skipped.has(targetRoot) ? targetRoot : undefined;
       ui.suppressUntrustedWarning = skippedTrustRoot !== undefined;
 

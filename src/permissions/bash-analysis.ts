@@ -19,6 +19,12 @@ const BLANKET_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 
+/**
+ * A longer command is not analysed (the gate refuses it), which bounds what a check can cost. Linux
+ * cannot start one this long anyway: one argument ends at 128 KiB.
+ */
+export const MAX_CHECKED_COMMAND = 131_072;
+
 /** True when the command contains a shell operator: `;` `|` `&` `>` `<` `$(` backtick or a newline. */
 export function isCompound(command: string): boolean {
   return /[;|&><`\n\r]|\$\(/.test(command);
@@ -471,6 +477,95 @@ export function readOnlyOperands(command: string): string[] | undefined {
 /** The same words for any command the list knows by name and options, risky arguments included. */
 export function listedOperands(command: string): string[] | undefined {
   return listed(command)?.operands;
+}
+
+/** Commands that only print what they read: no option, and no file name a pattern turns into one, makes them write. */
+const PURE_READERS: ReadonlySet<string> = names("cat head tail wc ls du cmp diff stat realpath readlink basename dirname grep");
+/** Other commands that change no file unless redirected (the pure readers and the built-in list aside). */
+const CHANGES_NOTHING: ReadonlySet<string> = names("cd echo printf test [ [[ true false find rg git");
+/** Arguments with which one of them does change files or run a program. */
+const UNLESS: ReadonlyMap<string, RegExp> = new Map([
+  ["find", /^-(?:delete|exec|execdir|ok|okdir|fls|fprint0?|fprintf)$/],
+  ["rg", /^--(?:pre|hostname-bin)(?:=|$)/],
+]);
+/** Commands with such arguments: nothing the shell has yet to expand may become one of them. */
+const NEEDS_LITERAL_WORDS: ReadonlySet<string> = names("find rg git test [ [[ printf");
+/** `if [ -d x ]; then ls`: a shell keyword before a command is not the command. */
+const LEADING_KEYWORDS = /^(?:(?:if|then|elif|else|while|until|do|!)(?:[ \t]+|$))+|^(?:fi|done)$/;
+/** `2>&1`, `>/dev/null`: redirections that write no file. */
+const NO_FILE_REDIRECT = /\d?>&\d(?![^\s;&|()])|(?:\d|&)?>>?\s*\/dev\/null(?![^\s;&|()])/g;
+
+/**
+ * Does every part of this command line leave the working files as they are? Stricter than "not on a
+ * list of writers": anything unknown counts as writing. Where the words lead is not judged here.
+ */
+export function changesNoFile(command: string): boolean {
+  // Judged for the whole line: a substitution is split off from the command it feeds.
+  const expands = /[$`{]/.test(command);
+  return splitSegments(joinLines(command).replace(NO_FILE_REDIRECT, " ")).every((part) => {
+    const segment = part.replace(LEADING_KEYWORDS, "");
+    if (segment === "") return true;
+    if (expands && NEEDS_LITERAL_WORDS.has(tokenize(segment)?.[0] ?? "")) return false;
+    if (listed(segment) !== undefined) return true;
+    if (isCompound(segment)) return false; // a redirect
+    const [first, ...args] = tokenize(segment) ?? [];
+    if (first !== undefined && PURE_READERS.has(first)) return true;
+    if (hasUnquotedGlob(segment) || shellReadsOtherWords(segment)) return false;
+    if (first === undefined || !CHANGES_NOTHING.has(first)) return false;
+    // Of git only what records the files as they are; an option before the subcommand asks.
+    if (first === "git") return args[0] === "add" || args[0] === "commit";
+    const unless = UNLESS.get(first);
+    return !unless || !args.some((a) => unless.test(a));
+  });
+}
+
+/** A file name on a heredoc line: plain, or quoted with nothing in it for the shell to expand. */
+const PLAIN_WORD = String.raw`(?:[\w./~@%+,=:-]+|'[^'\n]*'|"[^"$\\\n\x60]*")`;
+/** `[mkdir -p d &&] cat > file <<'EOF'` and the `tee` spelling: nothing on the line runs what follows. */
+const HEREDOC_TO_FILE = new RegExp(
+  String.raw`^[ \t]*(?:(?:mkdir(?:[ \t]+-p)?|cd)[ \t]+${PLAIN_WORD}[ \t]*&&[ \t]*)*` +
+    String.raw`(?:cat|tee)(?:[ \t]+${PLAIN_WORD}|[ \t]*>>?[ \t]*${PLAIN_WORD})*` +
+    String.raw`[ \t]*<<(-?)[ \t]*(['"]?)([A-Za-z_]\w*)\2(?:[ \t]*>>?[ \t]*${PLAIN_WORD})*[ \t]*$`,
+);
+const MAX_HEREDOC_LINE = 4096;
+
+/**
+ * The command without the bodies of heredocs that only go into a file: text nothing runs, so what it
+ * mentions is not written to. Only statements of that shape at the start count, and only when nothing
+ * after them could run the file; in every other case each line is kept.
+ */
+function withoutFileHeredocs(command: string): string {
+  const lines = command.split("\n");
+  const headers: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] as string;
+    const header = line.length <= MAX_HEREDOC_LINE ? HEREDOC_TO_FILE.exec(line) : null;
+    if (!header) break;
+    const [, dash, quote, delimiter] = header;
+    let end = i + 1;
+    for (; end < lines.length; end++) {
+      const body = lines[end] as string;
+      if ((dash ? body.replace(/^\t+/, "") : body) === delimiter) break;
+      if (!quote && /[$`\\]/.test(body)) return command; // the shell expands this one
+    }
+    if (end === lines.length) return command; // never closed
+    headers.push(line);
+    i = end + 1;
+  }
+  if (headers.length === 0) return command;
+  const rest = lines.slice(i).join("\n");
+  return changesNoFile(rest) ? [...headers, rest].join("\n") : command;
+}
+
+/** A `tar` or `rsync` statement. */
+const EXCLUDING = /((?:^|[;&|\n])[ \t]*(?:tar|rsync)(?=[ \t]))([^;&|<>\n]*)/g;
+/** Its `--exclude`: a name to leave out, never one that is written. */
+const EXCLUDED = /(?<=[ \t])--exclude(?:-dir)?(?:=|[ \t]+)(?:'[^'\n]*'|"[^"$`\\\n]*"|[^\s'"$`\\]+)/g;
+
+/** The part of a command whose words may be written to. */
+export function writingText(command: string): string {
+  return withoutFileHeredocs(command).replace(EXCLUDING, (_, head: string, args: string) => head + args.replace(EXCLUDED, ""));
 }
 
 /** A git command on the built-in list whose output can hold the contents of tracked files. */
