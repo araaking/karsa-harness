@@ -5,7 +5,7 @@ import { rm, stat } from "node:fs/promises";
 import pkg from "../../../../package.json";
 import { ErrorCode, RpcError, sessionNotFound, type HostSession, type McpServerSpec, type OpenParams, type SessionHost } from "../../../acp";
 import type { SessionModeName } from "../../../config";
-import { conversationItems, createFileStateStore, filterSecretEnv, type Tool } from "../../../core";
+import { conversationItems, filterSecretEnv, type FileStateStore, type Tool } from "../../../core";
 import { connectMcpServers, sanitizePart, type McpServerInput } from "../../../mcp";
 import { clientBashTool, clientReadTool, clientWriteTool } from "./acp-client-tools";
 import { findSessionFolder, findStoredSessionDirAnywhere, listStoredSessions, readStoredConversation, readStoredTitle, saveStoredTitle } from "../../store/session-list";
@@ -96,14 +96,13 @@ export function createHost(ctx: HostContext): SessionHost {
 
     await requireFolder(params.cwd);
     const clientServers = await clientMcpInputs(loaded, params);
-    // When the client advertised its fs/terminal, those tools run over ACP instead of locally.
-    const toolOverrides: Tool[] = [];
-    const fileState = createFileStateStore();
-    if (params.clientFs?.canRead) toolOverrides.push(clientReadTool(params.clientFs, params.cwd, fileState));
-    if (params.clientFs?.canWrite) toolOverrides.push(clientWriteTool(params.clientFs, params.cwd, fileState));
-    if (params.clientTerminal) {
-      toolOverrides.push(clientBashTool(params.clientTerminal, params.cwd, loaded.config.bash));
-    }
+    // When the client advertised its fs/terminal, those tools run over ACP instead of locally. Each
+    // agent of the session gets its own set, recording into its own view of what it has read.
+    const toolOverrides = (fileState: FileStateStore): Tool[] => [
+      ...(params.clientFs?.canRead ? [clientReadTool(params.clientFs, params.cwd, fileState)] : []),
+      ...(params.clientFs?.canWrite ? [clientWriteTool(params.clientFs, params.cwd, fileState)] : []),
+      ...(params.clientTerminal ? [clientBashTool(params.clientTerminal, params.cwd, loaded.config.bash)] : []),
+    ];
     const host: KarsaSessionHost = await createSessionHost({
       deps,
       loaded,
@@ -129,8 +128,7 @@ export function createHost(ctx: HostContext): SessionHost {
             takenNames,
           }),
         gateObserver: params.onGateDecision,
-        ...(toolOverrides.length > 0 ? { toolOverrides } : {}),
-        fileState,
+        toolOverrides,
         ...(params.clientFs?.canWrite ? { clientDelegatedFs: true } : {}),
         ...(params.additionalDirectories !== undefined
           ? { additionalCwds: params.additionalDirectories }

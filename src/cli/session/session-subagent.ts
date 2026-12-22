@@ -35,6 +35,8 @@ export interface SubagentRunnerInputs {
   windowOf: (model: string) => number | undefined;
   /** The parent's tools minus `subagent`, read at run time (they follow mode switches). */
   childTools: () => Tool[];
+  /** A new `read`/`write`/`edit` set: one child's record of what it has read, shared with nobody. */
+  ownFileTools: () => Tool[];
   mode: () => SessionModeName;
   gate: () => Hooks["beforeToolCall"] | undefined;
   verifyHook?: Hooks["afterToolCall"] | undefined;
@@ -89,8 +91,11 @@ export function buildSubagentRunner(inputs: SubagentRunnerInputs): RunSubagent {
     const childMaxCost = maxCost === undefined ? undefined : Math.max(0, maxCost - (used ?? 0));
     let overBudget = false;
     let calls = 0;
+    // Tools that keep state about this conversation are the child's own: the parent's would tell the
+    // child (and be told by it) what was read and what is left to do.
+    const own = new Map([...inputs.ownFileTools(), createTodoTool()].map((t) => [t.name, t]));
     const childTools = filterToolsForMode(
-      inputs.childTools().map((t) => (t.name === "todo" ? createTodoTool() : t)),
+      inputs.childTools().map((t) => own.get(t.name) ?? t),
       inputs.mode(),
     );
     // The child has its own history, so it is shown the rules on its own.

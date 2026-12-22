@@ -126,10 +126,12 @@ async function applyEdit(
   if (!decoded.ok) {
     return errorResult(`${abs} is not valid UTF-8; edit refuses to rewrite it (use bash for binary-safe changes).`);
   }
+  let partlyRead = false;
   if (fileState) {
     const status = fileState.check(abs, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, hash: hashContent(raw) });
     const problem = fileStateProblem(status, abs, "edit");
     if (problem) return errorResult(problem, { reason: "file_state", status });
+    partlyRead = status === "partial";
   }
   const content = decoded.text;
   const bom = decoded.bom;
@@ -222,7 +224,7 @@ async function applyEdit(
     if (e instanceof StaleFileError) return errorResult(e.message, { reason: "file_state", status: "stale" });
     return errorResult(`Cannot write ${abs}: ${errorMessage(e)}`);
   }
-  if (fileState) await recordOwnWrite(fileState, abs, finalText);
+  if (fileState) await recordOwnWrite(fileState, abs, finalText, partlyRead);
 
   const fuzzyTier = (t: Tier) => (t === "indent" ? { fuzzy: "indent" as const } : {});
   const tierNote = (tiers: Tier[]): string => {

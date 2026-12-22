@@ -7,12 +7,12 @@ import {
   DEFAULT_MODE, DEFAULT_SUBAGENT, mcpNeutralDir, permissionsPath,
   sessionDir, sessionLogPath, sessionOutputsDir, type PermissionMode, type SessionModeName, type SubagentConfig,
 } from "../../config";
-import { createFileSink, createFileStateStore, type Agent, type FileSink } from "../../core";
+import { createFileSink, createFileStateStore, type Agent, type FileSink, type FileStateStore, type Tool } from "../../core";
 import { costOf } from "../../llm";
 import { startMemory, type MemorySession } from "../../memory";
 import { createPathRules } from "../../prompt";
 import { createLiveGroups, liveBashGroups } from "../../shared/live-groups";
-import { createAskUserTool, createTools } from "../../tools";
+import { createAskUserTool, createFileTools, createTools } from "../../tools";
 import type { McpTools } from "../../mcp";
 import { composeAfterToolCall } from "./after-tool";
 import { makeMemoryProvider } from "./config-loader";
@@ -111,6 +111,10 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
 
     // `cmd &` process groups of this session: killed in stop() and, via the parent, at process exit.
     const bashGroups = createLiveGroups({ parent: liveBashGroups });
+    // Each agent has its own record of what it has read (edit/write check it): the main one here, and a
+    // new one for every other agent, whose history is not the main one's.
+    const overridesFor = (fileState: FileStateStore) => new Map((opts.toolOverrides?.(fileState) ?? []).map((t) => [t.name, t]));
+    const fileState = createFileStateStore(); // empty again after a resume
     const created = createTools({
       cwd,
       outputsDir,
@@ -125,11 +129,18 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       },
       baseEnv: shellBaseEnv(deps.env, hiddenEnv),
       ...(resume ? { resumeMessages: resume.replay.messages } : {}),
-      fileState: opts.fileState ?? createFileStateStore(), // per session; empty again after a resume
+      fileState,
       maxImageBytes: imageByteLimitForConfig(config),
     });
-    const overridesByName = new Map((opts.toolOverrides ?? []).map((t) => [t.name, t]));
-    const base = created.map((t) => overridesByName.get(t.name) ?? t);
+    const delegated = overridesFor(fileState);
+    const base = created.map((t) => delegated.get(t.name) ?? t);
+    const ownFileTools = (): Tool[] => {
+      const own = createFileStateStore();
+      const replaced = overridesFor(own);
+      return createFileTools({ cwd, outputsDir, fileState: own, maxImageBytes: imageByteLimitForConfig(config) }).map(
+        (t) => replaced.get(t.name) ?? t,
+      );
+    };
 
     // The subagent tool exists before the gate (so it is a known tool) but its runner is wired
     // after the gate and the system prompt exist.
@@ -212,7 +223,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       config, subagent: subagentCfg, sessionId, cwd, system, parent: () => agentRef.agent, defaultModel: model,
       mainLlm: llm, primaryLlm: primary, wrapFallbacks,
       clientForModel: (m) => buildClient(buildVariantLlmConfig(config.llm, { model: m }), apiKey),
-      windowOf, childTools: () => toolset.childTools, mode: () => currentMode, gate: () => gate,
+      windowOf, childTools: () => toolset.childTools, ownFileTools, mode: () => currentMode, gate: () => gate,
       overSpendCap: (childrenCost) => overCap?.((ledger?.pending() ?? 0) + childrenCost),
       verifyHook, pathRules, batches, compactWith, priceOverrides: overrides, now: deps.now, onPlan: opts.onPlan, onWarning,
     });
@@ -237,7 +248,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       if (event.type === "compaction") pathRules.reset();
     });
 
-    const readTool = base.find((t) => t.name === "read");
+    const readTool = ownFileTools().find((t) => t.name === "read");
     if (!readTool) throw new Error("internal: the read tool is missing");
     const reviewKit = buildReviewKit({
       config,

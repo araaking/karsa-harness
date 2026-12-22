@@ -32,26 +32,41 @@ export interface CreateToolsOptions {
   /** A resumed history to reseed the todo list from (its last recorded todo state wins). */
   resumeMessages?: readonly Message[];
   /**
-   * Freshness tracker shared by read/edit/write (one per session): edit and write refuse an existing file the
-   * model has not read, or that changed on disk since it did. Omitted = no check.
+   * Freshness tracker shared by read/edit/write (one per agent): edit and write refuse an existing file the
+   * model has not read, or that changed on disk since it did; write also refuses one it only read in part.
+   * Omitted = no check.
    */
   fileState?: FileStateStore;
   /** Maximum decoded size for image files returned by `read` (default 20 MB; 5 MB for Anthropic). */
   maxImageBytes?: number;
 }
 
-export function createTools(options: CreateToolsOptions): Tool[] {
+export type FileToolsOptions = Pick<CreateToolsOptions, "cwd" | "outputsDir" | "fileState" | "maxImageBytes">;
+
+/**
+ * `read`, `write` and `edit` over ONE freshness view. Each agent gets its own set and its own
+ * `fileState`: what one model has read says nothing about what another has.
+ */
+export function createFileTools(options: FileToolsOptions): Tool[] {
   const { cwd, outputsDir } = options;
-  const todoSeed = options.resumeMessages ? todoEntriesFromMessages(options.resumeMessages) : undefined;
+  const state = options.fileState ? { fileState: options.fileState } : {};
   return [
     createReadTool({
       cwd,
       outputsDir,
-      ...(options.fileState ? { fileState: options.fileState } : {}),
+      ...state,
       ...(options.maxImageBytes !== undefined ? { maxImageBytes: options.maxImageBytes } : {}),
     }),
-    createWriteTool({ cwd, ...(options.fileState ? { fileState: options.fileState } : {}) }),
-    createEditTool({ cwd, ...(options.fileState ? { fileState: options.fileState } : {}) }),
+    createWriteTool({ cwd, ...state }),
+    createEditTool({ cwd, ...state }),
+  ];
+}
+
+export function createTools(options: CreateToolsOptions): Tool[] {
+  const { cwd, outputsDir } = options;
+  const todoSeed = options.resumeMessages ? todoEntriesFromMessages(options.resumeMessages) : undefined;
+  return [
+    ...createFileTools(options),
     createBashTool({ cwd, outputsDir, ...options.bash, baseEnv: options.baseEnv }),
     createGrepTool({ cwd }),
     createGlobTool({ cwd }),

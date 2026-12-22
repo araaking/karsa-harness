@@ -2,10 +2,11 @@ import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, normalize, resolve } from "node:path";
 import type { TSchema, Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
-import { hashContent, type FileStateStore } from "../core/file-state";
+import { hashContent, type FileStateStore, type FileStatus } from "../core/file-state";
 import type { ToolResult } from "../core/types";
 import { errnoCode } from "../shared/errors";
 import { stripTerminalControls } from "../shared/terminal-text";
+import { splitLines } from "./truncate";
 
 export function textResult(text: string, details?: unknown): ToolResult {
   return details === undefined
@@ -64,9 +65,15 @@ export function safeFileName(id: string): string {
   return cleaned === "" ? "call" : cleaned;
 }
 
-/** The message for a file the model has not (or no longer validly) read; null when the state is fine. */
-export function fileStateProblem(status: "fresh" | "unread" | "stale", abs: string, verb: "edit" | "overwrite"): string | null {
-  if (status === "fresh") return null;
+/**
+ * The message for a file the model has not (or no longer validly) read; null when the state is fine.
+ * A partly read file may be edited (the model quotes what it replaces) but not overwritten.
+ */
+export function fileStateProblem(status: FileStatus, abs: string, verb: "edit" | "overwrite"): string | null {
+  if (status === "fresh" || (status === "partial" && verb === "edit")) return null;
+  if (status === "partial") {
+    return `${abs} was only read in part; read the rest of it (read with offset and limit) before you overwrite it, or change it with edit.`;
+  }
   if (status === "unread") {
     return `${abs} exists but you have not read it in this session; read it first (read tool), then ${verb} it.`;
   }
@@ -82,7 +89,7 @@ export class StaleFileError extends Error {}
  */
 export function staleGuard(abs: string, store: FileStateStore, verb: "edit" | "overwrite"): () => Promise<void> {
   return async () => {
-    let status: "fresh" | "unread" | "stale";
+    let status: FileStatus;
     try {
       const [s, buf] = await Promise.all([stat(abs), readFile(abs)]);
       status = store.check(abs, { mtimeMs: s.mtimeMs, size: s.size, hash: hashContent(buf) });
@@ -95,11 +102,15 @@ export function staleGuard(abs: string, store: FileStateStore, verb: "edit" | "o
   };
 }
 
-/** Records the file as just written by the agent: stat after the write, hash of the bytes written. */
-export async function recordOwnWrite(store: FileStateStore, abs: string, data: string | Uint8Array): Promise<void> {
+/**
+ * Records the file as just written by the agent: stat after the write, hash of the bytes written.
+ * `partial`: the agent changed part of a file it had not seen whole, so the new text is not either.
+ */
+export async function recordOwnWrite(store: FileStateStore, abs: string, data: string, partial = false): Promise<void> {
   try {
     const s = await stat(abs);
-    store.recordWrite(abs, { mtimeMs: s.mtimeMs, size: s.size }, hashContent(data));
+    const seen = partial ? { first: 1, last: 0, total: splitLines(data).length } : undefined;
+    store.recordWrite(abs, { mtimeMs: s.mtimeMs, size: s.size }, hashContent(data), seen);
   } catch {
     store.forget(abs);
   }

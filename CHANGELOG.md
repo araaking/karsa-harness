@@ -7,6 +7,17 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Fixed — stale-file checks per agent and partial reads (F0-07: BUG-51, IMP-05)
+
+- **A sub-agent's or review's read could let the main agent overwrite your edit.** All agents of a session
+  shared one record of what had been read. Read a file, edit it yourself, let a sub-agent or the background
+  review read it, and the main agent's next `write` replaced your change without complaint. Each agent now
+  has its own record, in ACP client-file-system sessions too. An agent can no longer change a file only
+  another agent has read, and of two sub-agents writing one file, the second is told to read it again.
+- **`write` could replace text the model had never seen.** Reading a few lines with `offset`/`limit`
+  counted as reading the whole file. `write` now refuses a file read only in part (or with a cut line);
+  reading the rest allows it, and `edit` works as before.
+
 ### Fixed — blank tool results (F0-06: BUG-50)
 
 - **A tool that failed with a blank message could stop a session for good on Anthropic.** The request carried

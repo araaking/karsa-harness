@@ -178,10 +178,15 @@ export function createReadTool(options: {
         seen = { lines: all.slice(offset - 1, offset - 1 + maxLines), total: all.length, bytes: buf.length, hash: hashContent(buf) };
       }
       const { lines: window, total, bytes: fileBytes, hash } = seen!;
-      // What the model is about to see: remember it, so edit/write can tell whether the file moved on since.
-      options.fileState?.recordRead(abs, { mtimeMs, size: fileBytes }, hash);
+      // What the model is about to see: remember it, so edit/write can tell whether the file moved on
+      // since, and whether all of it was shown.
+      const remember = (first: number, last: number) =>
+        options.fileState?.recordRead(abs, { mtimeMs, size: fileBytes }, hash, { first, last, total });
 
-      if (total === 0) return textResult("[file is empty]", { path: abs, totalLines: 0 });
+      if (total === 0) {
+        remember(1, 0);
+        return textResult("[file is empty]", { path: abs, totalLines: 0 });
+      }
       if (offset > total) {
         return errorResult(`offset ${offset} is beyond the end of the file (${total} lines).`);
       }
@@ -206,6 +211,8 @@ export function createReadTool(options: {
       if (!cutByCap && out.length >= maxLines && offset - 1 + out.length < total && maxLines === MAX_LINES) cutByCap = true;
       const first = offset;
       const last = offset + out.length - 1;
+      // A cut line was not shown whole, so it does not count as seen.
+      remember(first, cutLine ? first - 1 : last);
       let text = out.join("\n");
       const complete = first === 1 && last === total && !cutLine;
       // Cut by the line/byte caps (not by the caller's own limit): keep the whole file reachable, as bash does.

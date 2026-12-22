@@ -28,7 +28,8 @@ describe("read in chunks (files over 1 MB)", () => {
     expect(textOf(r)).toBe(`${lines.slice(19_999, 20_002).join("\n")}\n[showing lines 20000-20002 of 30000; use offset/limit to read more]`);
     const s = await stat(path);
     expect(s.size).toBeGreaterThan(1024 * 1024);
-    expect(fileState.check(path, { mtimeMs: 0, size: s.size, hash: hashContent(await readFile(path)) })).toBe("fresh");
+    // "partial", not "stale": the hash is of the whole file, though three lines were shown.
+    expect(fileState.check(path, { mtimeMs: 0, size: s.size, hash: hashContent(await readFile(path)) })).toBe("partial");
   });
 
   test("a huge single line is cut, a last line without newline counts, and the spill file is complete", async () => {

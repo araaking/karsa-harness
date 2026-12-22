@@ -3,7 +3,7 @@
 // additionalDirectories widen the read-without-asking folder.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../../src/cli/cli";
 import { AcpPeer, tick } from "../acp/helpers";
@@ -56,6 +56,57 @@ describe("acp client fs delegation", () => {
     expect((await prompt(peer, sessionId)).result).toEqual({ stopReason: "end_turn" });
     expect(seen).toEqual([{ sessionId, path: join(sb.cwd, "remote.txt") }]);
     expect(JSON.stringify(h.llm.requests[1]!.messages)).toContain("remote body");
+  });
+
+  // Client reads with local writes: the write is checked against what THIS agent was shown.
+  const localRead = (params: any) => ({ content: readFileSync(params.path, "utf8") });
+  const toolResult = (requests: { messages: unknown[] }[], id: string) =>
+    JSON.stringify(requests.flatMap((r) => r.messages).find((m: any) => m.toolCallId === id));
+
+  test("BUG-51: a sub-agent's client read does not refresh the parent's view", async () => {
+    const notes = join(sb.cwd, "notes.md");
+    writeFileSync(notes, "v1\n");
+    const { peer, h } = await start(
+      [
+        toolCallTurn([{ id: "p1", name: "read", args: { path: "notes.md" } }]),
+        () =>
+          (async function* () {
+            writeFileSync(notes, "user edit\n");
+            yield* toolCallTurn([{ id: "s1", name: "subagent", args: { prompt: "look" } }]);
+          })(),
+        toolCallTurn([{ id: "c1", name: "read", args: { path: "notes.md" } }]),
+        textReply("looked"),
+        toolCallTurn([{ id: "p2", name: "write", args: { path: "notes.md", content: "mine\n" } }]),
+        textReply("end"),
+      ],
+      { fs: { readTextFile: true } },
+    );
+    peer.handlers["fs/read_text_file"] = localRead;
+    peer.handlers["session/request_permission"] = allow;
+    const { sessionId } = await sessionNew(peer);
+    expect((await prompt(peer, sessionId)).result).toEqual({ stopReason: "end_turn" });
+    expect(toolResult(h.llm.requests, "c1")).toContain("user edit");
+    expect(toolResult(h.llm.requests, "p2")).toContain("changed on disk since you last read it");
+    expect(readFileSync(notes, "utf8")).toBe("user edit\n");
+  });
+
+  test("IMP-05: a partial client read does not allow a local overwrite", async () => {
+    const notes = join(sb.cwd, "notes.md");
+    writeFileSync(notes, "one\ntwo\nthree\n");
+    const { peer, h } = await start(
+      [
+        toolCallTurn([{ id: "p1", name: "read", args: { path: "notes.md", limit: 1 } }]),
+        toolCallTurn([{ id: "p2", name: "write", args: { path: "notes.md", content: "mine\n" } }]),
+        textReply("end"),
+      ],
+      { fs: { readTextFile: true } },
+    );
+    peer.handlers["fs/read_text_file"] = localRead;
+    peer.handlers["session/request_permission"] = allow;
+    const { sessionId } = await sessionNew(peer);
+    expect((await prompt(peer, sessionId)).result).toEqual({ stopReason: "end_turn" });
+    expect(toolResult(h.llm.requests, "p2")).toContain("only read in part");
+    expect(readFileSync(notes, "utf8")).toBe("one\ntwo\nthree\n");
   });
 
   test("write goes to fs/write_text_file and creates nothing locally", async () => {

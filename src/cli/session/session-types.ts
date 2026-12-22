@@ -66,13 +66,12 @@ export interface SessionOptions {
   systemPrompt?: string;
   /** Live plan updates for the client (ACP `plan_update`), currently from the subagent runner. */
   onPlan?: PlanUpdate;
-  /** Tools replacing the built-in ones of the same name (ACP client-fs / client-terminal delegation). */
-  toolOverrides?: Tool[];
   /**
-   * What the model last read of each file (edit/write refuse unread or changed files). Default: a new
-   * store per session. ACP passes the store its client-delegated read/write tools record into.
+   * Tools replacing the built-in ones of the same name (ACP client-fs / client-terminal delegation).
+   * Called once per agent (the main one, each sub-agent, the reviewer) with that agent's own record of
+   * what it has read, which delegated read/write tools must record into.
    */
-  fileState?: FileStateStore;
+  toolOverrides?: (fileState: FileStateStore) => Tool[];
   /** Take shadow-git workspace checkpoints at each prompt start (true for interactive `chat`). */
   checkpoints?: boolean;
   /** True when the ACP client overrides read/write tools (disables local `[verify]` shell checks). */

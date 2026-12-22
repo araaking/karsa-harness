@@ -168,6 +168,7 @@ describe("the cost budget of sub-agents", () => {
       clientForModel: () => llm,
       windowOf: () => undefined,
       childTools: () => [noop],
+      ownFileTools: () => [],
       mode: () => "standard",
       gate: () => async () => ({ decision: "allow", source: "default" }),
       batches: createEditBatches(),

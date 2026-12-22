@@ -64,7 +64,7 @@ Status: **v0.5-dev, eksperimental.** Belum ada paket npm yang diterbitkan; versi
 - `karsa chat` interaktif, dan `karsa run` untuk skrip dan CI: prompt dari stdin, `--resume`, batas biaya dan langkah per run, satu baris hasil JSON, dan exit code yang jelas.
 - Biaya terkendali: pagu per sesi, per hari, dan per bulan untuk semua front-end, dan `karsa stats` untuk melihat pemakaian per hari, model, dan permukaan.
 - Setelah setiap turn, chat menampilkan ringkasan berkas yang berubah; `/diff` menampilkan isinya, `/undo` membatalkannya, dan `/handoff` melanjutkan di sesi baru dengan ringkasan singkat.
-- Tool inti — `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` — plus `todo` (checklist sesi) dan tool `subagent` bawaan untuk mendelegasikan satu tugas terbatas. Pencarian berjalan in-process (melewati `.git`/`node_modules`/file terignore) tanpa dependensi ripgrep/fd.
+- Tool inti — `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` — plus `todo` (checklist sesi) dan tool `subagent` bawaan untuk mendelegasikan satu tugas terbatas. Pencarian berjalan in-process (melewati `.git`/`node_modules`/file terignore) tanpa dependensi ripgrep/fd. `edit` dan `write` menolak berkas yang belum dibaca atau sudah berubah sejak dibaca; `write` juga menolak berkas yang baru dibaca sebagian (lewat `offset`/`limit`, atau ada baris yang terpotong) — baca sisanya, atau pakai `edit`.
 - Dua jalur model: server kompatibel OpenAI Chat Completions apa pun dan Anthropic (klien HTTP tulisan sendiri, parser SSE sendiri).
 - Izin berurutan yang jelas: deny keras → aturan deny → aturan allow/`--allow`/`--allow-all` → jawaban “selalu” tersimpan → grant sesi → allow bawaan read-only → tanya. Ditambah pemindai shell statis dan perlindungan berkas rahasia (`.env`, `*.pem`, kunci SSH, dst.). `karsa perm test "<perintah>"` menjelaskan keputusan untuk satu perintah tanpa menjalankannya.
 - Memori pluggable lewat `MemoryProvider`: `ingatan` (bawaan), server MCP generik (`provider = "mcp"`), atau `none`. `config.toml` hanya menyimpan **nama** env var; API key boleh dari shell env atau disimpan terpisah di `~/.karsa/.env` (mode `0600` di POSIX) saat `karsa setup`.
@@ -496,7 +496,7 @@ Didukung: `initialize`/`authenticate`, `session/new|load|resume|list|close|delet
 #### Mode & sub-agent
 
 - `minimal`: hanya tool read-only. `standard`: semua tool, berurutan. `parallel`: semua tool, panggilan yang disetujui berjalan bersamaan (izin tetap satu-satu).
-- Tool `subagent` mendelegasikan satu tugas mandiri ke agen anak segar (satu tingkat, gate yang sama, berbagi satu pagu biaya dengan induk). Kemajuan dilaporkan sebagai `plan_update` di ACP.
+- Tool `subagent` mendelegasikan satu tugas mandiri ke agen anak segar (satu tingkat, gate yang sama, berbagi satu pagu biaya dengan induk). Kemajuan dilaporkan sebagai `plan_update` di ACP. Tiap agen mencatat sendiri berkas yang sudah dibacanya (induk, tiap sub-agent, review): bacaan satu agen tidak berlaku untuk yang lain, dan sesudah satu agen mengubah berkas, agen lain harus membacanya lagi sebelum mengubahnya.
 
 #### Kompaksi konteks
 
@@ -622,7 +622,7 @@ Status: **v0.5-dev, experimental.** No npm package has been published; versions 
 - Interactive `karsa chat`, and `karsa run` for scripts and CI: prompt from stdin, `--resume`, cost and step limits per run, one JSON result line, and clear exit codes.
 - Spending under control: caps per session, per day and per month across every front end, and `karsa stats` for usage per day, model and surface.
 - After each turn, chat shows a summary of the files that changed; `/diff` shows the changes, `/undo` takes them back, and `/handoff` continues in a new session from a short brief.
-- Core tools — `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` — plus `todo` (a session checklist) and a built-in `subagent` tool for delegating one bounded task. Search runs in-process (skipping `.git`/`node_modules`/ignored files) with no ripgrep/fd dependency.
+- Core tools — `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` — plus `todo` (a session checklist) and a built-in `subagent` tool for delegating one bounded task. Search runs in-process (skipping `.git`/`node_modules`/ignored files) with no ripgrep/fd dependency. `edit` and `write` refuse a file that was not read or has changed since it was; `write` also refuses a file only read in part (through `offset`/`limit`, or with a line that was cut) — read the rest, or use `edit`.
 - Two model paths: any OpenAI-compatible Chat Completions server, and Anthropic (hand-written HTTP client and SSE parser).
 - An explicit permission order: hard deny → deny rules → allow rules/`--allow`/`--allow-all` → saved “always” answers → session grants → built-in read-only allows → ask. Plus a static shell scan and secret-file protection (`.env`, `*.pem`, SSH keys, …). `karsa perm test "<command>"` explains the decision for one command without running it.
 - Pluggable memory via `MemoryProvider`: `ingatan` (default), any MCP stdio server (`provider = "mcp"`), or `none`. `config.toml` stores only the environment variable **name**; API keys come from your shell env or an optional `~/.karsa/.env` file (`0600` on POSIX) written during `karsa setup`.
@@ -1054,7 +1054,7 @@ Supported: `initialize`/`authenticate`, `session/new|load|resume|list|close|dele
 #### Modes & sub-agents
 
 - `minimal`: read-only tools only. `standard`: all tools, sequentially. `parallel`: all tools, approved calls run concurrently (questions stay one-by-one).
-- The `subagent` tool delegates one self-contained task to a fresh child agent (one level deep, same gate, one cost budget shared with the parent). Progress appears as ACP `plan_update`s.
+- The `subagent` tool delegates one self-contained task to a fresh child agent (one level deep, same gate, one cost budget shared with the parent). Progress appears as ACP `plan_update`s. Every agent keeps its own record of the files it has read (the parent, each sub-agent, a review): one agent's read does not count for another, and after one changes a file the others must read it again before changing it.
 
 #### Context compaction
 

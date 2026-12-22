@@ -104,7 +104,7 @@ export {
 } from "./images";
 export { filterSecretEnv, isSecretEnvName, SECRET_ENV_NAME } from "./secret-env";
 export { atomicWriteFile, decodeUtf8Strict, lockKey, withPathLock, type AtomicWriteOptions, type Utf8Result } from "./fs-safe";
-export { createFileStateStore, hashContent, type FileStat, type FileStateStore, type FileStatus } from "./file-state";
+export { createFileStateStore, hashContent, type FileStat, type FileStateStore, type FileStatus, type SeenLines } from "./file-state";
 export {
   createLoopGuard,
   DEFAULT_EXEMPT_TOOLS,

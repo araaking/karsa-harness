@@ -44,4 +44,22 @@ describe("file state store", () => {
     expect(hashContent("abc")).toBe("a9993e364706816aba3e25717850c26c9cd0d89d");
     expect(hashContent(new TextEncoder().encode("abc"))).toBe(hashContent("abc"));
   });
+
+  test("seen lines add up for the same content, start over for new content, and stale wins", () => {
+    const s = createFileStateStore();
+    const at = (hash: string) => s.check("/tmp/x/p.txt", { ...st, hash });
+    s.recordRead("/tmp/x/p.txt", st, "h1", { first: 1, last: 4, total: 10 });
+    expect(at("h1")).toBe("partial");
+    expect(at("h2")).toBe("stale");
+    expect(s.check("/tmp/x/p.txt", st)).toBe("partial");
+    s.recordRead("/tmp/x/p.txt", st, "h1", { first: 5, last: 10, total: 10 });
+    expect(at("h1")).toBe("fresh");
+    s.recordRead("/tmp/x/p.txt", st, "h2", { first: 5, last: 10, total: 10 });
+    expect(at("h2")).toBe("partial");
+    // A write without `seen` means the caller supplied the whole text.
+    s.recordWrite("/tmp/x/p.txt", st, "h3");
+    expect(at("h3")).toBe("fresh");
+    s.recordWrite("/tmp/x/p.txt", st, "h4", { first: 1, last: 0, total: 10 });
+    expect(at("h4")).toBe("partial");
+  });
 });

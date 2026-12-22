@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { filterToolsForMode } from "../../src/cli/session/session";
 import { createSubagentTool } from "../../src/cli/session/subagent";
 import type { Tool } from "../../src/core";
 import { makeHarness, makeSandbox, scriptedStdin, writeTestConfig, type Sandbox } from "./helpers";
-import { textReply, toolCallTurn } from "../support/fake-llm";
+import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
+import type { StreamEvent } from "../../src/llm/types";
 
 let sb: Sandbox;
 beforeEach(async () => {
@@ -118,4 +121,152 @@ describe("subagent stop reasons (BUG-19)", () => {
       expect(textOf(r)).toContain("half done");
     },
   );
+});
+
+// BUG-51: every agent has its own view of what it has read, so one model's read or write never
+// makes a file look current to another.
+describe("subagent file freshness (BUG-51)", () => {
+  const notes = () => join(sb.cwd, "notes.md");
+  const content = () => readFileSync(notes(), "utf8");
+  beforeEach(() => {
+    writeFileSync(notes(), "v1\n");
+  });
+
+  /** A turn that does something (the user edits a file, say) before the model answers. */
+  const doing = (act: () => unknown, events: StreamEvent[]): Turn => () =>
+    (async function* () {
+      await act();
+      yield* events;
+    })();
+  const call = (id: string, name: string, args: unknown) => toolCallTurn([{ id, name, args }]);
+  const readNotes = (id: string) => call(id, "read", { path: "notes.md" });
+  const writeNotes = (id: string) => call(id, "write", { path: "notes.md", content: "parent text\n" });
+  const delegate = call("s1", "subagent", { prompt: "look at notes.md" });
+
+  async function run(turns: Turn[], ...flags: string[]) {
+    const h = makeHarness(sb, { turns });
+    expect(await runCli(["run", "-p", "go", "--allow-all", ...flags], h.deps)).toBe(0);
+    return h;
+  }
+  /** The result a model was sent for one of its calls. */
+  function resultOf(h: Awaited<ReturnType<typeof run>>, id: string): { isError: boolean; text: string } {
+    for (const request of h.llm.requests) {
+      for (const m of request.messages) {
+        if (m.role === "tool" && m.toolCallId === id) {
+          return { isError: m.isError === true, text: m.content.map((c) => (c.type === "text" ? c.text : "")).join("") };
+        }
+      }
+    }
+    throw new Error(`no result for ${id}`);
+  }
+
+  test("a sub-agent's read does not refresh the parent: a user edit in between still refuses the write", async () => {
+    const h = await run([
+      readNotes("p1"),
+      doing(() => writeFileSync(notes(), "user edit\n"), delegate),
+      readNotes("c1"),
+      textReply("looked"),
+      writeNotes("p2"),
+      textReply("end"),
+    ]);
+    expect(resultOf(h, "c1").text).toContain("user edit");
+    expect(resultOf(h, "p2")).toMatchObject({ isError: true });
+    expect(resultOf(h, "p2").text).toContain("read it again");
+    expect(content()).toBe("user edit\n");
+  });
+
+  test("a sub-agent's edit makes the file stale for the parent", async () => {
+    const h = await run([
+      readNotes("p1"),
+      delegate,
+      readNotes("c1"),
+      call("c2", "edit", { path: "notes.md", oldText: "v1", newText: "child text" }),
+      textReply("changed"),
+      writeNotes("p2"),
+      textReply("end"),
+    ]);
+    expect(resultOf(h, "c2").isError).toBe(false);
+    expect(resultOf(h, "p2").text).toContain("read it again");
+    expect(content()).toBe("child text\n");
+  });
+
+  test("a sub-agent cannot overwrite a file that only the parent has read", async () => {
+    const h = await run([readNotes("p1"), delegate, writeNotes("c1"), textReply("tried"), textReply("end")]);
+    expect(resultOf(h, "c1")).toMatchObject({ isError: true });
+    expect(resultOf(h, "c1").text).toContain("you have not read it");
+    expect(content()).toBe("v1\n");
+  });
+
+  test("the parent cannot overwrite a file that only a sub-agent has read", async () => {
+    const h = await run([delegate, readNotes("c1"), textReply("looked"), writeNotes("p1"), textReply("end")]);
+    expect(resultOf(h, "p1").text).toContain("you have not read it");
+    expect(content()).toBe("v1\n");
+  });
+
+  /** Two sub-agents of one parallel turn; their replies are chosen by the task each was given. */
+  function twins(child: (who: "A" | "B", done: number) => { events: StreamEvent[]; wait?: () => Promise<void> }): Turn[] {
+    const router: Turn = (request) => {
+      const first = JSON.stringify(request.messages[0]);
+      const done = request.messages.filter((m) => m.role === "tool").length;
+      const who = first.includes("task-A") ? "A" : first.includes("task-B") ? "B" : undefined;
+      const reply: { events: StreamEvent[]; wait?: () => Promise<void> } = who
+        ? child(who, done)
+        : {
+            events:
+              done === 0
+                ? toolCallTurn([
+                    { id: "sA", name: "subagent", args: { prompt: "task-A" } },
+                    { id: "sB", name: "subagent", args: { prompt: "task-B" } },
+                  ])
+                : textReply("end"),
+          };
+      return (async function* () {
+        await reply.wait?.();
+        yield* reply.events;
+      })();
+    };
+    return Array.from({ length: 8 }, () => router);
+  }
+
+  test("two parallel sub-agents cannot silently overwrite each other's change", async () => {
+    let arrived = 0;
+    let open: () => void = () => {};
+    const both = new Promise<void>((resolve) => (open = resolve));
+    const h = await run(
+      twins((who, done) => {
+        if (done === 0) return { events: readNotes(`r${who}`) };
+        if (done > 1) return { events: textReply("done") };
+        // Neither writes before both have read the same text.
+        return {
+          events: call(`w${who}`, "write", { path: "notes.md", content: `from ${who}\n` }),
+          wait: () => {
+            if (++arrived === 2) open();
+            return both;
+          },
+        };
+      }),
+      "--mode",
+      "parallel",
+    );
+    const results = (["A", "B"] as const).map((who) => ({ who, ...resultOf(h, `w${who}`) }));
+    const landed = results.filter((r) => !r.isError);
+    expect(landed).toHaveLength(1);
+    expect(results.find((r) => r.isError)!.text).toContain("read it again");
+    expect(content()).toBe(`from ${landed[0]!.who}\n`);
+  });
+
+  test("two parallel sub-agents creating the same file: the second one is refused", async () => {
+    const h = await run(
+      twins((who, done) => ({
+        events: done === 0 ? call(`w${who}`, "write", { path: "new.md", content: `from ${who}\n` }) : textReply("done"),
+      })),
+      "--mode",
+      "parallel",
+    );
+    const results = (["A", "B"] as const).map((who) => ({ who, ...resultOf(h, `w${who}`) }));
+    const landed = results.filter((r) => !r.isError);
+    expect(landed).toHaveLength(1);
+    expect(results.find((r) => r.isError)!.text).toContain("you have not read it");
+    expect(readFileSync(join(sb.cwd, "new.md"), "utf8")).toBe(`from ${landed[0]!.who}\n`);
+  });
 });
