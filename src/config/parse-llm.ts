@@ -1,6 +1,7 @@
 // Parses the tables that choose and limit models: `[llm]`, `[review]`, `[compaction]`, `[subagent]`.
 
 import { isEnvVarName } from "../shared/env-name";
+import { isLoopbackHost } from "../shared/loopback";
 import {
   LLM_PROVIDERS,
   MAX_TOKENS_PARAMS,
@@ -9,6 +10,7 @@ import {
   type LlmFallbackConfig,
   FALLBACK_POLICIES,
   type CompactionConfig,
+  type Config,
   type SubagentConfig,
   type ReviewConfig,
   DEFAULT_COMPACTION,
@@ -27,6 +29,44 @@ import {
   optNumber,
   optEnum,
 } from "./toml";
+
+/**
+ * `http://` to another machine sends the API key and the whole conversation unencrypted. Not an error
+ * (local networks and test servers exist), so the front ends say it once. The host only is named: a URL
+ * can carry credentials.
+ */
+export function cleartextWarning(baseUrl: string | undefined): string | undefined {
+  if (baseUrl === undefined || !URL.canParse(baseUrl)) return undefined;
+  const { protocol, hostname, host } = new URL(baseUrl);
+  if (protocol !== "http:" || isLoopbackHost(hostname)) return undefined;
+  return `${host} is reached over plain http://, so the API key and everything you send travel unencrypted. Use https:// unless you trust that network.`;
+}
+
+/** One warning per distinct cleartext host among the base URLs the config names. */
+export function cleartextWarnings(config: Pick<Config, "llm" | "review">): string[] {
+  const urls = [config.llm.baseUrl, ...(config.llm.fallbacks ?? []).map((f) => f.baseUrl), config.review.baseUrl];
+  return [...new Set(urls.flatMap((url) => cleartextWarning(url) ?? []))];
+}
+
+/**
+ * One warning per section that names a key variable of its own but takes `[llm]`'s base URL: whoever
+ * changes `llm.base_url` also changes where that key is sent. `karsa setup` pins such sections itself,
+ * so this is for hand-edited files.
+ */
+export function inheritedKeyWarnings(config: Pick<Config, "llm" | "review">): string[] {
+  const { llm, review } = config;
+  if (llm.baseUrl === undefined || !URL.canParse(llm.baseUrl)) return [];
+  const { host } = new URL(llm.baseUrl);
+  const sections = [
+    // A review that is off sends nothing.
+    ...(review.enabled ? [{ ...review, name: "[review]" }] : []),
+    ...(llm.fallbacks ?? []).map((f, i) => ({ ...f, name: `[[llm.fallback]] #${i + 1}` })),
+  ];
+  return sections.flatMap(({ name, provider = llm.provider, baseUrl, apiKeyEnv }) => {
+    if (baseUrl !== undefined || provider !== llm.provider || !apiKeyEnv || apiKeyEnv === llm.apiKeyEnv) return [];
+    return [`${name} names its own key variable (${apiKeyEnv}) but no base_url, so that key is sent to ${host}, taken from [llm]. Set base_url in ${name} to say where it goes.`];
+  });
+}
 
 export function parseLlm(root: Table): LlmConfig {
   const t = section(root, "llm");

@@ -360,6 +360,8 @@ karsa setup --yes --memory none --provider openai-compat --model <id> --base-url
 
 Menjalankan setup lagi hanya mengubah kunci yang dijawab (`[llm]` dan `[memory]`); bagian lain config tetap utuh, termasuk `[[llm.fallback]]` selama provider tidak berganti. File lama disimpan sebagai `config.toml.bak`. Config yang tidak valid tidak akan ditimpa kecuali dengan `--force`.
 
+Key tidak pernah ikut ke host lain: bila base URL berubah, `--yes` mewajibkan `--key-env` dan setup interaktif menanyakan nama variabel tanpa nilai bawaan (URL milik preset tetap memakai variabel preset itu). Skrip yang memakai `--yes --base-url` mungkin perlu menambah `--key-env`. Key yang tersimpan di `~/.karsa/.env` bisa diganti dengan menjalankan setup lagi (Enter untuk tetap memakainya). Ctrl+C atau Ctrl+D membatalkan setup tanpa menulis `config.toml`. Base URL `http://` ke mesin lain diberi peringatan saat setup dan saat sesi dimulai, karena key dan semua yang dikirim tidak terenkripsi. `[review]` dan `[[llm.fallback]]` yang punya `api_key_env` sendiri tanpa `base_url` juga tidak ikut pindah: setup menulis base URL lama (dan model lama untuk `[review]`) ke bagian itu dan menyebutkannya. Pada config yang diedit manual, sesi memperingatkan bila key bagian seperti itu dikirim ke `base_url` milik `[llm]`.
+
 <a id="id-pemakaian"></a>
 
 ### Pemakaian
@@ -926,6 +928,8 @@ karsa setup --yes --memory none --provider openai-compat --model <id> --base-url
 ```
 
 Running setup again changes only the answered keys (`[llm]` and `[memory]`); the rest of the config is kept, including `[[llm.fallback]]` while the provider stays the same. The previous file is saved as `config.toml.bak`. An invalid config is never overwritten unless you pass `--force`.
+
+A key is never carried to another host: when the base URL changes, `--yes` requires `--key-env` and interactive setup asks for the variable name with no default (a preset's own URL still takes that preset's variable). Scripts that use `--yes --base-url` may need `--key-env` added. A key saved in `~/.karsa/.env` can be replaced by running setup again (Enter keeps it). Ctrl+C or Ctrl+D cancels setup without writing `config.toml`. An `http://` base URL on another machine gets a warning at setup and when a session starts, because the key and everything you send are unencrypted. `[review]` and `[[llm.fallback]]` entries with their own `api_key_env` and no `base_url` do not move either: setup writes the old base URL (and, for `[review]`, the old model) into them and says so. For a hand-edited config, a session warns when such a section's key goes to the `base_url` taken from `[llm]`.
 
 <a id="en-usage"></a>
 

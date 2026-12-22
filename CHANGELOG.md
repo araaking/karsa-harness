@@ -61,6 +61,22 @@ entries are keyed by commit until the first release.
 - `elicitation/create` now says `mode: "form"` and is used only when the client advertised
   `elicitation.form`. A client that advertised `elicitation: {}` is now asked with
   `session/request_permission`.
+### Fixed — setup and key handling (F0-12: BUG-63, BUG-66, BUG-67, IMP-25, IMP-30)
+
+- **`karsa setup` could send an API key to a new host.** A new `--base-url` kept the old `api_key_env`, and
+  `anthropic` with another base URL took `ANTHROPIC_API_KEY`. A key variable is now reused only for the same
+  endpoint (a preset's own URL still takes its variable). **Scripts that use `--yes --base-url` may now need
+  `--key-env`**; interactive setup asks without a default.
+- The same could happen to `[review]` and `[[llm.fallback]]` entries with a key variable of their own and no
+  `base_url`: they followed the new one. Setup now writes the old base URL (for `[review]` also the old model)
+  into them and prints one line each. A session warns about such a section in a hand-edited config.
+- A key that setup had saved in `<home>/.env` counted as "already set", so a wrong or rotated key could not
+  be replaced. Setup now offers to paste a new one (Enter keeps it). Older duplicate lines of that variable
+  are removed, so the new value is the one read.
+- Ctrl+C did nothing at the text prompts. Ctrl+C, Ctrl+D, SIGTERM and SIGHUP now cancel setup (exit 130)
+  without writing `config.toml`, and restore the cursor.
+- An `http://` base URL to a host other than this machine now gets a warning, at setup and when a session
+  starts. It is not blocked.
 
 ### Fixed — stale-file checks per agent and partial reads (F0-07: BUG-51, IMP-05)
 

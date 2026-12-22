@@ -4,7 +4,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
-  DEFAULT_MODE, DEFAULT_SUBAGENT, mcpNeutralDir, permissionsPath,
+  cleartextWarnings, inheritedKeyWarnings, DEFAULT_MODE, DEFAULT_SUBAGENT, mcpNeutralDir, permissionsPath,
   sessionDir, sessionLogPath, sessionOutputsDir, type PermissionMode, type SessionModeName, type SubagentConfig,
 } from "../../config";
 import { createFileSink, createFileStateStore, type Agent, type FileSink, type FileStateStore, type Tool } from "../../core";
@@ -55,6 +55,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   const hiddenEnv = secretEnvNames(config);
   const apiKey = resolveApiKey(config, deps.env);
   const chain = buildLlmChain({ config, deps, apiKey, sessionAffinity, onWarning });
+  for (const warning of [...cleartextWarnings(config), ...inheritedKeyWarnings(config)]) onWarning(warning);
   const { llm, primary, buildClient, wrapFallbacks } = chain;
   const model = opts.model ?? config.llm.model;
   const subagentCfg: SubagentConfig = config.subagent ?? { ...DEFAULT_SUBAGENT };

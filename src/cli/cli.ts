@@ -125,7 +125,7 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   try {
     const home = resolveHome(deps.env, deps.homedir ?? homedir());
     const [env, entry] = await Promise.all([mergeHomeEnv(home, deps.env), COMMANDS[first]!()]);
-    return await entry.run(rest, env === deps.env ? deps : { ...deps, env });
+    return await entry.run(rest, env === deps.env ? deps : { ...deps, env, shellEnv: deps.env });
   } catch (e) {
     if (e instanceof CliError) {
       deps.stderr.write(`error: ${e.message}\n`);

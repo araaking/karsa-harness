@@ -105,12 +105,11 @@ export async function saveEnvVar(home: string, name: string, value: string): Pro
   const lines = existing === "" ? [] : existing.replace(/\r?\n$/, "").split(/\r?\n/);
   const matcher = new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=`);
   let replaced = false;
-  const next = lines.map((line) => {
-    if (!replaced && matcher.test(line)) {
-      replaced = true;
-      return entry;
-    }
-    return line;
+  const next = lines.flatMap((line) => {
+    if (!matcher.test(line)) return [line];
+    if (replaced) return []; // The last line wins when read, so an old duplicate would undo the change.
+    replaced = true;
+    return [entry];
   });
   if (!replaced) next.push(entry);
   await writePrivateFile(path, `${next.join("\n")}\n`);

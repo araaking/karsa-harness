@@ -31,6 +31,8 @@ export interface CliDeps {
   stdout: OutStream;
   stderr: OutStream;
   env: Env;
+  /** `env` before `<home>/.env` was merged under it; set by `runCli` when that file holds variables. */
+  shellEnv?: Env;
   cwd: string;
   /** Clock in ms. */
   now: () => number;

@@ -5,8 +5,10 @@ import { join } from "node:path";
 import {
   ConfigError,
   ConfigNotFoundError,
+  cleartextWarnings,
   configPath,
   encodeCwd,
+  inheritedKeyWarnings,
   loadConfig,
   parseConfig,
   permissionsPath,
@@ -385,5 +387,58 @@ env = { K = "v" }
     expect(failingKey('[review]\nbase_url = "https://other.example/v1"\n')).toBe("review.api_key_env");
     expect(parse('[review]\nbase_url = "https://other.example/v1"\napi_key_env = ""\n').review.apiKeyEnv).toBe("");
     expect(parse('[review]\nbase_url = "http://localhost:1/v1"\n').review.baseUrl).toBe("http://localhost:1/v1");
+  });
+});
+
+describe("plain http:// base URLs", () => {
+  const warningsFor = (llm: string) => cleartextWarnings(parseConfig(`[llm]\nprovider = "openai-compat"\nmodel = "m"\n${llm}`, OPTS));
+
+  test("one warning per host that is not this machine", () => {
+    expect(warningsFor('base_url = "http://10.0.0.5/v1"\n')).toHaveLength(1);
+    const same = 'base_url = "http://10.0.0.5/v1"\n[[llm.fallback]]\nprovider = "openai-compat"\nmodel = "b"\nbase_url = "http://10.0.0.5/v1"\n';
+    expect(warningsFor(same)).toHaveLength(1);
+    const two = 'base_url = "http://10.0.0.5/v1"\n[review]\nbase_url = "http://other.example/v1"\napi_key_env = ""\n';
+    expect(warningsFor(two)).toHaveLength(2);
+  });
+
+  test("none for loopback or https", () => {
+    for (const url of ["http://127.0.0.1:1/v1", "http://127.9.9.9/v1", "http://localhost/v1", "http://[::1]:8080/v1", "https://10.0.0.5/v1"]) {
+      expect(warningsFor(`base_url = "${url}"\n`)).toEqual([]);
+    }
+  });
+
+  test("a name that only starts like loopback warns, and credentials in the URL are not repeated", () => {
+    const [warning] = warningsFor('base_url = "http://user:hunter2@127.0.0.1.example.com/v1"\n');
+    expect(warning).toContain("127.0.0.1.example.com");
+    expect(warning).not.toContain("hunter2");
+  });
+});
+
+describe("a section's own key sent to the base URL it takes from [llm]", () => {
+  const LLM = '[llm]\nprovider = "anthropic"\nmodel = "m"\napi_key_env = "MAIN_KEY"\n';
+  const PROXY = `${LLM}base_url = "https://proxy.example"\n`;
+  const fallback = '[[llm.fallback]]\nprovider = "anthropic"\nmodel = "b"\napi_key_env = "FB_KEY"\n';
+  const review = '[review]\napi_key_env = "REVIEW_KEY"\n';
+  const warnings = (text: string) => inheritedKeyWarnings(parseConfig(text, OPTS));
+
+  test("names each such section, its variable and the host", () => {
+    const [first, second, ...rest] = warnings(`${PROXY}${fallback}${review}`);
+    expect(first).toContain("[review] names its own key variable (REVIEW_KEY)");
+    expect(second).toContain("[[llm.fallback]] #1 names its own key variable (FB_KEY)");
+    expect(second).toContain("proxy.example");
+    expect(rest).toEqual([]);
+  });
+
+  test("says nothing when the key is the primary's, the URL is the section's own, or nothing is inherited", () => {
+    for (const text of [
+      `${PROXY}[review]\napi_key_env = "MAIN_KEY"\n`,
+      `${PROXY}[review]\napi_key_env = ""\n`,
+      `${PROXY}${review}base_url = "https://proxy.example"\n`,
+      `${PROXY}${review}enabled = false\n`,
+      `${PROXY}[review]\nprovider = "openai-compat"\nbase_url = "https://x.example/v1"\napi_key_env = "REVIEW_KEY"\n`,
+      `${LLM}${fallback}${review}`,
+    ]) {
+      expect(warnings(text)).toEqual([]);
+    }
   });
 });
