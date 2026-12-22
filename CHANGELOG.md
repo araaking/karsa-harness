@@ -7,6 +7,18 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Fixed — memory auto-recall (F0-05: BUG-48)
+
+- **Auto-recall went silent once a fact had been shown.** Karsa sent `skip_served` as a list of fact ids;
+  `ingatan` takes a boolean, answered with an error, and Karsa dropped that without a word. With a fact in
+  the session brief this was every prompt. It now sends `skip_served: true`: the server keeps the list.
+- A recall adds a block only when the reply holds a fact or a document excerpt, not just ids already shown.
+- Facts the model may not have are asked for in full again, once: after a compaction, a cancelled prompt, a
+  recall that ran out of time, or a block cut to `recall_budget_tokens`.
+- An error reply to auto-recall is now reported, once per session.
+- The `ingatan` brief is still sent only once; after a compaction its facts come back through recall when a
+  prompt matches them.
+
 ### Fixed — project context after a compaction (F0-04: BUG-47)
 
 - **The first compaction dropped the environment block, the project's `AGENTS.md` and the skills index for

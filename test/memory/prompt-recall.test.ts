@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import type { CliRunner } from "../../src/memory/ingatan/cli-runner";
 import type { McpConnection } from "../../src/memory/ingatan/mcp";
 import { createIngatanProvider } from "../../src/memory/ingatan/provider";
+import { factId, INGATAN_TOOLS } from "./fake-ingatan";
 
 const okRunner: CliRunner = async () => ({ code: 0, stdout: "", stderr: "" });
-const schema = { type: "object", properties: { text: {}, query: {} } };
 
 async function waitFor(cond: () => boolean, what: string): Promise<void> {
   const until = Date.now() + 5_000;
@@ -15,22 +15,25 @@ async function waitFor(cond: () => boolean, what: string): Promise<void> {
 }
 
 /** A memory server whose `remember` / `recall` can be held open. */
-async function rig(opts: { hang?: string[]; recallTimeoutMs?: number; runner?: CliRunner } = {}) {
+async function rig(
+  opts: { hang?: string[]; recallTimeoutMs?: number; runner?: CliRunner; reply?: string; settings?: Record<string, unknown> } = {},
+) {
   const calls: { name: string; args: Record<string, unknown>; signal: AbortSignal | undefined }[] = [];
   const released: (() => void)[] = [];
   const warnings: string[] = [];
   const conn: McpConnection = {
-    tools: ["brief", "recall", "remember"].map((name) => ({ name, description: "", inputSchema: schema })),
+    tools: INGATAN_TOOLS,
     async callTool(name, args, signal) {
       if (name === "brief") return { texts: ["# Ingatan brief: a / karsa"], isError: false };
       calls.push({ name, args, signal });
       if (opts.hang?.includes(name)) await new Promise<void>((r) => released.push(r));
-      return { texts: [name === "recall" ? "a recalled fact" : "Saved"], isError: false };
+      const recalled = opts.reply ?? `[${factId(1)}] a recalled fact`;
+      return { texts: [name === "recall" ? recalled : "Saved"], isError: false };
     },
     async close() {},
   };
   const provider = createIngatanProvider(
-    {},
+    opts.settings ?? {},
     {
       runner: opts.runner ?? okRunner,
       connect: async () => conn,
@@ -124,6 +127,38 @@ describe("recall never holds a prompt up", () => {
     expect(r.warnings[0]).toContain("without recalled facts");
     r.release();
     await r.session.stop();
+  });
+
+  test("facts the model never got are asked for again: cancelled, too slow, or cut to the budget", async () => {
+    const skips = (r: Awaited<ReturnType<typeof rig>>) =>
+      r.calls.filter((c) => c.name === "recall").map((c) => c.args.skip_served);
+
+    const cancelled = await rig({ hang: ["recall"] });
+    const cancel = new AbortController();
+    const pending = cancelled.blocks("one", cancel.signal);
+    await waitFor(() => cancelled.calls.length === 1, "recall");
+    cancel.abort();
+    await pending;
+    cancelled.release();
+    const next = cancelled.blocks("two");
+    await waitFor(() => cancelled.calls.length === 2, "second recall");
+    cancelled.release();
+    await next;
+    expect(skips(cancelled)).toEqual([true, false]);
+    await cancelled.session.stop();
+
+    const slow = await rig({ hang: ["recall"], recallTimeoutMs: 20 });
+    await slow.blocks("one");
+    await slow.blocks("two");
+    expect(skips(slow)).toEqual([true, false]);
+    slow.release();
+    await slow.session.stop();
+
+    const long = await rig({ reply: `[${factId(1)}] ${"x".repeat(200)}`, settings: { recall_budget_tokens: 10 } });
+    expect((await long.blocks("one")).join("\n")).toContain("truncated to recall budget");
+    await long.blocks("two");
+    expect(skips(long)).toEqual([true, false]);
+    await long.session.stop();
   });
 
   test("the episode probe waits for the first turn to record", async () => {

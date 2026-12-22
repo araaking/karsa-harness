@@ -5,6 +5,7 @@ import type { CliResult, CliRunner } from "../../src/memory/ingatan/cli-runner";
 import { parseBriefIdentity } from "../../src/memory/ingatan/brief";
 import { captureEpisode } from "../../src/memory/ingatan/episode";
 import { createIngatanProvider } from "../../src/memory/ingatan/provider";
+import { INGATAN_TOOLS, typeOf } from "./fake-ingatan";
 import { assertSandboxEnv, createSandbox, ingatanOnPath, type Sandbox } from "./sandbox";
 
 /**
@@ -202,6 +203,62 @@ suite("ingatan integration (real binary, sandboxed)", () => {
         expect(bad.isError).toBe(true);
       } finally {
         await session.stop();
+      }
+    },
+    LONG,
+  );
+
+  test(
+    "auto-recall keeps working after facts were shown, and shows them again after a compaction",
+    async () => {
+      const seed = await provider().start({ cwd: sb.cwd, sessionId: "sess-it-seed" });
+      const store = (session: typeof seed, text: string) =>
+        session.tools.find((t) => t.name === "ingatan_remember")!.execute("s", { text });
+      await store(seed, "The deploy script for project zulu is scripts/ship.sh");
+      await seed.stop();
+
+      const warnings: string[] = [];
+      const session = await provider().start({ cwd: sb.cwd, sessionId: "sess-it-recall", onWarning: (m) => warnings.push(m) });
+      const ask = async (q: string) => (await session.contextProvider!.blocks(q)).join("\n");
+      try {
+        // The brief already shows the stored fact, so the first recall adds nothing.
+        const first = await ask("deploy script zulu");
+        expect(first).toContain("scripts/ship.sh");
+        expect(first).not.toContain("<ingatan-recall>");
+
+        await store(session, "The rollback command for project zulu is scripts/rollback.sh");
+        const second = await ask("rollback command zulu");
+        expect(second).toContain("<ingatan-recall>");
+        expect(second).toContain("scripts/rollback.sh");
+
+        await session.flush!([], new AbortController().signal);
+        const third = await ask("deploy script zulu");
+        expect(third).toContain("<ingatan-recall>");
+        expect(third).toContain("scripts/ship.sh");
+        expect(await ask("deploy script zulu")).toBe("");
+        expect(warnings).toEqual([]);
+      } finally {
+        await session.stop();
+      }
+    },
+    LONG,
+  );
+
+  test(
+    "the stand-in server of the unit tests takes the arguments Karsa sends the way the real one does",
+    async () => {
+      type Input = { properties: Record<string, Parameters<typeof typeOf>[0]>; required?: string[] };
+      const conn = await sb.connect({ command: "ingatan", args: ["serve"], cwd: sb.cwd, env: sb.env });
+      try {
+        const sent = { brief: [], recall: ["query", "skip_served"], remember: ["text"] };
+        for (const [name, args] of Object.entries(sent)) {
+          const real = conn.tools.find((t) => t.name === name)!.inputSchema as unknown as Input;
+          const fake = INGATAN_TOOLS.find((t) => t.name === name)!.inputSchema as unknown as Input;
+          expect(real.required ?? []).toEqual(fake.required ?? []);
+          for (const arg of args) expect(typeOf(real.properties[arg]!)).toBe(typeOf(fake.properties[arg]!));
+        }
+      } finally {
+        await conn.close();
       }
     },
     LONG,

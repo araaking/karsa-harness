@@ -73,7 +73,8 @@ export function buildGuidance(serverToolNames: Iterable<string>): string {
 }
 
 const DEFAULT_RECALL_BUDGET_TOKENS = 1_200;
-const FACT_ID_RE = /\bf_[0-9a-f]{8,16}\b/gi;
+/** A fact line or a document excerpt: what a reply adds over ids already shown and "no facts found". */
+const NEW_CONTENT_RE = /^(?:\[f_|Document excerpts \()/m;
 const DIRECTIVE_RE = /^(?:(?:remember|note|ingat(?:\s+ya)?|catat)\s*:|ingat\s+bahwa\s)\s*(\S.*)$/i;
 const DISCONNECT_RE = /closed|epipe|econnreset|broken pipe|not connected|\beof\b|connection/i;
 
@@ -99,12 +100,6 @@ function parseSettings(settings: Record<string, unknown>): {
       : DEFAULT_RECALL_BUDGET_TOKENS;
   const directiveCapture = typeof settings.directive_capture === "boolean" ? settings.directive_capture : true;
   return { command, env, autoRecall, recallBudgetTokens, directiveCapture };
-}
-
-function extractFactIds(text: string): string[] {
-  const out = new Set<string>();
-  for (const m of text.matchAll(FACT_ID_RE)) out.add(m[0]);
-  return [...out];
 }
 
 /**
@@ -137,9 +132,16 @@ function trimToBudget(text: string, maxTokens: number): string {
   return `${nl > maxChars / 2 ? slice.slice(0, nl) : slice}\n[... truncated to recall budget ...]`;
 }
 
-function isEmptyRecall(text: string): boolean {
-  const t = text.trim();
-  return t === "" || /^(?:no\s+(?:facts?|memories?|results?|matches?)|0\s+results?|nothing found)\b/i.test(t);
+/**
+ * The server keeps the ledger of facts it has shown, so `skip_served` is only a boolean: list those by
+ * id. `reshow` turns it off once, when the model may no longer have them.
+ */
+export function recallArgs(query: string, state: { reshow: boolean }): { query: string; skip_served?: boolean } {
+  return { query, skip_served: !state.reshow };
+}
+
+export function hasNewFacts(reply: string): boolean {
+  return NEW_CONTENT_RE.test(reply);
 }
 
 function hasProperty(schema: Record<string, unknown>, name: string): boolean {
@@ -454,10 +456,12 @@ export function createIngatanProvider(
     const recallTool = conn.tools.find((t) => t.name === "recall");
     const rememberTool = conn.tools.find((t) => t.name === "remember");
     const recallSupportsSkipServed = recallTool !== undefined && hasProperty(recallTool.inputSchema, "skip_served");
-    const servedIds = new Set<string>(brief.block ? extractFactIds(brief.block) : []);
     const rememberedDirectives = new Set<string>();
     let briefServed = false;
     let slowRecallWarned = false;
+    let recallErrorWarned = false;
+    // The server counts a fact as shown once it has answered with it, whether the model got it or not.
+    let reshow = false;
 
     const tools: Tool[] = conn.tools
       .filter((t) => t.name !== "brief")
@@ -511,21 +515,32 @@ export function createIngatanProvider(
 
     /** Recalled facts for a prompt, or nothing when they do not arrive in time or the prompt is cancelled. */
     async function recall(query: string, signal?: AbortSignal): Promise<string | undefined> {
-      const args: Record<string, unknown> = { query };
-      if (recallSupportsSkipServed && servedIds.size > 0) args.skip_served = [...servedIds];
+      const args = recallSupportsSkipServed ? recallArgs(query, { reshow }) : { query };
       const budget = AbortSignal.timeout(recallTimeoutMs);
       const stop = signal ? AbortSignal.any([signal, budget]) : budget;
       try {
         const res = await untilAborted(callWithReconnect("recall", args, stop), stop);
-        if (res.isError) return undefined;
+        if (res.isError) {
+          if (!recallErrorWarned) {
+            recallErrorWarned = true;
+            warn(`Memory: auto-recall failed: ${res.texts.join(" ").replace(/\s+/g, " ").slice(0, 200)}`);
+          }
+          return undefined;
+        }
+        reshow = false;
         const joined = res.texts.join("\n").trim();
-        if (isEmptyRecall(joined)) return undefined;
-        for (const id of extractFactIds(joined)) servedIds.add(id);
-        return `<ingatan-recall>\n${trimToBudget(joined, recallBudgetTokens)}\n</ingatan-recall>`;
+        if (!hasNewFacts(joined)) return undefined;
+        const shown = trimToBudget(joined, recallBudgetTokens);
+        if (shown !== joined) reshow = true;
+        return `<ingatan-recall>\n${shown}\n</ingatan-recall>`;
       } catch (e) {
         if (signal?.aborted) return undefined;
-        if (!budget.aborted) warn(`Memory: auto-recall failed: ${errorMessage(e)}`);
-        else if (!slowRecallWarned) {
+        if (!budget.aborted) {
+          warn(`Memory: auto-recall failed: ${errorMessage(e)}`);
+          return undefined;
+        }
+        reshow = true;
+        if (!slowRecallWarned) {
           slowRecallWarned = true;
           warn(`Memory: recall took longer than ${recallTimeoutMs / 1000} s; going on without recalled facts.`);
         }
@@ -551,8 +566,11 @@ export function createIngatanProvider(
           const block = await recall(q, signal);
           if (block !== undefined) out.push(block);
         }
-        // A cancelled prompt drops these blocks, so the brief is still owed.
-        if (signal?.aborted && serveBrief) briefServed = false;
+        // A cancelled prompt drops these blocks: the brief is still owed and recalled facts were not seen.
+        if (signal?.aborted) {
+          reshow = true;
+          if (serveBrief) briefServed = false;
+        }
         return out;
       },
     };
@@ -575,6 +593,7 @@ export function createIngatanProvider(
       contextProvider,
       tools,
       async flush(dropped: Message[], signal: AbortSignal) {
+        reshow = true; // the compaction may drop facts the server counts as shown
         if (!rememberTool || !directiveCapture) return;
         const candidates: string[] = [];
         for (const m of dropped) {
