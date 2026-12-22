@@ -1,7 +1,7 @@
 // Karsa's permission question <-> `session/request_permission`.
 
 import type { AskPermission, PermissionOutcome, PermissionRequest } from "../core";
-import { stripTerminalControlsMultiline } from "../shared/terminal-text";
+import { revealInvisible, stripTerminalControlsMultiline } from "../shared/terminal-text";
 import type { Connection } from "./jsonrpc";
 import { toolContent, type ToolCallSnapshot } from "./updates";
 
@@ -16,7 +16,8 @@ export function permissionParams(sessionId: string, req: PermissionRequest, call
     sessionId,
     toolCall: {
       toolCallId: call.toolCallId,
-      title: call.title,
+      // The client's title comes from the tool, not from the gate's request.
+      title: revealInvisible(call.title),
       kind: call.kind,
       ...(req.detail !== undefined && req.detail !== ""
         ? { content: toolContent(stripTerminalControlsMultiline(req.detail)) }

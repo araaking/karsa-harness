@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { permissionsPath, DEFAULT_NOTIFY } from "../../config";
 import type { AgentEvent, GateDecision, PromptResult, ToolCallInfo } from "../../core";
 import type { Usage } from "../../llm";
-import { createFileRuleStore, explain, policyContext, repoMayRunPrograms } from "../../permissions";
+import { createFileRuleStore, explain, policyContext, repoFacts } from "../../permissions";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { CliError, errorMessage, type CliDeps, type InStream } from "../deps";
 import { createRenderer } from "../ui/render";
@@ -167,8 +167,7 @@ async function explainDenied(
       readOnlyTools: new Set(tools.filter((t) => t.readOnly === true).map((t) => t.name)),
       getPermissionMode: () => session.permissionMode,
     });
-    const unsafeRepo = await repoMayRunPrograms(call, cwd, session.trust.trusted);
-    const { allowWith } = explain(call, unsafeRepo ? { ...policy, repoExecConfig: true } : policy);
+    const { allowWith } = explain(call, { ...policy, ...(await repoFacts(call, cwd, session.trust.trusted)) });
     out.push({
       tool: call.name,
       summary: call.describe?.summary ?? call.name,

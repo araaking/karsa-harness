@@ -1,10 +1,19 @@
 import { randomUUID } from "node:crypto";
 import type { PermissionMode } from "../config";
 import type { AskPermission, GateDecision, Hooks, PermissionRequest, ToolCallInfo } from "../core/hooks";
-import { stripTerminalControls } from "../shared/terminal-text";
-import { runsGit } from "./bash-analysis";
-import { inspectRepoConfig } from "./git-inspect";
-import { actionAndResource, evaluate, savedRuleFor, sessionGrantApplies, touchesRepoConfig, type PolicyContext } from "./policy";
+import { revealInvisible, stripTerminalControls } from "../shared/terminal-text";
+import { mayPrintGitContent, redirectsGit, runsGit } from "./bash-analysis";
+import { visitedFolders, type LinkedWord } from "./bash-links";
+import { inspectRepoConfig, tracksNoSecrets } from "./git-inspect";
+import {
+  actionAndResource,
+  bashEscape,
+  evaluate,
+  savedRuleFor,
+  sessionGrantApplies,
+  touchesRepoConfig,
+  type PolicyContext,
+} from "./policy";
 import type { Rule } from "./rules";
 import { scanBash } from "./shell-scan";
 import type { RuleStore, SavedRule } from "./store";
@@ -58,6 +67,16 @@ function sessionName(tool: string): string {
 }
 
 const UNATTENDED_REASON = "needs approval, and nobody is present to give it";
+const MAX_SHOWN_LINKS = 5;
+
+/** `word -> target` for each link a question has to show. File names are data, so control characters go. */
+function linkNotes(links: readonly LinkedWord[]): string[] {
+  const notes = links
+    .slice(0, MAX_SHOWN_LINKS)
+    .map((l) => `link: ${stripTerminalControls(l.word)} -> ${stripTerminalControls(l.target ?? "(cannot be followed)")}`);
+  if (links.length > MAX_SHOWN_LINKS) notes.push(`and ${links.length - MAX_SHOWN_LINKS} more links`);
+  return notes;
+}
 
 /** What the policy needs besides the call, from the gate's options. */
 export type PolicyInputs = Pick<
@@ -101,12 +120,26 @@ export function policyContext(
   };
 }
 
-/** The value of `PolicyContext.repoExecConfig` for this call. */
-export async function repoMayRunPrograms(call: ToolCallInfo, cwd: string, folderTrusted?: boolean): Promise<boolean> {
-  if (folderTrusted) return false;
+/** Is it certain that no repository this command's git runs in tracks a secret-looking file? */
+async function gitShowsNoSecrets(command: string, cwd: string): Promise<boolean> {
+  const { folders, followed } = visitedFolders(command, cwd);
+  if (!followed || redirectsGit(command)) return false;
+  for (const folder of folders) if (!(await tracksNoSecrets(folder))) return false;
+  return true;
+}
+
+/** What only a look at the repository can tell the policy about this call. */
+export async function repoFacts(
+  call: ToolCallInfo,
+  cwd: string,
+  folderTrusted?: boolean,
+): Promise<Pick<PolicyContext, "repoExecConfig" | "gitContentSafe">> {
   const { action, resource } = actionAndResource(call);
-  if (action !== "bash" || !runsGit(resource)) return false;
-  return OTHER_REPO.test(resource) || (await inspectRepoConfig(cwd)) !== undefined;
+  if (action !== "bash") return {};
+  const runsPrograms =
+    !folderTrusted && runsGit(resource) && (OTHER_REPO.test(resource) || (await inspectRepoConfig(cwd)) !== undefined);
+  const showsNoSecrets = mayPrintGitContent(resource) && (await gitShowsNoSecrets(resource, cwd));
+  return { ...(runsPrograms ? { repoExecConfig: true } : {}), ...(showsNoSecrets ? { gitContentSafe: true } : {}) };
 }
 
 export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
@@ -124,8 +157,8 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
 
   return async (call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision> => {
     // Looked at anew for every call: the repository can change between two of them.
-    const unsafeRepo = await repoMayRunPrograms(call, options.cwd, options.folderTrusted);
-    const ctx: PolicyContext = { ...context(), ...(unsafeRepo ? { repoExecConfig: true } : {}) };
+    const facts = await repoFacts(call, options.cwd, options.folderTrusted);
+    const ctx: PolicyContext = { ...context(), ...facts };
     const verdict = evaluate(call, ctx);
     if (verdict.kind === "deny") return { decision: "deny", source: "rule", reason: verdict.reason };
     if (verdict.kind === "allow") return allowed(call, "rule");
@@ -135,30 +168,42 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
       return { decision: "deny", source: "unattended", reason: `${UNATTENDED_REASON}${why}` };
     }
 
-    const toSave = savedRuleFor(call, ctx);
-    const grantable = !(verdict.kind === "ask" && verdict.byRule) && sessionGrantApplies(call, ctx);
     const { action, resource } = actionAndResource(call);
+    const escape = action === "bash" ? bashEscape(resource, ctx) : undefined;
+    const toSave = savedRuleFor(call, ctx);
+    const grantable = !(verdict.kind === "ask" && verdict.byRule) && !escape?.once && sessionGrantApplies(call, ctx);
     const fallback = resource ? `${action}: ${resource}` : call.name;
-    const baseSummary = call.describe?.summary ?? stripTerminalControls(fallback.replace(/\s+/g, " "));
-    const detail = call.describe ? call.describe.detail : fallback === baseSummary ? undefined : fallback;
+    // Spelled out before the whitespace fold, which would turn a U+FEFF into a plain space.
+    const baseSummary = call.describe?.summary ?? stripTerminalControls(revealInvisible(fallback).replace(/\s+/g, " "));
+    const detail = call.describe ? call.describe.detail : revealInvisible(fallback) === baseSummary ? undefined : fallback;
     const scanNote =
       action === "bash"
         ? scanBash(resource)
             .filter((f) => f.severity === "warn")
             .map((f) => f.rule)
         : [];
+    // A link hides where the command really goes: said in the summary and in the full text.
+    const links = linkNotes(escape?.links ?? []);
+    const summary = [
+      baseSummary,
+      ...(scanNote.length > 0 ? [`[shell scan: ${scanNote.join(", ")}]`] : []),
+      ...(links.length > 0 ? [`[${links.join(", ")}]`] : []),
+    ].join(" ");
+    const fullText = links.length > 0 ? [detail ?? resource, ...links].join("\n") : detail;
+    const offered: PermissionRequest["options"] = [
+      { id: "allow_once", name: "Allow once", kind: "allow_once" },
+      ...(toSave ? [{ id: "allow_always", name: alwaysName(toSave), kind: "allow_always" as const }] : []),
+      ...(grantable ? [{ id: "allow_session", name: sessionName(call.name), kind: "allow_always" as const }] : []),
+      { id: "reject_once", name: "Reject", kind: "reject_once" },
+    ];
+    // Every front end shows this request, so invisible and reordering characters are spelled out here.
     const request: PermissionRequest = {
       id: randomUUID(),
       toolCallId: call.id,
       tool: call.name,
-      summary: scanNote.length > 0 ? `${baseSummary} [shell scan: ${scanNote.join(", ")}]` : baseSummary,
-      ...(detail !== undefined ? { detail } : {}),
-      options: [
-        { id: "allow_once", name: "Allow once", kind: "allow_once" },
-        ...(toSave ? [{ id: "allow_always", name: alwaysName(toSave), kind: "allow_always" as const }] : []),
-        ...(grantable ? [{ id: "allow_session", name: sessionName(call.name), kind: "allow_always" as const }] : []),
-        { id: "reject_once", name: "Reject", kind: "reject_once" },
-      ],
+      summary: revealInvisible(summary),
+      ...(fullText !== undefined ? { detail: revealInvisible(fullText) } : {}),
+      options: offered.map((o) => ({ ...o, name: revealInvisible(o.name) })),
     };
 
     const outcome = await options.ask(request, signal);

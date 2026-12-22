@@ -1,4 +1,4 @@
-export { createGate, policyContext, repoMayRunPrograms, type GateOptions, type PolicyInputs } from "./gate";
+export { createGate, policyContext, repoFacts, type GateOptions, type PolicyInputs } from "./gate";
 export { inspectRepoConfig } from "./git-inspect";
 export { decide, evaluate, explain, type DecidingStep, type Decision, type Explanation, type PolicyContext, type Verdict } from "./policy";
 export { PERMISSION_MODES, type PermissionMode } from "../config";

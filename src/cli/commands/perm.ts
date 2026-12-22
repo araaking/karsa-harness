@@ -4,7 +4,7 @@
 import { parseArgs } from "node:util";
 import { DEFAULT_MODE, permissionsPath } from "../../config";
 import type { ToolCallInfo } from "../../core";
-import { createFileRuleStore, explain, policyContext, repoMayRunPrograms, type Explanation } from "../../permissions";
+import { createFileRuleStore, explain, policyContext, repoFacts, type Explanation } from "../../permissions";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { ASK_USER_TOOL, createTools } from "../../tools";
 import { loadCliConfig, parsePermissionMode, parseSessionMode } from "../session/config-loader";
@@ -97,8 +97,7 @@ export async function permCommand(args: string[], deps: CliDeps): Promise<number
       knownTools: new Set([...tools.map((t) => t.name), ASK_USER_TOOL]),
       getPermissionMode: () => permissionMode,
     });
-    const unsafeRepo = await repoMayRunPrograms(call, cwd, trust.trusted);
-    decision = explain(call, unsafeRepo ? { ...ctx, repoExecConfig: true } : ctx);
+    decision = explain(call, { ...ctx, ...(await repoFacts(call, cwd, trust.trusted)) });
   }
   deps.stdout.write(report(decision));
   return EXIT_CODES[decision.verdict.kind];

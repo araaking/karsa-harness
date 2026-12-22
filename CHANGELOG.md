@@ -30,6 +30,32 @@ started without the flags). Verified on Linux only; Windows and macOS are untest
   `[memory.mcp] cwd`). It is a subfolder rather than the Karsa home itself, so that a server never
   loads `<home>/.env` with your keys. The `ingatan` provider still starts in the project.
 
+### Security — read-only bash allow and permission prompts (F0-02: BUG-45, BUG-46, BUG-56, IMP-21)
+
+**Behaviour that changes:** more bash commands ask, and `karsa run` denies what asks. `--allow "<prefix>"` and
+a `[[permissions.rules]]` entry cover a command as before. A saved "always" answer, a session grant, `auto`
+mode and `--allow-all` no longer cover the two cases marked (all) below.
+
+- **A symlink was followed without asking** (BUG-45): `cat notes.txt` was auto-allowed when `notes.txt`
+  pointed at a secret file or out of the folder. File arguments are now resolved and must stay inside the
+  working folder (or an additional one) and not be secret. `rg` with a folder as operand asks.
+- **Recursive `grep` slipped through** (BUG-46) as `--rec`, `--dir=recurse`, `-d rec`, `-\r` or behind a
+  quoted `\"`, and `tail --fol`, `tail +f` were taken as finite. The built-in list is now an allow-list:
+  an option that is not on it, spelled in full, asks. So does a command whose words the shell would read
+  differently (a stray backslash, an unusual space character).
+- **A symlink to a secret also passed those lasting allows** (all): the words of every bash command are
+  followed on disk (through globs, `cd`, `env -C` and `..` after a link), and one that reaches a secret file
+  asks. The question offers only once or reject when an operand leads to a secret or out of the project, and
+  names where each link goes. **Limitation:** a path built by a variable or `$(…)`, a list of names read from
+  a file, and a command that walks a folder (`grep -R`, `tar -h`) are not followed.
+- **`git diff`, `git log -p`, `git show` printed tracked secrets** (BUG-56, decision K4, all): in a repository
+  that tracks a secret-looking file, or whose files cannot be listed, git output with file contents asks.
+  The lasting allows include any spelling (`git diff | head`, `git -C sub diff`, `git blame`, `git add -p`).
+  `git status`, `git log --oneline` and `--stat` forms of `diff` and `log` stay allowed. **Limitation:** a
+  secret that is only in git history is not detected.
+- **Permission prompts could be disguised** (IMP-21): bidi controls and zero-width characters are now
+  spelled out as `\u{XXXX}` in the question.
+
 ### Fixed, Changed & Added — Whole-harness audit (2026-12-21)
 
 **Behaviour that changed (read this when you upgrade)**

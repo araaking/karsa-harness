@@ -74,6 +74,18 @@ describe("karsa perm test", () => {
     expect((await perm(["test", "git log"], "", { KARSA_TRUST_PROJECT: "1" })).code).toBe(0);
   });
 
+  test("a repository that tracks a secret file withholds the allow for git output with file contents", async () => {
+    execFileSync("git", ["init", "-q"], { cwd: box.cwd });
+    expect((await perm(["test", "git diff"])).code).toBe(0);
+    await writeFile(join(box.cwd, ".env"), "S=1\n");
+    execFileSync("git", ["add", ".env"], { cwd: box.cwd });
+    const withheld = await perm(["test", "git diff"]);
+    expect(withheld.code).toBe(3);
+    expect(withheld.out).toContain("secret-looking files");
+    expect((await perm(["test", "--permission", "auto", "git diff"])).code).toBe(3);
+    expect((await perm(["test", "git status"])).code).toBe(0);
+  });
+
   test("minimal mode has no bash tool", async () => {
     const result = await perm(["test", "--mode", "minimal", "ls"]);
     expect(result.code).toBe(4);

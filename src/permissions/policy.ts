@@ -1,16 +1,23 @@
+import { statSync } from "node:fs";
+import path from "node:path";
 import type { PermissionMode } from "../config";
 import type { ToolCallInfo } from "../core/hooks";
 import {
   commandHasPrefix,
   extractPrefix,
+  gitPrintsContent,
   hardDeny,
   isSecretPath,
   isCompound,
   isReadOnlyCommand,
+  listedOperands,
+  mayPrintGitContent,
   mentionsSecretPath,
+  readOnlyOperands,
   runsGit,
   tokenize,
 } from "./bash-analysis";
+import { bashLinks, type LinkedWord } from "./bash-links";
 import { isProtected, isProtectedTarget } from "./protected";
 import { isInsideCwd, resolveConfigRules, resolveRealTarget, type MatchContext, type Platform, type Rule } from "./rules";
 import { blockingFindings, hasScanFindings } from "./shell-scan";
@@ -48,6 +55,11 @@ export interface PolicyContext {
    * may run its own programs: no built-in, saved or session allow covers it.
    */
   repoExecConfig?: boolean;
+  /**
+   * Set by the gate for a command whose git may print file contents, once it has seen that no repository
+   * it runs in tracks a secret-looking file. Without it only an explicit allow covers such a command.
+   */
+  gitContentSafe?: boolean;
 }
 
 export type Verdict =
@@ -76,6 +88,8 @@ export interface Decision {
 }
 
 export const REPO_EXEC_REASON = "this git repository can run its own programs and the folder is not trusted";
+const OUTSIDE_REASON = "a file argument leads outside the working folder or to a secret file";
+const GIT_CONTENT_REASON = "this prints file contents and the repository tracks secret-looking files (or they could not be listed)";
 
 /** `action` is the tool name when the tool gave no description; `resource` is then empty. */
 export function actionAndResource(call: ToolCallInfo): { action: string; resource: string } {
@@ -123,12 +137,45 @@ const PLAN_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
 ]);
 export const PLAN_MODE_DENY_REASON = "plan mode: describe the plan; do not change anything";
 
+type Folders = Pick<PolicyContext, "cwd" | "platform">;
+
+const endsAtSecret = (link: LinkedWord): boolean => link.target === undefined || isSecretPath(link.target);
+
+/**
+ * Why this bash command reaches a secret: what auto mode, a saved prefix and a session grant never
+ * cover. Only an explicit `--allow` or config rule does.
+ */
+function secretReach(resource: string, ctx: Partial<Folders> & Pick<PolicyContext, "gitContentSafe">): string | undefined {
+  if (mentionsSecretPath(resource)) return "the command names a secret file";
+  const { cwd, platform } = ctx;
+  if (cwd !== undefined && platform !== undefined) {
+    if (bashLinks(resource, cwd, platform).some(endsAtSecret)) return "the command reaches a secret file through a link";
+  }
+  return ctx.gitContentSafe !== true && mayPrintGitContent(resource) ? GIT_CONTENT_REASON : undefined;
+}
+
+/**
+ * What a question about this bash command has to show and limit: the links that lead to a secret file,
+ * or (for a command on the built-in list) out of the working folders. `once` is set when an operand
+ * leads there at all, so that no lasting answer is offered.
+ */
+export function bashEscape(resource: string, ctx: PolicyContext): { once: boolean; links: LinkedWord[] } {
+  const operands = listedOperands(resource) ?? [];
+  const roots = [ctx.cwd, ...(ctx.additionalCwds ?? [])];
+  const leaves = (target: string): boolean => !roots.some((root) => isInsideCwd(target, root, ctx.platform));
+  const links = bashLinks(resource, ctx.cwd, ctx.platform).filter(
+    (link) => endsAtSecret(link) || (operands.includes(link.source) && leaves(link.target as string)),
+  );
+  return { once: links.length > 0 || operandsEscape(operands, ctx), links };
+}
+
 function matchesSaved(rule: SavedRule, call: ToolCallInfo, action: string, resource: string, ctx: PolicyContext): boolean {
   if (isGuardedSkillCall(call)) return false; // a saved "always skill_manage" from a patch must not cover deletes
   switch (rule.kind) {
     case "bash_prefix":
-      if (gitAllowWithheld(resource, ctx) || mentionsSecretPath(resource)) return false;
-      return action === "bash" && commandHasPrefix(resource, rule.prefix);
+      if (action !== "bash" || !commandHasPrefix(resource, rule.prefix)) return false;
+      // The costlier looks, only for a rule that would otherwise cover the command.
+      return !gitAllowWithheld(resource, ctx) && secretReach(resource, ctx) === undefined;
     case "tool":
       // A saved whole-tool allow must never cover bash (it would allow compound commands) or irreversible tools.
       return rule.tool === call.name && action !== "bash" && !ctx.irreversibleTools.has(call.name);
@@ -148,16 +195,44 @@ function targetIsSecret(resource: string, cwd: string, platform: Platform): bool
   return real === undefined || isSecretPath(real);
 }
 
+function isFolder(file: string): boolean {
+  try {
+    return statSync(file).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Do the words a command reads lead, through links too, to a secret file or out of the working folders? */
+function operandsEscape(ops: readonly string[], ctx: PolicyContext, noFolders = false): boolean {
+  const api = ctx.platform === "win32" ? path.win32 : path.posix;
+  const roots = [ctx.cwd, ...(ctx.additionalCwds ?? [])];
+  return ops.some((op) => {
+    const full = api.resolve(ctx.cwd, op);
+    if (targetIsSecret(op, ctx.cwd, ctx.platform) || !roots.some((root) => isInsideCwd(full, root, ctx.platform))) return true;
+    return noFolders && isFolder(full);
+  });
+}
+
+/** Why the built-in read-only allow is withheld from a command that its text alone would pass. */
+function readWithheld(resource: string, ctx: PolicyContext): string | undefined {
+  const operands = readOnlyOperands(resource);
+  if (operands === undefined) return undefined;
+  if (gitPrintsContent(resource) && ctx.gitContentSafe !== true) return GIT_CONTENT_REASON;
+  // `rg` walks a folder even when its name looks like a file, and prints whatever it finds there.
+  return operandsEscape(operands, ctx, tokenize(resource)?.[0] === "rg") ? OUTSIDE_REASON : undefined;
+}
+
 /** Whether a session grant for this tool may cover this call (the grant itself is checked by the caller). */
 export function sessionGrantApplies(
   call: ToolCallInfo,
-  ctx: Pick<PolicyContext, "irreversibleTools" | "repoExecConfig"> & Partial<Pick<PolicyContext, "cwd" | "platform">>,
+  ctx: Pick<PolicyContext, "irreversibleTools" | "repoExecConfig" | "gitContentSafe"> & Partial<Folders>,
 ): boolean {
   if (ctx.irreversibleTools.has(call.name)) return false;
   if (isGuardedSkillCall(call)) return false;
   const { action, resource } = actionAndResource(call);
   if (action === "bash" && hasScanFindings(resource)) return false; // suspicious shapes are confirmed one by one
-  if (action === "bash") return !mentionsSecretPath(resource) && !(ctx.repoExecConfig && runsGit(resource));
+  if (action === "bash") return secretReach(resource, ctx) === undefined && !(ctx.repoExecConfig && runsGit(resource));
   if (action === "read" || action === "write" || action === "edit") {
     const protectedWrite = WRITE_ACTIONS.has(action);
     if (ctx.cwd !== undefined && ctx.platform !== undefined) {
@@ -226,10 +301,10 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
   // auto covers it; an explicit tool allow or config rule still can.)
   if (ctx.allow.some((v) => matchesAllowFlag(v, call, action, resource, ctx))) return { step: "allow-flag", verdict: allow("explicit") };
   // auto / --allow-all does not cover a write into `.git/` or Karsa's data folder, nor a command that
-  // names a secret file: those always ask.
+  // reaches a secret file: those always ask.
   const protectedWrite = WRITE_ACTIONS.has(action) && isProtectedTarget(resource, ctx.cwd, ctx.platform);
   const auto = (ctx.allowAll || mode === "auto") && !isStrict;
-  const secretCommand = action === "bash" && mentionsSecretPath(resource);
+  const secretCommand = auto && action === "bash" ? secretReach(resource, ctx) : undefined;
   if (auto && !irreversible && !isGuardedSkillCall(call) && !protectedWrite && !secretCommand) {
     return { step: "mode", verdict: allow("explicit") };
   }
@@ -265,17 +340,19 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
   ) {
     return { step: "mode", verdict: allow("builtin") };
   }
+  let withheld: string | undefined;
   if (!isStrict && action === "bash" && isReadOnlyCommand(resource) && !gitAllowWithheld(resource, ctx)) {
-    return { step: "built-in", verdict: allow("builtin") };
+    withheld = readWithheld(resource, ctx);
+    if (withheld === undefined) return { step: "built-in", verdict: allow("builtin") };
   }
   if (ctx.defaultAllowTools.has(call.name) && !irreversible) return { step: "default-tool", verdict: allow("builtin") };
 
   // 7. Ask.
-  let reason: string | undefined;
+  let reason = withheld;
   if (action === "bash" && ctx.repoExecConfig && runsGit(resource)) reason = REPO_EXEC_REASON;
-  else if (auto && secretCommand) {
+  else if (secretCommand !== undefined) {
     const prefix = extractPrefix(resource);
-    reason = `the command names a secret file, which auto mode does not cover; allow it with ${prefix && !isCompound(resource) ? `--allow "${prefix.join(" ")}" or ` : ""}a [[permissions.rules]] entry for bash`;
+    reason = `${secretCommand}, which auto mode does not cover; allow it with ${prefix && !isCompound(resource) ? `--allow "${prefix.join(" ")}" or ` : ""}a [[permissions.rules]] entry for bash`;
   }
   return { step: "default", verdict: { kind: "ask", ...(reason !== undefined ? { reason } : {}) } };
 }
@@ -333,7 +410,8 @@ export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule 
   if (action === "bash" && hasScanFindings(resource)) return null; // never offered for scanned shapes
   if (action === "bash") {
     // A saved prefix never covers these, so it is not offered.
-    if (isCompound(resource) || mentionsSecretPath(resource) || gitAllowWithheld(resource, ctx)) return null;
+    if (isCompound(resource) || secretReach(resource, ctx) !== undefined || gitAllowWithheld(resource, ctx)) return null;
+    if (bashEscape(resource, ctx).once) return null;
     const prefix = extractPrefix(resource);
     return prefix ? { kind: "bash_prefix", prefix: prefix.join(" ") } : null;
   }
@@ -351,5 +429,6 @@ export function touchesRepoConfig(call: ToolCallInfo, cwd: string, platform: Pla
   if (WRITE_ACTIONS.has(action)) return isProtectedTarget(resource, cwd, platform);
   if (action !== "bash") return false;
   if (/\bgit\s+(?:-\S+\s+)*config\b|\bGIT_CONFIG|--git-dir/.test(resource)) return true;
-  return resource.split(/[\s;&|<>()'"`=]+/).some((w) => w !== "" && isProtected(w));
+  if (resource.split(/[\s;&|<>()'"`=]+/).some((w) => w !== "" && isProtected(w))) return true;
+  return bashLinks(resource, cwd, platform).some((link) => link.target !== undefined && isProtected(link.target));
 }

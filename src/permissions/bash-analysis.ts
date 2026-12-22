@@ -18,10 +18,6 @@ const BLANKET_COMMANDS: ReadonlySet<string> = new Set([
   ...WRAPPERS.keys(),
 ]);
 
-const READ_ONLY_SINGLE: ReadonlySet<string> = new Set(["ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg", "which"]);
-const READ_ONLY_GIT: ReadonlySet<string> = new Set(["status", "diff", "log", "show"]);
-/** Flags that make otherwise read-only commands run programs or write files. */
-const DANGEROUS_FLAGS = ["--pre", "--output", "--ext-diff", "--textconv", "--hostname-bin"];
 
 /** True when the command contains a shell operator: `;` `|` `&` `>` `<` `$(` backtick or a newline. */
 export function isCompound(command: string): boolean {
@@ -116,7 +112,6 @@ function looksAbsolute(arg: string): boolean {
 }
 
 function argIsRisky(arg: string): boolean {
-  if (DANGEROUS_FLAGS.some((f) => arg.startsWith(f))) return true;
   // Compare the arg, its backslash-free form (`\.\./x` is `../x` to a shell) and the value after `=`.
   const forms = new Set<string>([arg, arg.replace(/\\/g, "")]);
   const eq = arg.indexOf("=");
@@ -159,49 +154,94 @@ function hasUnquotedGlob(command: string): boolean {
   return false;
 }
 
-/** `-r`, `-R`, `--recursive`, `-d recurse`, `--directories=recurse`, also inside a bundle like `-rn`. */
-function grepRecurses(args: readonly string[]): boolean {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i] as string;
-    if (a === "--") break;
-    if (a.startsWith("--")) {
-      if (a === "--recursive" || a === "--dereference-recursive") return true;
-      if (a === "--directories=recurse" || (a === "--directories" && args[i + 1] === "recurse")) return true;
-      continue;
-    }
-    if (a.length > 1 && a.startsWith("-")) {
-      if (/^-[A-Za-z0-9]*[rR]/.test(a)) return true; // -r, -R, -rn, -nr, -ir …
-      if (a === "-d" && args[i + 1] === "recurse") return true;
-      if (a.startsWith("-d") && a.slice(2) === "recurse") return true;
-    }
-  }
-  return false;
+/**
+ * The options of one command that the built-in allow knows, spelled out in full. Everything else asks:
+ * GNU tools and git take abbreviations and grow new flags, so a list of bad ones is never complete.
+ */
+interface Options {
+  /** Short letters that take no value. */
+  short: string;
+  /** Short letters that take one, attached or as the next word. */
+  valued?: string;
+  /** Long options; a value after `=` is fine. */
+  long: ReadonlySet<string>;
+  /** Long options whose value may also be the next word. */
+  longValued?: ReadonlySet<string>;
+  /** `-20`. */
+  count?: boolean;
 }
 
-/** `rg` options that take the next word as their value (so it is not mistaken for a file operand). */
-const RG_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "-A", "--after-context", "-B", "--before-context",
-  "-C", "--context", "-m", "--max-count", "-j", "--threads", "-M", "--max-columns", "-E", "--encoding", "-r",
-  "--replace", "-d", "--max-depth", "--max-filesize", "--type-add", "--type-clear", "--sort", "--sortr", "--engine",
-  "--colors", "--color", "--ignore-file", "--path-separator", "--context-separator", "--dfa-size-limit",
-  "--regex-size-limit", "--field-context-separator", "--field-match-separator", "--pre-glob", "--max-columns-preview",
+const names = (list: string): ReadonlySet<string> => new Set(list.split(" "));
+
+/**
+ * Left out on purpose: recursion (`grep -r`, `-d`), link following (`ls -L`, `rg -L`), endless output
+ * (`tail -f`), programs to run (`rg --pre`, `-z`), file lists (`wc --files0-from`) and hidden or
+ * ignored files (`rg --hidden`, `-u`, `--no-ignore`).
+ */
+const SINGLE_COMMANDS: ReadonlyMap<string, Options> = new Map<string, Options>([
+  ["pwd", { short: "LP", long: names("--logical --physical") }],
+  ["which", { short: "as", long: names("--all") }],
+  ["cat", { short: "AbeEnstTuv", long: names("--show-all --number-nonblank --show-ends --number --squeeze-blank --show-tabs --show-nonprinting") }],
+  ["ls", {
+    short: "1aAbBcCdfFgGhiklmnNopqQrRsStuUvxXZ",
+    long: names(
+      "--all --almost-all --author --escape --block-size --ignore-backups --classify --file-type --format --full-time " +
+        "--group-directories-first --no-group --human-readable --si --hide --indicator-style --inode --ignore --numeric-uid-gid " +
+        "--literal --hide-control-chars --show-control-chars --quote-name --quoting-style --reverse --recursive --size --sort " +
+        "--time --time-style --tabsize --width --color --context --zero --dired --directory --hyperlink --kibibytes",
+    ),
+  }],
+  ["head", { short: "qvz", valued: "nc", count: true, long: names("--quiet --silent --verbose --zero-terminated"), longValued: names("--lines --bytes") }],
+  ["tail", { short: "qv", valued: "nc", count: true, long: names("--quiet --silent --verbose"), longValued: names("--lines --bytes") }],
+  ["wc", { short: "cmlwL", long: names("--bytes --chars --lines --words --max-line-length --total") }],
+  ["grep", {
+    short: "nilLcvwxEFGPohHsqbIa",
+    valued: "ABCmef",
+    count: true,
+    long: names(
+      "--line-number --ignore-case --files-with-matches --files-without-match --count --invert-match --word-regexp " +
+        "--line-regexp --extended-regexp --fixed-strings --basic-regexp --perl-regexp --only-matching --no-filename " +
+        "--with-filename --no-messages --quiet --silent --byte-offset --color --colour --text",
+    ),
+    longValued: names("--after-context --before-context --context --max-count --regexp --file"),
+  }],
+  ["rg", {
+    short: "0abcFHiIlnNopPqsSUvwx",
+    valued: "ABCeEfgjmMrtTd",
+    long: names(
+      "--line-number --no-line-number --ignore-case --smart-case --case-sensitive --files-with-matches --files-without-match " +
+        "--count --count-matches --invert-match --word-regexp --line-regexp --fixed-strings --only-matching --with-filename " +
+        "--no-filename --heading --no-heading --column --no-column --trim --json --vimgrep --stats --pcre2 --multiline " +
+        "--multiline-dotall --no-messages --null --passthru --byte-offset --crlf --no-config --quiet --pretty --text",
+    ),
+    longValued: names(
+      "--after-context --before-context --context --max-count --regexp --file --glob --iglob --type --type-not --max-depth " +
+        "--sort --sortr --color --colors --max-columns --replace --encoding --threads --engine --context-separator",
+    ),
+  }],
 ]);
 
-/** A word that names a file rather than a directory: no trailing slash, and an extension on its last segment. */
-function looksLikeFileOperand(word: string): boolean {
-  if (/[\\/]$/.test(word)) return false;
-  const last = word.split(/[\\/]/).pop() ?? "";
-  return last !== "." && last !== ".." && /^[^.].*\.[A-Za-z0-9]+$|^\.[^.]+\.[A-Za-z0-9]+$/.test(last);
+interface Words {
+  /** Option names seen, e.g. `-e`, `--file`. */
+  seen: ReadonlySet<string>;
+  positionals: string[];
+  /** Values that may name a file: `--name=value`, `-f value` and `--file value`. */
+  values: string[];
 }
 
 /**
- * `rg` searches directories recursively and silently skips what its ignore rules cover; `--hidden`,
- * `-u` and `--no-ignore*` widen that to everything. The built-in allow therefore needs explicit
- * file operands (`rg foo src/a.ts`) and none of those flags; anything else asks.
+ * A value given as its own word that starts with `-` (numbers aside) may be read as an option, or make
+ * an option disappear into a value (`git diff --since --stat` prints the whole patch): ask.
  */
-function rgNeedsApproval(args: readonly string[]): boolean {
+function looksLikeOption(word: string | undefined): boolean {
+  return word !== undefined && word.startsWith("-") && !/^-\d*$/.test(word);
+}
+
+/** Splits a command's arguments by its option list; undefined when one of them is not on it. */
+function parseWords(args: readonly string[], options: Options): Words | undefined {
+  const seen = new Set<string>();
   const positionals: string[] = [];
-  let patternGiven = false;
+  const values: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i] as string;
     if (a === "--") {
@@ -209,46 +249,43 @@ function rgNeedsApproval(args: readonly string[]): boolean {
       break;
     }
     if (a.startsWith("--")) {
-      const name = a.split("=")[0] as string;
-      if (name === "--hidden" || name === "--unrestricted" || name.startsWith("--no-ignore")) return true;
-      if (name === "--files" || name === "--type-list") return true;
-      if (name === "--regexp" || name === "--file") {
-        patternGiven = true;
-        if (!a.includes("=")) i++;
-      } else if (RG_VALUE_FLAGS.has(name) && !a.includes("=")) {
-        i++;
+      const eq = a.indexOf("=");
+      const name = eq < 0 ? a : a.slice(0, eq);
+      const takesNext = options.longValued?.has(name) === true;
+      if (!takesNext && !options.long.has(name)) return undefined;
+      seen.add(name);
+      if (eq >= 0) values.push(a.slice(eq + 1));
+      else if (takesNext) {
+        if (looksLikeOption(args[i + 1])) return undefined;
+        const value = args[++i] ?? "";
+        if (name === "--file") values.push(value);
       }
-      continue;
-    }
-    if (a.length > 1 && a.startsWith("-")) {
-      if (/^-[A-Za-z]*u/.test(a)) return true; // -u, -uu, -uuu, or u inside a bundle
-      if (a === "-e" || a === "-f") {
-        patternGiven = true;
-        i++;
-      } else if (a.startsWith("-e") || a.startsWith("-f")) {
-        patternGiven = true;
-      } else if (RG_VALUE_FLAGS.has(a)) {
-        i++;
+    } else if (a.length > 1 && a.startsWith("-")) {
+      if (options.count && /^-\d+$/.test(a)) continue;
+      for (let j = 1; j < a.length; j++) {
+        const letter = a[j] as string;
+        if (options.valued?.includes(letter)) {
+          if (j + 1 === a.length && looksLikeOption(args[i + 1])) return undefined;
+          const value = j + 1 < a.length ? a.slice(j + 1) : (args[++i] ?? "");
+          seen.add(`-${letter}`);
+          if (letter === "f") values.push(value);
+          break;
+        }
+        if (!options.short.includes(letter)) return undefined;
+        seen.add(`-${letter}`);
       }
-      continue;
+    } else {
+      positionals.push(a);
     }
-    positionals.push(a);
   }
-  const operands = patternGiven ? positionals : positionals.slice(1);
-  return operands.length === 0 || !operands.every(looksLikeFileOperand);
+  return { seen, positionals, values };
 }
 
-/** `tail -f`, `-F`, `--follow`, `--retry` (also in a bundle like `-fn5`) never end by themselves. */
-function tailFollows(args: readonly string[]): boolean {
-  for (const a of args) {
-    if (a === "--") break;
-    if (a.startsWith("--")) {
-      if (a === "--follow" || a.startsWith("--follow=") || a === "--retry") return true;
-      continue;
-    }
-    if (/^-[A-Za-z0-9]*[fF]/.test(a)) return true;
-  }
-  return false;
+/** A word that names a file rather than a directory: no trailing slash, and an extension on its last segment. */
+function looksLikeFileOperand(word: string): boolean {
+  if (/[\\/]$/.test(word)) return false;
+  const last = word.split(/[\\/]/).pop() ?? "";
+  return last !== "." && last !== ".." && /^[^.].*\.[A-Za-z0-9]+$|^\.[^.]+\.[A-Za-z0-9]+$/.test(last);
 }
 
 /** `git show|log|diff rev:path` reads a file out of history; a secret or protected path there is as bad as `cat`. */
@@ -263,28 +300,182 @@ function gitObjectPathRisky(args: readonly string[]): boolean {
   return false;
 }
 
-/** Built-in read-only allow list. Never true for compound commands or risky arguments. */
-export function isReadOnlyCommand(command: string): boolean {
-  if (isCompound(command)) return false;
+/** What a command on the built-in list reads. */
+interface ReadOnly {
+  /** Words that may name a file or folder it reads; the gate follows links from them. */
+  operands: string[];
+  /** A git command whose output can hold the contents of tracked files. */
+  printsContent: boolean;
+}
+
+/** `grep`, `cat`, `ls` and the other single commands. */
+function readSingle(name: string, args: readonly string[]): ReadOnly | undefined {
+  const options = SINGLE_COMMANDS.get(name);
+  const words = options && parseWords(args, options);
+  if (!words) return undefined;
+  const { seen, positionals, values } = words;
+  const read = (files: readonly string[]): ReadOnly => ({ operands: [...files, ...values], printsContent: false });
+  if (name === "which") return read([]); // names looked up on PATH; no file is read
+  // `tail +f` and `+1f` are the old spelling of `-f`.
+  if (name === "tail" && positionals.some((p) => p.startsWith("+") && !/^\+\d+[bcl]?$/.test(p))) return undefined;
+  if (name !== "grep" && name !== "rg") return read(positionals);
+  const patternGiven = ["-e", "-f", "--regexp", "--file"].some((f) => seen.has(f));
+  const files = patternGiven ? positionals : positionals.slice(1);
+  // `rg` searches folders recursively and silently skips what its ignore rules cover, so it needs files.
+  if (name === "rg" && (files.length === 0 || !files.every(looksLikeFileOperand))) return undefined;
+  return read(files);
+}
+
+/** Options of `git diff|log|show` that put file contents in the output. */
+const GIT_PATCH = names("--patch --unified --patch-with-stat --patch-with-raw --cc --diff-merges --binary --word-diff --color-words --function-context --check");
+/** Options that replace the contents with names and counts. */
+const GIT_SUMMARY = names("--stat --numstat --shortstat --dirstat --summary --name-only --name-status --raw --compact-summary --no-patch --quiet");
+/** Options that choose or format commits and lines, and add no contents by themselves. */
+const GIT_HISTORY = names(
+  "--cached --staged --merge-base --color --no-color --color-moved --oneline --graph --decorate --no-decorate --abbrev " +
+    "--abbrev-commit --no-abbrev-commit --pretty --format --date --relative-date --max-count --skip --since --until --after " +
+    "--before --author --committer --grep --regexp-ignore-case --invert-grep --all-match --all --branches --tags --remotes " +
+    "--reverse --first-parent --merges --no-merges --min-parents --max-parents --no-walk --follow --full-diff --topo-order " +
+    "--date-order --author-date-order --left-right --cherry-pick --diff-filter --diff-algorithm --histogram --patience " +
+    "--minimal --ignore-space-change --ignore-all-space --ignore-blank-lines --ignore-space-at-eol --ignore-cr-at-eol " +
+    "--no-renames --find-renames --relative --no-prefix --exit-code --no-ext-diff --no-textconv --stat-width " +
+    "--stat-name-width --stat-count",
+);
+/** The ones that take the next word as their value when it is not attached. */
+const GIT_VALUED = names(
+  "-n --max-count --skip --since --until --after --before --author --committer --grep --date --min-parents " +
+    "--max-parents --diff-filter --diff-algorithm --stat-width --stat-name-width --stat-count",
+);
+const GIT_STATUS = names(
+  "--short --branch --porcelain --long --untracked-files --ignored --renames --no-renames --ahead-behind --no-ahead-behind " +
+    "--show-stash --column --no-column --ignore-submodules --null",
+);
+/** `HEAD`, `HEAD~2`, `HEAD^`: always a commit, never the hash of a file. */
+const HEAD_REVISION = /^HEAD(?:[~^]\d*)*$/;
+/** `rev:path`. A leading colon is something else (`:/text` searches commits, `:(…)` is a pathspec). */
+const REVISION_PATH = /^[^:]+:./;
+
+function readGit(sub: string, args: readonly string[]): ReadOnly | undefined {
+  const status = sub === "status";
+  const operands: string[] = [];
+  /** Words before `--` that are not options: revisions, `rev:path` or paths. */
+  const revisions: string[] = [];
+  let patch = false;
+  let summary = false;
+  let dashDash = false;
+  for (const [i, a] of args.entries()) {
+    if (!dashDash && GIT_VALUED.has(a) && looksLikeOption(args[i + 1])) return undefined;
+    if (dashDash || !a.startsWith("-")) {
+      operands.push(a);
+      if (!dashDash) revisions.push(a);
+    } else if (a === "--") {
+      dashDash = true;
+    } else if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = eq < 0 ? a : a.slice(0, eq);
+      if (eq >= 0) operands.push(a.slice(eq + 1));
+      if (status) {
+        if (name === "--verbose") patch = true;
+        else if (!GIT_STATUS.has(name)) return undefined;
+      } else if (GIT_PATCH.has(name)) patch = true;
+      else if (GIT_SUMMARY.has(name)) summary = true;
+      else if (!GIT_HISTORY.has(name)) return undefined;
+    } else if (status) {
+      if (!/^-(?:[sbvz]+|u(?:no|normal|all)?)$/.test(a)) return undefined;
+      if (/^-[sbz]*v/.test(a)) patch = true; // `status -v` prints the staged diff
+    } else if (/^-(?:[pucmW]|U\d*)$/.test(a)) patch = true;
+    else if (a === "-s") summary = true;
+    else if (!/^-(?:[bwRaiEz]|[Mn]\d*|\d+)$/.test(a)) return undefined;
+  }
+  let printsContent = patch;
+  // A diff of two `rev:folder` words prints every file under them, so `diff` has no path exception.
+  if (sub === "diff") printsContent = patch || !summary;
+  if (sub === "show") {
+    // `show` prints a file's blob whatever the options say: only named files, or surely commits, pass.
+    const namedFiles = !dashDash && revisions.length > 0 && revisions.every((r) => REVISION_PATH.test(r));
+    const commitSummary = summary && !patch && revisions.every((r) => HEAD_REVISION.test(r));
+    printsContent = !namedFiles && !commitSummary;
+  }
+  return { operands, printsContent };
+}
+
+/**
+ * Does the shell read other words than `tokenize` does? It drops a backslash before an ordinary
+ * character (`-\r` is `-r`), keeps a double-quoted string open at a `\"` that `tokenize` takes for the
+ * end of a Windows path, and separates words at space and tab only.
+ */
+function shellReadsOtherWords(command: string): boolean {
+  if (/[^\S \t]/.test(command)) return true;
+  let q: "" | "'" | '"' = "";
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i] as string;
+    if (q === "'") {
+      if (c === "'") q = "";
+    } else if (c === "\\") {
+      const next = command[i + 1] ?? "";
+      if (q === "") {
+        if (!/^[ \t"'\\;&|<>$`]$/.test(next)) return true;
+        i++;
+      } else if (/^["\\$`]$/.test(next)) {
+        if (next === '"' && !dqEscape(command, i)) return true;
+        i++;
+      }
+    } else if (q === '"') {
+      if (c === '"') q = "";
+    } else if (c === "'" || c === '"') {
+      q = c;
+    }
+  }
+  return false;
+}
+
+/** A command and options the built-in list knows, before its arguments are judged. */
+function listed(command: string): (ReadOnly & { args: string[] }) | undefined {
+  if (isCompound(command) || hasUnquotedGlob(command) || shellReadsOtherWords(command)) return undefined;
   const words = tokenize(command);
-  if (!words || words.length === 0) return false;
-  if (hasUnquotedGlob(command)) return false;
+  if (!words || words.length === 0) return undefined;
   const first = words[0] as string;
-  let args: string[];
+  let args = words.slice(1);
+  let read: ReadOnly | undefined;
   if (first === "git") {
     const sub = words[1] ?? "";
-    if (!READ_ONLY_GIT.has(sub)) return false;
+    if (sub !== "status" && sub !== "diff" && sub !== "log" && sub !== "show") return undefined;
     args = words.slice(2);
-    if ((sub === "show" || sub === "log" || sub === "diff") && gitObjectPathRisky(args)) return false;
-  } else if (READ_ONLY_SINGLE.has(first)) {
-    args = words.slice(1);
-    if (first === "grep" && grepRecurses(args)) return false;
-    if (first === "rg" && rgNeedsApproval(args)) return false;
-    if (first === "tail" && tailFollows(args)) return false;
+    if (sub !== "status" && gitObjectPathRisky(args)) return undefined;
+    read = readGit(sub, args);
   } else {
-    return false;
+    read = readSingle(first, args);
   }
-  return !args.some(argIsRisky);
+  return read && { ...read, args };
+}
+
+/** Undefined: not on the built-in list (compound, an unknown option, a risky argument, …). */
+function readOnly(command: string): ReadOnly | undefined {
+  const read = listed(command);
+  return read && !read.args.some(argIsRisky) ? read : undefined;
+}
+
+/**
+ * Built-in read-only allow list, judged on the text alone. The gate additionally checks where the
+ * operands lead and, for `gitPrintsContent`, what the repository tracks.
+ */
+export function isReadOnlyCommand(command: string): boolean {
+  return readOnly(command) !== undefined;
+}
+
+/** The words a command on the built-in list may read as files; undefined when it is not on the list. */
+export function readOnlyOperands(command: string): string[] | undefined {
+  return readOnly(command)?.operands;
+}
+
+/** The same words for any command the list knows by name and options, risky arguments included. */
+export function listedOperands(command: string): string[] | undefined {
+  return listed(command)?.operands;
+}
+
+/** A git command on the built-in list whose output can hold the contents of tracked files. */
+export function gitPrintsContent(command: string): boolean {
+  return readOnly(command)?.printsContent === true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -432,6 +623,81 @@ function reachable(command: string): Reachable {
   return { texts: [...texts], argvs };
 }
 
+/** Options of `git` itself (before the subcommand) that take the next word. */
+const GIT_GLOBAL_VALUED = names("-C -c --git-dir --work-tree --namespace --exec-path --super-prefix --config-env --attr-source");
+/** Subcommands, beyond the four the built-in list reads, whose output holds file contents. */
+const GIT_PRINTERS = names(
+  "grep blame annotate cat-file format-patch diff-tree diff-index diff-files difftool range-diff whatchanged " +
+    "fast-export archive checkout-index",
+);
+/** Subcommands that print hunks only when asked to. */
+const GIT_ASKED = names("add checkout restore reset commit stash reflog");
+const PATCH_ASKED = /^(?:-[a-z]*p[a-z]*|--patch|--unified.*|-U\d*)$/;
+
+/** The subcommand of a `git …` argument list, its arguments, the `-C` folders and whether `-c` defines an alias. */
+function gitParts(argv: readonly string[]): { sub: string; args: string[]; folders: string[]; aliased: boolean } {
+  const folders: string[] = [];
+  let aliased = false;
+  let i = 1;
+  for (; argv[i]?.startsWith("-"); i += GIT_GLOBAL_VALUED.has(argv[i] as string) ? 2 : 1) {
+    if (argv[i] === "-C") folders.push(argv[i + 1] ?? "");
+    if (argv[i] === "-c" && /^alias\./i.test(argv[i + 1] ?? "")) aliased = true;
+  }
+  return { sub: (argv[i] ?? "").split(/[<>]/)[0] as string, args: argv.slice(i + 1), folders, aliased };
+}
+
+function gitArgvMayPrint(argv: readonly string[]): boolean {
+  const { sub, args, aliased } = gitParts(argv);
+  if (aliased || GIT_PRINTERS.has(sub)) return true;
+  if (GIT_ASKED.has(sub)) return args.some((a) => PATCH_ASKED.test(a));
+  if (sub !== "diff" && sub !== "show" && sub !== "log" && sub !== "status") return false;
+  const read = readGit(sub, args);
+  if (read) return read.printsContent;
+  // An option the list does not know: `diff` and `show` print anyway, `log` and `status` only when asked.
+  if (sub === "diff" || sub === "show") return true;
+  const asks = sub === "status" ? /^-(?:[a-z]*v|-verbose)/ : /^-(?:[pucmLU]|-(?:patch|unified|cc|diff-merges|word-diff|color-words|binary|remerge-diff))/;
+  return args.some((a) => asks.test(a));
+}
+
+/** The commands as bash joins them: a backslash before a line break continues the line. */
+const joinLines = (command: string): string => command.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, "$1");
+
+/**
+ * Might any git this command runs, however it is spelled or wrapped, print the contents of tracked
+ * files? Broader than `gitPrintsContent` on purpose: it guards the allows that cover any spelling.
+ */
+export function mayPrintGitContent(command: string): boolean {
+  return reachable(joinLines(command)).argvs.some((argv) => commandBase(argv[0] as string) === "git" && gitArgvMayPrint(argv));
+}
+
+/** Does the command point git at another repository than the folder it runs in? */
+export function redirectsGit(command: string): boolean {
+  const variables = /\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_\w+|CONFIG\w*)=/;
+  const options = /--git-dir|--work-tree|\benv\b[^;&|\n]*\s(?:-C|--chdir)/;
+  return variables.test(command) || options.test(command) || /core\.worktree/i.test(command);
+}
+
+/** Where a command line moves (`cd`, `git -C`), in order; `to` is absent when that cannot be told statically. */
+export function folderMoves(command: string): { cd: boolean; to?: string[] }[] {
+  const moves: { cd: boolean; to?: string[] }[] = [];
+  for (const argv of reachable(joinLines(command)).argvs) {
+    const name = commandBase(argv[0] as string);
+    const cd = name === "cd" || name === "pushd";
+    const to = cd ? [argv.slice(1).find((a) => !/^-./.test(a)) ?? ""] : name === "git" ? gitParts(argv).folders : [];
+    if (to.length === 0) continue;
+    // The home folder, `cd -` and anything the shell has yet to expand.
+    const unknown = to.some((t) => t === "" || t === "-" || /[$`~*?[{\\]/.test(t));
+    moves.push({ cd, ...(unknown ? {} : { to }) });
+  }
+  return moves;
+}
+
+/** Every word that could name a file, as typed and as the shell reads it, inside wrappers and payloads too. */
+export function fileWords(command: string): string[] {
+  const words = [...commandWords(command), ...reachable(joinLines(command)).argvs.flat(), ...(listedOperands(command) ?? [])];
+  return words.flatMap((w) => (w.includes("\\") ? [w, w.replace(/\\(.)/g, "$1")] : [w]));
+}
+
 /** Each segment of a command, plus every command it would really run (wrappers removed); used to match deny rules. */
 export function commandVariants(command: string): string[] {
   const { texts, argvs } = reachable(command);
@@ -545,13 +811,19 @@ function globReachesSecret(word: string): boolean {
 /** `process.env` and friends are code, not a file (`grep -rn process.env src`). */
 const ENV_OBJECT = /^(?:process|import\.meta|meta|bun|deno)\.env$/i;
 
+/** Every word of a command, compound or not, that could name a file. */
+export function commandWords(command: string): string[] {
+  // Both a crude split and the shell's own words: `".e"nv` is one word to a shell, and so is `.e\nv`.
+  const joined = joinLines(command);
+  return [...joined.split(/[\s;&|<>()'"`=]+/), ...(tokenize(joined) ?? [])];
+}
+
 /**
  * Does any word of this command (compound or not) look like a secret file? Deliberately crude: it splits on
  * whitespace, shell operators, quotes and `=`, and may over-report. Used so a session grant never covers it.
  */
 export function mentionsSecretPath(command: string): boolean {
-  // Both a crude split and the shell's own words: `".e"nv` is one word to a shell, and so is `.e\nv`.
-  const words = [...command.split(/[\s;&|<>()'"`=]+/), ...(tokenize(command) ?? [])];
+  const words = commandWords(command);
   const secret = (w: string): boolean => !ENV_OBJECT.test(w) && (isSecretPath(w) || globReachesSecret(w));
   return words.some((w) => w !== "" && (secret(w) || (w.includes("\\") && secret(w.replace(/\\(.)/g, "$1")))));
 }

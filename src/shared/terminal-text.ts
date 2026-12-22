@@ -13,6 +13,14 @@ export function stripTerminalControlsMultiline(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(TERMINAL_CONTROL_RE, (m) => (m === "\n" || m === "\t" ? m : ""));
 }
 
+/** Bidi controls and zero-width characters: not drawn, yet able to reorder or split what a reader sees. */
+const INVISIBLE_RE = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+
+/** Spells each of those out as `\u{XXXX}`, so text that asks for approval cannot look unlike what it does. */
+export function revealInvisible(text: string): string {
+  return text.replace(INVISIBLE_RE, (c) => `\\u{${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}}`);
+}
+
 const STREAM_DIRTY_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
 /** An unterminated OSC/DCS string is given up after this much, so it cannot swallow a whole answer. */
 const STREAM_STRING_MAX = 4096;

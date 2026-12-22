@@ -123,6 +123,9 @@ describe.skipIf(!posix)("git in an untrusted folder", () => {
     expect(await decide(dir, "git status")).toBe("deny");
     mkdirSync(join(dir, "deep"));
     expect(await decide(join(dir, "deep"), "git log")).toBe("deny");
+    // A command that prints contents also has the tracked files listed.
+    expect(await decide(dir, "git diff")).toBe("deny");
+    expect(await decide(dir, "git diff", { allowAll: true })).toBeDefined();
     expect(m.ran()).toBe(false);
     try {
       git(dir, "status");

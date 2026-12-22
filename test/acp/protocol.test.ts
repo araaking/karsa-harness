@@ -413,6 +413,11 @@ describe("permission mapping", () => {
     ]);
   });
 
+  test("a title the client already knows cannot hide or reorder characters (IMP-21)", () => {
+    const params = permissionParams("s1", request(), { toolCallId: "c1", title: "Run: echo \u202etxt", kind: "execute" });
+    expect((params.toolCall as { title: string }).title).toBe("Run: echo \\u{202E}txt");
+  });
+
   test("the session-scoped option keeps kind allow_always (ACP vocabulary), its own id and a scope in its name", () => {
     const req = request();
     req.options.splice(2, 0, { id: "allow_session", name: "Allow all bash commands for this session", kind: "allow_always" });
