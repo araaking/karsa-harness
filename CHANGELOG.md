@@ -32,6 +32,19 @@ entries are keyed by commit until the first release.
   or ends it before the next model call, and says why.
 - **A runaway regular expression in `grep` froze the UI and Ctrl+C.** Regex matching now runs in its own
   process, stopped by an abort or after 10 seconds of matching, with the partial result and a note.
+### Security — process and secret hygiene (F0-09: BUG-53, BUG-54, IMP-04)
+
+- **Stdio servers could leave processes running after Karsa stopped.** A launcher with something running
+  in the background left it alive: for the memory server on every close, and for it and the MCP servers of
+  `[mcp]` or an ACP client after a failed handshake. Closing now ends the whole process tree in all cases.
+- **Trajectory export masks eight more secret shapes:** Twilio `SK…` keys, Discord bot tokens,
+  `X-…-Auth` headers, `mysql -pSECRET`, URL passwords containing `/`, short `Bearer` tokens with a digit,
+  unquoted `password:` phrases that start a line, and bare AWS secret access keys; also URL passwords with
+  no user (`redis://:password@host`). It is still best effort:
+  a bare 40-character base64 value may be masked although it is no key, and a few real keys may pass.
+- **A variable mapped into an MCP server with `env = { X = "env:NAME" }` reached the model's shell and the
+  other MCP servers.** `NAME` is now hidden there, as with `headers`, and its value is masked in ACP errors.
+  `bash.env_passthrough` cannot bring it back. System variables (`PATH`, `HOME`, …) are not hidden.
 
 ### Fixed — stale-file checks per agent and partial reads (F0-07: BUG-51, IMP-05)
 

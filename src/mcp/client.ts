@@ -8,7 +8,7 @@ import type { SSEClientTransport, StreamableHTTPClientTransport } from "@modelco
 import type { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { Content, Tool, ToolResult } from "../core";
 import { errorMessage } from "../shared/errors";
-import { descendantPids, isPidAlive, terminateTree } from "../shared/process-tree";
+import { treeCloser } from "../shared/process-tree";
 import { mcpToolName } from "./names";
 import { mapCallResult } from "./result";
 
@@ -107,7 +107,8 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
 
   const { Client, SSEClientTransport, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
   let stderrTail = "";
-  let stdioPid = (): number | null => null;
+  /** Set for a server we start as a process. */
+  let child: StdioClientTransport | undefined;
   let transport: StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
   if (isRemote(server)) {
     const headers = server.headers !== undefined && Object.keys(server.headers).length > 0 ? server.headers : undefined;
@@ -146,33 +147,12 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
     stdio.stderr?.on("data", (d: Buffer | string) => {
       stderrTail = (stderrTail + d.toString()).slice(-STDERR_TAIL_CHARS);
     });
-    stdioPid = () => stdio.pid;
+    child = stdio;
     transport = stdio;
   }
   const client = new Client({ name: "karsa", version: options.clientVersion ?? "0.3.0" });
 
-  let closing: Promise<void> | undefined;
-  const close = (): Promise<void> => {
-    closing ??= (async () => {
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
-      const livePid = stdioPid();
-      // Listed before closing: once a launcher ends, what it started cannot be found through it.
-      const started = livePid ? await descendantPids(livePid) : [];
-      const killer = new Promise<void>((resolve) => {
-        killTimer = setTimeout(() => {
-          if (livePid) void terminateTree(livePid, grace).then(resolve, resolve);
-          else resolve();
-        }, grace);
-      });
-      try {
-        await Promise.race([client.close().catch(() => {}), killer]);
-      } finally {
-        if (killTimer) clearTimeout(killTimer);
-      }
-      await Promise.all(started.filter(isPidAlive).map((pid) => terminateTree(pid, grace)));
-    })();
-    return closing;
-  };
+  const close = treeCloser(child, () => client.close(), grace);
 
   try {
     await client.connect(transport, { timeout: startTimeout });

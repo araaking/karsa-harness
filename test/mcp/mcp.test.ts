@@ -11,6 +11,7 @@ import { connectMcpServers, mapCallResult, mcpToolName, sanitizePart, type McpSt
 import type { ServerFolders } from "../../src/memory";
 import { capture, configToml, fakeMemory, KEY_NAME, KEY_VALUE, makeHarness, makeSandbox, writeTestConfig } from "../cli/helpers";
 import { FakeLlmClient } from "../support/fake-llm";
+import { launcherTree, type LauncherTree } from "../support/launcher-tree";
 
 const SERVER = join(import.meta.dir, "fake-server.ts");
 
@@ -377,6 +378,36 @@ describe("connecting to a stdio server", () => {
     expect(r.tools).toEqual([]);
     await r.stop();
   });
+});
+
+describe("a server behind a launcher leaves no process behind (BUG-53)", () => {
+  const posix = process.platform !== "win32";
+  let tree: LauncherTree | undefined;
+  afterEach(async () => {
+    await tree?.cleanup();
+    tree = undefined;
+  });
+  const launch = async (mode: "serves" | "mute", startTimeoutMs: number) => {
+    tree = await launcherTree(SERVER);
+    return connect([{ name: "launched", command: "sh", args: tree.args(mode), env: {} }], { startTimeoutMs });
+  };
+
+  test.skipIf(!posix)("stop() ends the launcher, its background child and the grandchild", async () => {
+    const r = await launch("serves", 15_000);
+    expect(r.warnings).toEqual([]);
+    const pids = await tree!.started();
+    expect(pids.filter(alive)).toHaveLength(3);
+    await r.stop();
+    for (const pid of pids) expect(await waitDead(pid, 1000)).toBe(true);
+  }, 20_000);
+
+  test.skipIf(!posix)("a server that never answers the handshake leaves nothing behind either", async () => {
+    const r = await launch("mute", 1500);
+    expect(r.tools).toEqual([]);
+    expect(r.warnings).toEqual([expect.stringContaining('MCP server "launched" was skipped')]);
+    expect(tree!.pids()).toHaveLength(3);
+    for (const pid of tree!.pids()) expect(await waitDead(pid, 1000)).toBe(true);
+  }, 20_000);
 });
 
 // A bun-based server started in an untrusted project would load that project's bunfig.toml and .env.

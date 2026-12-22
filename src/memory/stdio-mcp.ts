@@ -3,7 +3,7 @@
 
 import type { Client } from "@modelcontextprotocol/client";
 import { errorMessage } from "../shared/errors";
-import { terminateTree } from "../shared/process-tree";
+import { treeCloser } from "../shared/process-tree";
 
 const SHUTDOWN_GRACE_MS = 2_000;
 const STDERR_TAIL_CHARS = 2_000;
@@ -20,7 +20,7 @@ export interface StdioMcpOptions {
 export interface StdioMcp {
   client: Client;
   tools: Awaited<ReturnType<Client["listTools"]>>["tools"];
-  /** Closes the client (ends the child's stdin), then kills the process tree after a short grace period. */
+  /** Closes the client (ends the child's stdin), then ends whatever is left of its process tree. */
   close(): Promise<void>;
 }
 
@@ -41,26 +41,7 @@ export async function openStdioMcp(options: StdioMcpOptions): Promise<StdioMcp> 
   });
   const client = new Client({ name: "karsa", version: "0.4.0" });
 
-  let closing: Promise<void> | undefined;
-  const close = (): Promise<void> => {
-    closing ??= (async () => {
-      const pid = transport.pid;
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
-      const killer = new Promise<void>((resolve) => {
-        killTimer = setTimeout(() => {
-          // Awaited: a fire-and-forget kill races process exit and can orphan the server.
-          if (pid) void terminateTree(pid, SHUTDOWN_GRACE_MS).then(resolve, resolve);
-          else resolve();
-        }, SHUTDOWN_GRACE_MS);
-      });
-      try {
-        await Promise.race([client.close().catch(() => {}), killer]);
-      } finally {
-        if (killTimer) clearTimeout(killTimer);
-      }
-    })();
-    return closing;
-  };
+  const close = treeCloser(transport, () => client.close(), SHUTDOWN_GRACE_MS);
 
   try {
     await client.connect(transport, { timeout: options.startTimeoutMs });

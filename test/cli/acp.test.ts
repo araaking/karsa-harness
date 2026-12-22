@@ -830,6 +830,23 @@ describe("acp: command line", () => {
   });
 });
 
+describe("acp: credentials of configured MCP servers", () => {
+  test("the value of a variable an MCP server's env references is redacted from errors", async () => {
+    const secret = "mcp-env-credential-value-42";
+    const { peer } = await start({
+      turns: [errorTurn(`401 Unauthorized using ${secret}`)],
+      config: {
+        extra: `\n[mcp.servers.s]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(FAKE_SERVER)}]\nenv = { TOKEN = "env:MY_CRED" }\n`,
+      },
+      env: { MY_CRED: secret },
+    });
+    const { sessionId } = await sessionNew(peer);
+    const res = await peer.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] });
+    expect(res.error!.message).toContain("***");
+    expect(JSON.stringify(peer.messages)).not.toContain(secret);
+  }, 30_000);
+});
+
 describe("acp: servers handed over by the client", () => {
   const handed = (name: string) => ({ name, command: process.execPath, args: [FAKE_SERVER], env: [] });
 

@@ -2,11 +2,18 @@
 // environment a child shell starts from, and the API key lookup.
 
 import type { Config } from "../../config";
+import { isEnvVarName } from "../../shared/env-name";
 import { CliError, type CliDeps } from "../deps";
+
+/** A child process cannot work without these: an MCP server's `env` may reference one without hiding it. */
+const SYSTEM_ENV_NAMES: ReadonlySet<string> = new Set([
+  "path", "pathext", "home", "userprofile", "shell", "comspec", "user", "logname", "lang", "lc_all", "term",
+  "tmpdir", "tmp", "temp", "systemroot", "windir", "appdata", "localappdata",
+]);
 
 /**
  * Environment variable names carrying configured API keys or tokens (primary LLM, fallbacks,
- * review model, Telegram bot, and MCP headers). Used to strip all configured secrets from shell/verify/MCP
+ * review model, Telegram bot, and MCP `headers` / `env` references). Used to strip all configured secrets from shell/verify/MCP
  * child processes and to redact their values from error strings.
  */
 export function secretEnvNames(config: Config): string[] {
@@ -26,6 +33,10 @@ export function secretEnvNames(config: Config): string[] {
   for (const server of Object.values(config.mcp?.servers ?? {})) {
     for (const value of Object.values(server.headers ?? {})) {
       if (value.startsWith("env:")) add(value.slice(4));
+    }
+    for (const value of Object.values(server.env ?? {})) {
+      const name = value.startsWith("env:") ? value.slice(4) : "";
+      if (isEnvVarName(name) && !SYSTEM_ENV_NAMES.has(name.toLowerCase())) add(name);
     }
   }
   return out;

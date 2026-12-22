@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { runCli } from "../../src/cli";
-import { shellBaseEnv } from "../../src/cli/session/session";
+import { secretEnvNames, shellBaseEnv } from "../../src/cli/session/session";
+import type { Config } from "../../src/config";
 import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 import { textReply, toolCallTurn } from "../support/fake-llm";
 
@@ -45,4 +47,43 @@ describe("the model's shell never sees the API key", () => {
     expect(text).toContain("plain=[plain-visible]");
     expect(text).not.toContain(ODD_VALUE);
   });
+});
+
+// F0-09 (IMP-04): a variable mapped into an MCP server with `env = { X = "env:NAME" }` is a credential
+// of that server only.
+describe("variables referenced by an MCP server's env stay with that server", () => {
+  const FAKE_SERVER = join(import.meta.dir, "..", "mcp", "fake-server.ts");
+  const config = (env: Record<string, string>): Config =>
+    ({ llm: { apiKeyEnv: "A_KEY" }, review: {}, mcp: { enabled: true, servers: { s: { command: "c", env } } } }) as unknown as Config;
+
+  test("secretEnvNames lists the referenced names, not literal values", () => {
+    expect(secretEnvNames(config({ TOKEN: "env:MY_CRED", MODE: "plain", BAD: "env:not a name" }))).toEqual(["A_KEY", "MY_CRED"]);
+  });
+
+  test("variables a shell cannot work without are never hidden", () => {
+    const env = { P: "env:PATH", W: "env:Path", H: "env:HOME", S: "env:SystemRoot", T: "env:TMPDIR" };
+    expect(secretEnvNames(config(env))).toEqual(["A_KEY"]);
+  });
+
+  test("the shell and the other servers do not see it, the server that asked for it does", async () => {
+    const server = (name: string, env = "") =>
+      `\n[mcp.servers.${name}]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(FAKE_SERVER)}]\n${env}`;
+    await writeTestConfig(sb, { extra: server("holder", 'env = { TOKEN = "env:MY_CRED" }\n') + server("other") });
+    const h = makeHarness(sb, {
+      env: { MY_CRED: "cred-value-only-for-holder" },
+      turns: [
+        toolCallTurn([{ id: "c1", name: "mcp__holder__who", args: { env: "TOKEN" } }]),
+        toolCallTurn([{ id: "c2", name: "mcp__other__who", args: { env: "MY_CRED" } }]),
+        toolCallTurn([{ id: "c3", name: "bash", args: { command: 'echo "cred=[$MY_CRED]"' } }]),
+        textReply("done"),
+      ],
+    });
+    const allow = ["mcp__holder__who", "mcp__other__who", "echo"].flatMap((a) => ["--allow", a]);
+    expect(await runCli(["run", "-p", "show env", ...allow], h.deps)).toBe(0);
+    const results = h.llm.requests.at(-1)!.messages.filter((m) => m.role === "tool").map((m) => JSON.stringify(m.content));
+    expect(results).toHaveLength(3);
+    expect(results[0]).toContain('\\"value\\":\\"cred-value-only-for-holder\\"');
+    expect(results[1]).toContain('\\"value\\":null');
+    expect(results[2]).toContain("cred=[]");
+  }, 30_000);
 });

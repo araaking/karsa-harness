@@ -339,6 +339,8 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 
 Shell yang dijalankan model tidak pernah menerima API key: env yang namanya tampak rahasia (`*KEY*`, `*SECRET*`, `*TOKEN*`, dst.) dibuang, dan variabel `api_key_env` selalu dibuang apa pun namanya.
 
+Variabel yang dirujuk `env:NAMA` di `env` atau `headers` sebuah server `[mcp]` di config user juga disembunyikan dari shell dan dari server MCP lain (`env_passthrough` tidak mengembalikannya); hanya server yang memintanya yang menerimanya. Jadi tulis nilai yang bukan rahasia secara langsung. Variabel sistem seperti `PATH` dan `HOME` tidak disembunyikan.
+
 <a id="id-mulai-cepat"></a>
 
 ### Mulai cepat
@@ -899,6 +901,8 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `KARSA_BASH_COMMAND` | Internal: command transport to Git Bash on Windows (removed before the command runs) |
 
 The shell the model runs never receives your API key: variables whose name looks secret (`*KEY*`, `*SECRET*`, `*TOKEN*`, …) are stripped, and the `api_key_env` variable is always stripped whatever its name.
+
+A variable referenced as `env:NAME` in the `env` or `headers` of an `[mcp]` server in your user config is hidden from the shell and from other MCP servers too (`env_passthrough` does not bring it back); only the server that asks for it receives it. So write a value that is not a secret literally. System variables such as `PATH` and `HOME` are not hidden.
 
 <a id="en-quick-start"></a>
 
