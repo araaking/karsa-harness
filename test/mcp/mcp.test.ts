@@ -130,6 +130,20 @@ describe("result mapping", () => {
     expect(r.content.every((c) => c.type === "text")).toBe(true);
     expect(JSON.stringify(r)).toContain("[image:");
   });
+  test("whitespace-only text counts as no content, so a blank error still says something (BUG-50)", () => {
+    const blank = { type: "text", text: "\n" };
+    expect(mapCallResult({ content: [blank], isError: true })).toEqual({
+      content: [{ type: "text", text: "(the tool returned no content)" }],
+      isError: true,
+    });
+    expect(mapCallResult({ content: [blank, { type: "text", text: "  " }], structuredContent: { a: 1 } }).content).toEqual([
+      { type: "text", text: '{"a":1}' },
+    ]);
+    // Blank lines between real text are part of it.
+    expect(mapCallResult({ content: [{ type: "text", text: "a" }, blank, { type: "text", text: "b" }] }).content).toEqual([
+      { type: "text", text: "a\n\n\nb" },
+    ]);
+  });
   test("structured content is the fallback; nothing at all gets a placeholder; junk does not throw", () => {
     expect((mapCallResult({ content: [], structuredContent: { a: 1 } }).content[0] as { text: string }).text).toBe('{"a":1}');
     expect((mapCallResult({ content: [] }).content[0] as { text: string }).text).toContain("no content");

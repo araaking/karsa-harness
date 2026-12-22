@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { createAnthropicClient, toWireMessages } from "../../src/llm/anthropic";
 import type { LlmRequest, Message, StreamEvent } from "../../src/llm/types";
+import { replaySession } from "../../src/core";
+import { makeAgent, toolWith } from "../support/agent-helpers";
+import { textReply, toolCallTurn } from "../support/fake-llm";
 import {
   GREP_TOOL,
   READ_TOOL,
@@ -517,5 +520,48 @@ describe("wire safety and breakpoints", () => {
     expect(wire[1]!.content[0]).toMatchObject({ cache_control: { type: "ephemeral" } });
     expect(wire[1]!.content[1]).not.toHaveProperty("cache_control");
     expect(opaque).toEqual({ type: "server_tool_use", id: "x" });
+  });
+});
+
+describe("anthropic: failed tool results with nothing to say (BUG-50)", () => {
+  const failed = (id: string, content: Extract<Message, { role: "tool" }>["content"]): Message => ({
+    role: "tool",
+    toolCallId: id,
+    content,
+    isError: true,
+  });
+
+  test("the request body carries content for blank, empty and missing error text", async () => {
+    const messages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "go" }] },
+      { role: "assistant", content: ["a", "b", "c"].map((id) => ({ type: "tool_call" as const, id, name: "t", args: {} })) },
+      failed("a", [{ type: "text", text: "\n" }]),
+      failed("b", [{ type: "text", text: "" }]),
+      failed("c", []),
+    ];
+    const before = structuredClone(messages);
+    const { client: c, calls } = client([fx("anthropic-text.sse")]);
+    await collect(c, { ...REQUEST, messages, trailer: "[status]" });
+    expect(calls[0]!.body.messages[2].content).toMatchObject([
+      { type: "tool_result", tool_use_id: "a", is_error: true, content: "(no error output)" },
+      { type: "tool_result", tool_use_id: "b", is_error: true, content: "(no error output)" },
+      { type: "tool_result", tool_use_id: "c", is_error: true, content: "(no error output)" },
+      { type: "text", text: "\n[status]" },
+    ]);
+    expect(messages).toEqual(before);
+  });
+
+  test("a tool that throws an empty message: the log keeps it, a resumed session goes out valid", async () => {
+    const boom = toolWith("boom", async () => {
+      throw new Error("");
+    });
+    const h = makeAgent([toolCallTurn([{ id: "t1", name: "boom", args: {} }]), textReply("ok")], { tools: [boom] });
+    await h.agent.prompt("go");
+    const parsed = replaySession(h.sink.entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.replay.messages[2]).toEqual(failed("t1", [{ type: "text", text: "" }]));
+    expect(toWireMessages(parsed.replay.messages)[2]!.content).toEqual([
+      { type: "tool_result", tool_use_id: "t1", is_error: true, content: "(no error output)" },
+    ]);
   });
 });

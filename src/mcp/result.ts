@@ -60,6 +60,11 @@ export function mapCallResult(res: unknown, maxImageBytes: number = MAX_IMAGE_BY
       pushText(partToText(part));
     }
   }
+  // Whitespace-only text is no text: left in, it would hide the fallbacks below.
+  for (let i = content.length - 1; i >= 0; i--) {
+    const c = content[i]!;
+    if (c.type === "text" && c.text.trim() === "") content.splice(i, 1);
+  }
   if (content.length === 0 && r.structuredContent !== undefined) {
     try {
       const text = JSON.stringify(r.structuredContent);

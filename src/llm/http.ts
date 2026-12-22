@@ -34,6 +34,9 @@ export const defaultSleep: SleepFn = (ms, signal) =>
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 
+/** Sent in a request, never stored, where a failed tool result has no text of its own. */
+export const NO_ERROR_OUTPUT = "(no error output)";
+
 /** Replaces every occurrence of each secret in `text`, so a key can never reach an error message. */
 export function redact(text: string, secrets: readonly string[]): string {
   let out = text;

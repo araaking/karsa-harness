@@ -492,3 +492,40 @@ describe("openai-compat: errors, retry, abort", () => {
     expect(f.calls).toHaveLength(1);
   });
 });
+
+describe("openai-compat: blank text on the wire", () => {
+  test("blank tool results get text in the request body, ahead of the trailer", async () => {
+    const messages: LlmRequest["messages"] = [
+      { role: "user", content: [{ type: "text", text: "go" }] },
+      { role: "assistant", content: ["a", "b", "c"].map((id) => ({ type: "tool_call" as const, id, name: "t", args: {} })) },
+      { role: "tool", toolCallId: "a", content: [{ type: "text", text: "\n" }], isError: true },
+      { role: "tool", toolCallId: "b", content: [] },
+      { role: "tool", toolCallId: "c", content: [{ type: "text", text: "" }], isError: true },
+    ];
+    const before = structuredClone(messages);
+    const { client: c, calls } = client([fx("openai-text.sse")]);
+    await collect(c, { ...REQUEST, messages, trailer: "[status]" });
+    const tools = (calls[0]!.body.messages as { role: string; content: unknown }[]).filter((m) => m.role === "tool");
+    expect(tools.map((m) => m.content)).toEqual(["(no error output)", "(no output)", "(no error output)\n\n[status]"]);
+    expect(messages).toEqual(before);
+  });
+
+  test("blank assistant and user messages get text; reasoning is kept", async () => {
+    const { toWireMessages } = await import("../../src/llm/openai-compat");
+    const wire = toWireMessages(
+      "",
+      [
+        { role: "user", content: [{ type: "text", text: "" }] },
+        // A response cut off (max_tokens) or refused before any text stays in the history.
+        { role: "assistant", content: [] },
+        { role: "assistant", content: [{ type: "thinking", text: "hmm", field: "reasoning_content" }, { type: "text", text: "\n" }] },
+      ],
+      true,
+    );
+    expect(wire).toEqual([
+      { role: "user", content: "(empty message)" },
+      { role: "assistant", content: "(no output)" },
+      { role: "assistant", content: "(no output)", reasoning_content: "hmm" },
+    ]);
+  });
+});

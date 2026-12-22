@@ -9,6 +9,7 @@ import { errorMessage } from "../shared/errors";
 import {
   defaultFetch,
   defaultSleep,
+  NO_ERROR_OUTPUT,
   parseToolArgs,
   redact,
   textOf,
@@ -76,13 +77,25 @@ function isDeepSeek(baseUrl: string): boolean {
 }
 
 /**
+ * A copy with a placeholder where the wire message would say nothing: servers may refuse an empty one,
+ * and there is no error flag here, so a blank failed result would not even read as a failure.
+ */
+function fillBlank(m: Message): Message {
+  const carries = m.role === "assistant" ? "tool_call" : "image";
+  if (textOf(m.content).trim() !== "" || m.content.some((c) => c.type === carries)) return m;
+  const text = m.role === "user" ? "(empty message)" : m.role === "tool" && m.isError ? NO_ERROR_OUTPUT : "(no output)";
+  return { ...m, content: [...m.content.filter((c) => c.type !== "text"), { type: "text", text }] } as Message;
+}
+
+/**
  * Thinking and opaque blocks are not sent back: reasoning is provider-local by convention here.
  * `reasoning` sends the blocks the server marked as `reasoning_content` (DeepSeek).
  */
 export function toWireMessages(system: string, messages: Message[], reasoning = false): WireMessage[] {
   const out: WireMessage[] = [];
   if (system !== "") out.push({ role: "system", content: system });
-  for (const m of messages) {
+  for (const message of messages) {
+    const m = fillBlank(message);
     if (m.role === "user") {
       // With images the content becomes parts; without, the plain string form is kept.
       const parts: WirePart[] = [];
@@ -133,7 +146,8 @@ export function toWireMessages(system: string, messages: Message[], reasoning = 
 function withTrailer(messages: Message[], trailer: string | undefined): Message[] {
   if (trailer === undefined || trailer === "" || messages.length === 0) return messages;
   const copy = messages.slice();
-  const last = copy[copy.length - 1]!;
+  // Filled before the trailer goes on: the status line must not stand in for the result.
+  const last = fillBlank(copy[copy.length - 1]!);
   copy[copy.length - 1] = { ...last, content: [...last.content, { type: "text", text: `\n${trailer}` }] } as Message;
   return copy;
 }

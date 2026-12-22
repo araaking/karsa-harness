@@ -16,6 +16,7 @@ import { errorMessage } from "../shared/errors";
 import {
   defaultFetch,
   defaultSleep,
+  NO_ERROR_OUTPUT,
   parseToolArgs,
   redact,
   textOf,
@@ -108,6 +109,9 @@ export function toWireMessages(messages: Message[], anchors?: readonly number[])
         block.content = parts;
       } else if (text.trim() !== "") {
         block.content = text;
+      } else if (m.isError) {
+        // The API refuses a failed result without content (a successful one may have none).
+        block.content = NO_ERROR_OUTPUT;
       }
       if (m.isError) block.is_error = true;
       push("user", [block]);

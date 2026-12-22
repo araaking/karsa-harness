@@ -7,6 +7,16 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Fixed — blank tool results (F0-06: BUG-50)
+
+- **A tool that failed with a blank message could stop a session for good on Anthropic.** The request carried
+  `is_error: true` with no content, which the Messages API is expected to refuse (not yet tried against the
+  real API), and the result stayed in the history. It now sends `(no error output)`. Only the request
+  changes: the session log keeps what the tool said, so affected sessions work again when resumed.
+- OpenAI-compatible providers: an empty tool result, assistant reply or message now goes out with a short
+  placeholder. A failed result with no text no longer looks like a success with no output.
+- An MCP result that is only whitespace now counts as no content.
+
 ### Fixed — memory auto-recall (F0-05: BUG-48)
 
 - **Auto-recall went silent once a fact had been shown.** Karsa sent `skip_served` as a list of fact ids;
