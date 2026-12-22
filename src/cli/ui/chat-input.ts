@@ -270,7 +270,9 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
           if (done) return;
           if ("path" in res) {
             const quoted = /\s/.test(res.path) ? `"${res.path}"` : res.path;
-            replace(cursor, cursor, `image:${quoted} `);
+            // The chat looks for `image:` at the start of a word.
+            const gap = cursor > 0 && !/\s/.test(buf[cursor - 1]!) ? " " : "";
+            replace(cursor, cursor, `${gap}image:${quoted} `);
             statusNotice = { text: `Attached clipboard image (${res.path})`, tone: "cyan" };
           } else {
             statusNotice = { text: res.error, tone: "amber" };

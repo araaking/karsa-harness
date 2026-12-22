@@ -45,7 +45,8 @@ export function registerToolCommands(scope: ChatScope): void {
         const src = tokens.slice(1).find((t) => t !== "--force");
         if (!src) return { handled: true, output: "Usage: /skills add <folder|SKILL.md|https://...> [--force]" };
         try {
-          const installed = await installSkillSource({ source: src, home: loaded.home, cwd: scope.cwd, force });
+          const signal = scope.command?.signal;
+          const installed = await installSkillSource({ source: src, home: loaded.home, cwd: scope.cwd, force, ...(signal ? { signal } : {}) });
           return {
             handled: true,
             output: stripTerminalControls(`Installed skill "${installed.name}" to ${installed.dest}. It is available via skill_view right away (and in the <skills> index on new sessions).`),
@@ -110,9 +111,15 @@ export function registerToolCommands(scope: ChatScope): void {
         if (!name || payload.length === 0) {
           return { handled: true, output: "Usage: /mcp add <name> <https://url | command [args...]>" };
         }
+        if (sep > 0) {
+          return { handled: true, output: "/mcp add takes no options; use `karsa mcp add` for --env, --transport, --timeout or --force." };
+        }
         try {
           const isUrl = payload.length === 1 && /^https?:\/\//i.test(payload[0]!);
           const spec = buildMcpAddSpec(isUrl ? { name, url: payload[0]! } : { name, commandArgs: payload });
+          if (Object.hasOwn(current.config.mcp?.servers ?? {}, name)) {
+            throw new Error(`MCP server "${name}" already exists. Remove it first with /mcp remove ${name}.`);
+          }
           await upsertMcpServer(current.path, current.config, name, spec);
           return {
             handled: true,

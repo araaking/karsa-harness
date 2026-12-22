@@ -77,6 +77,31 @@ entries are keyed by commit until the first release.
   without writing `config.toml`, and restore the cursor.
 - An `http://` base URL to a host other than this machine now gets a warning, at setup and when a session
   starts. It is not blocked.
+### Fixed — small CLI and chat bugs (F0-13: BUG-64, BUG-65, BUG-68, BUG-69, BUG-70, BUG-72, BUG-73)
+
+- **An image pasted after some text never reached the model.** Ctrl+V put `image:<path>` at the cursor, but
+  only a line that started with it was sent as an image, so the model got a temp path as words. Every
+  `image:<path>` in a line is now sent as an image, in order with the text. A later one that names no file
+  stays text, and the chat says so.
+- Since pasted text can name a file this way, what may be attached is guarded: the chat names each file
+  before sending it, and never attaches one that is not really an image, a secret-looking file, one in
+  `.git` or Karsa's data folder (clipboard pastes excepted) or one a `read` rule denies, links included.
+  The message is then not sent.
+- **`karsa sessions` printed escape codes from session titles and folders** (list and `--search`). They are
+  now removed, as in the chat.
+- **`karsa skills add --force` deleted the old skill before a copy that could fail.** It now copies beside it
+  and swaps; on failure the old skill is untouched. A source inside the skill being replaced is refused.
+- **`--resume last` took the newest session of any project**, so `karsa run` could go on editing another
+  project without a word. It now takes this folder's newest session, and only when there is none the newest
+  anywhere, saying `resuming the session from <folder>` (owner decision K1). A session folder without a log
+  (an image pasted and never sent) is passed over instead of failing with "Cannot read the session log";
+  `trajectory export last` too.
+- **`karsa mcp add` dropped options and replaced servers silently.** `--env` with `--url` and `--transport`
+  without it are refused, and an existing name needs `--force`. In chat, `/mcp add` refuses an existing name
+  and any option.
+- **Ctrl+C during `/diff`, `/undo` or `/skills add <url>` left the chat.** A running command now counts as
+  busy: read-only ones and URL imports are cancelled, `/undo` finishes.
+- A folder next to your home folder whose name starts the same (`/home/alice2`) was shown as `~2`.
 
 ### Fixed — stale-file checks per agent and partial reads (F0-07: BUG-51, IMP-05)
 

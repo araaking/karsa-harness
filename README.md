@@ -382,6 +382,8 @@ karsa stats --days 7                    # token dan biaya per hari, model, dan p
 
 `karsa run` bersifat unattended: yang seharusnya bertanya akan ditolak dan model diberi tahu. Panggilan yang ditolak dicantumkan di akhir beserta flag yang mengizinkannya. Exit code: `0` selesai, `1` error, `2` salah pakai, `3` berhenti di batas (langkah, biaya, pagu, output, atau konteks), `130` dihentikan. Baris hasil `--json` berisi `sessionId`, `stopReason`, `exitCode`, `text`, `usage`, `costUsd` (`null` bila harga tidak dikenal), `modelCalls`, `durationMs`, `denied`, dan `error`.
 
+`--resume last` (juga `/resume last` dan `sessions --branch last`) mengambil sesi terbaru folder ini. Bila folder ini belum punya sesi, yang diambil sesi terbaru dari proyek lain, dijalankan di foldernya, dengan pemberitahuan `resuming the session from <folder>` (`karsa run`: di stderr). Folder sesi tanpa log (mis. hanya gambar tempel yang tak pernah dikirim) dilewati.
+
 Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer full-width (ikut menyesuaikan saat resize) dengan info live `ctx % · $cost` di kanan atas garis, footer kiri/kanan (badge mode izin via `Shift+Tab`, model/`cwd`), dropdown `/` interaktif, serta picker full-width untuk izin, `ask_user`, `/resume`, `/perm`, dan prompt **Folder access**. Header dan composer langsung muncul; pesan yang dikirim sebelum memori dan MCP siap akan menunggu.
 
 | Perintah di chat | Guna |
@@ -395,7 +397,7 @@ Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer fu
 | `/new`, `/resume [id\|last]`, `/sessions` | Sesi baru, lanjutkan sesi, daftar sesi |
 | `/skills`, `/mcp`, `/paste`, `/help`, `/exit` | Skill, server MCP, gambar dari clipboard, bantuan, keluar |
 
-Alt+Enter atau Ctrl+J membuat baris baru, dan teks multi-baris yang di-paste tetap satu pesan. Yang kamu ketik saat model bekerja mengarahkan turn itu; yang belum dikirim muncul lagi di composer berikutnya. `/undo` yang diulang mundur satu checkpoint lagi; file yang di-gitignore dan file rahasia tidak ikut dipulihkan. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
+Alt+Enter atau Ctrl+J membuat baris baru, dan teks multi-baris yang di-paste tetap satu pesan. Yang kamu ketik saat model bekerja mengarahkan turn itu; yang belum dikirim muncul lagi di composer berikutnya. `/undo` yang diulang mundur satu checkpoint lagi; file yang di-gitignore dan file rahasia tidak ikut dipulihkan. Semua `image:<path>` di satu baris (termasuk hasil Ctrl+V di tengah kalimat) dikirim sebagai gambar, sesuai urutannya; yang di tengah baris dan file-nya tidak ada tetap dikirim sebagai teks, dengan pemberitahuan. Sebelum dikirim, tiap file yang dilampirkan disebut (`Attaching image: <path>`). File yang isinya bukan png/jpg/gif/webp, file rahasia, yang ada di `.git` atau folder data Karsa (kecuali tempel clipboard), atau yang ditolak aturan `read` tidak pernah dilampirkan, dan pesannya tidak dikirim. Hanya `karsa chat` yang mengambil file dari teks: Web, Telegram, dan `karsa run` mengirim teks apa adanya, dan ACP hanya melampirkan gambar yang dikirim klien. Ctrl+C selama perintah `/…` berjalan tidak keluar dari chat: `/diff`, `/checkpoints`, `/sessions`, `/paste`, dan `/skills add <url>` dibatalkan, sedangkan yang mengubah berkas seperti `/undo` ditunggu sampai selesai. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
 
 Perintah slash saat turn berjalan: `/plan`, `/perm`, `/queue`, `/dequeue`, dan `/help` langsung berlaku (di web hanya `/plan`; `/perm` tanpa argumen menampilkan daftar, bukan picker). Perintah lain dijawab dengan pesan dan tidak dikirim ke model; hanya teks biasa yang mengarahkan turn.
 
@@ -454,7 +456,7 @@ Catatan ingatan: Karsa mengidentifikasi diri sebagai agent `karsa`. `karsa setup
 
 Skill adalah folder berisi `SKILL.md` (nama + deskripsi wajib; deskripsi boleh YAML block scalar `>`/`|`; nama folder = nama skill). Model hanya melihat indeks nama/deskripsi, lalu memuat isi penuh dengan `skill_view` saat relevan — prompt tetap kecil. Lokasi (prioritas tertinggi dulu): `<proyek>/.agents/skills/<nama>/` (hanya dibaca), lalu `~/.karsa/skills/<nama>/`. Tool: `skill_view`, `skills_list`, `skill_manage` (create/patch/write_file/delete/import_url — delete dan import_url selalu bertanya, tidak pernah tertutup `--allow-all`; `import_url` hanya mengambil host http(s) publik dan tidak tersedia untuk review latar belakang). Kondisi opsional `platforms:`/`tools:` menyembunyikan skill yang tidak berlaku.
 
-Dari terminal: `karsa skills list | add <path-atau-url> | remove <nama>`, dan di chat `/skills`. Skill yang dibuat atau diubah oleh review latar belakang tidak langsung dipakai: lihat dengan `karsa skills pending`, lalu `karsa skills accept <nama>` atau `reject <nama>` (`[review] auto_accept_skills = true` melewati langkah ini).
+Dari terminal: `karsa skills list | add <path-atau-url> | remove <nama>`, dan di chat `/skills`. Skill yang dibuat atau diubah oleh review latar belakang tidak langsung dipakai: lihat dengan `karsa skills pending`, lalu `karsa skills accept <nama>` atau `reject <nama>` (`[review] auto_accept_skills = true` melewati langkah ini). `add --force` menyalin dulu lalu mengganti: bila salinan gagal, skill lama tetap utuh. Sumber yang berada di dalam skill yang akan diganti ditolak.
 
 > Skill adalah instruksi yang akan diikuti model di sesi berikutnya — perlakukan skill dari repo asing (dan skill tulisan review) seperti kode yang tidak kamu tulis.
 
@@ -467,7 +469,7 @@ karsa mcp add gh --env GITHUB_TOKEN -- github-mcp-server stdio            # hany
 karsa mcp list | enable <nama> | disable <nama> | remove <nama>
 ```
 
-Tool-nya muncul sebagai `mcp__<server>__<tool>` di sesi berikutnya dan bertanya izin seperti tool lain. Proyek terpercaya boleh membawa `.agents/mcp.toml` dengan bentuk yang sama, tetapi nilai `env:NAMA` di berkas itu tidak dibaca. Hasil di atas 2.000 baris atau 50 KB dipotong untuk model; teks lengkapnya tersimpan di folder sesi.
+`mcp add` menolak nama yang sudah ada (pakai `--force` untuk menggantinya) dan opsi yang tidak berlaku (`--env` dengan `--url`, `--transport` tanpa `--url`). Tool-nya muncul sebagai `mcp__<server>__<tool>` di sesi berikutnya dan bertanya izin seperti tool lain. Proyek terpercaya boleh membawa `.agents/mcp.toml` dengan bentuk yang sama, tetapi nilai `env:NAMA` di berkas itu tidak dibaca. Hasil di atas 2.000 baris atau 50 KB dipotong untuk model; teks lengkapnya tersimpan di folder sesi.
 
 Di folder yang **tidak** dipercaya, server stdio (juga server dari klien ACP dan server memori `provider = "mcp"`) tidak dijalankan di folder kerja melainkan di `<home>/mcp-cwd`, karena server berbasis Bun atau dotenv akan memuat `bunfig.toml`/`.env` folder itu. Server yang butuh path relatif terhadap proyek (seperti `.` pada contoh di atas): `karsa trust <folder>`, atau set `cwd = "project"` di tabel server itu.
 
@@ -951,6 +953,8 @@ karsa stats --days 7                    # tokens and cost per day, model and sur
 
 `karsa run` cannot ask, so anything that would ask is denied and the model is told. Denied calls are listed at the end with the flag that would allow them. Exit codes: `0` finished, `1` error, `2` usage error, `3` stopped at a limit (steps, cost, spend cap, output or context), `130` interrupted. The `--json` result line holds `sessionId`, `stopReason`, `exitCode`, `text`, `usage`, `costUsd` (`null` when the price is unknown), `modelCalls`, `durationMs`, `denied` and `error`.
 
+`--resume last` (also `/resume last` and `sessions --branch last`) takes this folder's newest session. When this folder has none, it takes the newest one of any project, runs in that project's folder and says `resuming the session from <folder>` (`karsa run`: on stderr). A session folder without a log (say, only an image that was pasted and never sent) is passed over.
+
 On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-width resize-aware composer with live right-aligned `ctx % · $cost` metadata above the top rule, a split left/right footer (permission mode badges cycled with `Shift+Tab`, model/`cwd`), a highlighted `/` dropdown, and unified full-width pickers for permissions, `ask_user`, `/resume`, `/perm`, and the **Folder access** trust prompt. The header and composer appear at once; a message sent before memory and MCP are ready waits for them.
 
 | Command in chat | Use |
@@ -964,7 +968,7 @@ On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-wi
 | `/new`, `/resume [id\|last]`, `/sessions` | New session, continue a session, list sessions |
 | `/skills`, `/mcp`, `/paste`, `/help`, `/exit` | Skills, MCP servers, image from the clipboard, help, leave |
 
-Alt+Enter or Ctrl+J starts a new line, and a pasted multi-line block stays one message. What you type while the model works steers that turn; what you did not send is back in the next composer. Repeating `/undo` goes one checkpoint further back; gitignored and secret files are not restored. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
+Alt+Enter or Ctrl+J starts a new line, and a pasted multi-line block stays one message. What you type while the model works steers that turn; what you did not send is back in the next composer. Repeating `/undo` goes one checkpoint further back; gitignored and secret files are not restored. Every `image:<path>` in a line (a Ctrl+V paste in the middle of a sentence too) is sent as an image, in order; one later in the line that names no file stays text, and the chat says so. Every file is named before it is sent (`Attaching image: <path>`). A file that is not really a png/jpg/gif/webp, a secret-looking file, one in `.git` or Karsa's data folder (clipboard pastes excepted), or one a `read` rule denies is never attached, and the message is not sent. Only `karsa chat` reads files named in the text: Web, Telegram and `karsa run` send the text as it is, and ACP attaches only the images the client sends. Ctrl+C while a `/…` command runs does not leave the chat: `/diff`, `/checkpoints`, `/sessions`, `/paste` and `/skills add <url>` are cancelled, and one that changes files, such as `/undo`, is waited for. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
 
 Slash commands while a turn runs: `/plan`, `/perm`, `/queue`, `/dequeue` and `/help` act at once (on the web only `/plan`; `/perm` without an argument lists the modes instead of opening the picker). Any other command is answered with a message and not sent to the model; only plain text steers the turn.
 
@@ -1023,7 +1027,7 @@ Ingatan notes: Karsa identifies itself as agent `karsa`. `karsa setup` may write
 
 A skill is a folder with a `SKILL.md` (required `name` and `description`; the description may be a YAML block scalar `>`/`|`; folder name must equal the skill name). The model sees only a name/description index and loads the full text with `skill_view` when relevant — keeping the prompt small. Locations (highest priority first): `<project>/.agents/skills/<name>/` (read-only), then `~/.karsa/skills/<name>/`. Tools: `skill_view`, `skills_list`, `skill_manage` (create/patch/write_file/delete/import_url — delete and import_url always ask and are never covered by `--allow-all`; `import_url` only fetches public http(s) hosts and is not available to the background review). Optional `platforms:`/`tools:` conditions hide inapplicable skills.
 
-From the terminal: `karsa skills list | add <path-or-url> | remove <name>`, and `/skills` in chat. A skill written or changed by the background review is not used at once: look at it with `karsa skills pending`, then `karsa skills accept <name>` or `reject <name>` (`[review] auto_accept_skills = true` skips this step).
+From the terminal: `karsa skills list | add <path-or-url> | remove <name>`, and `/skills` in chat. A skill written or changed by the background review is not used at once: look at it with `karsa skills pending`, then `karsa skills accept <name>` or `reject <name>` (`[review] auto_accept_skills = true` skips this step). `add --force` copies first and swaps after: a failed copy leaves the old skill whole. A source inside the skill it would replace is refused.
 
 > A skill is an instruction the model will follow in later sessions — treat skills from foreign repositories (and review-written ones) like code you did not write.
 
@@ -1036,7 +1040,7 @@ karsa mcp add gh --env GITHUB_TOKEN -- github-mcp-server stdio            # stor
 karsa mcp list | enable <name> | disable <name> | remove <name>
 ```
 
-Their tools appear as `mcp__<server>__<tool>` from the next session on and ask for permission like any other tool. A trusted project may carry an `.agents/mcp.toml` of the same shape, but `env:NAME` values in that file are not read. Results over 2,000 lines or 50 KB are cut for the model; the full text is kept in the session folder.
+`mcp add` refuses a name that is already there (`--force` replaces it) and an option that does not apply (`--env` with `--url`, `--transport` without `--url`). Their tools appear as `mcp__<server>__<tool>` from the next session on and ask for permission like any other tool. A trusted project may carry an `.agents/mcp.toml` of the same shape, but `env:NAME` values in that file are not read. Results over 2,000 lines or 50 KB are cut for the model; the full text is kept in the session folder.
 
 In a folder that is **not** trusted, stdio servers (those an ACP client hands over and the `provider = "mcp"` memory server too) do not start in the working folder but in `<home>/mcp-cwd`, because a server run by Bun or using dotenv would load that folder's `bunfig.toml`/`.env`. For a server that needs paths relative to the project (like the `.` above): `karsa trust <folder>`, or set `cwd = "project"` in its table.
 

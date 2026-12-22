@@ -1,12 +1,12 @@
 // Short texts the chat shows about folders, ages and resumed messages.
 
-import { basename, dirname } from "node:path";
+import { basename, dirname, sep } from "node:path";
 import type { Message } from "../../../core";
 import { stripTerminalControlsMultiline } from "../../../shared/terminal-text";
 
 export function shortCwd(cwd: string, home?: string): string {
   let shown = cwd;
-  if (home && cwd.startsWith(home)) shown = `~${cwd.slice(home.length)}`;
+  if (home && (cwd === home || cwd.startsWith(home + sep))) shown = `~${cwd.slice(home.length)}`;
   if (shown.length <= 44) return shown;
   const leaf = basename(shown);
   const parent = basename(dirname(shown));

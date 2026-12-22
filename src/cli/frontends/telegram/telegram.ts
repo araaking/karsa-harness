@@ -85,7 +85,12 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
     if (resumeRef !== undefined && looksLikePath(resumeRef)) {
       throw new CliError("resume takes a session id (or last), not a file path.");
     }
-    const resume = resumeRef !== undefined ? await loadSessionForChat(home, sessionCwd, resumeRef) : undefined;
+    const resume =
+      resumeRef !== undefined
+        ? await loadSessionForChat(home, sessionCwd, resumeRef, (m) => {
+            void handler.sendText(chatId, m).catch((e) => warn(`could not send a notice: ${errorMessage(e)}`));
+          })
+        : undefined;
     const host = await createSessionHost({
       deps,
       loaded,

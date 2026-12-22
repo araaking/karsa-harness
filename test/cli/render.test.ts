@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { join, sep } from "node:path";
+import { shortCwd } from "../../src/cli/frontends/chat/chat-format";
 import { createRenderer, explainStop, formatDuration } from "../../src/cli/ui/render";
 import { visibleLength } from "../../src/cli/ui/tui";
 import type { AgentEvent, StopReason } from "../../src/core";
@@ -246,5 +248,14 @@ describe("formatDuration", () => {
     expect(formatDuration(12)).toBe("12ms");
     expect(formatDuration(1500)).toBe("1.5s");
     expect(formatDuration(125_000)).toBe("2m05s");
+  });
+});
+
+describe("shortCwd (BUG-73)", () => {
+  test("shortens only the home folder and what is inside it, not a sibling that starts like it", () => {
+    const home = join(sep, "home", "a");
+    expect(shortCwd(home, home)).toBe("~");
+    expect(shortCwd(join(home, "p"), home)).toBe(`~${sep}p`);
+    expect(shortCwd(join(sep, "home", "a2", "p"), home)).toBe(join(sep, "home", "a2", "p"));
   });
 });

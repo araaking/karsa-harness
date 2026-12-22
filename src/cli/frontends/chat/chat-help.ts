@@ -38,10 +38,10 @@ In the chat:
   /perm [mode]          Set permission mode: strict | ask | auto-edit | auto
   /queue <text>         Queue a follow-up prompt (or /dequeue to cancel queued follow-ups)
   /paste [caption]      Attach an image from your clipboard (also Ctrl+V at the prompt)
-  image:<path>          Send an image file (png, jpg, gif, webp), or just paste/drag its path:
-                        /path/to/shot.png what changed here?
+  image:<path>          Send an image file (png, jpg, gif, webp), anywhere in the line, or just
+                        paste/drag its path: /path/to/shot.png what changed here?
   /exit, /quit          Leave
-  Ctrl+C                Stops the running turn; at the prompt it leaves
+  Ctrl+C                Stops the running turn or command; at the prompt it leaves
 
 While you chat, Karsa may review the conversation in the background and save what is worth
 keeping (memory, skills). See [review] in the config; it can be turned off.
@@ -66,7 +66,7 @@ export const CHAT_COMMANDS_HELP = `Commands:
   /paste [caption]      Send an image from your clipboard (also Ctrl+V on TTY; or paste a path)
   /exit                 Leave the chat (also /quit, or Ctrl+C at the prompt)
 Alt+Enter or Ctrl+J starts a new line; a pasted block stays one message.
-Ctrl+C while the model is working stops that turn.
+Ctrl+C while the model is working stops that turn; during a command it does not leave the chat.
 While a turn runs, /plan, /perm, /help, /queue and /dequeue work; other commands wait for it to end.
 Anything else you type is sent to the model (while running in a terminal, lines you type steer the turn).`;
 

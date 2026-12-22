@@ -28,7 +28,8 @@ terminal (at most 1 MiB). With -p "text", stdin is ignored.
 
 Options:
   -p, --prompt <text>   The prompt to run; \`-\` reads it from stdin
-      --resume <id>     Continue a stored session (\`last\` for the newest one)
+      --resume <id>     Continue a stored session (\`last\`: the newest of this folder, else the
+                        newest of any project, naming its folder on stderr)
       --json            Write every agent event to stdout as one JSON line, then one
                         {"type":"result"} line, and nothing else
       --allow <x>       Allow a tool by name, or a bash command by prefix (repeatable)
@@ -213,7 +214,9 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
 
   const configured = await loadCliConfig(deps);
   const resume =
-    values.resume !== undefined ? await loadSessionForChat(configured.home, deps.cwd, values.resume) : undefined;
+    values.resume !== undefined
+      ? await loadSessionForChat(configured.home, deps.cwd, values.resume, (m) => void deps.stderr.write(`${m}\n`))
+      : undefined;
   const loaded = withRunLimits(configured, values, resume?.replay.cost ?? 0);
   if (resume && resume.skippedLines.length > 0) {
     warn(`skipped ${resume.skippedLines.length} corrupt line(s) in the session log; the rest was loaded.`);

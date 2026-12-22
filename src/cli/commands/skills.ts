@@ -1,8 +1,9 @@
 // `karsa skills`: list, add, remove, inspect snapshots, or undo curator runs.
 
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { projectSkillsDir, resolveHome, skillsBackupsDir, skillsDir } from "../../config";
 import { stripTerminalControls } from "../../shared/terminal-text";
@@ -59,6 +60,20 @@ function copySkillDirSafe(srcDir: string, destDir: string, rootReal: string): vo
     if (st.isDirectory()) copySkillDirSafe(src, dest, rootReal);
     else if (st.isFile()) cpSync(src, dest);
   }
+}
+
+/** Moves `staged` to `dest`, keeping what is there until the new folder is in place. */
+function replaceDir(staged: string, dest: string): void {
+  if (!existsSync(dest)) return renameSync(staged, dest);
+  const aside = `${staged}.old`;
+  renameSync(dest, aside);
+  try {
+    renameSync(staged, dest);
+  } catch (e) {
+    renameSync(aside, dest);
+    throw e;
+  }
+  rmSync(aside, { recursive: true, force: true });
 }
 
 export async function listInstalledSkills(opts: {
@@ -153,17 +168,27 @@ export async function installSkillSource(opts: {
     if (sameTarget) {
       throw new CliError(`Skill "${name}" is already installed at ${dest}.`);
     }
+    const below = relative(destReal, absReal);
+    if (below !== ".." && !below.startsWith(`..${sep}`) && !isAbsolute(below)) {
+      throw new CliError(`The source ${abs} is inside ${dest}, which it would replace. Copy it somewhere else first.`);
+    }
     if (!opts.force) {
       throw new CliError(`Skill "${name}" already exists at ${dest}. Pass --force to replace it.`);
     }
-    rmSync(dest, { recursive: true, force: true });
   }
   mkdirSync(userRoot, { recursive: true });
-  if (isDir) {
-    copySkillDirSafe(abs, dest, realpathSync(abs));
-  } else {
-    mkdirSync(dest, { recursive: true });
-    cpSync(skillFile, join(dest, SKILL_FILE));
+  // Copied beside the target first: a copy that fails leaves the installed skill as it was.
+  const staged = join(userRoot, `.${name}.new-${randomUUID().slice(0, 8)}`);
+  try {
+    if (isDir) {
+      copySkillDirSafe(abs, staged, realpathSync(abs));
+    } else {
+      mkdirSync(staged);
+      cpSync(skillFile, join(staged, SKILL_FILE));
+    }
+    replaceDir(staged, dest);
+  } finally {
+    rmSync(staged, { recursive: true, force: true });
   }
   return { name, dest };
 }

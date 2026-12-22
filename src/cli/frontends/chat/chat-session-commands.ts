@@ -73,8 +73,9 @@ export function registerSessionCommands(scope: ChatScope): void {
         }
       }
       try {
-        scope.switchTo = await loadSessionForChat(loaded.home, scope.cwd, ref);
-        return { handled: true, exit: true };
+        let note = "";
+        scope.switchTo = await loadSessionForChat(loaded.home, scope.cwd, ref, (m) => (note = m));
+        return { handled: true, exit: true, output: note };
       } catch (e) {
         return { handled: true, output: stripTerminalControls(`Could not resume "${ref}": ${errorMessage(e)}`) };
       }

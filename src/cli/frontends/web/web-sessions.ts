@@ -203,7 +203,7 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
   async function resumeSession(ref: string, mode: ReturnType<typeof parseMode>): Promise<WebSession> {
     const running = live.get(ref) ?? resuming.get(ref);
     if (running !== undefined) return running;
-    const peek = await loadSessionForChat(loaded.home, deps.cwd, ref);
+    const peek = await loadSessionForChat(loaded.home, deps.cwd, ref, (m) => void deps.stderr.write(`${m}\n`));
     const id = peek.replay.header.id;
     const found = live.get(id) ?? resuming.get(id);
     if (found !== undefined) return found;

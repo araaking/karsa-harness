@@ -7,6 +7,7 @@ import type { ChatScope } from "./chat-scope";
 import { readComposerLine, type ChatUsage, type ComposerView } from "./chat-screen";
 import { runTurnWithSteering } from "./chat-turn";
 import { CliError, errorMessage } from "../../deps";
+import { parseSlashInput } from "../../session/commands";
 import type { Notices } from "../../ui/notices";
 import { interactiveSelect, PromptCancelledError } from "../../ui/prompt-ui";
 import type { Dispatched } from "../../session/session-host";
@@ -38,6 +39,31 @@ async function pickSlashCommand(scope: ChatScope, filterPrefix: string): Promise
   return { name: chosen, args: "" };
 }
 
+/** Commands that only read: Ctrl+C goes back to the prompt without waiting for them. */
+const ABANDONABLE: ReadonlySet<string> = new Set(["diff", "checkpoints", "sessions", "paste"]);
+
+/**
+ * Dispatches a typed line. While a slash command runs the chat is busy: Ctrl+C aborts
+ * `scope.command` instead of leaving. A command that changes something is always waited for.
+ */
+async function dispatch(scope: ChatScope, line: string): Promise<Dispatched> {
+  const name = parseSlashInput(line)?.name;
+  if (name === undefined) return scope.host.dispatchLine(line);
+  const command = new AbortController();
+  scope.command = command;
+  try {
+    const done = scope.host.dispatchLine(line);
+    if (!ABANDONABLE.has(name)) return await done;
+    done.catch(() => {}); // still handled when it fails after being abandoned
+    const cancelled = new Promise<Dispatched>((resolve) =>
+      command.signal.addEventListener("abort", () => resolve({ kind: "output", output: `/${name} cancelled.` })),
+    );
+    return await Promise.race([done, cancelled]);
+  } finally {
+    scope.command = undefined;
+  }
+}
+
 /** The text to send to the model for one typed line; `undefined` when there is nothing to send. */
 async function promptFor(scope: ChatScope, text: string): Promise<string | undefined> {
   const { ui, host } = scope;
@@ -50,11 +76,11 @@ async function promptFor(scope: ChatScope, text: string): Promise<string | undef
   };
   const pick = async (prefix: string): Promise<string | undefined> => {
     const picked = await pickSlashCommand(scope, prefix);
-    return picked ? answer(await host.dispatchLine(`/${picked.name} ${picked.args}`)) : undefined;
+    return picked ? answer(await dispatch(scope, `/${picked.name} ${picked.args}`)) : undefined;
   };
 
   if (text === "/" && ui.rawTty) return pick("");
-  const next = await host.dispatchLine(text);
+  const next = await dispatch(scope, text);
   if (next.kind !== "unknown") return answer(next);
   const { slash } = next;
   if (slash === undefined) return text;
@@ -117,6 +143,7 @@ export async function runChatLoop(
         failedImage = true;
         ui.out(message);
       },
+      note: (message) => ui.out(message),
     });
     if (failedImage) continue;
     if (!sentImage) {

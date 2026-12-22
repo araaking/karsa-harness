@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readdir, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { textReply, toolCallTurn } from "../support/fake-llm";
@@ -145,5 +145,46 @@ describe("skills in the session", () => {
     expect(await runCli(["run", "-p", "x"], h.deps)).toBe(0);
     expect(h.err.text()).toContain("Skipped skill");
     expect(firstUserText(h)).not.toContain("Escaped skill");
+  });
+});
+
+describe("karsa skills add --force (BUG-68)", () => {
+  async function add(...args: string[]) {
+    const h = makeHarness(sb);
+    const code = await runCli(["skills", "add", ...args], h.deps);
+    return { code, out: h.out.text(), err: h.err.text() };
+  }
+  const installed = (file: string) => Bun.file(join(userSkills(), "mine", file));
+
+  test.skipIf(process.platform === "win32")("a copy that fails leaves the old skill whole and no temp folder", async () => {
+    await putSkill(userSkills(), "mine", "Old one", "OLD BODY\n", { "notes.md": "old notes" });
+    await putSkill(sb.root, "mine", "New one", "NEW BODY\n");
+    await Bun.write(join(sb.root, "outside.txt"), "not part of the skill");
+    await symlink(join(sb.root, "outside.txt"), join(sb.root, "mine", "leak"));
+    const run = await add(join(sb.root, "mine"), "--force");
+    expect(run.code).not.toBe(0);
+    expect(run.err).toContain("Refusing to copy symlink");
+    expect(await installed("SKILL.md").text()).toContain("OLD BODY");
+    expect(await installed("notes.md").text()).toBe("old notes");
+    expect(await readdir(userSkills())).toEqual(["mine"]);
+  });
+
+  test("a copy that works replaces the whole folder and leaves nothing else behind", async () => {
+    await putSkill(userSkills(), "mine", "Old one", "OLD BODY\n", { "notes.md": "old notes" });
+    await putSkill(sb.root, "mine", "New one", "NEW BODY\n");
+    expect((await add(join(sb.root, "mine"), "--force")).code).toBe(0);
+    expect(await installed("SKILL.md").text()).toContain("NEW BODY");
+    expect(await installed("notes.md").exists()).toBe(false);
+    expect(await readdir(userSkills())).toEqual(["mine"]);
+  });
+
+  test("a source inside the installed skill is refused", async () => {
+    await putSkill(userSkills(), "mine", "Old one", "OLD BODY\n");
+    await putSkill(join(userSkills(), "mine", "draft"), "mine", "Draft", "DRAFT BODY\n");
+    const run = await add(join(userSkills(), "mine", "draft", "mine"), "--force");
+    expect(run.code).not.toBe(0);
+    expect(run.err).toContain("inside");
+    expect(await installed("SKILL.md").text()).toContain("OLD BODY");
+    expect(await installed("draft/mine/SKILL.md").exists()).toBe(true);
   });
 });

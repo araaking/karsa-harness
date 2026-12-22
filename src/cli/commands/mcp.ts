@@ -41,6 +41,7 @@ Options for add:
       --env <KEY>                         Take KEY from your environment at start; the value is
                                           not stored (use this for secrets)
       --timeout <seconds>                 Request timeout in seconds (> 0, <= ${MAX_TIMEOUT_S})
+      --force                             Replace a server that already has this name
   -h, --help                              Show this help
 `;
 
@@ -248,6 +249,9 @@ export function buildMcpAddSpec(opts: {
     throw new CliError("Provide either --url <url> or -- <command> [args...].", 2);
   }
   if (hasUrl) {
+    if (opts.env !== undefined && opts.env.length > 0) {
+      throw new CliError("--env only applies to a stdio server (-- <command>), not to --url.", 2);
+    }
     const url = validateMcpUrl(opts.url!);
     let transport: McpTransport = "http";
     if (opts.transport !== undefined) {
@@ -258,6 +262,7 @@ export function buildMcpAddSpec(opts: {
     }
     return { url, transport, enabled: true, ...(opts.timeoutS !== undefined ? { timeoutS: opts.timeoutS } : {}) };
   }
+  if (opts.transport !== undefined) throw new CliError("--transport only applies together with --url.", 2);
   const [command, ...args] = cmdArgs;
   if (!command || command.trim() === "") throw new CliError("Command must not be empty.", 2);
   const env = parseEnvEntries(opts.env);
@@ -304,6 +309,7 @@ export async function mcpCommand(args: string[], deps: CliDeps): Promise<number>
         transport: { type: "string" },
         env: { type: "string", multiple: true },
         timeout: { type: "string" },
+        force: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       allowPositionals: true,
@@ -325,6 +331,9 @@ export async function mcpCommand(args: string[], deps: CliDeps): Promise<number>
       ...(values.env !== undefined ? { env: values.env } : {}),
       ...(values.timeout !== undefined ? { timeoutS: parseTimeout(values.timeout) } : {}),
     });
+    if (values.force !== true && Object.hasOwn(loaded.config.mcp?.servers ?? {}, name)) {
+      throw new CliError(`MCP server "${name}" already exists in ${loaded.path}. Pass --force to replace it.`);
+    }
     await upsertMcpServer(loaded.path, loaded.config, name, server);
     for (const key of secretEnvEntries(server.env ?? {})) {
       deps.stderr.write(

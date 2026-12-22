@@ -328,7 +328,7 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
     return chatCommand(["--resume", values.resume, ...forward], deps);
   }
   if (values.branch !== undefined) {
-    const source = await loadSessionForChat(home, deps.cwd, values.branch);
+    const source = await loadSessionForChat(home, deps.cwd, values.branch, out);
     const atSeq = parseBranchAt(values.at, source.replay.lastSeq);
     const branched = await branchStoredSession(home, source, {
       newId: deps.newSessionId?.() ?? randomUUID().slice(0, 8),
@@ -360,7 +360,7 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
     if (note !== undefined) void deps.stderr.write(`${note}\n`);
     if (hits.length === 0) out(`No sessions match "${values.search}".`);
     for (const h of hits) {
-      out(`${h.sessionId}  ${h.updatedAt}  ${h.cwd}  (${h.score} hit${h.score === 1 ? "" : "s"})`);
+      out(stripTerminalControls(`${h.sessionId}  ${h.updatedAt}  ${h.cwd}  (${h.score} hit${h.score === 1 ? "" : "s"})`));
       out(`  ${h.snippet}`);
     }
     return 0;
@@ -370,7 +370,7 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
     out(dir !== undefined ? `No sessions for ${dir} yet.` : "No sessions yet.");
     return 0;
   }
-  for (const s of page.sessions) out(formatListedSession(s));
+  for (const s of page.sessions) out(stripTerminalControls(formatListedSession(s)));
   if (page.hasMore) out("... more (raise --limit to see them)");
   return 0;
 }

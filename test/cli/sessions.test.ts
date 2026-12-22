@@ -216,3 +216,110 @@ describe("karsa sessions", () => {
     expect(bad.err.text()).toContain("--model");
   });
 });
+
+/** A chat run in another folder that leaves a session behind, later than `seedSession`'s. */
+async function seedElsewhere(name: string, id: string, prompt: string): Promise<string> {
+  const folder = join(sb.root, name);
+  await mkdir(folder, { recursive: true });
+  const h = makeHarness(sb, { turns: [textReply("elsewhere answer")], stdin: scriptedStdin([prompt, "/exit"]) });
+  const later = Date.UTC(2026, 11, 10);
+  expect(await runCli(["chat"], { ...h.deps, cwd: folder, newSessionId: () => id, now: () => later })).toBe(0);
+  return folder;
+}
+
+/** `karsa <args>` run from `folder`, with one model reply. */
+async function runIn(folder: string, args: string[], lines: string[] = []) {
+  await mkdir(folder, { recursive: true });
+  const h = makeHarness(sb, { turns: [textReply("again")], stdin: scriptedStdin(lines) });
+  const code = await runCli(args, { ...h.deps, cwd: folder, newSessionId: () => "fresh001" });
+  return { code, out: h.out.text(), err: h.err.text(), sent: JSON.stringify(h.llm.requests[0]?.messages ?? []) };
+}
+
+describe("--resume last (BUG-69)", () => {
+  test("picks this folder's session even when another folder has a newer one, without a notice", async () => {
+    await seedSession();
+    await seedElsewhere("elsewhere", "other001", "newer prompt elsewhere");
+    const got = await runIn(sb.cwd, ["run", "-p", "go on", "--resume", "last"]);
+    expect(got.code).toBe(0);
+    expect(got.sent).toContain("hello there");
+    expect(got.sent).not.toContain("newer prompt elsewhere");
+    expect(got.err).not.toContain("resuming the session from");
+  });
+
+  test("a folder without sessions takes the newest anywhere and says where from (run: stderr)", async () => {
+    await seedSession();
+    const other = await seedElsewhere("elsewhere", "other001", "newer prompt elsewhere");
+    const got = await runIn(join(sb.root, "third"), ["run", "-p", "go on", "--resume", "last"]);
+    expect(got.code).toBe(0);
+    expect(got.sent).toContain("newer prompt elsewhere");
+    expect(got.err).toContain(`resuming the session from ${other}`);
+    expect(got.out).not.toContain("resuming the session from");
+  });
+
+  test("chat --resume last, /resume last and sessions --branch last say it too", async () => {
+    const other = await seedElsewhere("elsewhere", "other001", "newer prompt elsewhere");
+    const third = join(sb.root, "third");
+    const note = `resuming the session from ${other}`;
+    expect((await runIn(third, ["chat", "--resume", "last"], ["/exit"])).out).toContain(note);
+    expect((await runIn(third, ["chat"], ["/resume last", "/exit"])).out).toContain(note);
+    expect((await runIn(third, ["sessions", "--branch", "last"], ["/exit"])).out).toContain(note);
+  });
+
+  /** Folders that are newer than any session but hold no log: a paste never sent, an empty log. */
+  async function leftovers(folder: string): Promise<void> {
+    await mkdir(join(sessionDir(sb.home, folder, "paste001", Date.UTC(2026, 11, 12)), "outputs"), { recursive: true });
+    const empty = sessionDir(sb.home, folder, "empty001", Date.UTC(2026, 11, 13));
+    await mkdir(empty, { recursive: true });
+    await writeFile(sessionLogPath(empty), "");
+  }
+
+  test("passes over newer folders that have no log to read, in this folder first", async () => {
+    await seedSession();
+    await seedElsewhere("elsewhere", "other001", "newer prompt elsewhere");
+    await leftovers(sb.cwd);
+    const got = await runIn(sb.cwd, ["run", "-p", "go on", "--resume", "last"]);
+    expect(got.code).toBe(0);
+    expect(got.sent).toContain("hello there");
+    expect(got.err).not.toContain("resuming the session from");
+    // The other reader of this folder's "last".
+    expect((await runIn(sb.cwd, ["trajectory", "export", "last"])).out).toContain("hello there");
+  });
+
+  test("and then anywhere: leftovers neither count as this folder's session nor as the newest one", async () => {
+    const other = await seedElsewhere("elsewhere", "other001", "newer prompt elsewhere");
+    const third = join(sb.root, "third");
+    await leftovers(third);
+    await leftovers(other);
+    const got = await runIn(third, ["run", "-p", "go on", "--resume", "last"]);
+    expect(got.code).toBe(0);
+    expect(got.sent).toContain("newer prompt elsewhere");
+    expect(got.err).toContain(`resuming the session from ${other}`);
+  });
+
+  test("an id from another folder is what the user named: no notice", async () => {
+    await seedSession();
+    const got = await runIn(join(sb.root, "third"), ["run", "-p", "go on", "--resume", "sess0001"]);
+    expect(got.code).toBe(0);
+    expect(got.err).not.toContain("resuming the session from");
+  });
+});
+
+describe("sessions output is cleaned (BUG-65)", () => {
+  test("list and --search print no control bytes from a title or a folder", async () => {
+    const osc = "\u001b]52;c;aGVsbG8=\u0007\u001b[2J";
+    const folder = `${sb.cwd}${osc}`;
+    const dir = sessionDir(sb.home, folder, "evil0001", Date.UTC(2026, 11, 9));
+    await mkdir(dir, { recursive: true });
+    const header = { type: "session", version: 1, id: "evil0001", createdAt: 1, cwd: folder, model: "fake-model" };
+    const entry = { type: "user/message", seq: 1, time: 1, data: { text: `needle ${osc}title` } };
+    await writeFile(sessionLogPath(dir), `${JSON.stringify(header)}\n${JSON.stringify(entry)}\n`);
+    for (const args of [["sessions"], ["sessions", "--search", "needle"]]) {
+      const h = makeHarness(sb, { stdin: scriptedStdin([]) });
+      expect(await runCli(args, h.deps)).toBe(0);
+      const out = h.out.text();
+      expect(out).toContain("evil0001");
+      expect(out).toContain("title");
+      expect(out.replaceAll("\n", "")).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+    }
+  });
+});
