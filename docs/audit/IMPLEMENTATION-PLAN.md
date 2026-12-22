@@ -1,1214 +1,1366 @@
-# Karsa Harness — Implementation Plan (Phase 0 → Phase 1 → Phase 2)
+# Karsa Harness — Implementation Plan (roadmap siap eksekusi)
 
-- **Tanggal:** 2026-12-20
-- **Basis kode:** HEAD `a23a0b7`, branch `main`, working tree bersih.
-- **Dokumen pasangan:** [`docs/audit/HARNESS-AUDIT-AND-ATM.md`](HARNESS-AUDIT-AND-ATM.md). ID di dokumen ini didefinisikan di sana dan **tidak boleh diganti**:
-  - `BUG-xx` = register bug (BUG-01..BUG-44; BUG-29 tidak dipakai),
-  - `E1.1`…`E6.7` = katalog engine/fitur baru (6 pilar),
-  - `T1`…`T17` = backlog code improvement/refactor.
-- **Sumber kebenaran proyek:** `AGENTS.md` dan `docs/PLAN.md`. Bila dokumen ini bertentangan dengan `AGENTS.md`, `AGENTS.md` menang.
-- **Mode dokumen:** hasil audit read-only. Tidak ada kode produksi yang diubah saat audit; semua tugas di bawah dieksekusi di sesi berikutnya.
-- **Status eksekusi (2026-12-21):** Phase 0 (P0-1…P0-10) dan seluruh **Phase 1 (P1-1…P1-13)** sudah diimplementasikan di working tree (belum di-commit), termasuk perbaikan wiring lintas-lane (`loop_guard`, `prune`, `compaction.model`/`fallback`, `subagent.fallback`, `review.fallback`, pricing model kompaksi, `replay.ts` `keepRecent >= 1`, `spillPath` pada `pruneForRequest`). Yang belum diverifikasi live hanya cache Anthropic (`cacheRead > 0`) dan klien ACP nyata. Phase 2 belum dimulai.
-- Semua kode dalam dokumen ini adalah **desain asli Karsa** (sketsa interface), bukan salinan dari repo referensi. Repo RED ZONE (`oh-my-openagent`, `claude-code`, `antigravity-cli`) hanya dipakai sebagai konsep (clean-room); tidak ada kode/teks yang disalin.
+- **Tanggal:** 2026-12-22. **Basis:** HEAD `0c1b1b3`, branch `main`.
+- **Dokumen pasangan:** `docs/audit/HARNESS-AUDIT-AND-ATM.md` (bukti, mekanisme bug, katalog engine, atribusi lisensi). Rujukan di sini memakai ID, bukan nomor section.
+- **ID:** `BUG-xx` (register bug, BUG-45..BUG-73, plus BUG-28 lama), `IMP-xx` (backlog), `E1.x..E6.x` (engine) didefinisikan di dokumen audit. Task `F0-xx` / `F1-xx` / `F2-xx` didefinisikan di dokumen ini. Label `P0-x`/`P1-x`/`P2-x` dari plan lama sudah histori; di dokumen ini P0..P3 hanya berarti severity.
+- **Status:** **belum ada task yang dieksekusi.** Plan 2026-12-20/21 (Phase 0/1-nya sudah diimplementasi) digantikan file ini dan tetap bisa dibaca lewat `git show 0c1b1b3:docs/audit/IMPLEMENTATION-PLAN.md`.
 
 ---
 
-## 1. Cara Memakai Dokumen Ini (untuk coding agent)
+## 1. Cara Memakai Dokumen Ini
 
-### 1.1 Prasyarat lingkungan (keputusan owner)
+### 1.1 Prasyarat
 
-`bun` **tidak terpasang** di mesin audit dan repo **tidak punya `node_modules`**. Sebelum task pertama, owner harus memutuskan dan melakukan: pasang bun, lalu `bun install` (dependensi sudah terkunci di `bun.lock`: `@modelcontextprotocol/client`, `@sinclair/typebox`, `smol-toml`). Audit menjalankan baseline di salinan `git archive HEAD`: `bun run typecheck` bersih, `bun test` = 1482 pass / 16 skip / 0 fail di 97 file test (skip = test integrasi ingatan karena `ingatan` tidak ada di PATH). Jalankan baseline yang sama di awal sesi implementasi; bila angkanya berbeda, catat sebelum mengubah apa pun.
+- bun 1.5.0 ada di `~/.bun/bin` dan **tidak** di PATH: jalankan `export PATH="$HOME/.bun/bin:$PATH"` sebelum perintah apa pun. `package.json` meminta bun >=1.4.5.
+- `node_modules` sudah terpasang (`@modelcontextprotocol/client` 2.5.0, `@sinclair/typebox`, `smol-toml`).
+- Baseline pada `0c1b1b3`: `bun run typecheck` bersih; `bun test` **2702 pass / 1 skip / 0 fail**, 164 file, ±93 detik. Satu-satunya skip: `test/tools/shell.test.ts:141` (hanya win32).
+- **Sebelum task pertama**, jalankan ulang baseline itu dan catat bedanya. Jangan mulai di atas suite yang sudah merah tanpa tahu sebabnya.
+- Perintah: `bun test`, `bun run test:unit`, `bun run test:e2e`, `bun run typecheck`, `bun run dev`.
 
 ### 1.2 Aturan kerja
 
-1. **Ambil task berurutan** menurut ID dalam fase (P0-1, P0-2, …) kecuali peta dependency (bagian 2) mengizinkan lane paralel. Jangan lompat ke fase berikutnya sebelum milestone fase ini lulus.
-2. **Satu task = satu change set** (satu cabang kerja/diff yang bisa di-review sendiri). Jangan campur dua task.
-3. **Loop TDD per task:** (a) tulis test yang gagal dulu (path test ada di tiap task), (b) implementasi minimum, (c) `bun test` dan `bun run typecheck` hijau, (d) baru dokumentasi.
-4. **Definition of Done (semua wajib):**
-   - Test baru untuk setiap Acceptance Criteria; suite penuh `bun test` hijau; `bun run typecheck` hijau.
-   - `README.md` (bagian ID **dan** EN), `CHANGELOG.md` (`[Unreleased]`) dan status di `docs/PLAN.md` diperbarui untuk setiap perilaku yang terlihat pengguna.
-   - **Replay tetap exact:** apa pun yang mengubah history harus (i) dicatat di log sesi sebagai entry baru, atau (ii) berupa fungsi murni deterministik yang diterapkan pada salinan request keluar. Tambahkan test replay bila history berubah.
-   - **Tanpa dependency baru. `package.json` tidak diedit.**
-   - Layering `AGENTS.md` dipatuhi (`test/architecture.test.ts` hijau).
-5. **Aturan global (dari sintesis audit):**
-   - Ikuti `AGENTS.md`: `core` hanya mengimpor `core` + `llm/types`; `llm` dan `config` tidak mengimpor modul proyek lain; `tools`, `permissions`, `memory`, `prompt`, `skills`, `mcp` adalah tier-mate (boleh impor `core` dan `config`, tidak boleh saling impor, tidak boleh impor `cli`); `review` hanya `core`; `acp` hanya `acp` + `core`; hanya `cli` yang merangkai semuanya dan menyentuh terminal.
-   - Terlarang di `src/core/` dan `src/llm/`: `console.`, `process.stdout`, `process.stdin`, `process.env`, `readline`, ANSI escape, string `ingatan` (huruf apa pun), path `.karsa`. String `ingatan` hanya boleh di `src/memory/ingatan/` dan `src/memory/index.ts`.
-   - Di `karsa acp`, stdout hanya berisi JSON-RPC; semua diagnostik ke stderr. Hanya `src/cli/acp.ts` yang menulis ke stdout pada mode itu.
-   - Test **tidak pernah** menyentuh `~/.karsa` atau `~/.ingatan` asli: selalu temp dir lewat `KARSA_HOME` / `INGATAN_HOME`.
-   - **Tidak ada commit** kecuali owner memintanya.
-   - Hanya kerjakan task yang ditugaskan; jangan menambah fitur di luar acceptance criteria.
-6. **Konvensi test:** test unit di `test/<modul>/*.test.ts`, e2e di `test/e2e/`. Helper yang ada: `test/support/fake-llm.ts` (`textReply`, `toolCallTurn`), `test/support/agent-helpers.ts` (`makeAgent`, `textTool`), `test/cli/helpers.ts`, `test/tools/helpers.ts`, `test/permissions/helpers.ts`, `test/llm/helpers.ts`. File test baru ditandai **(new)**.
-7. **Penanda path:** path yang tak bertanda `(new)` dan tak ada di HEAD hanya muncul sebagai rujukan balik ke file `(new)` yang didefinisikan di bagian Target Files task yang sama atau task sebelumnya (diberi tanda "dari P…"). `(existing)` = sudah ada di HEAD `a23a0b7` (nomor baris diverifikasi saat audit); `(new)` = belum ada, harus dibuat. Nomor baris bisa bergeser setelah task sebelumnya; cari ulang dengan `grep` bila perlu.
+1. Sebelum mengedit apa pun, buat branch khusus, mis. `feat/harness-audit-upgrades`.
+2. **Satu task = satu change set.** F2-19 berisi enam change set terpisah.
+3. **TDD:** tulis test yang gagal dulu (buktikan gagalnya karena alasan yang benar), lalu fix, lalu rapikan.
+4. **Definition of Done:** semua Acceptance Criteria terpenuhi; `bun run typecheck` bersih; full suite hijau; `test/architecture.test.ts` hijau; perubahan yang terlihat user masuk `README.md` (bagian ID **dan** EN), `CHANGELOG.md` `[Unreleased]`, dan status di `docs/PLAN.md`; `git status` hanya berisi file yang memang dimaksud.
+5. **Tidak ada dependency baru** dan `package.json` tidak diedit.
+6. **Tidak ada commit kecuali owner meminta.** Kalau diminta, satu commit per task.
+7. **Replay harus tetap exact:** apa pun yang mengubah history dicatat sebagai entry baru, atau merupakan fungsi deterministik murni atas salinan request keluar.
+8. Kalau fakta di plan tidak cocok dengan kode (baris bergeser setelah task lain), percayai kode, catat bedanya, lanjutkan.
 
-### 1.3 Konvensi umum di semua task
+### 1.3 Aturan global (dari `AGENTS.md`)
 
-- Config baru selalu opsional dengan default yang mempertahankan perilaku lama, diparse di `src/config/load.ts` dengan pola `rejectUnknown`/`opt*` yang sudah ada (`parseX` per tabel, `toToml` untuk round-trip).
-- Entry log sesi baru harus ditambahkan ke `src/core/session-log.ts` (`EntryType`/`EntryDataMap`), dibaca `src/core/replay.ts` (entry tak dikenal sudah ditoleransi), dan diabaikan dengan aman oleh `src/acp/replay.ts`.
-- `test/support/arch-scanner.ts` mencocokkan teks terlarang di `src/core/` dan `src/llm/` terhadap **sumber mentah, termasuk komentar**: jangan menulis `console.`, `process.env`, `process.stdout`, `ingatan`, atau `.karsa` bahkan di komentar atau string file-file itu. Untuk `src/acp/` dilarang juga `process.`.
-- Efek yang bisa dilihat model hanya lewat hasil tool atau pesan user; jangan menyuntik teks tersembunyi ke history tanpa log.
+- Layering: `core` hanya impor `core`, `shared`, `llm/types`; `llm` dan `config` hanya `shared`; `tools`/`permissions`/`memory`/`prompt`/`skills`/`mcp` sederajat (hanya `core`, `config`, diri sendiri); `review` hanya `core`; `acp` hanya `acp` dan `core`; hanya `cli` yang merangkai dan menyentuh terminal. Folder baru di `src/` butuh aturan di `test/support/arch-scanner.ts` **lebih dulu**.
+- Dilarang di `src/core/` dan `src/llm/`, **termasuk di komentar** (scanner membaca source mentah): `console.`, `process.stdout`, `process.stdin`, `process.env`, `readline`, ANSI escape, `ingatan` (huruf apa pun), path `.karsa`. String `ingatan` hanya boleh di `src/memory/ingatan/` dan `src/memory/index.ts`.
+- Test tidak pernah menyentuh `~/.karsa` atau `~/.ingatan` asli: selalu `KARSA_HOME` / `INGATAN_HOME` temp.
+- `karsa acp`: stdout hanya JSON-RPC; diagnostik ke stderr.
+
+### 1.4 Konvensi teknis
+
+- **Config:** setiap key baru opsional dan diparse di `src/config/` dengan `rejectUnknown`. Default = perilaku lama, **kecuali** yang task-nya menyebut eksplisit (hardening, tampilan, atau batas pengaman).
+- **Session log:** tipe entry baru ditambahkan ke `src/core/session-log.ts` (`EntryType`/`EntryDataMap`), dibaca di `src/core/replay.ts`, dan diabaikan dengan aman oleh `src/acp/replay.ts`.
+- **Efek ke model** hanya lewat tool result atau user message yang tercatat di log (atau `trailer` yang memang ephemeral).
+- **Helper test:** `test/support/fake-llm.ts` (`FakeLlmClient`, `textReply`, `toolCallTurn`, `maxTokensTurn`, `throwingTurn`, `waitUntilAborted`), `test/support/agent-helpers.ts` (`makeAgent`, `textTool`, `toolWith`, `entriesOfType`), `test/cli/helpers.ts` (`makeSandbox`, `makeHarness`, `writeTestConfig`, `openStdin`, `waitFor`), `test/permissions/helpers.ts` (`makeGate`, `bash`, `fileCall`, `verdictOf`), `test/tools/helpers.ts` (`makeTmp`), e2e `test/e2e/support.ts` + `test/e2e/fake-openai.ts`.
+
+### 1.5 Aturan resource
+
+Mesin dev: 16 GB RAM, 8 core, **tanpa swap**, dipakai bersama. Sekali waktu **satu** pekerjaan berat (full suite, coverage, build); jangan paralel dan jangan sambil menjalankan agent lain yang berat. Owner minta pemakaian resource maksimal ±95%. Selama audit, mesin OOM lalu reboot ketika beberapa pekerjaan berat berjalan bersamaan.
 
 ---
 
 ## 2. Peta Dependency
 
-### 2.1 Graph
+Garis penuh = dependency wajib. Garis putus = urutan yang disarankan (file yang sama atau desain yang menumpang). `G0`/`G1`/`G2` = gate di §6.
 
 ```mermaid
 graph TD
-  P0_1[P0-1 File integrity] --> P0_8[P0-8 Secret safety]
-  P0_3[P0-3 Bash hygiene] --> P0_8
-  P0_1 --> P1_4[P1-4 Edit engine v2]
-  P1_4 --> P1_5[P1-5 FileState CAS]
-  P0_1 --> P1_5
-  P0_2[P0-2 Cache correctness] --> P1_6[P1-6 Context hygiene]
-  P0_5[P0-5 Context-limit robustness] --> P1_6
-  P0_5 --> P1_7[P1-7 Memory engine]
-  P0_5 --> P1_12[P1-12 Structured LLM errors]
-  P0_8 --> P1_7
-  P0_4[P0-4 Permission hardening] --> P1_8[P1-8 mcp config]
-  P0_7[P0-7 Front-end fixes] --> P1_1[P1-1 SessionHost]
-  P0_6[P0-6 Checkpoint guard] --> P1_1
-  P1_1 --> P1_8
-  P1_1 --> P1_9[P1-9 Command registry]
-  P1_1 --> P1_10[P1-10 ask_user + plan mode]
-  P1_1 --> P1_11[P1-11 Live steering]
-  P1_9 --> P1_13[P1-13 ACP polish]
-  P1_3[P1-3 Loop guard v2] --> P2_1[P2-1 Subagent v2]
-  P1_11 --> P2_1
-  P1_12 --> P2_1
-  P1_1 --> P2_2[P2-2 User hooks]
-  P0_3[P0-3 Bash hygiene] --> P2_2
-  P2_2 --> P2_3[P2-3 Stop gates]
-  P0_6 --> P2_4[P2-4 Checkpoint ledger]
-  P1_5 --> P2_4
-  P1_1 --> P2_4
-  P0_3 --> P2_5[P2-5 Background bash]
-  P1_11 --> P2_5
-  P0_7 --> P2_6[P2-6 Eval runner]
-  P2_10c[P2-10c T11 replay schema] -.soft.-> P2_6
-  P1_8 --> P2_7[P2-7 Deferred tool search]
-  P1_4 --> P2_8[P2-8 Patch formats]
-  P2_6 --> P2_8
-  P0_4 --> P2_9[P2-9 Trust and containment]
-  P1_3 --> P2_10d[P2-10d T5 split god files]
-  P1_4 --> P2_10d
-  P2_10c --> P2_10f[P2-10f T17 session-log fd]
-  P0_3 --> P2_10b[P2-10b T6 src/proc]
-  P1_8 --> P2_10b
-  P0_1 & P0_2 & P0_3 & P0_4 & P0_5 & P0_6 & P0_7 & P0_8 & P0_9 --> P0_10[P0-10 Docs sync]
+  subgraph P0[Phase 0]
+    F001[F0-01 launcher env]
+    F002[F0-02 bash allow]
+    F003[F0-03 agent config]
+    F004[F0-04 context after compaction]
+    F005[F0-05 skip_served]
+    F006[F0-06 empty error result]
+    F007[F0-07 FileState per agent]
+    F008[F0-08 telegram]
+    F009[F0-09 process and secrets]
+    F010[F0-10 ACP v1]
+    F011[F0-11 small correctness]
+    F012[F0-12 setup and keys]
+    F013[F0-13 CLI chat fixes]
+  end
+  subgraph P1[Phase 1]
+    F101[F1-01 diff preview]
+    F102[F1-02 reject note]
+    F103[F1-03 barrier scheduling]
+    F104[F1-04 length recovery]
+    F105[F1-05 stop-gate]
+    F106[F1-06 stream guard]
+    F107[F1-07 loop memory]
+    F108[F1-08 JSON repair]
+    F109[F1-09 budgets]
+    F110[F1-10 child isolation]
+    F111[F1-11 redaction]
+    F112[F1-12 untrusted frame]
+    F113[F1-13 model mode effort]
+    F114[F1-14 context and trace]
+    F115[F1-15 instructions]
+    F116[F1-16 grep]
+    F117[F1-17 undo]
+    F118[F1-18 retention]
+    F119[F1-19 usage and reconnect]
+    F120[F1-20 tests and live checklist]
+    F121[F1-21 update install config]
+  end
+  subgraph P2[Phase 2]
+    F201[F2-01 eval runner]
+    F202[F2-02 checkpoints everywhere]
+    F203[F2-03 rewind]
+    F204[F2-04 child transcripts]
+    F205[F2-05 child pool]
+    F206[F2-06 background jobs]
+    F207[F2-07 profiles and modes]
+    F208[F2-08 hooks]
+    F209[F2-09 sandbox estop]
+    F210[F2-10 web tools]
+    F211[F2-11 checks and repo map]
+    F212[F2-12 memory flush]
+    F213[F2-13 patch engines]
+    F214[F2-14 search ranker]
+    F215[F2-15 stream rules]
+    F216[F2-16 telegram scheduler]
+    F217[F2-17 MCP resources]
+    F218[F2-18 writer child and btw]
+    F219[F2-19 cleanup]
+  end
+
+  F101 -.-> F102
+  F104 -.-> F105
+  F011 --> F107
+  F007 --> F110
+  F009 --> F111
+  F110 --> F112
+  F004 --> F115
+  F011 --> F116
+  F006 --> F120
+  F010 --> F120
+  F001 --> F121
+
+  F117 -.-> F202
+  F202 --> F203
+  F117 --> F203
+  F110 -.-> F204
+  F204 --> F205
+  F206 --> F205
+  F110 -.-> F207
+  F113 -.-> F207
+  F105 --> F208
+  F111 --> F210
+  F112 --> F210
+  F005 --> F212
+  F201 --> F213
+  F106 --> F215
+  F209 --> F216
+  F112 --> F216
+  F112 -.-> F217
+  F205 -.-> F218
+
+  P0 --> G0{{Gate G0}}
+  G0 --> P1
+  P1 --> G1{{Gate G1}}
+  G1 --> P2
+  P2 --> G2{{Gate G2}}
 ```
 
-Dependensi lunak (urutan disarankan, bukan blokir keras): P0-7 → P1-1 mengurangi konflik merge di empat front-end; P0-9 dan P0-10 boleh di akhir fase.
-
-### 2.2 Lane paralel yang disarankan
-
-Task di satu lane menyentuh berkas yang sama dan **tidak boleh** dikerjakan bersamaan. Antar-lane aman paralel.
-
-| Lane | Fokus | Task (urut) | Berkas panas |
-|---|---|---|---|
-| A | Loop & LLM | P0-2 → P0-5 → P1-12 → P1-6 → P1-3 → P1-2 | `src/core/loop.ts`, `src/core/compaction.ts`, `src/llm/*` |
-| B | File & edit | P0-1 → P1-4 → P1-5 → P2-8 | `src/tools/edit.ts`, `src/tools/write.ts`, `src/core/fs-safe.ts` |
-| C | Keamanan | P0-4 → P0-8 → P0-3 | `src/permissions/*`, `src/core/trajectory.ts`, `src/tools/bash.ts` |
-| D | Front-end & sesi | P0-6 → P0-7 → P0-9 → P1-1 → {P1-8, P1-9, P1-10, P1-11} → P1-13 | `src/cli/*` |
-| E | Docs | P0-10 (terakhir di Phase 0) | `README.md`, `CHANGELOG.md`, `docs/PLAN.md` |
-
-Catatan: P1-7 (memory) menunggu P0-5 + P0-8 + disarankan P1-1; P2-x mengikuti graph di atas.
-
-### 2.3 Milestone
-
-| Milestone | Selesai bila | Kriteria keluar |
+| Task | Bergantung pada | Bisa paralel dengan |
 |---|---|---|
-| **M-P0** | P0-1…P0-10 selesai | `bun test` dan `bun run typecheck` hijau; semua BUG P1 (01, 02, 04, 08, 25, 30, 31) punya test regresi hijau; BUG-26/27/10/12 punya test reproduksi hijau; suite dijalankan sekali di Linux (platform POSIX belum pernah diuji pemilik); README/CHANGELOG/PLAN sinkron dengan kode (P0-10). |
-| **M-P1** | P1-1…P1-13 selesai | Semua front-end (chat/run/serve/telegram/acp) memakai `createSessionHost`; `[mcp]` berfungsi di semua front-end; request Anthropic berturut-turut menunjukkan prefix cache stabil (test prefix hijau); steering, `ask_user`, plan mode, command markdown bekerja di chat/web/telegram; `bun test` dan typecheck hijau; replay semua skenario exact. |
-| **M-P2** | P2-1…P2-10 selesai (P2-11 opsional) | Subagent v2, hooks, stop-gate, ledger checkpoint + `/rewind`, background bash, `karsa eval`, `tool_search`, patch experimental (eval-gated), trust/containment, dan refactor T4/T6/T11/T5/T10/T17 selesai atau ditolak eksplisit oleh owner; laporan `karsa eval` pertama tersimpan sebagai baseline. |
+| F0-01 | — (kerjakan **pertama**) | semua F0 kecuali F0-09 (`src/memory/stdio-mcp.ts`) |
+| F0-02 | — | semua F0 kecuali F0-03 (`src/permissions/policy.ts`) |
+| F0-03 | — | semua F0 kecuali F0-02, F0-07 (`src/cli/session/session-toolset.ts`) |
+| F0-04 | — | semua F0 kecuali F0-07 (`src/cli/session/session.ts`), F0-11 (`src/core/agent.ts`) |
+| F0-05 | — | semua F0 |
+| F0-06 | — | semua F0 |
+| F0-07 | — | semua F0 kecuali F0-03, F0-04 |
+| F0-08 | — | semua F0 |
+| F0-09 | — | semua F0 kecuali F0-01 |
+| F0-10 | — | semua F0 |
+| F0-11 | — | semua F0 kecuali F0-04, F0-13 |
+| F0-12 | — | semua F0 |
+| F0-13 | — (BUG-69 menunggu keputusan owner) | semua F0 kecuali F0-11 (`src/cli/frontends/chat/`) |
+| F1-01 | G0 | F1-03, F1-06, F1-08, F1-10 |
+| F1-02 | F1-01 (disarankan) | F1-04, F1-06, F1-08 |
+| F1-03 | G0 | F1-01, F1-06, F1-08 |
+| F1-04 | G0 | F1-01, F1-06, F1-08, F1-10 |
+| F1-05 | F1-04 (disarankan) | F1-08, F1-13, F1-16 |
+| F1-06 | G0 | F1-01, F1-04, F1-08 |
+| F1-07 | F0-11 | F1-08, F1-10, F1-13 |
+| F1-08 | G0 | hampir semua F1 (hanya `src/llm/`) |
+| F1-09 | G0 | F1-10, F1-16, F1-18 |
+| F1-10 | F0-07 | F1-01, F1-09, F1-16 |
+| F1-11 | F0-09 | F1-13, F1-15, F1-16 |
+| F1-12 | F1-10 | F1-13, F1-15, F1-16 |
+| F1-13 | G0 | F1-05, F1-11, F1-16 |
+| F1-14 | G0 | F1-15, F1-16, F1-18 |
+| F1-15 | F0-04 | F1-11, F1-14, F1-16 |
+| F1-16 | F0-11 | semua F1 lain |
+| F1-17 | G0 | F1-13, F1-15, F1-16 |
+| F1-18 | G0 | F1-09, F1-13, F1-16 |
+| F1-19 | G0 | F1-13, F1-15, F1-16 |
+| F1-20 | F0-06, F0-10 (checklist live) | semua F1; kerjakan menjelang akhir |
+| F1-21 | F0-01 | semua F1 |
+| F2-01 | G1 (kerjakan **pertama** di Phase 2) | F2-02, F2-06, F2-09 |
+| F2-02 | F1-17 (disarankan) | F2-01, F2-04, F2-09 |
+| F2-03 | F2-02, F1-17 | F2-04, F2-06, F2-11 |
+| F2-04 | F1-10 (disarankan) | F2-02, F2-06, F2-09 |
+| F2-05 | F2-04, F2-06 | F2-09, F2-11, F2-14 |
+| F2-06 | G1 | F2-02, F2-04, F2-11 |
+| F2-07 | F1-10, F1-13 (disarankan) | F2-02, F2-09, F2-11 |
+| F2-08 | F1-05 | F2-09, F2-11, F2-14 |
+| F2-09 | G1 | F2-02, F2-04, F2-07 |
+| F2-10 | F1-11, F1-12 | F2-02, F2-07, F2-14 |
+| F2-11 | G1 | F2-04, F2-06, F2-10 |
+| F2-12 | F0-05 | F2-06, F2-09, F2-14 |
+| F2-13 | F2-01 | F2-09, F2-12, F2-14 |
+| F2-14 | G1 | F2-02, F2-09, F2-12 |
+| F2-15 | F1-06 | F2-02, F2-09, F2-11 |
+| F2-16 | F2-09, F1-12 (bagian E6.7) | F2-11, F2-13, F2-14 |
+| F2-17 | F1-12 (disarankan) | F2-11, F2-13, F2-14 |
+| F2-18 | F2-05 (disarankan) | F2-13, F2-14, F2-17 |
+| F2-19 | — (kerjakan terakhir) | enam change set independen, satu per satu |
 
 ---
 
 ## 3. Phase 0 — Critical Bug Fixes & Stability Hardening
 
-Tujuan: menutup semua bug P1 dan bug P2/P3 yang bisa merusak data, membocorkan rahasia, atau membuat sesi macet. Tidak ada fitur baru kecuali yang dibutuhkan fix. Estimasi fase: ±14 hari kerja (angka sintesis awal 6–8 hari belum memuat P0-8/P0-9 dan kedalaman test per bug).
+Setiap task: regression test dulu, satu change set. **F0-01 paling dulu** (P0).
 
-### P0-1 — File integrity engine (strict UTF-8, atomic write, per-path lock)
+### F0-01 — Isolasi launcher dan environment (P0)
 
-- **Menangani:** BUG-01 (P1), BUG-21, BUG-22, BUG-26 · E2.1
-- **Tujuan:** Edit/tulis file tidak pernah merusak byte file non-UTF-8, tidak pernah meninggalkan file terpotong saat crash, dan dua edit paralel ke satu file tidak saling menimpa. Helper dipakai bersama `tools` dan `skills`, jadi tinggal di `core`.
-- **Target Files:**
-  - `src/core/fs-safe.ts` **(new)** — tier `core` (headless; hanya `node:fs`, `node:path`, tanpa `console`/`process.env`).
-  - `src/core/index.ts` (existing, blok export :1-79) — export API baru.
-  - `src/tools/edit.ts` (existing) — decode :205-215 (`raw.toString("utf8")` di :215), adaptasi EOL :222-250, tulis :295 dan :375.
-  - `src/tools/write.ts` (existing) — baca file lama :40-50, tulis :54.
-  - `src/skills/skill-manage.ts` (existing) — `patch` :191-203, `write_file` :231 (`create` pakai flag `wx` di :165, biarkan).
-  - `test/core/fs-safe.test.ts` **(new)**; `test/tools/edit.test.ts`, `test/tools/write.test.ts`, `test/skills/skill-manage.test.ts` (existing).
-- **Kontrak/Interface:**
+- **ID sumber:** BUG-61 (P0), BUG-62 (P0), IMP-23, IMP-24.
+- **Tujuan:** Bun tidak pernah membaca `bunfig.toml` atau `.env` milik folder kerja saat Karsa start; server MCP tidak dijalankan di dalam project yang tidak dipercaya; `KARSA_HOME` wajib absolut.
+- **Target files:**
+  - (existing) `src/cli/main.ts:1` — shebang `#!/usr/bin/env bun`; mode file sudah `100755`.
+  - (existing) `scripts/install.sh:42-53` — `bun link`, lalu shim cadangan (`:45` kondisi, `:50` isi shim).
+  - (existing) `scripts/install.ps1:58-100` — mempertahankan `karsa.exe`/`karsa.bunx` buatan bun bila `--help` jalan (`:58-77`), shim `karsa.cmd` (`:79-93`), shim sh untuk Git Bash (`:95-100`).
+  - (existing) `src/config/paths.ts:7-11` — `resolveHome` menerima path relatif.
+  - (existing) `src/mcp/client.ts:133-143`, `src/memory/stdio-mcp.ts:31-37`, `src/memory/mcp-provider.ts:100-106` — spawn dengan `cwd` = project.
+  - (existing) `src/cli/session/mcp-config.ts:140-162`, `src/config/parse-mcp.ts:23`, pemanggil `src/cli/session/session.ts:90` dan `src/cli/frontends/acp/acp-host.ts:118`.
+  - (existing) `README.md:164` (Instalasi) dan `README.md:709` (Installation).
+  - `test/cli/launcher.test.ts` (baru); `test/config/config.test.ts`, `test/mcp/mcp.test.ts` (+ `test/mcp/fake-server.ts`).
+- **Kontrak:**
+  0. **Langsung, sebelum fix:** peringatan di README ID+EN: "jangan jalankan `karsa` di folder yang tidak kamu percaya — bun memuat `bunfig.toml` dan `.env` folder itu". Hapus setelah fix terbukti; pertahankan untuk Windows selama fix Windows belum diverifikasi.
+  1. Shebang: `#!/usr/bin/env -S bun --no-env-file --config=/dev/null`. Diverifikasi orchestrator di Linux (bun 1.5.0, GNU coreutils 9.7, 2026-12-22) untuk kedua bentuk: `bun --no-env-file --config=/dev/null run <entry>` dan shebang `env -S` di atas sama-sama tidak menjalankan `preload` dan tidak memuat `.env` folder kerja, sedangkan shebang lama `#!/usr/bin/env bun` menjalankan keduanya (kontrol). macOS dan Windows belum diverifikasi; AC 3 menjaganya tetap benar. Cek di `src/cli/main.ts` **terlambat**: `preload` jalan sebelum kode Karsa.
+  2. `bun run <entry>` mengabaikan shebang, jadi setiap shim membawa flag sendiri: `exec '<bun>' --no-env-file --config=/dev/null run '<entry>' "$@"`. `scripts/install.sh` juga **menimpa shim lama buatan Karsa** (deteksi dari isinya yang menunjuk `src/cli/main.ts`), bukan hanya membuat bila belum ada.
+  3. **Portabilitas `env -S`:** ada di GNU coreutils (mesin ini 9.7) dan macOS; `env` BusyBox tidak punya `-S` (belum diverifikasi di sini). `scripts/install.sh` menguji `env -S true`; bila gagal, hapus symlink hasil `bun link` dan tulis shim (tanpa mengubah `package.json`).
+  4. **Windows:** `scripts/install.ps1` tidak lagi mempertahankan `karsa.exe`/`karsa.bunx` (keduanya kemungkinan tidak membawa flag); selalu tulis `karsa.cmd` dan shim sh. `--config=NUL` **belum diverifikasi**; bila gagal, tunjuk file bunfig kosong milik repo lewat path absolut, `scripts/empty-bunfig.toml` (baru).
+  5. `resolveHome`: `KARSA_HOME` tidak kosong tetapi relatif → `ConfigError` "KARSA_HOME harus path absolut" (exit 1 lewat jalur error `src/cli/cli.ts:126-142`).
+  6. Server MCP (termasuk memory MCP generik): folder dipercaya → `cwd` project (perilaku lama); tidak dipercaya → `cwd` = Karsa home. Override per server:
+     ```ts
+     interface McpServerConfig { /* ... */ cwd?: "project" | "home" } // [mcp.servers.<nama>] cwd = "project"
+     ```
+     Memory `ingatan` tetap memakai cwd project (identitasnya bergantung pada cwd; proses Python, tidak membaca bunfig).
+  7. Opsional: `src/cli/main.ts` memberi peringatan ke stderr bila `process.execArgv` tidak memuat flag (shim lama). Verifikasi dulu apakah bun 1.5.0 memang mengisi `execArgv`.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/cli/launcher.test.ts` (baru): folder temp berisi `bunfig.toml` (`preload = ["./pre.ts"]`; `pre.ts` hanya menulis file marker) dan `.env` berisi `KARSA_HOME=<tmp>/evil-home`. Env proses: `HOME=<tmp>/home`, `INGATAN_HOME` temp, `KARSA_HOME` dihapus, PATH memuat folder bun.
+  2. Kontrol: `bun run <MAIN> --version` **tanpa** flag di folder itu membuat marker (membuktikan test sensitif).
+  3. Menjalankan `src/cli/main.ts` langsung (shebang; skip di win32) dengan `--version`: exit 0, tidak ada marker.
+  4. `src/cli/main.ts trust <folder-temp>`: `trust.json` muncul di `<tmp>/home/.karsa`, `evil-home` tetap kosong.
+  5. Test statis: setiap baris launcher di `scripts/install.sh` dan `scripts/install.ps1` memuat `--no-env-file` dan `--config=`; bentuk shim `bun --no-env-file --config=/dev/null run <MAIN>` tidak membuat marker.
+  6. `test/config/config.test.ts`: `KARSA_HOME` relatif ditolak; absolut diterima.
+  7. `test/mcp/mcp.test.ts`: fake server melaporkan `process.cwd()`; tidak dipercaya → home, dipercaya → project, `cwd = "project"` menang.
+  8. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (hapus peringatan sementara, jelaskan bahwa `.env` project tidak lagi dibaca dan key diambil dari shell atau `<home>/.env`), CHANGELOG (**Security**, minta user shim menjalankan ulang installer), `docs/PLAN.md`.
+- **Risiko & catatan:** Breaking untuk user yang sengaja menaruh key di `.env` project (itu memang bug). Server MCP user-config dengan path argumen relatif butuh `cwd = "project"`. Windows belum pernah dijalankan: owner perlu verifikasi manual (lihat §6). Keputusan owner: default `cwd` MCP.
+- **Effort:** M.
+
+### F0-02 — Hardening allow read-only bash dan tampilan approval
+
+- **ID sumber:** BUG-45 (P1), BUG-46 (P1), BUG-56 (P3), IMP-21.
+- **Tujuan:** Allow built-in tidak lagi membaca secret/luar-project lewat symlink atau flag yang disingkat; teks approval tidak bisa disamarkan karakter tak terlihat.
+- **Target files:** (existing) `src/permissions/bash-analysis.ts:118-135` (`argIsRisky`), `:162-179` (`grepRecurses`), `:241-252` (`tailFollows`), `:255-264` (`gitObjectPathRisky`), `:267-288` (`isReadOnlyCommand`); `src/permissions/policy.ts:108-111` (`gitAllowWithheld`), `:268-270` (allow bash), `:145-149` (`targetIsSecret`); `src/permissions/rules.ts:39` (`resolveRealTarget`), `:47` (`isInsideCwd`); `src/shared/terminal-text.ts:7-14`; `src/permissions/gate.ts:142-155`. Test: `test/permissions/bash-analysis.test.ts`, `test/permissions/gate.test.ts`.
+- **Kontrak:**
   ```ts
-  // src/core/fs-safe.ts
-  export type Utf8Result = { ok: true; text: string; bom: boolean } | { ok: false; error: string };
-  export function decodeUtf8Strict(buf: Uint8Array): Utf8Result;           // TextDecoder fatal:true; BOM dilaporkan, bukan dibuang diam-diam
-  export interface AtomicWriteOptions { mode?: number; platform?: NodeJS.Platform }
-  /** temp sibling + fsync + rename; mode file lama dipertahankan; Windows: retry rename saat EPERM/EBUSY (5x, 20-100 ms). */
-  export function atomicWriteFile(path: string, data: string | Uint8Array, opts?: AtomicWriteOptions): Promise<void>;
-  /** Mutex per path kanonik (realpath dari ancestor terdalam yang ada; case-insensitive di win32). */
-  export function withPathLock<T>(path: string, fn: () => Promise<T>): Promise<T>;
-  export function lockKey(path: string, platform?: NodeJS.Platform): string;
+  // bash-analysis.ts (tetap pure): operand non-flag + nilai --x=path; undefined = tidak bisa dipastikan → ask
+  export function readOnlyOperands(command: string): string[] | undefined;
+  // policy.ts, di sebelah gitAllowWithheld: true → jangan auto-allow
+  function operandsEscape(ops: string[], ctx: PolicyContext): boolean;
   ```
-- **Langkah Implementasi:**
-  1. Tulis test gagal: file Latin-1 → `edit` mengembalikan error dan byte tidak berubah; dua `edit` paralel ke file yang sama (pakai `Promise.all` langsung pada tool) keduanya mendarat; kegagalan di antara tulis-temp dan rename (inject lewat `opts` fungsi `rename` palsu atau dir read-only) menyisakan file asli; mode `0640` dipertahankan di POSIX.
-  2. Implement `decodeUtf8Strict`, `lockKey`/`withPathLock` (rantai promise per key, hapus key saat idle), `atomicWriteFile` (temp `.<nama>.<pid>.<rand>.tmp` di dir yang sama, `fsync` fd, `rename`, bersihkan temp bila gagal).
-  3. `edit.ts`: bungkus seluruh blok baca-ubah-tulis di `withPathLock(abs, …)`; ganti decode dengan `decodeUtf8Strict` → error "file is not valid UTF-8; edit refuses to rewrite it (use bash/write for binary-safe changes)"; ganti dua `writeFile` dengan `atomicWriteFile`.
-  4. BUG-22: pada file CRLF-mayoritas dengan match LF-only exact, jangan konversi `newText` ke CRLF; pertahankan ending per-baris (hanya baris yang diganti memakai ending baris asalnya).
-  5. `write.ts`: `withPathLock` + `atomicWriteFile`; baca versi lama untuk diff dengan `decodeUtf8Strict` (gagal → tanpa `oldText`, bukan U+FFFD).
-  6. `skill-manage.ts` `patch`/`write_file`: pola yang sama.
-  7. Dokumentasi: CHANGELOG `[Unreleased] / Fixed`.
-- **Dependency:** none
-- **Acceptance Criteria (TDD):**
-  - `test/tools/edit.test.ts`: byte `63 61 66 e9 0a` (Latin-1) + edit → `isError` dan `Buffer.compare(before, after) === 0`.
-  - `test/tools/edit.test.ts`: `Promise.all([edit(a→b), edit(c→d)])` pada satu file → isi akhir memuat kedua perubahan.
-  - `test/core/fs-safe.test.ts`: rename gagal disuntik → file asli utuh, tidak ada `*.tmp` tersisa; `statSync(path).mode & 0o777` sama setelah tulis (skip di win32).
-  - `test/tools/edit.test.ts`: file CRLF-mayoritas dengan satu baris LF, edit pada baris LF → ending baris lain tidak berubah.
-  - `test/skills/skill-manage.test.ts`: `patch` pada SKILL.md non-UTF-8 → error, byte utuh.
-  - Test lama edit/write tetap hijau tanpa perubahan assertion.
-- **Estimasi:** 1,5 hari. Risiko: semantik `rename` di Windows (antivirus/indexer); retry harus berbatas. Jangan ubah format output hasil tool.
-- **Referensi ATM:** `opencode/packages/core/src/file-mutation.ts`, `pi-mono/packages/coding-agent/src/core/tools/file-mutation-queue.ts`, `oh-my-pi/crates/edit/src/store.rs` (semua MIT/Apache; konsep dipakai ulang, kode ditulis sendiri).
+  - Tiap operand: `resolveRealTarget` harus berada di cwd (atau `additionalCwds`) dan bukan secret. Operand glob diekspansi terbatas (mis. ≤200 hasil) lalu dicek satu per satu; di atas itu → ask.
+  - `grep`: **allow-list** flag aman (mis. `-n -i -l -c -v -w -x -E -F -e -o -h -H -s -q -A -B -C -m` dan bentuk panjang persisnya); flag lain → ask. Nilai `-f` diperlakukan sebagai operand file.
+  - `tail`: hanya `-n -c -q -v`; `-f/-F/--f*/--r*` → ask.
+  - `git diff`, `git log -p`, `git show <commit>`: ask bila `git ls-files` memuat path berbentuk secret (dihitung sekali per sesi lewat jalur aman yang sudah ada; bila tidak bisa dipastikan → ask). Secret yang hanya ada di history tetap batasan — dokumentasikan.
+  - IMP-21: U+200B–U+200F, U+202A–U+202E, U+2066–U+2069, U+FEFF ditampilkan sebagai `\u{XXXX}` di `summary`/`detail` request (satu titik di `src/permissions/gate.ts`, berlaku untuk semua front end).
+- **Dependency:** —
+- **Acceptance Criteria:** (`test/permissions/gate.test.ts` dengan cwd temp nyata, `test/permissions/bash-analysis.test.ts`)
+  1. `notes.txt` symlink ke file secret di luar cwd: `cat notes.txt`, `grep x notes.txt`, `ls <symlink-folder-luar>` → ask; `cat` file biasa di cwd → allow.
+  2. `grep --rec`, `--recursiv`, `--dereference-recur`, `--direc=recurse`, `--directories=rec`, `-d rec`, `-nd recurse` → ask; `grep -n -i foo a.txt` → allow.
+  3. `tail --fol a.txt` → ask; `tail -n 20 a.txt` → allow.
+  4. Repo yang melacak `.env`: `git diff`, `git log -p`, `git show HEAD` → ask; repo tanpa secret → allow.
+  5. Command berisi U+202E: `summary`/`detail` yang diterima `ask` menampilkan `\u{202E}`.
+  6. Test BUG-08 lama (`test/permissions/bash-analysis.test.ts:67-99`) tetap hijau.
+  7. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (daftar allow built-in jadi lebih ketat), CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Lebih banyak prompt (dan lebih banyak deny di headless). Symlink test di Windows butuh hak khusus → skip. Jangan menambah I/O ke `isReadOnlyCommand`.
+- **Effort:** M.
 
-### P0-2 — Prompt-cache correctness (status line di luar prefix ter-cache)
+### F0-03 — Proteksi file konfigurasi agent dan perketat trust
 
-- **Menangani:** BUG-02 (P1) · T3 · E3.1
-- **Tujuan:** Status line ephemeral tidak lagi menjadi blok terakhir yang dipasangi breakpoint cache Anthropic, sehingga prefix percakapan benar-benar terbaca dari cache pada panggilan berikutnya. History/log/replay tetap tidak pernah melihat status line.
-- **Target Files:**
-  - `src/llm/types.ts` (existing) — `LlmRequest` :96-103: tambah `trailer?: string`.
-  - `src/core/loop.ts` (existing) — hapus `withStatusLine` :159-165 dan pemakaiannya di :482; set `env.statusLine` :244 tetap, tapi teruskan sebagai `trailer: env.statusLine`.
-  - `src/llm/anthropic.ts` (existing) — `toWireMessages` :78, body :236-243 (`cache_control` top-level di :240).
-  - `src/llm/openai-compat.ts` (existing) — `toWireMessages` :68, body :198.
-  - `test/llm/cache-prefix.test.ts` **(new)**; `test/llm/anthropic.test.ts` (existing, :204-242 mengunci bentuk `cache_control` lama), `test/llm/openai-compat.test.ts`, `test/core/loop-guard.test.ts` (:80-86), `test/core/prompt.test.ts` (:27), `test/core/resume.test.ts` (:48), `test/cli/acp.test.ts` (:555), `test/e2e/v02.e2e.test.ts` (:134) — assertion "status ada di pesan terakhir" berpindah ke `request.trailer`.
-- **Kontrak/Interface:**
+- **ID sumber:** BUG-49 (P1), BUG-71 (P3), IMP-29.
+- **Tujuan:** Tulisan ke instruksi/konfigurasi agent selalu ditanyakan; project yang hanya punya commands tetap memicu trust prompt; `$HOME` tidak jadi trust root subfolder.
+- **Target files:** (existing) `src/permissions/protected.ts:11-40`; `src/permissions/policy.ts:136-140`, `:152-171`, `:230-247`, `:258-267`; `src/cli/session/session-toolset.ts:30-69`; `src/cli/frontends/chat/chat-trust.ts:23-33`; `src/prompt/environment.ts:18-26`; `src/cli/commands/trust.ts:61`; `src/cli/frontends/chat/chat.ts:288`; `src/prompt/project-instructions.ts:48`, `:191`; `src/config/paths.ts:123-125` (`projectCommandsDir`). Test: `test/permissions/gate.test.ts`, `test/cli/trust.test.ts`, `test/prompt/environment.test.ts`.
+- **Kontrak:**
   ```ts
-  // src/llm/types.ts
-  export interface LlmRequest {
-    model: string; system: string; messages: Message[]; tools: ToolSpec[]; maxTokens?: number;
-    /** Teks ephemeral untuk model (status line). Bukan bagian history; adapter menaruhnya SETELAH breakpoint cache. */
-    trailer?: string;
-  }
+  // protected.ts — di-OR-kan ke isProtectedTarget, jadi semua jalan pintas tertutup sekaligus
+  export function isAgentConfigPath(rel: string, instructionNames: readonly string[]): boolean;
+  // segmen `.agents` di mana pun; basename AGENTS.md, CLAUDE.md, dan [instructions] files (case-insensitive, symlink di-resolve)
+  export function findTrustRoot(cwd: string, homedir: string): string; // gitRoot === homedir && cwd !== homedir → cwd
   ```
-  Anthropic: bila `trailer` ada → pasang `cache_control` eksplisit pada blok nyata terakhir, tambahkan blok teks `trailer` setelahnya, dan **jangan** set `cache_control` top-level (breakpoint sistem tetap; total ≤ 4). Tanpa `trailer`: perilaku lama. OpenAI-compat: tempelkan `trailer` ke pesan terakhir seperti sekarang (prefix cache sisi server tidak terpengaruh).
-- **Langkah Implementasi:**
-  1. Test gagal: dua request berurutan melalui adapter Anthropic dengan fetch palsu; tangkap kedua body; assert byte-prefix.
-  2. Tambah field `trailer`; ubah loop agar tidak memutasi `messages` (hapus `withStatusLine`).
-  3. Implement penempatan breakpoint di `anthropic.ts` (helper kecil `markLastBlock(messages)`), pastikan `tool_result` dan blok `image` tetap bisa menjadi blok terakhir.
-  4. Perbarui lima test lama agar membaca `request.trailer` (fake LLM menyimpan request lengkap).
-  5. `karsa doctor` tidak berubah. Catat di CHANGELOG bahwa verifikasi dengan API Anthropic sungguhan (cacheRead > 0 pada call kedua) belum dilakukan dan harus dicek pemilik.
-- **Dependency:** none
-- **Acceptance Criteria (TDD):**
-  - `test/llm/cache-prefix.test.ts`: untuk request N dan N+1, setelah **semua key `cache_control` dibuang** dari kedua body (marker breakpoint memang berpindah maju tiap turn; itu pola cache Anthropic yang normal dan tidak memengaruhi kecocokan prefix), `tools` + `system` + `messages[0..k]` milik N (k = blok yang diberi breakpoint di N) **deep-equal** dengan bagian yang sama di N+1, dan blok trailer N **tidak** termasuk di dalam `messages[0..k]`. Test ini harus gagal pada kode sekarang (status line ada di dalam prefix) dan lulus setelah fix.
-  - `test/core/loop-guard.test.ts` (diubah): `request.trailer` memuat `[karsa status: turn 2/50`; `agent.messages` dan log tidak pernah memuat "karsa status".
-  - `test/llm/anthropic.test.ts`: dengan trailer, body tidak punya `cache_control` top-level dan `messages[-1].content` berakhir pada blok trailer; tanpa trailer, bentuk lama tidak berubah.
-  - Replay sesi lama menghasilkan history identik (test `test/core/replay.test.ts` tetap hijau).
-- **Estimasi:** 1 hari. Risiko: batas 4 breakpoint Anthropic (sistem + pesan = 2, aman); efek nyata pada tagihan hanya terukur dengan kunci API asli.
-- **Referensi ATM:** `deepseek-harness/packages/compaction/compaction-basic/README.md` (catatan prefix cache hangat). Desain penempatan breakpoint adalah milik Karsa.
+  - Set yang diproteksi mengikuti apa yang Karsa muat dari project: rules, skills, `mcp.toml`, commands (dan profil agent di F2-07) → seluruh `<proyek>/.agents/**`.
+  - Interaktif: satu prompt **allow once** (tidak ada "always"/session grant), ringkasan menjelaskan alasannya. Headless: deny. Rule `[[permissions.rules]] effect = "allow"` eksplisit tetap bisa membuka.
+  - `inspectProjectTrustFiles` menambah `commands`; warning non-trusted dan daftar chat-trust ikut menyebutnya.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/permissions/gate.test.ts`: di mode `auto`, `auto-edit`, dengan session grant dan saved rule "always in this folder", `write`/`edit` ke `<proyek>/.agents/mcp.toml`, `<proyek>/.agents/skills/x/SKILL.md`, `AGENTS.md`, `agents.MD`, CLAUDE.md di subfolder, dan symlink ke salah satunya → ask (unattended: deny); file biasa di docs/ tetap allow.
+  2. Request-nya tidak menawarkan `allow_always`/`allow_session`.
+  3. `test/cli/trust.test.ts`: project berisi hanya `<proyek>/.agents/commands` memicu prompt/warning.
+  4. `test/prompt/environment.test.ts`: `$HOME` ber-git, cwd `$HOME/Downloads/x` tanpa `.git` → trust root = cwd; cwd = `$HOME` → `$HOME`.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (permission + folder trust), CHANGELOG (**Security**), `docs/PLAN.md`.
+- **Risiko & catatan:** Mengedit `AGENTS.md` itu pekerjaan sah: akan ada satu prompt, dan `karsa run` akan menolaknya. Folder yang sudah dipercaya dengan root `$HOME` tidak lagi menurunkan trust — beri tahu di CHANGELOG. Keputusan owner: apakah `AGENTS.md` selalu bertanya (§7).
+- **Effort:** S.
 
-### P0-3 — Bash process hygiene (backpressure, exit-based completion, signal handling, env filter)
+### F0-04 — Suntik ulang konteks sesi setelah compaction
 
-- **Menangani:** BUG-03, BUG-04 (P1), BUG-07, BUG-44, hardening env/`tail -f` · A3 hardening (ingatan env)
-- **Tujuan:** Satu perintah liar tidak bisa menghabiskan RAM/disk; `cmd &` tidak memblokir sampai timeout; SIGTERM/SIGHUP menghentikan sesi dengan bersih; semua child process memakai satu filter env rahasia yang sama.
-- **Target Files:**
-  - `src/core/secret-env.ts` **(new)** — tier `core`: hanya regex dan fungsi murni (menerima record env sebagai argumen; tidak membaca `process.env`).
-  - `src/tools/bash.ts` (existing) — `SECRET_NAME` :40, `filterEnv` :50-62, `killTree` :113-135, `createWriteStream` :228, spawn `detached` :239, `onData` :274-277 (`file.write(chunk)` tanpa backpressure), `child.on("close")` :318.
-  - `src/cli/deps.ts` (existing) — `realDeps().interrupts` :69-74 (hanya SIGINT).
-  - `src/memory/mcp-provider.ts` (existing) — `SECRET_ENV_NAME` :119, `childEnv` :127-134.
-  - `src/memory/ingatan/cli-runner.ts` (existing) — `buildChildEnv` :50-60 dan `runCli` :40-84 (buffer tanpa batas, `child.kill()` satu pid).
-  - `src/permissions/bash-analysis.ts` (existing) — `READ_ONLY_SINGLE` :19, `argIsRisky` :118.
-  - `test/tools/bash.test.ts`, `test/cli/cli.test.ts`, `test/permissions/bash-analysis.test.ts`, `test/memory/generic-mcp.test.ts` (existing); `test/core/secret-env.test.ts` **(new)**.
-- **Kontrak/Interface:**
+- **ID sumber:** BUG-47 (P1; akar yang sama dengan T16 lama).
+- **Tujuan:** Setelah compaction, blok environment, `AGENTS.md` root, dan indeks skills tetap ada di request; replay tetap exact.
+- **Target files:** (existing) `src/core/agent.ts:221-268` (`compactNow`), `:426-462` (provider sesi hanya untuk pesan pertama, `sessionContextPending` di `:81,114,428,454`); `src/core/loop.ts:161-206` (compaction di tengah loop); `src/core/compaction.ts:85-95` (`previousSummaryOf`), `:259-272` (`applyCompaction`); `src/core/session-log.ts:51-60` (`compaction/run`); `src/core/replay.ts:236-259`; `src/core/loop-env.ts:31-70`; `src/cli/session/session-context.ts:40-59`. Test: `test/core/compaction.test.ts`, `test/core/replay.test.ts`, `test/core/resume.test.ts`.
+- **Kontrak:**
   ```ts
-  // src/core/secret-env.ts
-  export const SECRET_ENV_NAME: RegExp;  // KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|DATABASE_URL|PRIVATE_KEY
-  export function isSecretEnvName(name: string): boolean;
-  export function filterSecretEnv(base: Record<string, string | undefined>, passthrough?: readonly string[]): Record<string, string>;
-
-  // src/tools/bash.ts (internal)
-  const MAX_OUTPUT_FILE_BYTES = 64 * 1024 * 1024;   // setelah itu: tulis "[output truncated on disk]" sekali, berhenti menulis
-  interface LiveGroups { add(pid: number): void; remove(pid: number): void; killAll(): void }  // registry process group
+  // session-log.ts — field opsional baru, log lama tetap valid
+  "compaction/run": { /* ... */ context?: string[] };
+  // compaction.ts — satu fungsi untuk live dan replay
+  applyCompaction(messages, summary, keepRecent, tailTrimChars?, context?: string[]): Message[];
+  // pesan ringkasan: [...context sebagai part teks, compactionText(summary)]  (konvensi: context dulu, teks utama terakhir)
   ```
-- **Langkah Implementasi:**
-  1. Test gagal dulu untuk tiap perilaku (lihat Acceptance).
-  2. Backpressure: bila `file.write(chunk) === false` → `child.stdout.pause()`/`stderr.pause()`, `file.once("drain", resume)`; hitung byte tertulis, lewati batas `MAX_OUTPUT_FILE_BYTES` (sampler memori tetap jalan).
-  3. Selesai pada event `exit` shell + grace 150 ms untuk menguras pipe (baca sisa data lalu `destroy()` stdout/stderr); anak latar belakang tetap hidup tapi pid group-nya dicatat di registry; `killAll()` dipanggil di `process.on("exit")` dan saat stop sesi.
-  4. `deps.ts`: `interrupts` subscribe juga `SIGTERM` dan `SIGHUP` ke handler yang sama (abort → review finish terbatas → `session.stop()`); pastikan unsubscribe melepas ketiganya.
-  5. `core/secret-env.ts` dipakai di `bash.ts`, `mcp-provider.ts` (ganti regex lokal), `cli-runner.ts` (pertahankan `INGATAN_*`, `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`). `runCli`: batas buffer (mis. 4 MiB per stream) dan kill grup proses di timeout; serialkan `episode capture` per sesi (rantai promise).
-  6. `bash-analysis.ts`: `tail`/`head` dengan `-f`, `-F`, `--follow` bukan read-only; `watch` tidak masuk allowlist.
-- **Dependency:** none
-- **Acceptance Criteria (TDD):**
-  - `test/tools/bash.test.ts`: `yes xxxxxxxx` dengan `timeout_s=5` → RSS puncak proses test < 250 MB (ukur `process.memoryUsage().rss` sebelum/sesudah, longgar) dan file output ≤ 64 MiB + marker.
-  - `test/tools/bash.test.ts`: `sleep 5 & echo hi` kembali < 1 s dengan `exit 0` dan teks `hi` (skip di win32 bila perlu).
-  - `test/cli/cli.test.ts`: `realDeps().interrupts` terdaftar untuk SIGINT, SIGTERM, SIGHUP dan semuanya dilepas saat unsubscribe (cek `process.listenerCount`).
-  - `test/permissions/bash-analysis.test.ts`: `tail -f x`, `tail -F x`, `tail --follow x` → `isReadOnlyCommand` false; `tail -n 5 x` tetap true.
-  - `test/core/secret-env.test.ts`: `DATABASE_URL`, `PASSWD`, `AUTH_HEADER`, `COOKIE_JAR` terfilter; `PATH`, `HOME` lolos; `passthrough` tidak case-sensitive.
-  - `test/memory/generic-mcp.test.ts`: child env tidak memuat kunci API; `INGATAN_HOME` tetap ada untuk child ingatan.
-- **Estimasi:** 1,5 hari. Risiko: pause/resume stream pada Bun vs Node; pengukuran RSS rawan flaky (beri margin); perilaku `exit` vs `close` berbeda di Windows (jaga jalur Git Bash tetap lewat test yang ada).
-- **Referensi ATM:** `hermes-agent/tools/process_manage_tool.py` (siklus hidup proses), `nanobot/nanobot/agent/tools/exec_session.py` (ring buffer + spill), `openclaw/docs/gateway/background-process.md`.
+  - Saat compaction (otomatis maupun `/compact`), panggil ulang provider **ber-scope sesi** (scope ≠ `"prompt"`, jadi instruksi terbaru yang terbaca), simpan hasilnya di `context`, dan hitung ukurannya dalam cek "muat atau tidak".
+  - `previousSummaryOf` hanya membaca part yang diawali `<compaction>`; blok context tidak masuk transcript ringkasan berikutnya.
+- **Dependency:** —
+- **Acceptance Criteria:** (`test/core/compaction.test.ts`, `test/core/replay.test.ts`, `test/core/resume.test.ts`)
+  1. Provider sesi fake berisi marker: marker ada di request `FakeLlmClient` setelah `compactNow()` dan setelah compaction otomatis di tengah turn.
+  2. History hasil replay identik dengan history live (pesan ringkasan termasuk `context`).
+  3. Compaction kedua: marker muncul tepat satu kali; ringkasan sebelumnya tidak memuat marker.
+  4. Sesi yang di-resume lalu di-compact juga mendapat konteks.
+  5. Log tanpa `context` (format lama) me-replay seperti sekarang.
+  6. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG, `docs/PLAN.md` (README tidak berubah).
+- **Risiko & catatan:** `src/cli/frontends/chat/chat-format.ts:37` menyaring part `<environment>`/`<skills>`/`<project_instructions>`/`<memory` sebelum mengenali `<compaction>` — urutan "context dulu" mempertahankan itu. `flush` memory (`src/memory/ingatan/provider.ts:577-591`) membaca part **terakhir** sebagai teks user, konsisten dengan urutan ini. Brief memory yang hilang ditangani di F0-05/F2-12.
+- **Effort:** M.
 
-### P0-4 — Permission hardening (protected paths, read-only bash, shell-scan, import_url, MCP annotation)
+### F0-05 — `skip_served` ingatan jadi boolean
 
-- **Menangani:** BUG-25 (P1), BUG-08 (P1), BUG-09, BUG-05 + hardening annotation MCP
-- **Tujuan:** Menutup jalur eksekusi kode tanpa prompt lewat `.git/config` (grant write sesi + `git status` bawaan), pembacaan rahasia lewat perintah "read-only" bawaan, installer-shape `sh -c "$(curl …)"`, dan impor skill dari URL internal.
-- **Target Files:**
-  - `src/core/paths.ts` (existing, 59 baris) — tambah `isProtectedPath`; `src/core/index.ts` (existing :36-37) export.
-  - `src/permissions/policy.ts` (existing) — `matchesSaved` `tool_in_cwd` :62-67, `targetIsSecret` :70-74, `sessionGrantApplies` :78-92, `evaluate` langkah 3 (`allowAll`) dan 6 (built-in).
-  - `src/permissions/bash-analysis.ts` (existing) — `READ_ONLY_GIT`/`DANGEROUS_FLAGS` :20-22, `argIsRisky` :118-135, `isReadOnlyCommand` :138-152.
-  - `src/permissions/shell-scan.ts` (existing, 372 baris) — aturan block pipe-ke-interpreter (±:252-285) dan daftar `INTERPRETERS`.
-  - `src/skills/skill-manage.ts` (existing) — `describe` (±:326-345), `importUrl` :263-315.
-  - `src/cli/review.ts` (existing) — `reviewGate` (±:68-93): tolak `import_url`.
-  - `src/mcp/client.ts` (existing) — anotasi :87-88, :180-183; `src/memory/mcp-provider.ts` :173-179; `src/cli/session.ts` :436-440 (`defaultAllowTools`) dan :257.
-  - `test/permissions/gate.test.ts`, `test/permissions/integration.test.ts`, `test/permissions/bash-analysis.test.ts`, `test/permissions/shell-scan.test.ts`, `test/skills/skill-manage.test.ts`, `test/mcp/mcp.test.ts`, `test/memory/generic-mcp.test.ts` (existing).
-- **Kontrak/Interface:**
+- **ID sumber:** BUG-48 (P1).
+- **Tujuan:** Auto-recall kembali bekerja melawan ingatan asli (0.5.0 mewajibkan boolean), dan kegagalan tidak lagi sunyi.
+- **Target files:** (existing) `src/memory/ingatan/provider.ts:456-457`, `:513-534` (`recall`, `:515` mengirim array, `:520` menelan `isError`), `:577-591` (`flush`); `test/memory/mcp.test.ts:33`, `:66`, `:72` (mock skema yang salah); `test/memory/ingatan.integration.test.ts`.
+- **Kontrak:**
   ```ts
-  // src/core/paths.ts
-  /** Target yang tidak boleh ikut grant sesi / aturan "always in this folder" / --allow-all: segmen `.git` mana pun, ditambah segmen ekstra dari pemanggil. */
-  export function isProtectedPath(p: string, extraSegments?: readonly string[]): boolean;
-  // `permissions` memanggilnya dengan extraSegments = [direktori data Karsa]; literal direktori itu TIDAK boleh muncul di src/core (arch test)
-
-  // src/permissions/bash-analysis.ts: aturan baru isReadOnlyCommand (semua → false = ask)
-  //  grep/egrep/fgrep dengan -r/-R/--recursive/-d recurse; rg tanpa operand berkas eksplisit; --hidden/-u/-uu/--no-ignore;
-  //  argumen berisi * ? [ ; `git show|log|diff` dengan argumen `rev:path` bila path rahasia atau protected.
+  function recallArgs(query: string, state: { reshow: boolean }): { query: string; skip_served?: boolean };
+  function hasNewFacts(reply: string): boolean; // ada baris fakta berawalan "[f_" atau catatan
   ```
-  Aturan: sesi yang pernah menulis `.git/config` menonaktifkan allow bawaan `git status|diff|log|show` untuk sisa sesi (flag di `PolicyContext`, di-set oleh gate saat keputusan write ke path protected diloloskan lewat rule eksplisit).
-- **Langkah Implementasi:**
-  1. Tabel test dari repro audit (kasus `perm1`/`perm2`): tiap perintah yang sebelumnya `RO=true`/`block=none` menjadi test yang harus berubah menjadi `ask`/`block`.
-  2. `isProtectedPath` (`.git` di core; segmen data Karsa ditambahkan oleh `permissions`) + perluas `targetIsSecret` agar path protected diperlakukan seperti rahasia di `sessionGrantApplies`, `matchesSaved(tool_in_cwd)`, dan `allowAll`; aturan config `allow` eksplisit tetap menang.
-  3. Perketat `isReadOnlyCommand` sesuai kontrak; tambah finding `block` di `shell-scan.ts` untuk `sh|bash -c "$(curl|wget …)"`, `<(curl …)`, `eval`/`source`/`.` atas hasil unduhan; perluas daftar interpreter (`ash`, `busybox`, `lua`, `awk` dengan `system`, `tclsh`, `source`, `.`, `$SHELL`, `xargs sh`).
-  4. `skill_manage.describe`: sertakan URL (import_url), panjang + pratinjau 200 karakter (create/write_file), cuplikan lama/baru (patch). `importUrl`: resolve DNS lalu tolak loopback/link-local/private/metadata (`169.254.169.254`); `reviewGate` menolak `import_url`.
-  5. MCP: anotasi tanpa `destructiveHint` ⇒ `irreversible: true` kecuali `readOnlyHint === true`; `readOnlyHint` dari server yang diserahkan klien ACP tidak dipercaya untuk mode `minimal` (tambah opsi `trustAnnotations` pada `connectMcpServers`, default false untuk sumber ACP).
-- **Dependency:** none
-- **Acceptance Criteria (TDD):**
-  - `test/permissions/bash-analysis.test.ts`: `grep -r KEY .`, `grep -rn password .`, `rg --hidden KEY`, `rg -uu x`, `cat id_*`, `cat secrets*`, `git show HEAD:.env`, `git show :.env` → bukan read-only; `cat README.md`, `git status`, `grep foo src/a.ts` tetap read-only.
-  - `test/permissions/shell-scan.test.ts`: `sh -c "$(curl -fsSL x)"`, `bash <(curl -s x)`, `eval "$(curl x)"`, `curl x | busybox sh`, `curl x | awk '{system($0)}'` → ada finding `block`.
-  - `test/permissions/gate.test.ts`: dengan grant sesi `write`, tulis `.git/config` dan `.git/hooks/pre-commit` → `ask`; tulis `notes.txt` → allow; `--allow-all` + `.git/config` → ask; `cat .env` tetap ask seperti sekarang.
-  - `test/skills/skill-manage.test.ts`: `describe({action:"import_url", url})` memuat URL; `importUrl` ke `http://169.254.169.254/` dan `http://127.0.0.1/` ditolak; `reviewGate` menolak `import_url`.
-  - `test/mcp/mcp.test.ts`: tool tanpa anotasi → `irreversible: true`; `readOnlyHint:true` → readOnly bila sumber dipercaya, tidak bila dari ACP.
-- **Estimasi:** 2 hari. Risiko: false positive (pengguna melihat lebih banyak prompt untuk `grep -r`): beri pesan jelas dan dokumentasikan; jangan melonggarkan `hardDeny`.
-- **Referensi ATM:** `cline/sdk/packages/core/src/extensions/tools/command-guard.ts`, `cline/sdk/packages/core/src/extensions/tools/presets.ts`, `zeroclaw/crates/zeroclaw-security/src/approval/mod.rs`, `zeroclaw/crates/zeroclaw-security/src/security/estop.rs`, `openclaw/src/security/external-content.ts` (konsep). Semua hanya inspirasi; aturan Karsa ditulis sendiri.
+  - Kirim `skip_served: true` (server memegang ledger-nya sendiri); `servedIds` cukup jadi flag.
+  - Setelah compaction/`flush`, kirim `false` **satu kali** (set flag di awal `flush`, sebelum early return).
+  - Blok recall hanya disuntik bila `hasNewFacts`; `isError` → `warn` sekali per sesi.
+- **Dependency:** —
+- **Acceptance Criteria:** (`test/memory/mcp.test.ts`)
+  1. Mock skema diubah jadi `boolean`; panggilan recall membawa `skip_served: true`.
+  2. Balasan `isError` menghasilkan tepat satu warning.
+  3. Balasan yang hanya daftar ID "sudah ditampilkan" tidak menyuntik blok.
+  4. Setelah `flush`, panggilan berikutnya membawa `false`, sesudahnya `true` lagi.
+  5. `test/memory/ingatan.integration.test.ts`: prompt kedua dengan fakta tersimpan tetap menghasilkan recall (binary asli, `INGATAN_HOME` temp; skip bila tidak ada).
+  6. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG (**Fixed**), `docs/PLAN.md`.
+- **Risiko & catatan:** `MIN_VERSION` sudah 0.2.0, tempat boolean diperkenalkan. Probe bukti: `/home/adarasnotes/.cache/karsa-audit-20261222/b3-ing/` (di luar repo).
+- **Effort:** S.
 
-### P0-5 — Context-limit robustness (compaction yang selalu muat, usage hilang, overflow, gambar)
+### F0-06 — Isi placeholder untuk tool result error yang kosong
 
-- **Menangani:** BUG-10, BUG-12, BUG-27, BUG-15, BUG-16, BUG-32
-- **Tujuan:** Sesi tidak lagi macet permanen di batas konteks: kompaksi mencoba ekor yang lebih kecil, guard tetap bekerja walau server tidak melaporkan usage, error "context length exceeded" memicu satu kompaksi + satu retry, dan gambar yang ditolak provider tidak merusak sesi.
-- **Target Files:**
-  - `src/core/compaction.ts` (existing) — `compactionSplitIndex` :127-131, `executeCompaction` :320-385 (`requireFit`/`detFits` :330-335).
-  - `src/core/loop.ts` (existing) — `runLoop` :208-261 (guard context_limit :232-242), `checkGuards` :263-280, `tryCompact` :287-315, `streamModel` kegagalan `fail` :470-473.
-  - `src/core/agent.ts` (existing) — `compactNow` :196-231 (BUG-16: drain `followUpQueue` di `finally`), `followUp` :299-304.
-  - `src/core/usage.ts` (existing) — `record` :32 (BUG-15: tambah `addExternal`/`recordAuxiliary` yang tidak menimpa `lastCall`).
-  - `src/llm/openai-compat.ts` (existing) — `mapUsage` :121-131 dan usage hanya dari chunk `include_usage` :276-279.
-  - `src/llm/types.ts` (existing, `done` event :79-88) — tandai usage tak tersedia.
-  - `src/cli/chat.ts` (existing) :271-290, `src/acp/content.ts` (existing) :40-45 — validasi gambar.
-  - `src/core/image-check.ts` **(new)** — tier `core`, fungsi murni sniff magic byte.
-  - `test/core/compaction.test.ts`, `test/core/loop.test.ts`, `test/core/conversation.test.ts`, `test/llm/openai-compat.test.ts`, `test/cli/images.test.ts` (existing); `test/core/overflow.test.ts` **(new)**.
-- **Kontrak/Interface:**
+- **ID sumber:** BUG-50 (P2; bisa mem-brick sesi termasuk resume).
+- **Tujuan:** Tidak pernah mengirim `is_error: true` tanpa `content` ke Anthropic.
+- **Target files:** (existing) `src/llm/anthropic.ts:94-113` (`toWireMessages`), `src/mcp/result.ts:40-49`, `src/core/loop-tools.ts:222`. Test: `test/llm/anthropic.test.ts`, `test/mcp/mcp.test.ts`.
+- **Kontrak:** di `toWireMessages`, `isError` dan tidak ada content → `content = "(no error output)"`. `mapCallResult` memperlakukan teks whitespace-only sebagai kosong sehingga placeholder yang sudah ada terpakai.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/llm/anthropic.test.ts`: error result berisi `"\n"` / `""` / tanpa content → wire punya `content` non-kosong; history lama yang sudah rusak ikut terkirim benar (fix di encoder, bukan di log).
+  2. `test/mcp/mcp.test.ts`: MCP `{isError: true, content: [{type:"text", text:"\n"}]}` → placeholder.
+  3. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG.
+- **Risiko & catatan:** Penolakan API asli belum dijalankan (keyakinan medium-high) — masukkan ke checklist live F1-20.
+- **Effort:** S.
+
+### F0-07 — FileStateStore per agent + penanda partial read
+
+- **ID sumber:** BUG-51 (P2), IMP-05.
+- **Tujuan:** Read oleh sub-agent/reviewer tidak lagi "menyegarkan" pandangan parent; `write` tidak menimpa teks yang belum pernah dilihat.
+- **Target files:** (existing) `src/core/file-state.ts:13-49`; `src/tools/read.ts:182` (hash seluruh file direkam walau `offset`/`limit`), `:210` (`complete`); `src/tools/write.ts:56-68`; `src/tools/index.ts:43-61`; `src/cli/session/session.ts:110-126` (satu store), `:235-256` (review kit memakai `read` milik parent); `src/cli/session/session-toolset.ts:143`; `src/cli/session/session-subagent.ts:92-95`. Test: `test/core/file-state.test.ts`, `test/tools/write.test.ts`, `test/cli/modes-subagent.test.ts`.
+- **Kontrak:**
   ```ts
-  // src/core/image-check.ts
-  export type ImageKind = "png" | "jpeg" | "gif" | "webp";
-  export function sniffImage(base64: string): { kind: ImageKind; mediaType: string; bytes: number } | { error: string };
-  export const MAX_IMAGE_BYTES_ANTHROPIC = 5 * 1024 * 1024;
-
-  // src/llm/types.ts — event done
-  { type: "done"; message: AssistantMessage; usage: Usage; stopReason: LlmStopReason; model?: string; usageMissing?: boolean }
-
-  // src/core/compaction.ts
-  export const KEEP_RECENT_LADDER = [20, 10, 6, 4] as const; // dicoba berurutan sampai `detFits`
+  recordRead(path: string, stat: FileStat, hash: string, seen?: { first: number; last: number; total: number }): void;
+  type FileStatus = "fresh" | "unread" | "stale" | "partial";
+  // session: pabrik read/write/edit dengan createFileStateStore() baru, dipakai tiap child dan reviewer
   ```
-  Estimasi guard saat `usageMissing`: `ceil(estimateMessagesChars(messages)/4)` untuk tujuan guard saja; **biaya tetap `undefined`** (tidak diada-adakan).
-- **Langkah Implementasi:**
-  1. Test gagal: (a) LLM palsu tanpa usage, history besar → kompaksi terjadi pada estimasi 85%; (b) skenario ekor raksasa (2–3 tool result 200 KB) → kompaksi sukses dengan `keepRecent` turun atau tool-result ekor dipotong; (c) LLM palsu mengembalikan error "context length exceeded" pada call pertama → kompaksi sekali → retry berhasil; error kedua → berhenti dengan pesan jelas (`stopReason: "error"`, `detail: "context_overflow"`).
-  2. `executeCompaction`: iterasi `KEEP_RECENT_LADDER` dan, bila masih tidak muat, pangkas isi tool-result di ekor (head+tail seperti `pruneMessagesForSummary`) sebelum menyerah; hasilnya dicatat di `compaction/run` (`keepRecent` aktual) sehingga replay tetap exact.
-  3. `usageMissing`: adapter openai-compat menandai bila tidak ada chunk usage; loop memakai estimasi untuk `checkGuards`; status line menampilkan `context ~N tokens (estimated)`.
-  4. Overflow: di `fail` (loop.ts ±:470), jika error cocok pola overflow (sementara pakai regex dari `src/llm/fallback.ts:18`; P1-12 menggantinya dengan `kind`), panggil `tryCompact` sekali (flag `overflowRetried` per prompt) lalu ulangi panggilan model.
-  5. Usage ringkasan: gunakan jalur `addExternal` agar `lastCall` utama tidak tertimpa; `compactNow` menguras `followUpQueue` di `finally`.
-  6. Gambar: `sniffImage` di `chat.ts` dan `acp/content.ts` (tolak non-base64, MIME tidak didukung, > 5 MB untuk provider anthropic); bila panggilan model **pertama** sebuah prompt gagal `invalid_request` karena lampiran, buang blok gambar dari pesan user yang baru ditambahkan dan catat entry log baru `history/strip-images {reason}` yang di-apply `src/core/replay.ts` (mengganti semua blok `image` pada pesan user terakhir dengan `[image removed: provider rejected it]`), sehingga resume tidak memutar ulang gambar yang sama dan replay tetap exact.
-- **Dependency:** none (P1-12 kemudian mengganti regex overflow dengan `kind`)
-- **Acceptance Criteria (TDD):**
-  - `test/core/compaction.test.ts`: ekor raksasa → `executeCompaction(requireFit:true)` mengembalikan hasil (bukan `undefined`); replay `compaction/run` menghasilkan `Message[]` identik.
-  - `test/core/overflow.test.ts` **(new)**: error overflow sekali → sukses setelah kompaksi; dua kali → `stopReason "error"` dengan pesan yang menyebut "context"; replay exact.
-  - `test/llm/openai-compat.test.ts`: stream tanpa usage → event `done` membawa `usageMissing: true`; `test/core/loop.test.ts`: guard 85% terpicu dengan estimasi.
-  - `test/core/conversation.test.ts`: `followUp()` saat `compactNow()` berjalan → promise settle (tidak menggantung).
-  - `test/cli/images.test.ts`: PNG 6 MB untuk provider anthropic ditolak sebelum agen dipanggil; `.png` yang sebenarnya JPEG dikirim dengan `mediaType` yang benar; ACP blok `image/svg+xml` ditolak.
-- **Estimasi:** 2 hari. Risiko: estimasi chars/4 kasar (hanya untuk guard); jangan memengaruhi perhitungan biaya.
-- **Referensi ATM:** `deepseek-harness/packages/compaction/compaction-basic/README.md` (overflow → satu reduksi maksimal → retry satu kali), `pi-mono/packages/coding-agent/src/core/compaction/compaction.ts`, `hermes-agent/agent/error_classifier.py`.
+  - `partial` = cakupan baris kontigu dari baris 1 belum sampai `total` (atau ada baris terpotong). `write` menolak `partial` ("baca seluruh file dulu, atau pakai edit"); `edit` menerima.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/cli/modes-subagent.test.ts`: parent read → file diubah di disk → sub-agent read → `write` parent ditolak `stale`.
+  2. Hal yang sama untuk reviewer.
+  3. `test/tools/write.test.ts`: read dengan `limit` lalu `write` ditolak; dua read bersambung yang menutup seluruh file → `write` boleh; `edit` setelah partial read boleh.
+  4. File yang dibuat sendiri lewat `write` tetap `fresh`.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG.
+- **Risiko & catatan:** `todo` sudah diganti per child (`src/cli/session/session-subagent.ts:93`) — pakai pola yang sama. F1-10 membangun isolasi tool di atas pabrik ini.
+- **Effort:** S/M.
 
-### P0-6 — Checkpoint guard (circuit breaker, secret exclude, lock, undo cursor)
+### F0-08 — Telegram: balasan `/queue`, slash saat `ask_user`, timeout API
 
-- **Menangani:** BUG-11, BUG-35, BUG-43, sebagian BUG-28 · T12 (bagian guard)
-- **Tujuan:** Checkpoint shadow-git tidak lagi memblokir prompt pertama di folder besar, tidak menyalin `.env`/kunci ke repo bayangan, tidak meninggalkan `index.lock`, dan `/undo` berulang benar-benar mundur (bukan redo).
-- **Target Files:**
-  - `src/cli/checkpoints.ts` (existing) — `runGit` :107-134 (timeout 120 s), `ensureRepo` :194, `takeCheckpoint` :220-228, `restoreCheckpoint` :247-285, `undoTarget` :287-292, penanganan `.gitignore` leluhur :156-192.
-  - `src/cli/session.ts` (existing) — `promptCount` + `onPromptStart` :662-682, `undo()` :874-890.
-  - `src/cli/chat.ts` (existing) — teks `/undo` dan `/checkpoints` (help di :227-263).
-  - `test/cli/checkpoints.test.ts` (existing, hanya 3 test), `test/cli/chat.test.ts`.
-- **Kontrak/Interface:**
+- **ID sumber:** BUG-52 (P2), BUG-58 (P3), IMP-06.
+- **Tujuan:** Setiap jawaban yang dibayar terkirim; command tidak ditelan sebagai jawaban; request Telegram tidak bisa menggantung antrean.
+- **Target files:** (existing) `src/cli/frontends/telegram/telegram-handler.ts:72-80` (`assistantTextSince`), `:121-143` (`runTurn`), `:199-220`; `src/cli/frontends/telegram/telegram-text.ts:86-94` (`parseQuestionReply`); `src/cli/frontends/telegram/telegram-api.ts:10-34`; `src/cli/frontends/telegram/telegram-progress.ts:29`. Test: `test/cli/telegram.test.ts` (`FakeApi`).
+- **Kontrak:**
+  - `runTurn` mengirim teks akhir **setiap siklus** `prompt()` (follow-up ikut diproses dalam satu `prompt()`), berurutan, bukan hanya yang terakhir.
+  - `parseQuestionReply` mengembalikan `undefined` untuk teks yang merupakan slash command yang dikenal (command dijalankan, pertanyaan tetap menunggu).
+  - Semua request API memakai `AbortSignal.timeout` (mis. 30 s; `getUpdates` = long-poll + margin), digabung dengan signal pemanggil lewat `AbortSignal.any`.
+- **Dependency:** —
+- **Acceptance Criteria:** (`test/cli/telegram.test.ts`)
+  1. Prompt + `/queue x` saat jalan → dua balasan, sesuai urutan.
+  2. `/help` saat pertanyaan `ask_user` terbuka → teks bantuan terkirim; pertanyaan masih bisa dijawab; `/cancel` tetap membatalkan.
+  3. `FakeApi`/fetch yang tidak pernah selesai: `sendMessage` gagal setelah timeout dan antrean chat lanjut.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG.
+- **Risiko & catatan:** Teks error API jangan memuat URL (berisi bot token).
+- **Effort:** S.
+
+### F0-09 — Higiene proses dan secret
+
+- **ID sumber:** BUG-53 (P2), BUG-54 (P2), IMP-04.
+- **Tujuan:** `close()` memory MCP tidak meninggalkan proses anak; redaksi export menutup 8 bentuk yang bocor; env `env:` di MCP `env` ikut disembunyikan.
+- **Target files:** (existing) `src/memory/stdio-mcp.ts:44-63`; `src/mcp/client.ts:152-173` (contoh benar, `descendantPids`); `src/shared/process-tree.ts:75`, `:136`; `src/core/trajectory.ts:31-148`; `src/cli/session/session-env.ts:12-32`. Test: `test/memory/process-hygiene.test.ts`, `test/core/redact-corpus.test.ts`, `test/cli/session-env.test.ts`.
+- **Kontrak:**
+  - `close()` memory: ambil `descendantPids(pid)` **sebelum** menutup, lalu `terminateTree` dan bunuh survivor — sama seperti jalur tool.
+  - 8 bentuk (audit): Twilio `SK`+32 hex, token bot Discord, header `X-Custom-Auth:`, `mysql -pSECRET`, password URL berisi `/`, `Bearer` <8 karakter, password tanpa kutip berisi spasi, secret AWS 40 karakter tanpa label.
+  - `secretEnvNames` menambah `env:NAMA` dari `server.env` MCP (bukan hanya `headers`).
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/memory/process-hygiene.test.ts`: server memory yang meluncurkan proses anak latar → setelah `close()` anak itu mati.
+  2. `test/core/redact-corpus.test.ts`: kedelapan bentuk tersamarkan; corpus negatif (sha1 40 hex, path, base64 pendek) tidak tersentuh.
+  3. MCP `env = { TOKEN = "env:MY_CRED" }` → `MY_CRED` tidak ada di env bash/MCP lain dan nilainya disamarkan di error.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG (**Security**).
+- **Risiko & catatan:** Pola AWS telanjang rawan false positive: syaratkan campuran huruf besar/kecil/angka dan bukan hex murni. Redaksi tetap best effort. Unifikasi dua klien stdio ada di F2-19 (IMP-12). Skrip bukti bentuk bocor: `/home/adarasnotes/.cache/karsa-audit-20261222/a3/scripts/redact-shapes.ts`.
+- **Effort:** S.
+
+### F0-10 — Konformansi skema ACP v1
+
+- **ID sumber:** BUG-55 (P2).
+- **Tujuan:** Output ACP lolos skema v1 sehingga picker mode/model di editor tidak dibuang client ketat.
+- **Target files:** (existing) `src/acp/types.ts:59-65` (`type: "enum"`), `src/acp/session-config.ts:32-64` (`:39`, `:48`, `:56`), `:91-108` (`current_model_update`), `src/acp/updates.ts:159-161` (`compaction_update` tanpa `compactionId`), `src/acp/server.ts:47` (`clientCapabilities`), `:372` (`session/set_model`), `src/cli/frontends/acp/acp.ts:44` (warning hanya stderr); `test/acp/server.test.ts:181`, `:192`, `:528`.
+- **Kontrak** (acuan: `agent-client-protocol/schema/v1/schema.json`, Apache-2.0):
   ```ts
-  // src/cli/checkpoints.ts
-  export const CHECKPOINT_LIMITS = { maxFiles: 20_000, maxBytes: 512 * 1024 * 1024, staleLockMs: 15_000 } as const;
-  export type GuardVerdict = { ok: true } | { ok: false; reason: string };       // dihitung dari `git ls-files -co --exclude-standard`, dibatasi
-  export function checkWorkspaceSize(store: CheckpointStore): Promise<GuardVerdict>;
-  // ref pelacak undo: refs/karsa/undo-cursor → checkpoint berlabel "prompt N" yang terakhir dipulihkan
-  export function undoTarget(store: CheckpointStore): Promise<CheckpointInfo | undefined>; // melewati commit "pre-undo safety" dan "undo to …"
+  type ConfigOption = { id: string; name: string; type: "select"; category?: "mode" | "model" | "thought_level";
+    currentValue: string; options: { value: string; name: string }[] };
+  interface ClientFeatures { compaction: boolean; notices: boolean }
+  function clientFeatures(caps: unknown): ClientFeatures;
   ```
-  `info/exclude` shadow repo selalu berisi: `.env`, `.env.*` (kecuali `*.example|sample|template|dist`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, `credentials*`, `secrets.*` (selaras `isSecretPath` di `src/core/paths.ts`).
-- **Langkah Implementasi:**
-  1. Test gagal dulu (lihat Acceptance), memakai folder temp dengan `git init` kecil dan folder sintetis berisi > batas file (turunkan batas lewat parameter `store.limits` untuk test).
-  2. `checkWorkspaceSize` sebelum `add -A`: lewati checkpoint (peringatan **sekali**, nonaktifkan untuk sisa sesi) bila melebihi batas.
-  3. Tulis `info/exclude` di `ensureRepo`; hapus `index.lock` lebih tua dari `staleLockMs` setelah timeout git.
-  4. `onPromptStart` jangan di-`await` penuh: mulai `takeCheckpoint` sebagai promise, simpan sebagai `pendingCheckpoint`; bungkus gate sehingga sebelum tool non-`readOnly` jalan, `await pendingCheckpoint` (model call pertama berjalan paralel dengan snapshot).
-  5. `promptCount` diturunkan dari jumlah checkpoint berlabel `prompt N` saat sesi dibuka/di-resume (label tidak bertabrakan).
-  6. `undoTarget`: abaikan commit safety; setelah `/undo` sukses, simpan kursor sehingga `/undo` berikutnya menuju checkpoint `prompt` yang lebih tua dari kursor; prompt tanpa perubahan file tidak menggeser target. `/undo` mencetak "N file yang di-gitignore tidak dipulihkan" (hitung `git ls-files -o -i --exclude-standard`, dibatasi) dan `/help` menjelaskan semantiknya.
-- **Dependency:** none
-- **Acceptance Criteria (TDD):**
-  - `test/cli/checkpoints.test.ts`: folder dengan 25.000 file kosong (atau batas diturunkan) → `onPromptStart` kembali < 2 s dan satu warning; checkpoint kedua tidak mencoba lagi.
-  - `test/cli/checkpoints.test.ts`: `.env` dan `server.pem` ada di folder → tidak muncul di `git ls-tree` repo bayangan.
-  - `test/cli/checkpoints.test.ts`: timeout git buatan meninggalkan `index.lock` → checkpoint berikutnya berhasil setelah lock basi dihapus.
-  - `test/cli/checkpoints.test.ts`: edit v0→v1→v2 lalu `/undo` tiga kali → v1, v0, (tidak ada target lagi → pesan "no earlier checkpoint"); bukan v1, v2, v1.
-  - `test/cli/chat.test.ts`: `/undo` menampilkan catatan file ter-ignore.
-  - Resume sesi lalu prompt baru → label `prompt N+1`, tidak bentrok.
-- **Estimasi:** 1,5 hari. Risiko: operasi git di Windows; jangan mengubah format ref lama (sesi lama harus tetap bisa di-undo).
-- **Referensi ATM:** `FreeHand/src/freehand/snapshots.py` (undo sadar-konflik), `cline/sdk/packages/core/src/session/checkpoint-restore.ts`, `opencode/packages/core/src/session/revert.ts`, `opencode/packages/core/src/snapshot.ts` — hanya konsep.
+  - `compaction_update` hanya bila client mengiklankan `session.compaction`, dengan `compactionId` unik per sesi (counter di translator).
+  - Setelah perubahan mode/model/thinking apa pun, kirim `config_option_update` berisi daftar lengkap. `session/set_model` dan field `models` dipertahankan di respons `session/new` untuk client lama.
+  - Warning jadi `notice` `{severity, title, description}` bila client mengiklankan `session.notices`; selain itu tetap stderr.
+- **Dependency:** —
+- **Acceptance Criteria:** (`test/acp/server.test.ts`)
+  1. `type: "select"` dan `category` terisi untuk mode/model/thinking.
+  2. Capability on/off: `compaction_update` (dengan `compactionId` berbeda tiap kali) dan `notice` muncul/tidak sesuai.
+  3. Ganti model/mode → `config_option_update` lengkap.
+  4. Assertion `required`/`const` tiap update yang dipancarkan ditulis manual di test (tanpa dependency validator baru).
+  5. stdout tetap hanya JSON-RPC (`test/e2e/acp.e2e.test.ts` hijau); typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (catatan ACP), CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Belum pernah diverifikasi dengan client ACP nyata (masuk F1-20). Kalau ingin memvalidasi terhadap salinan skema, itu vendoring file Apache-2.0 → perlu atribusi NOTICE.
+- **Effort:** S.
 
-### P0-7 — Front-end & durability fixes (web, telegram, replay, MCP, subagent, config)
+### F0-11 — Koreksi kecil: slash saat turn, loop-guard, spend cap, grep abort
 
-- **Menangani:** BUG-06, BUG-13, BUG-14, BUG-17, BUG-18, BUG-19, BUG-20, BUG-23, BUG-24, BUG-36, BUG-37, BUG-39, BUG-40, BUG-41, BUG-42 + hardening web/telegram (BUG-44 dikerjakan di P0-3 karena berkas yang sama)
-- **Tujuan:** Satu bug = satu test regresi. Task ini besar; kerjakan dalam empat potongan berurutan (web/telegram → replay/MCP → skills/config/tools → chat/sessions/review) dengan `bun test` hijau di tiap potongan.
-- **Target Files:**
-  - `src/cli/web.ts` (existing) — halaman inline `open()` :84-85 (tidak POST `resumeId`; `openWebSession` menerimanya :184-189), kredensial query `:293` (`=== opts.token`, header memakai `tokenEquals` :142), `decodeURIComponent` :377 dan :460, ask tanpa subscriber :211-222 (`pending`).
-  - `src/cli/telegram.ts` (existing) — `getUpdates` :513.
-  - `src/core/replay.ts` (existing) — `parseSessionLog` :76-90; `src/cli/session-store.ts` (existing) — `looksLikePath` :39, `loadSessionForChat` :159-179, `loadStoredSessionDir` :95 (perbaikan log non-atomik).
-  - `src/mcp/client.ts` (existing) — `killTree` :60, `listTools` :160; `src/memory/mcp-provider.ts` (existing) — `killTree` :79, `listTools` :171.
-  - `src/cli/subagent.ts` (existing, `isError` :69-70) dan `src/cli/session.ts` :579-660 (`runSubagentImpl`).
-  - `src/review/reviewer.ts` (existing) — `cur.done = execute(...).finally(...)` :265; `src/review/digest.ts` (existing) :91-107.
-  - `src/skills/frontmatter.ts` (existing) — `parseFrontmatter` :20-47; `src/skills/discover.ts` (existing) :91-110.
-  - `src/config/load.ts` (existing) — `optNumber` :262-272 (tanpa batas atas).
-  - `src/tools/shell.ts` (existing) — resolusi shell :100-127.
-  - `src/cli/chat.ts` (existing) — parser slash :267-270; `src/cli/sessions.ts` (existing) — batas search :236-252.
-  - Test: `test/cli/web.test.ts`, `test/cli/telegram.test.ts`, `test/core/replay.test.ts`, `test/cli/resume.test.ts`, `test/mcp/mcp.test.ts`, `test/cli/modes-subagent.test.ts`, `test/review/reviewer.test.ts`, `test/review/nudge-digest.test.ts`, `test/skills/discover.test.ts`, `test/config/config.test.ts`, `test/tools/shell.test.ts`, `test/cli/chat.test.ts`, `test/cli/sessions.test.ts` (semua existing).
-- **Kontrak/Interface:**
-  ```ts
-  // src/core/replay.ts
-  export interface ParseOptions { tolerant?: boolean }          // default false (strict; test lama tidak berubah)
-  export type ParseResult = { ok: true; log: ParsedLog & { skipped?: number[] } } | { ok: false; error: string };
-  // src/config/load.ts — batas atas semua *_timeout_s dan exit_timeout_s
-  const MAX_TIMEOUT_S = 86_400;                                  // 0 tetap berarti "nonaktif"
-  // src/cli/subagent.ts — SubagentOutcome.stopReason selain "end_turn" ⇒ isError + alasan di footer
-  ```
-- **Langkah Implementasi:**
-  1. **Web/Telegram:** halaman `open()` melakukan `POST /api/sessions {resumeId}` dan memakai `sessionId` yang dikembalikan sebelum membuka `EventSource` (BUG-06); `decodeURIComponent` dibungkus try/catch → 400 (BUG-13); token query dibandingkan lewat `tokenEquals`; permintaan izin tanpa subscriber SSE otomatis `deny` setelah 120 s (BUG-24); resume lewat web/telegram hanya menerima id, bukan path (tolak `looksLikePath`); `getUpdates` memakai `AbortSignal.any([abortCtl.signal, AbortSignal.timeout(45_000)])` (BUG-20).
-  2. **Replay/MCP:** `parseSessionLog(text, {tolerant:true})` melewati baris rusak dengan daftar `skipped` dan peringatan; `chat --resume`, `sessions`, web/ACP memakai mode tolerant, strict tetap default di test (BUG-14). `listTools` mengikuti `nextCursor` sampai habis (batas 20 halaman) di dua tempat (BUG-17). `killTree` POSIX: `SIGTERM` ke process group lalu `SIGKILL` setelah 2 s (BUG-18).
-  3. **Subagent/review:** footer `[subagent: …, stopped: max_turn_requests]` + `isError: true` bila `stopReason !== "end_turn"` (BUG-19); `.catch(internalError)` pada `execute(...)` di reviewer (BUG-23); `digestHistory` memotong argumen `tool_call` (≥ 2000 char), mengganti blok `image` dengan `[image]`, dan membuang thinking (BUG-39).
-  4. **Skills/config/tools:** `parseFrontmatter` mendukung block scalar `>`, `>-`, `|`, `|-` (kumpulkan baris berindentasi; `>` melipat); `checkSkillText` menolak deskripsi yang hanya indikator YAML (BUG-36). `optNumber` menerima `max`; terapkan `MAX_TIMEOUT_S` ke `max_timeout_s`, `connect_timeout_s`, `idle_timeout_s`, `verify.timeout_s`, `review.exit_timeout_s` (BUG-37). `bash.shell` berupa nama polos di-resolve lewat `which`; fallback ke `/bin/sh` memunculkan peringatan sesi + `doctor` (BUG-41).
-  5. **Chat/sessions:** parser slash: `/kata args` dengan kata dikenal → pesan usage, kata tidak dikenal hanya "Unknown command" bila bukan path yang ada, case-insensitive (BUG-42; P1-9 menggantinya dengan registry); `sessions --search` mencetak `searched N of M sessions (skipped K > 50 MB)` ke stderr (BUG-40).
-- **Dependency:** none (urut sebelum P1-1 untuk menghindari konflik merge)
-- **Acceptance Criteria (TDD):** satu test per bug, di file yang tercantum:
-  - `web.test.ts`: klik sesi tersimpan → POST `resumeId` terjadi; `GET /api/sessions/%E0%A4%A/events` → 400; ask tanpa subscriber → deny setelah timeout (fake timer); query token salah → 401.
-  - `telegram.test.ts`: `getUpdates` yang menggantung diabort setelah 45 s (fake timer).
-  - `replay.test.ts`: log dengan baris rusak di tengah → strict `ok:false`, tolerant `ok:true` + `skipped:[n]`.
-  - `mcp.test.ts`: server fake dengan dua halaman `tools/list` → semua tool muncul; server yang mengabaikan SIGTERM terbunuh setelah grace.
-  - `modes-subagent.test.ts`: child berhenti di `max_turn_requests` → hasil tool `isError` dan footer menyebut alasan.
-  - `reviewer.test.ts`: `execute` yang melempar tidak menghasilkan unhandled rejection (`process.on("unhandledRejection")` spy).
-  - `discover.test.ts`: `description: >` + baris berindentasi → deskripsi terlipat benar; deskripsi `>` saja ditolak.
-  - `config.test.ts`: `idle_timeout_s = 99999999` → `ConfigError` yang menyebut batas 86400.
-  - `chat.test.ts`: `/undo 2` → pesan usage (tidak dikirim ke model); `/tmp` yang ada sebagai path → diteruskan sebagai prompt; `/Undo` dikenali.
-- **Estimasi:** 2,5 hari. Risiko: lingkup lebar; jangan menyentuh jalur ACP stdout.
-- **Referensi ATM:** tidak ada (perbaikan internal).
+- **ID sumber:** BUG-57 (P3), BUG-59 (P3, **verifikasi dulu**), BUG-60 (P3), IMP-01.
+- **Tujuan:** Slash command tidak jadi steering text; guard tidak salah menyamakan path berbeda; spend cap tidak fail-open; regex model tidak membekukan UI.
+- **Target files:** (existing) `src/cli/frontends/web/web-routes.ts:24-41` (`:33` steer sebelum `dispatchLine`), `src/cli/frontends/chat/chat-turn.ts:21-35`, `src/cli/session/session-commands.ts:29-34` (`CommandMeta`), `src/core/loop-guard.ts:94-97`, `:203-206`, `src/core/agent.ts:399-405`, `src/tools/search.ts:225-292`. Test: `test/cli/web.test.ts`, `test/cli/chat-features.test.ts`, `test/core/loop-guard.test.ts`, `test/core/guards.test.ts`, `test/tools/search.test.ts`.
+- **Kontrak:**
+  - `CommandMeta` mendapat `midTurn?: boolean`. Saat turn berjalan: baris slash diparse dulu; command `midTurn` (`/plan`, `/perm`, `/help`, `/queue`, `/dequeue`) dijalankan (`/perm`, `/queue`, `/dequeue` dan `/help` adalah builtin chat di `src/cli/frontends/chat/chat-builtins.ts:57`; web tidak punya `/perm`), command lain dibalas "tersedia setelah turn selesai"; hanya teks biasa yang jadi steering.
+  - BUG-59: tulis dulu test yang gagal (path v1/a.ts vs v2/a.ts sama-sama error). Bila terbukti, normalisasi angka tidak menyentuh token mirip path. Bila tidak, tutup dengan catatan.
+  - `spendCheck` yang melempar → **fail closed**: hentikan prompt dengan error "tidak bisa memeriksa spend cap" (hanya bila cap dikonfigurasi).
+  - `grep`: cek `signal` dan budget waktu tiap N baris (yield ke event loop); lewat budget → hasil parsial diberi catatan.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/cli/web.test.ts`, `test/cli/chat-features.test.ts`: `/plan on` (web + chat) dan `/perm auto-edit` (chat) saat turn jalan berefek dan tidak muncul di request model; `/compact` mid-turn ditolak dengan pesan.
+  2. `test/core/loop-guard.test.ts`: kasus BUG-59 sesuai hasil verifikasi.
+  3. `test/core/guards.test.ts`: hook `spendCheck` melempar → `stopReason: "error"`, tidak ada panggilan model.
+  4. `test/tools/search.test.ts`: banyak baris pemicu backtracking `(a+)+$` + abort → grep berhenti dalam batas waktu.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG; README ID+EN (command yang boleh saat turn).
+- **Risiko & catatan:** Satu baris yang sangat mahal tetap tidak bisa disela (regex sinkron); batas per baris 32 KiB sudah ada di `src/tools/search.ts:25`. Worker hanya bila masih terasa.
+- **Effort:** M.
 
-### P0-8 — Secret-safety engine (redaksi sebelum serialisasi, regex linear, bentuk rahasia baru, mode file 0600)
+### F0-12 — Setup dan penanganan key
 
-- **Menangani:** BUG-30 (P1), BUG-33, BUG-34 + hardening A3 (mode file, env ingatan, episode capture, trust `$HOME`)
-- **Tujuan:** Ekspor trajectory default (ShareGPT) benar-benar menutup rahasia berbentuk JSON/kutip; redaksi tidak bisa di-ReDoS; bentuk token vendor umum tertutup; berkas sensitif dibuat dengan izin ketat.
-- **Target Files:**
-  - `src/core/trajectory.ts` (existing) — `redactSecrets` :40-93 (regex lazy `[\w-]*?` di :61-64), `redactDeep` :94+, `toolResponse` :105-113, `toShareGpt` :115-171 (redaksi terakhir :155-159).
-  - `src/cli/trajectory.ts` (existing) :73-86 (tulis `--out`).
-  - `src/config/load.ts` (existing) — `writeConfig` :846-849; `src/core/session-log.ts` (existing) — `createFileSink` (±:183-218); `src/permissions/store.ts` (existing) :84; `src/config/trust.ts` (existing) :81-103; `src/cli/session.ts` — `outputs/` dir.
-  - `src/core/fs-safe.ts` (dari P0-1) — dipakai untuk `atomicWriteFile({mode:0o600})`.
-  - `src/memory/ingatan/provider.ts` (existing) — `onTurnEnd` :393-405 (episode capture); `src/memory/ingatan/cli-runner.ts` — `buildChildEnv` (selesai di P0-3).
-  - `src/config/trust.ts` :41-55 dan `src/cli/trust.ts` (existing) — tolak mempercayai `$HOME` atau `/` tanpa `--force`.
-  - `test/core/trajectory.test.ts`, `test/cli/trajectory.test.ts`, `test/config/trust.test.ts`, `test/memory/generic-mcp.test.ts` (existing); `test/core/redact-corpus.test.ts` **(new)**.
-- **Kontrak/Interface:**
-  ```ts
-  // src/core/trajectory.ts
-  export function redactSecrets(text: string): string;            // linear-time; panjang per pola dibatasi
-  export function redactDeep<T>(value: T): T;                      // diekspor; string di mana pun, kunci bernama rahasia → REDACTED
-  // src/core/fs-safe.ts (dari P0-1): aturan pembuatan berkas sensitif; POSIX saja, diabaikan di win32
-  export const FILE_MODE = 0o600; export const DIR_MODE = 0o700;
-  ```
-- **Langkah Implementasi:**
-  1. Kumpulkan korpus uji `test/core/redact-corpus.test.ts`: tiap bentuk dari BUG-34 (`ya29.`, `glpat-`, `sk_live_`, `npm_`, `SG.x.y`, URL webhook Slack, token bot Telegram, `Authorization: token x`, header `Cookie:`/`Set-Cookie:`, `curl -u user:pass`, `DB_PASS=`, Azure `AccountKey=`, `?key=`/`&sig=`) + kasus JSON-escaped dari BUG-30; untuk setiap bentuk: sebelum fix = gagal.
-  2. Ubah `toShareGpt`/`toolResponse`: redaksi **sebelum** `JSON.stringify` (`redactSecrets(textOf(...))` untuk `content`, `redactDeep(args)` untuk `<tool_call>`), tanpa pass kedua atas JSON yang sudah di-escape.
-  3. Tulis ulang regex nama=nilai: awalan `[\w-]{0,40}`, wajib batas kata atau `_`/`-` sebelum kata kunci, panjang nilai dibatasi; tambah tabel prefix vendor dan aturan header/URL-query/flag CLI.
-  4. Test performa: `redactSecrets("a".repeat(200_000) + "token")` dan `"token_".repeat(20_000)` < 100 ms.
-  5. Mode file: `writeConfig`, log sesi, `outputs/`, `permissions.json`, `trust.json`, `--out` trajectory dibuat 0600 (dir 0700) lewat `atomicWriteFile`/`mkdir({mode})`.
-  6. Redaksi sebelum `captureEpisode` di `onTurnEnd` (pakai `redactSecrets` dari `core`); `karsa trust` menolak `$HOME` dan `/` kecuali `--force`.
-- **Dependency:** P0-1 (untuk `atomicWriteFile`), P0-3 (filter env bersama)
-- **Acceptance Criteria (TDD):**
-  - `test/core/trajectory.test.ts`: sesi dengan `cat .env` (`DATABASE_PASSWORD="s3cr3t pass"`) dan `config.json` berisi `"api_key":"abcd1234efgh5678"` → `toShareGpt` **dan** `toMessagesDocument` tidak memuat nilai asli.
-  - `test/core/redact-corpus.test.ts`: semua bentuk BUG-34 tertutup; bentuk yang tidak rahasia (kalimat biasa, hash git 40 hex) tidak ikut tertutup.
-  - Performa: dua string adversarial < 100 ms (ukur dengan `performance.now()`, margin 5×).
-  - `test/cli/trajectory.test.ts`: `--out` dibuat 0600 (POSIX); `test/config/config.test.ts`: `writeConfig` menghasilkan 0600 dan atomik.
-  - `test/memory/generic-mcp.test.ts` atau `test/memory/mcp.test.ts`: episode capture menerima teks yang sudah diredaksi.
-  - `test/config/trust.test.ts`: `setFolderTrusted($HOME)` ditolak tanpa `force`.
-- **Estimasi:** 1,5 hari. Risiko: redaksi terlalu agresif merusak trajectory (jaga daftar false-positive di korpus); `chmod` tidak berlaku di Windows.
-- **Referensi ATM:** `openclaw/src/security/external-content.ts` (pembungkus konten tak tepercaya, konsep), `zeroclaw/crates/zeroclaw-memory/src/threat.rs` (threat scan memori). Pola regex ditulis sendiri.
+- **ID sumber:** BUG-63 (P1), BUG-66 (P2), BUG-67 (P2), IMP-25, IMP-30.
+- **Tujuan:** Key lama tidak ikut ke host baru; key tersimpan bisa diganti; Ctrl+C bekerja; terminal selalu dipulihkan.
+- **Target files:** (existing) `src/cli/commands/setup.ts:216` (`createPrompter` tanpa handler interrupt), `:373-387`, `:470-488` (`samePreset` memakai ulang `api_key_env`), `:494-500` (key dari `<home>/.env` dianggap "already set"); `src/cli/cli.ts:126-127` (`mergeHomeEnv`); `src/cli/ui/io.ts:56-58`; `src/cli/ui/terminal-state.ts:16-44`; `src/cli/deps.ts:89-123` (`createInterrupts`); `src/config/parse-llm.ts:59-75`. Test: `test/cli/setup.test.ts`, `test/config/config.test.ts`.
+- **Kontrak:**
+  - `old.apiKeyEnv` hanya dipakai ulang (juga sebagai default prompt) bila base URL hasil resolve **sama** dengan `old.baseUrl`; selain itu `--yes` mewajibkan `--key-env`, interaktif bertanya tanpa default.
+  - Bila nilai key berasal dari `<home>/.env` (bukan shell): "Enter untuk tetap, atau paste key baru".
+  - `createPrompter`: SIGINT menutup reader dan reject `PromptCancelledError`; setup mendaftarkan `deps.interrupts` (SIGINT/SIGTERM/SIGHUP) dan memulihkan mode terminal.
+  - `http://` ke host non-loopback: warning sekali, tidak diblokir.
+- **Dependency:** —
+- **Acceptance Criteria:** (`test/cli/setup.test.ts`, `test/config/config.test.ts`)
+  1. Config openrouter + `karsa setup --yes --base-url http://third-party.example/v1` tanpa `--key-env` → error jelas, config tidak berubah.
+  2. Key tersimpan di `<home>/.env` → setup menawarkan ganti; nilai baru menggantikan yang lama.
+  3. SIGINT di prompt teks → keluar non-zero, config tidak ditulis, sequence "show cursor" terkirim.
+  4. `http://10.0.0.5/v1` → satu warning; `http://127.0.0.1` / `localhost` → tanpa warning.
+  5. Provider `anthropic` dengan `--base-url` host lain: default `ANTHROPIC_API_KEY` (`src/cli/commands/setup.ts:373,475`) **tidak** dipakai diam-diam; wajib `--key-env` eksplisit.
+  6. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (setup), CHANGELOG.
+- **Risiko & catatan:** Skrip CI yang memakai `--yes --base-url` kini butuh `--key-env`. Ctrl+D sebaiknya diperlakukan sama dengan cancel (belum jelas perilakunya di satu run audit).
+- **Effort:** M.
 
-### P0-9 — `karsa setup` mempertahankan config
+### F0-13 — Perbaikan kecil CLI dan chat
 
-- **Menangani:** BUG-31 (P1)
-- **Tujuan:** `karsa setup` (termasuk `--yes`) tidak lagi membuang `[compaction]`, `[mode]`, `[ui]`, `[subagent]`, `[telegram]`, `[verify]`, dan `[[llm.fallback]]`; config lama yang tidak valid tidak ditimpa diam-diam.
-- **Target Files:**
-  - `src/cli/setup.ts` (existing) — `buildConfig` :404-428 (hanya menyalin llm/limits/bash/memory/permissions/pricing/skills/review), `pickExtras` :431+, alur konfirmasi "Replace it?" (±:218-228).
-  - `src/config/load.ts` (existing) — `toToml` :727-840, `writeConfig` :846-849.
-  - `test/cli/setup.test.ts` (existing).
-- **Kontrak/Interface:**
-  ```ts
-  function buildConfig(existing: Config | undefined, answers: LlmAnswers, memoryName: string, memorySettings: Record<string, Record<string, unknown>>): Config {
-    // mulai dari { ...existing } lengkap; override hanya llm (provider/model/baseUrl/apiKeyEnv) dan memory
-    // fallback: dipertahankan bila provider/model utama tidak berubah; bila provider berubah → tanyakan atau kosongkan dengan pesan
-  }
-  // CLI: karsa setup --force  (menimpa config lama yang tidak valid); tanpa --force → CliError yang menyebut baris/kunci rusak
-  ```
-- **Langkah Implementasi:**
-  1. Test round-trip: config dengan SEMUA seksi → `setup --yes --model baru` → parse ulang → semua seksi non-LLM identik.
-  2. Ubah `buildConfig` jadi spread penuh `existing` + override.
-  3. Tulis `config.toml.bak` (atomik, 0600) sebelum menimpa; `--yes` tidak lagi menimpa tanpa backup.
-  4. Config lama gagal validasi → hentikan dengan pesan jelas kecuali `--force` (backup tetap dibuat).
-  5. Update README (bagian setup) dan CHANGELOG.
-- **Dependency:** none (memakai `atomicWriteFile` dari P0-1 bila sudah ada; bila belum, `writeFile` + rename lokal)
-- **Acceptance Criteria (TDD):**
-  - `test/cli/setup.test.ts`: round-trip semua seksi (`[telegram] allowed_chat_ids`, `[verify] command`, `[subagent] enabled=false`, `[mode] default="parallel"`, `[compaction]`, `[ui] show_thinking`, `[[permissions.rules]]`, `[[llm.fallback]]`) tetap sama.
-  - Config tidak valid + `--yes` → exit non-zero, file asli tidak berubah, tidak ada `.bak` baru yang menimpa; dengan `--force` → `.bak` berisi isi lama.
-  - Ganti provider → fallback lama tidak dibawa diam-diam (ada pesan).
-- **Estimasi:** 0,5 hari. Risiko: kecil.
-- **Referensi ATM:** tidak ada (perbaikan internal).
-
-### P0-10 — Docs sync
-
-- **Menangani:** Daftar mismatch dokumentasi A1 §5 (README roadmap, PLAN stale, angka test)
-- **Tujuan:** README/PLAN/CHANGELOG jujur terhadap kode setelah semua perbaikan Phase 0.
-- **Target Files:**
-  - `README.md` (existing) — roadmap ID :423-432 dan EN (±:846); bagian konfigurasi; keterbatasan (tidak ada `[mcp]`, tidak ada `ask_user`/plan/subagent v2/`tool_search`).
-  - `docs/PLAN.md` (existing) — judul :1 ("v0.1, v0.2 dan v0.3"), tabel status :5-25, Batch B :107-124 (referensi `src/cli/ask-user.ts`, berkas yang tidak ada di repo), "Risiko" :792+ (klaim kompaksi tanpa panggilan model sudah usang), deskripsi tool (klaim batas "50KB" untuk grep/glob/ls; kode: 100 match / 16 KiB), arsitektur (`cli/registry.ts`, `checkpoints.ts`, `verify.ts`, `skill-snapshots.ts`, `trust.ts`, `notices.ts` belum tercantum), statistik test (1391/83 → angka hasil run baru).
-  - `CHANGELOG.md` (existing) — rapikan `[Unreleased]` dan tambahkan entri Phase 0.
-  - `docs/audit/` — tautkan dokumen audit dari README (opsional, satu baris).
-- **Kontrak/Interface:** tidak ada kode. Tabel status PLAN menambah baris untuk setiap task P0-x yang selesai.
-- **Langkah Implementasi:**
-  1. Jalankan `bun test`, catat jumlah pass/file untuk menggantikan statistik lama.
-  2. Perbarui tiap butir mismatch A1 §5 (1–10) satu per satu; jangan mengubah keputusan yang terkunci tanpa menandai bahwa itu superseded.
-  3. Tambahkan bagian "Batasan yang diketahui" yang jujur (tanpa OS sandbox, POSIX baru diuji di Linux lewat Phase 0, adapter Anthropic belum diverifikasi dengan API asli bila memang belum).
-  4. Pastikan README EN dan ID konsisten.
-- **Dependency:** P0-1 … P0-9 (dikerjakan terakhir)
-- **Acceptance Criteria (TDD/verifikasi):**
-  - `grep -n "ask-user.ts" docs/PLAN.md` tidak lagi menyebutnya sebagai berkas yang ada; angka test di PLAN = angka `bun test` terakhir.
-  - README memuat daftar celah (`ask_user`, plan mode, subagent v2, `[mcp]`, `tool_search`, hooks) di ID dan EN.
-  - `bun test` hijau (tidak ada perubahan kode) dan tautan relatif di dokumen valid (`ls` setiap path yang disebut).
-- **Estimasi:** 0,5 hari. Risiko: tidak ada.
-- **Referensi ATM:** tidak ada.
+- **ID sumber:** BUG-64 (P2), BUG-65 (P2), BUG-68 (P2), BUG-69 (P3, **keputusan owner dulu**), BUG-70 (P3), BUG-72 (P3), BUG-73 (P3).
+- **Tujuan:** Gambar tempel benar-benar terkirim, output tidak membawa escape, operasi destruktif tidak kehilangan data.
+- **Target files:** (existing) `src/cli/ui/chat-input.ts:262-285`; `src/cli/frontends/chat/chat-image.ts:74-92`; `src/cli/commands/sessions.ts:360-374` (`:363`, `:373`); `src/cli/commands/skills.ts:149-167` (`:159` `rmSync` sebelum copy `:163`); `src/cli/store/session-store.ts:153-154`; `src/cli/commands/run.ts:221`; `src/cli/frontends/chat/chat-help.ts:15-16`; `README.md:360`, `:905`; `src/cli/commands/mcp.ts:187`, `:250-265`; `src/cli/frontends/chat/chat.ts:213-221`; `src/cli/frontends/chat/chat-format.ts:7-14`. Test: `test/cli/images.test.ts`, `test/cli/sessions.test.ts`, `test/cli/skills.test.ts`, `test/cli/mcp.test.ts`, `test/cli/chat-lifecycle.test.ts`, `test/cli/render.test.ts`.
+- **Kontrak:**
+  - Gambar tempel: semua token `image:<path>` di baris menjadi image block, sisanya teks (atau attachment composer); urutan dipertahankan.
+  - `sessions` (list dan `--search`) membungkus output dengan `stripTerminalControls`.
+  - `skills add --force`: salin ke folder sibling temp → rename menimpa; gagal → skill lama utuh, temp dihapus; sumber di dalam tujuan ditolak.
+  - `mcp add`: flag yang tidak berlaku ditolak; nama sudah ada butuh `--force`.
+  - Slash command chat punya `AbortController` dan dihitung "busy" untuk Ctrl+C.
+  - `shortCwd`: hanya disingkat bila `cwd === home` atau `cwd.startsWith(home + sep)`.
+  - BUG-69 sesuai §7: (a) `last` memilih folder ini dulu (sesuai README), atau (b) README/help diperbaiki dan `run` mencetak "melanjutkan sesi dari <folder>" ke stderr.
+- **Dependency:** — (BUG-69 menunggu owner; sisanya jalan).
+- **Acceptance Criteria:**
+  1. `test/cli/images.test.ts`: `"apa yang salah image:/tmp/a.png"` menghasilkan teks + satu image; dua paste → dua image.
+  2. `test/cli/sessions.test.ts`: judul berisi `ESC]52;...` tercetak tanpa byte kontrol.
+  3. `test/cli/skills.test.ts`: `--force` dengan symlink keluar di sumber → error, skill lama utuh.
+  4. `test/cli/mcp.test.ts`: `--url ... --env X=1` ditolak; nama dobel tanpa `--force` ditolak.
+  5. `test/cli/chat-lifecycle.test.ts`: Ctrl+C saat `/diff` membatalkan command, chat tetap jalan.
+  6. `test/cli/render.test.ts`: home `/home/a` tidak menyingkat `/home/a2`.
+  7. BUG-69: test sesuai keputusan di `test/cli/sessions.test.ts`.
+  8. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (mcp add, resume), CHANGELOG, `docs/PLAN.md` bila BUG-69 berubah.
+- **Risiko & catatan:** `docs/PLAN.md:97` menyatakan perilaku resume global itu disengaja; jangan ubah tanpa keputusan.
+- **Effort:** M.
 
 ---
 
-## 4. Phase 1 — High-Impact Code Improvements & Quick-Win Engines
+## 4. Phase 1 — High-Impact Improvements, Performance Wins & Quick-Win Engines
 
-Tujuan: fondasi bersama (SessionHost), keandalan loop (arg-repair, loop guard, error terstruktur), integritas edit, hemat token (context hygiene), dan perluasan ekosistem (`[mcp]`, command markdown, `ask_user`, steering). Estimasi total ±32 hari-orang berurutan; dengan dua lane paralel (bagian 2.2) ±4–5 minggu kalender.
+Urutan di bawah = urutan eksekusi yang disarankan. Semua task mengandaikan Gate G0 lulus.
 
-### P1-1 — SessionHost + pemecahan `openSession`
+### F1-01 — Diff preview di dalam pertanyaan permission
 
-- **Menangani:** T1, T2 · E6.3 (bagian SessionHost) · hapus cast `web.ts:205`
-- **Tujuan:** Satu tempat untuk jembatan izin, subscribe event, reviewer, steering, perintah, dan close; `openSession` (±600 baris) dipecah menjadi factory yang bisa diuji. Fondasi untuk P1-8…P1-11, P2-1, P2-2, P2-4.
-- **Target Files:**
-  - `src/cli/session.ts` (existing, 898 baris) — `openSession` :294-897: LLM chain :301-327, toolset :341-424, gate :426-452, `compactWith` :513-552, verify :554-577, subagent runner :579-660, checkpoints :662-682, `setMode` :817-838, review kit :735-804.
-  - `src/cli/session-host.ts` **(new)** (tier cli); factory baru **(new)** (tier cli): `src/cli/session-llm.ts` (`buildLlmChain`), `src/cli/session-toolset.ts` (`buildToolset(mode)`), `src/cli/session-subagent.ts` (`buildSubagentRunner`), `src/cli/session-compaction.ts` (`buildCompactionSummarizer`), `src/cli/session-review.ts` (`buildReviewKit`).
-  - Konsumen yang dimigrasi: `src/cli/chat.ts` (:148-213), `src/cli/web.ts` (:205-262, cast `undefined as unknown as Session` di :205), `src/cli/telegram.ts` (:450-470), `src/cli/acp.ts` (:462-500); `src/cli/review.ts` (existing, `startReviewer`).
-  - `test/cli/session-host.test.ts` **(new)**, `test/cli/session-factories.test.ts` **(new)**; test lama `chat/web/telegram/acp/review/modes-subagent` (existing) harus tetap hijau.
-- **Kontrak/Interface:**
+- **ID sumber:** E2.7.
+- **Tujuan:** User melihat perubahan `edit`/`write` sebelum menyetujui.
+- **Target files:** (existing) `src/core/types.ts:35-51` (`Tool`), `src/permissions/gate.ts:138-162` (request), `src/cli/session/session-gate.ts:36-61`, `src/tools/edit.ts:102-135` (`applyEdit`), `src/tools/write.ts:30-43`, `src/acp/permission.ts`, `src/config/parse-sections.ts:151`; `src/tools/unified-diff.ts` (baru).
+- **Kontrak:**
   ```ts
-  // src/cli/session-host.ts
-  export interface HostTransport {
-    ask: AskPermission;                                   // dari core/hooks.ts
-    notice(message: string): void;                        // peringatan/ info review; di ACP → stderr
-    emit(event: AgentEvent): void | Promise<void>;        // front-end merender sendiri
-  }
-  export interface HostFeatures { checkpoints: boolean; review: boolean; steering: boolean }
-  export interface SessionHost {
-    session: Session;
-    prompt(text: string): Promise<PromptResult>;
-    steer(text: string): void;                            // Agent.steer (agent.ts:285)
-    followUp(text: string): Promise<PromptResult>;        // Agent.followUp (agent.ts:299)
-    runCommand(name: string, args: string): Promise<CommandResult>;   // diisi P1-9
-    close(): Promise<void>;                               // abort → review.finish (terbatas) → dispose → session.stop(); idempoten
-  }
-  export function createSessionHost(opts: { deps: CliDeps; loaded: LoadedConfig; session: Omit<SessionOptions, "ask" | "onWarning">; transport: HostTransport; features: HostFeatures }): Promise<SessionHost>;
+  interface ToolPreview { diff: string; files: string[]; truncated: boolean }
+  interface Tool { preview?(params: unknown, signal?: AbortSignal): Promise<ToolPreview | undefined> }
   ```
-- **Langkah Implementasi:**
-  1. Kunci perilaku sekarang: jalankan `bun test`, simpan hasil; tambahkan test karakterisasi untuk `compactWith` (belum ada) dan runner subagent via `test/cli/modes-subagent.test.ts`.
-  2. Pindahkan **tanpa perubahan perilaku** tiap blok `openSession` ke factory (satu factory per langkah, suite hijau di tiap langkah); `openSession` menjadi komposisi. `setMode` dihitung ulang murni dari `(tools, skills, providers)`.
-  3. Implement `createSessionHost` dengan urutan close yang sama seperti `chat.ts`; satu helper `permissionBridge` bersama.
-  4. Migrasi `chat.ts` dulu, lalu `telegram.ts`, lalu `web.ts` (hapus cast; `WebSession.host` bertipe `SessionHost`), terakhir `acp.ts` (tetap menulis stdout hanya lewat `src/cli/acp.ts`).
-  5. Perbarui README bagian arsitektur dan PLAN (daftar modul baru).
-- **Dependency:** none (disarankan setelah P0-6 dan P0-7 agar tidak konflik)
-- **Acceptance Criteria (TDD):**
-  - `test/cli/session-host.test.ts`: `close()` dipanggil dua kali aman; urutan abort → review.finish → dispose → stop terekam oleh spy; ask diteruskan ke transport; `steer` mengantre ke agent.
-  - `test/cli/session-factories.test.ts`: `buildCompactionSummarizer` dengan LLM palsu menghasilkan ringkasan terstruktur + usage; `buildToolset("minimal")` hanya berisi tool `readOnly`.
-  - Semua test lama chat/web/telegram/acp/review tetap hijau tanpa perubahan assertion; `grep -n "as unknown as Session" src/cli/web.ts` kosong.
-  - `wc -l src/cli/session.ts` < 350.
-- **Estimasi:** 4 hari. Risiko: tinggi untuk regresi perilaku; kerjakan sebagai urutan commit-able kecil dan jangan campur dengan fitur baru.
-- **Referensi ATM:** `nanobot/nanobot/bus/queue.py`, `nanobot/nanobot/channels/base.py` (pola host/channel); `pi-mono/packages/coding-agent/src/core/agent-session.ts`.
+  - `preview` = bagian "hitung konten baru" dari `applyEdit`/`write` tanpa menulis; dipanggil gate **hanya** saat verdict `ask`; match ambigu/nol → tanpa preview (gagal seperti biasa saat execute).
+  - Diff masuk `PermissionRequest.detail` (UI yang ada sudah merendernya); ACP sebaiknya mengirim content block diff.
+  - Config `[permissions] diff_preview = true`, `diff_preview_lines = 200`. Hanya mengubah tampilan, bukan keputusan.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/tools/edit.test.ts` / `test/tools/write.test.ts`: `preview` mengembalikan diff yang sama dengan hasil execute dan tidak menyentuh disk.
+  2. `test/permissions/gate.test.ts`: `preview` tidak dipanggil untuk verdict allow/deny; `detail` berisi diff saat ask; dipotong sesuai limit; escape IMP-21 tetap berlaku.
+  3. File berubah antara preview dan approval → execute menolak `stale` (guard F0-07).
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Tidak ada lock selama user berpikir; yang menjaga konsistensi adalah cek hash saat execute. Preview file secret tetap tunduk pada rule `ask` yang sama.
+- **Effort:** M.
 
-### P1-2 — Tool-argument auto-repair + saran nama tool
+### F1-02 — Reject dengan catatan
 
-- **Menangani:** E1.1
-- **Tujuan:** Argumen tool yang salah bentuk tapi jelas maksudnya (angka/boolean sebagai string, array/objek yang di-stringify dua kali, `null` untuk opsional) diperbaiki sebelum eksekusi; nama tool yang salah ketik mendapat saran. Hemat satu putaran model per kesalahan.
-- **Target Files:**
-  - `src/core/args-repair.ts` **(new)** (tier core, murni).
-  - `src/core/loop.ts` (existing) — `prepareCall` :604-674, tepat setelah cek `isPlainObject(call.args)` (:618) dan sebelum `describe`/gate (agar izin melihat args hasil perbaikan); pesan `Unknown tool` :607.
-  - `src/core/index.ts` (existing) — export; `src/tools/util.ts` (existing, `validate` :23-37) tidak berubah.
-  - `test/core/args-repair.test.ts` **(new)**; `test/core/loop.test.ts`, `test/core/tool-specs.test.ts` (existing).
-- **Kontrak/Interface:**
+- **ID sumber:** E1.16.
+- **Tujuan:** Penolakan bisa membawa arahan ("pakai cara ini"), jadi model tidak menebak.
+- **Target files:** (existing) `src/core/hooks.ts:94` (`PermissionOutcome`), `src/permissions/gate.ts:164-171`, `src/core/loop-tools.ts:184-194`, `src/cli/ui/ask.ts:79-82`, `src/cli/frontends/chat/chat-ask.ts:35-45`, `src/cli/frontends/web/web-routes.ts:70`, `src/cli/frontends/telegram/telegram-handler.ts:261-270`.
+- **Kontrak:**
   ```ts
-  // src/core/args-repair.ts — schema = JsonSchema (TypeBox menghasilkan JSON Schema biasa; MCP juga)
-  export interface RepairResult { args: Record<string, unknown>; repairs: string[] }   // ["limit:string->integer", "paths:json->array"]
-  export function repairArgs(schema: JsonSchema, args: Record<string, unknown>): RepairResult;
-  export function unknownArgNames(schema: JsonSchema, args: Record<string, unknown>): string[];
-  export function suggestToolName(name: string, known: readonly string[]): string | undefined; // normalisasi huruf/`-`↔`_`/prefix `functions.`; hanya bila tepat satu kandidat
+  type PermissionOutcome = { outcome: "selected"; optionId: string; feedback?: string } | { outcome: "cancelled" };
   ```
-  Aturan: string→integer/number/boolean hanya pada posisi yang dideklarasikan skema; string JSON → array/objek hanya bila skema posisi itu mengharapkan kontainer; `"null"`/`null` dibuang untuk properti opsional; nilai yang ambigu dibiarkan dan dilaporkan error presisi oleh tool.
-- **Langkah Implementasi:**
-  1. Tabel golden test (input malformed → output + `repairs`).
-  2. Implement `repairArgs` (rekursif, mengembalikan objek yang sama bila tak ada perubahan).
-  3. Pasang di `prepareCall`: simpan `repairs` pada `PreparedCall`; setelah eksekusi, tambahkan ke `ToolResult.details.repairs` (UI/log; tidak masuk teks model → hemat token). Args hasil perbaikan dipakai untuk `describe`, gate, `execute`, dan entry log `tool/call` tetap menyimpan args asli model.
-  4. `Unknown tool: X` → `Unknown tool: X. Did you mean Y?` bila `suggestToolName` menemukan satu kandidat, selain itu daftar nama tool.
-  5. Argumen tak dikenal pada tool bawaan: tambahkan satu baris `[ignored unknown argument(s): x. Valid: a, b]` ke hasil.
-- **Dependency:** none
-- **Acceptance Criteria (TDD):**
-  - `test/core/args-repair.test.ts`: `{limit:"42"}`→`42`; `{replaceAll:"true"}`→`true`; `{edits:"[{\"oldText\":\"a\",\"newText\":\"b\"}]"}`→array; properti bertipe `string` yang berisi JSON tidak diubah; `{path:null}` untuk opsional dibuang; `"abc"` untuk integer tetap ditolak tool dengan pesan jelas.
-  - `test/core/loop.test.ts`: call dengan args ber-string-angka sukses dan `result.details.repairs` terisi; log `tool/call` memuat args asli; `Unknown tool: raed` → saran `read`.
-  - Replay sesi berisi call yang diperbaiki menghasilkan history sama.
-- **Estimasi:** 1 hari. Risiko: salah menafsirkan string literal; dijaga aturan posisi-skema.
-- **Referensi ATM:** `hermes-agent/tools/arg_coercion.py`, `hermes-agent/tools/arg_validation.py`, `oh-my-pi/packages/ai/src/utils/validation.ts`, `pi-mono/packages/schema/src/coerce.ts`.
+  - `reject_once` + feedback → `reason: "the user rejected this call: <catatan>"` (kontrol karakter dibuang, dibatasi mis. 2000 karakter).
+  - Sisa call di batch yang sama yang masih butuh ask ditolak dengan catatan yang sama tanpa bertanya lagi.
+  - ACP tidak punya field teks di permission → tidak berubah.
+- **Dependency:** F1-01 (disarankan).
+- **Acceptance Criteria:**
+  1. `test/permissions/gate.test.ts` + `test/core/loop.test.ts`: tool result memuat catatan; call lain di batch tidak memicu ask kedua.
+  2. `test/cli/ask.test.ts`, `test/cli/telegram.test.ts`, `test/cli/web.test.ts`: jalur input catatan per front end; reject tanpa catatan = perilaku lama.
+  3. Keputusan yang tercatat di session log memuat reason sehingga replay identik.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Catatan adalah input user (bukan konten tak dipercaya), tetapi jangan menaruhnya di `summary` request berikutnya.
+- **Effort:** S.
 
-### P1-3 — Loop guard v2
+### F1-03 — Barrier scheduling tool call
 
-- **Menangani:** E1.2
-- **Tujuan:** Deteksi siklus A-B-A-B, spiral error, dan hasil identik tanpa kemajuan; eskalasi advisory → strong → (opsional) berhenti. Menggantikan `countRepeat` yang hanya mengenali panggilan identik berurutan.
-- **Target Files:**
-  - `src/core/loop-guard.ts` **(new)** (tier core).
-  - `src/core/loop.ts` (existing) — hapus/ganti `REPEAT_*`, `stableStringify`, `countRepeat`, `withRepeatReminder` :99-135, `LoopEnv.repeatGuard` (:63-65 area), pemanggil di `prepareCall` :625, `evaluateCall` :724-731, `processCallsParallel` :735-760.
-  - `src/core/types.ts` (existing) — `AgentLimits` tambah `loopGuard?`; `src/config/load.ts` (existing) — `parseLimits` :405-418; `src/core/agent.ts` (existing) — `ResolvedLimits`.
-  - `test/core/loop-guard.test.ts` (existing, assertion lama tetap berlaku untuk mode advisory), `test/config/config.test.ts`.
-- **Kontrak/Interface:**
+- **ID sumber:** E1.9.
+- **Tujuan:** Read paralel tanpa membiarkan mutasi saling mendahului.
+- **Target files:** (existing) `src/core/loop.ts:296-310`, `src/core/loop-tools.ts:290-319` (`processCallsParallel`), `src/core/loop-env.ts:18-28`, `src/core/types.ts:66-67`, `src/config/parse-sections.ts:44-60`. Test: `test/core/parallel-steering.test.ts`, `test/config/config.test.ts`.
+- **Kontrak:**
+  - `[limits] tool_concurrency = "serial" | "safe" | "all"` (default `"serial"`), `max_parallel = 8`; `parallel_tools = true` lama ≙ `"all"`.
+  - `"safe"`: deretan call `readOnly` berurutan jalan bersamaan; call lain jadi barrier (menunggu yang sebelumnya, menahan yang sesudahnya). `ask_user` dan `todo` selalu **eksklusif** walau `readOnly`.
+  - Result dan urutan log = urutan call; gate/ask tetap sekuensial.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/core/parallel-steering.test.ts`: `[read, read, write, read]` di mode `safe` → dua read pertama overlap, `write` mulai setelah keduanya, read terakhir setelah `write`.
+  2. `ask_user`/`todo` tidak pernah overlap; `max_parallel` dipatuhi.
+  3. `serial` dan `parallel_tools=true` berperilaku persis seperti sekarang (test lama hijau); abort di tengah batch tetap menutup semua call.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (config), CHANGELOG.
+- **Risiko & catatan:** Loop guard diamati per call selesai — urutan observasi bisa berbeda; test harus menerima itu. Mode `parallel` yang ada jangan berubah arti.
+- **Effort:** S.
+
+### F1-04 — Pemulihan saat output terpotong (length stop)
+
+- **ID sumber:** E1.10.
+- **Tujuan:** Jawaban yang kena `max_tokens` bisa dilanjutkan otomatis dengan batas jelas.
+- **Target files:** (existing) `src/core/loop.ts:284-293`, `src/core/loop-env.ts:18-28`, `src/config/parse-sections.ts:44-60`. Test: `test/core/loop.test.ts` (`maxTokensTurn`), `test/core/replay.test.ts`.
+- **Kontrak:**
   ```ts
-  export type GuardVerdict =
-    | { kind: "none" }
-    | { kind: "remind"; text: string }        // ditambahkan ke hasil (perilaku lama)
-    | { kind: "stub"; text: string }          // hasil identik ≥512 char diganti stub (hemat token)
-    | { kind: "stop"; reason: string };       // LoopOutcome { stopReason: "max_turn_requests", detail: "loop_detected" }
-  export interface LoopGuard { observe(call: { name: string; args: unknown }, result: ToolResult): GuardVerdict; reset(): void }
-  export function createLoopGuard(opts: { mode: "advisory" | "strict"; progressTools: ReadonlySet<string>; exempt: ReadonlySet<string> }): LoopGuard;
-  // TOML: [limits] loop_guard = "advisory" | "strict"   (default advisory)
+  function classifyLengthStop(message: AssistantMessage, calls: number): "continue" | "retry_tools" | "stop";
   ```
-  Detektor: (1) kegagalan identik (peringatan di 2, tegas di 5, di-reset oleh mutasi sukses `write`/`edit`/`bash` exit 0), (2) beda argumen tapi gagal terus pada satu tool (3 → peringatan; 8 → stop di strict), (3) hasil identik tanpa progres pada tool baca (2/5), (4) identik berurutan (3 dan 8, perilaku lama), (5) siklus periode 2–4 dengan ≥3 putaran, (6) unknown-tool berturut-turut, (7) hasil identik ≥512 char → stub. Sidik jari menormalkan digit (id/timestamp). `todo` dan `subagent_status` dikecualikan.
-- **Langkah Implementasi:**
-  1. Test gagal untuk tiap detektor (urutan panggilan palsu lewat `toolCallTurn`).
-  2. Implement guard murni (hash FNV-1a atas JSON kanonik; tanpa `node:crypto`).
-  3. Ganti pemanggil di loop; di jalur paralel, umpankan hasil dalam urutan call setelah batch selesai.
-  4. Parse `[limits] loop_guard`; default `advisory` = perilaku lama + detektor baru hanya memberi `remind`/`stub`; `strict` mengaktifkan `stop`.
-  5. Pesan berorientasi aksi (diagnosis kecil, jalur absolut, laporkan blocker).
-- **Dependency:** none
-- **Acceptance Criteria (TDD):** di `test/core/loop-guard.test.ts`:
-  - A-B-A-B-A-B (3 putaran) → `remind`; kegagalan `bash` sama berulang dengan argumen berbeda sedikit → peringatan di ke-3.
-  - `write` sukses di antara dua kegagalan identik → penghitung di-reset.
-  - Dua hasil `read` identik ≥512 char → hasil kedua berupa stub yang menyebut tool dan args singkat.
-  - `strict`: spiral 8 kegagalan → `stopReason max_turn_requests` + `detail "loop_detected"`; `advisory` tidak pernah menghentikan.
-  - Test lama (3x/4x identik, `todo` tak terhitung) hijau tanpa perubahan.
-- **Estimasi:** 2 hari. Risiko: false positive pada polling; gunakan daftar exempt dan reset oleh steering user.
-- **Referensi ATM:** `hermes-agent/agent/tool_guardrails.py`, `hermes-agent/agent/repetition_guard.py`, `oh-my-pi/packages/ai/src/utils/tool-call-loop-guard.ts`.
+  - `[limits] length_continuations = 0` (default = perilaku lama; disarankan 2, lihat §7).
+  - `continue` (teks terpotong tanpa tool call): tambahkan user message "lanjutkan persis dari titik terpotong" (**dicatat di log**), maksimal N per prompt. `retry_tools`: perilaku `closeCalls` yang sudah ada. `stop`: hanya thinking/kosong, atau kuota habis.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/core/loop.test.ts`: N=2 → teks terpotong dua kali lalu selesai menghasilkan `end_turn`; terpotong terus → berhenti setelah 2 lanjutan dengan `max_tokens`.
+  2. N=0 → identik dengan sekarang.
+  3. `test/core/replay.test.ts`: history replay = history live.
+  4. Guard turn/biaya tetap berlaku pada lanjutan.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Jangan melanjutkan dengan menimpa assistant message terakhir (prefill) — tidak portabel antar provider.
+- **Effort:** S.
 
-### P1-4 — Edit engine v2 (unifikasi + tier chain)
+### F1-05 — Stop-gate: todo terbuka dan verify saat berhenti
 
-- **Menangani:** E2.2 · T7
-- **Tujuan:** Satu jalur kode untuk edit tunggal dan multi; tier pencocokan deterministik T0–T4; kesalahan yang menolong model (nomor baris, petunjuk baris terdekat) tanpa pernah menerapkan edit berdasarkan skor kemiripan.
-- **Target Files:**
-  - `src/tools/edit-match.ts` **(new)** (tier tools) — mesin pencocokan murni.
-  - `src/tools/edit.ts` (existing, 407 baris) — jalur lama :241-318 vs multi :320-404, `toLFWithMap` :45-59, fuzzy indent :95-157, laporan :258-291.
-  - `test/tools/edit.test.ts` (existing, 19 test), `test/tools/edit-property.test.ts` **(new)**.
-- **Kontrak/Interface:**
+- **ID sumber:** E1.3.
+- **Tujuan:** Model tidak menyatakan selesai saat todo masih terbuka atau verify gagal, tanpa loop tak berujung.
+- **Target files:** (existing) `src/core/loop.ts:294` (`end_turn`), `src/core/hooks.ts:35-67`, `src/cli/session/session.ts:192-195`, `src/cli/session/verify.ts:229` (`createVerifyHook`); `src/core/stop-gate.ts` (baru).
+- **Kontrak:**
   ```ts
-  // src/tools/edit-match.ts
-  export type Tier = "exact" | "lf" | "typographic" | "trailing-ws" | "indent";
-  export type MatchResult =
-    | { ok: true; start: number; end: number; tier: Tier; startLine: number }       // offset di konten ASLI
-    | { ok: false; reason: "not_found"; hint?: string }                              // hint: 3 baris terdekat (hanya untuk pesan)
-    | { ok: false; reason: "ambiguous"; lines: number[] };                           // tier pertama yang kena menentukan; >1 hit = error, tanpa fall-through
-  export function matchEdit(content: string, oldText: string, opts?: { replaceAll?: boolean }): MatchResult[]; // satu entri per hit bila replaceAll
-  // edit tool: parameter baru `replaceAll?: boolean` (hanya tier T0–T2); `edits[]` tetap
+  // hook diinjeksi cli (core tidak mengenal todo/verify)
+  beforeStop?(info: { nudges: number; toolCallsSinceNudge: number }): Promise<string | undefined>;
+  // [stop_gate] todos = false, verify = "off" | "failed", max_nudges = 2
   ```
-  T2 = normalisasi tipografi 1:1 (kutip lengkung, em/en dash, NBSP/spasi lebar) sehingga offset terjaga. Hasil tool menambahkan potongan konteks pasca-edit (±3 baris, maks 12). Penghitung gagal per path (di closure tool): kegagalan ke-2 menyertakan kutipan wilayah terdekat; ke-4 menyarankan `read` ulang / `write`.
-- **Langkah Implementasi:**
-  1. Test properti/golden sebelum refactor (CRLF/BOM/campuran, offset fuzzy) pada kode **lama**; harus hijau.
-  2. Normalisasi `{oldText,newText}` menjadi `edits[1]`, hapus jalur lama; test lama tetap hijau.
-  3. Implement `matchEdit` tier demi tier dengan test per tier.
-  4. Tambah `replaceAll`, snippet konteks, penghitung gagal.
-  5. Dokumentasikan tier di deskripsi tool secara singkat (hemat token).
-- **Dependency:** P0-1
-- **Acceptance Criteria (TDD):** `test/tools/edit.test.ts` + `edit-property.test.ts`:
-  - Kutip lengkung `“x”` di file vs `"x"` di `oldText` → match tier `typographic`; NBSP; trailing whitespace; tab vs spasi (indent) masing-masing satu test.
-  - `oldText` yang cocok di 2 tempat → error menyebut kedua nomor baris; tidak ada yang berubah.
-  - Baris yang tidak diedit mempertahankan byte aslinya (CRLF/BOM/campuran).
-  - `replaceAll:true` mengganti semua kemunculan eksak; ditolak bila hanya cocok di tier `indent`.
-  - 2 kegagalan beruntun pada path yang sama → pesan kedua memuat kutipan; replay tidak terpengaruh (hasil tool dicatat apa adanya).
-- **Estimasi:** 3 hari. Risiko: regresi offset; jangan menambah tier berbasis kemiripan (ditolak).
-- **Referensi ATM:** `opencode/packages/core/src/tool/plugin/edit.ts`, `oh-my-pi/crates/edit/src/fuzzy.rs`, `Roo-Code/src/core/tools/ApplyDiffTool.ts`.
+  - Teks yang dikembalikan menjadi user message yang dicatat, lalu loop lanjut.
+  - Dilewati bila: plan mode, ada steering/follow-up antre, user menolak call di turn ini, tidak ada tool call sejak nudge terakhir, abort, atau `max_nudges` tercapai.
+- **Dependency:** F1-04 (disarankan, sama-sama `src/core/loop.ts`).
+- **Acceptance Criteria:**
+  1. `test/core/stop-gate.test.ts` (baru): todo terbuka → satu nudge; model tetap berhenti tanpa tool call → tidak di-nudge lagi.
+  2. `test/cli/verify.test.ts`: verify terakhir gagal + `verify="failed"` → nudge berisi ringkasan gagal.
+  3. Semua kondisi skip diuji; default off → perilaku lama.
+  4. Replay identik.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Nudge menambah biaya; hitung dalam guard turn dan spend. Tetap hormati `maxTurns`.
+- **Effort:** M.
 
-### P1-5 — FileState tracker + CAS
+### F1-06 — Guard stream repetisi degeneratif
 
-- **Menangani:** E2.3
-- **Tujuan:** Menolak menimpa file yang belum pernah dibaca sesi ini atau yang berubah di disk sejak dibaca; mencegah edit buta atas perubahan user/proses lain.
-- **Target Files:**
-  - `src/core/file-state.ts` **(new)** (tier core) — interface + implementasi (hash `sha1` dari `node:crypto`).
-  - `src/tools/index.ts` (existing, `createTools` :27-40; opsi baru `fileState?`), `src/tools/read.ts` (existing, baca :60-100 → `recordRead`), `src/tools/edit.ts`, `src/tools/write.ts` (cek sebelum tulis; stat ulang sebelum rename).
-  - `src/cli/session.ts` (existing, `createTools` :341-352) — satu store per sesi; `src/cli/acp.ts` (existing, `clientReadTool` :226, `clientWriteTool` :272) — jalur delegasi klien memakai konten dari klien dan `recordRead` dengan hash teks yang dikembalikan.
-  - `test/core/file-state.test.ts` **(new)**, `test/tools/edit.test.ts`, `test/tools/write.test.ts`, `test/tools/read.test.ts`, `test/cli/acp-delegation.test.ts` (existing).
-- **Kontrak/Interface:**
+- **ID sumber:** E1.11.
+- **Tujuan:** Memotong output yang mengulang blok yang sama sebelum menghabiskan limit.
+- **Target files:** (existing) `src/core/loop-model.ts:72-123` (`apply`), `:208-240`; `src/config/parse-sections.ts:44-60`; `src/core/repetition.ts` (baru).
+- **Kontrak:**
   ```ts
-  export type FileStatus = "fresh" | "unread" | "stale";
-  export interface FileStateStore {
-    recordRead(path: string, stat: { mtimeMs: number; size: number }, hash: string): void;
-    recordWrite(path: string, stat: { mtimeMs: number; size: number }, hash: string): void; // tulisan agen sendiri = fresh
-    check(path: string, current: { mtimeMs: number; size: number; hash?: string }): FileStatus;
-  }
-  export function createFileStateStore(): FileStateStore;
+  function createRepetitionDetector(): { push(kind: "text" | "thinking" | "args", delta: string): "repeat" | undefined };
+  // [limits] repetition_guard = "off" | "abort"   (default "off")
   ```
-  Aturan: `edit`/`write` atas file yang **ada** dan `unread` → error "baca dulu"; `stale` → "file berubah sejak dibaca, baca ulang"; file baru tidak terpengaruh; setelah resume, status mulai kosong (model membaca ulang, biaya satu `read`).
-- **Langkah Implementasi:**
-  1. Test gagal: baca → ubah file di luar → `edit` ditolak; `write` atas file ada tanpa baca ditolak; file baru lolos.
-  2. Implement store (kunci = path kanonik dari `fs-safe.lockKey`).
-  3. Hubungkan `read` (rekam hash konten penuh bila file ≤ batas; untuk `offset/limit` rekam hash seluruh isi yang dibaca dari disk), `edit`, `write`; stat ulang tepat sebelum rename di `atomicWriteFile` callback.
-  4. ACP delegasi: bila klien memegang fs, gunakan konten klien; jangan memblokir tulis klien.
-  5. Pesan error singkat dan bisa ditindaklanjuti; dokumentasikan di README.
-- **Dependency:** P0-1, P1-4
-- **Acceptance Criteria (TDD):**
-  - `test/tools/edit.test.ts`: modifikasi eksternal antara read dan edit → error yang menyebut "read it again"; tanpa modifikasi → sukses; edit kedua langsung setelah edit pertama (tanpa read ulang) → sukses (`recordWrite`).
-  - `test/tools/write.test.ts`: overwrite file ada tanpa read → error; file baru → sukses.
-  - `test/cli/acp-delegation.test.ts`: tool klien tidak terblokir oleh store.
-  - Test lama yang menulis tanpa read perlu helper `readFirst()` di `test/tools/helpers.ts` (existing).
-- **Estimasi:** 2 hari. Risiko: friksi ke model (satu `read` ekstra); beri pesan jelas dan ukur dengan `karsa eval` (P2-6) nanti.
-- **Referensi ATM:** `Roo-Code/src/core/context-tracking/FileContextTracker.ts`, `oh-my-pi/crates/edit/src/store.rs` (desain CAS penuh adalah milik Karsa; tidak ada referensi yang melakukannya).
+  - Fase 1: hanya siklus persis (periode ≤8 baris, ≥16 ulangan), termasuk baris argumen tool.
+  - `abort`: hentikan stream, buang tool call parsial (aturan `commitPartial` yang ada), akhiri dengan `detail: "repetition"` dan pesan jelas.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/core/repetition.test.ts` (baru): siklus periode 1 dan 8 terdeteksi; tabel/daftar/kode yang mirip tapi tidak persis **tidak** terdeteksi.
+  2. `test/core/loop.test.ts`: stream berulang dari `FakeLlmClient` dihentikan; history tetap valid untuk kedua adapter.
+  3. `off` → tidak ada perubahan.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** False positive pada data berulang yang sah (fixture, CSV) — karena itu default off. F2-15 menumpang hook delta yang sama.
+- **Effort:** M.
 
-### P1-6 — Context hygiene engine
+### F1-07 — Memori loop lintas prompt
 
-- **Menangani:** E3.2, bagian E3.3 · T9
-- **Tujuan:** Output tool lama tidak ikut terkirim penuh di setiap request; ambang pemangkasan bergerak per chunk besar agar cache jarang pecah; `keepRecent` berbasis token; ringkasan boleh memakai model murah.
-- **Target Files:**
-  - `src/core/prune.ts` **(new)** (tier core, murni).
-  - `src/core/loop.ts` (existing) — salinan request keluar di `streamModel` (±:482) memanggil `pruneForRequest`.
-  - `src/core/compaction.ts` (existing) — `compactionSplitIndex` :127-131 → varian berbasis token; `estimateMessagesChars` :110.
-  - `src/tools/read.ts` (existing :60-100) — spill output penuh ke `outputs/<callId>.txt` seperti `bash.ts` :178.
-  - `src/config/load.ts` (existing) — `CompactionConfig` :60-67, `parseCompaction` :570-587: `keep_recent_tokens`, `model`, `prune`.
-  - `src/cli/session.ts` / `src/cli/session-compaction.ts` (dari P1-1) — `compactWith` memakai `[compaction] model` (mewarisi fallback chain; P1-12).
-  - `test/core/prune.test.ts` **(new)**, `test/core/compaction.test.ts`, `test/tools/read.test.ts`, `test/llm/cache-prefix.test.ts` (dari P0-2).
-- **Kontrak/Interface:**
+- **ID sumber:** E1.12 (memakai hasil BUG-59 dari F0-11).
+- **Tujuan:** Pola gagal yang sama tidak dimulai dari nol setiap prompt baru.
+- **Target files:** (existing) `src/core/loop.ts:92-97`, `:105`, `:191`; `src/core/loop-guard.ts:31` (`reset`), `:95-97`; `src/core/agent.ts`. Test: `test/core/loop-guard.test.ts`.
+- **Kontrak:** guard disimpan di `Agent` lintas `prompt()`; `newPrompt()` memangkas separuh hitungan (bukan nol). Lintas prompt hanya boleh **mengingatkan**, tidak langsung hard stop pada call pertama. `reset()` saat compaction dan steering tetap.
+- **Dependency:** F0-11.
+- **Acceptance Criteria:**
+  1. `test/core/loop-guard.test.ts`: dua kegagalan identik di prompt 1 + satu di prompt 2 → reminder; tidak ada stop di call pertama prompt baru.
+  2. Sukses tool progres tetap me-reset.
+  3. Perbedaan path (v1/ vs v2/) sesuai hasil BUG-59.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG.
+- **Risiko & catatan:** Mode `strict` harus dicek ulang agar tidak jadi terlalu agresif.
+- **Effort:** S.
+
+### F1-08 — Perbaikan longgar JSON argumen tool
+
+- **ID sumber:** E1.13 (perluasan E1.1 yang sudah Done).
+- **Tujuan:** Cacat JSON ringan dari model lokal tidak memboroskan satu turn.
+- **Target files:** (existing) `src/llm/http.ts:87-99` (`parseToolArgs`), pemanggil `src/llm/anthropic.ts:440`, `src/llm/openai-compat.ts:357`; `src/shared/json-repair.ts` (baru).
+- **Kontrak:**
   ```ts
-  // src/core/prune.ts
-  export interface PruneSettings {
-    enabled: boolean;
-    protectAssistantTurns: number;   // 3
-    softTrimChars: number;           // 4000: head+tail, sisanya diganti penanda
-    hardClearFraction: number;       // 0.5: bila konteks terakhir ≥ 50% jendela, hasil lama diganti stub
-    chunkTokens: number;             // 8000: batas pemangkasan hanya maju kelipatan chunk
-    spillPath?: (toolCallId: string) => string | undefined;   // mis. <session>/outputs/<id>.txt
-  }
-  export function pruneForRequest(messages: readonly Message[], s: PruneSettings, ctx: { contextWindow?: number; lastCallTokens?: number }): Message[];
-  // stub: `[tool result cleared: <tool> <bytes> bytes; full output: <path>]`
-  // TOML: [compaction] prune = true, keep_recent_tokens = 20000, model = "<id>"
+  function parseLenientJson(raw: string): { value: unknown; repairs: string[] } | undefined;
   ```
-- **Langkah Implementasi:**
-  1. Test gagal untuk determinisme dan monotonisitas batas (sejarah yang sama → keluaran identik; menambah satu pesan kecil tidak menggeser batas).
-  2. Implement `pruneForRequest` (tidak memutasi input; ID panggilan/hasil tetap berpasangan).
-  3. Terapkan pada salinan request di loop (history/log/replay tidak berubah → replay exact).
-  4. `read` menyimpan output penuh ke berkas bila terpotong dan menyebut path di hasil.
-  5. Cut point kompaksi berbasis token (akumulasi mundur dari ujung, tidak memisah pasangan call/result); `[compaction] model` memilih klien ringkasan.
-  6. Ukur dengan test prefix P0-2: pemangkasan hanya mengubah prefix saat batas chunk berpindah.
-- **Dependency:** P0-2, P0-5
-- **Acceptance Criteria (TDD):**
-  - `test/core/prune.test.ts`: output deterministik; 3 giliran asisten terakhir tidak pernah dipangkas; hasil > 4000 char lama → head+tail; konteks ≥ 50% → stub bertuliskan path spill.
-  - `test/llm/cache-prefix.test.ts`: untuk 10 call berturut-turut, jumlah perubahan prefix ≤ 1 per chunk; selain itu prefix identik.
-  - `test/core/compaction.test.ts`: cut berbasis token tidak memisah tool call dari hasilnya; `keep_recent_tokens` dihormati.
-  - Replay semua skenario menghasilkan `Message[]` identik (pemangkasan tak pernah masuk log).
-- **Estimasi:** 4 hari. Risiko: model melakukan `read` ulang setelah stub (biaya kecil); bug off-by-one pada pasangan tool call/result (dijaga test).
-- **Referensi ATM:** `oh-my-pi/packages/agent/src/compaction/pruning.ts`, `pi-mono/packages/coding-agent/src/core/session-manager.ts`, `pi-mono/packages/coding-agent/src/core/tools/output-accumulator.ts`, `openclaw/docs/concepts/session-pruning.md`, `openclaw/src/agents/embedded-agent-runner/tool-result-truncation.ts`, `pi-mono/packages/coding-agent/src/core/compaction/compaction.ts`, `deepseek-harness/packages/compaction/compaction-basic/README.md`.
+  - Dicoba hanya setelah `JSON.parse` gagal: trailing comma, control character mentah di string, pembungkus code fence.
+  - **Menolak input terpotong** (kurung/string tidak tertutup): jangan pernah mengarang penutup.
+  - Hasil bukan object tetap `argsError`. Tanpa knob (hanya menyentuh input yang hari ini error).
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/shared/json-repair.test.ts` (baru): tiap perbaikan; semua prefix terpotong dari JSON valid ditolak.
+  2. `test/llm/anthropic.test.ts`, `test/llm/openai-compat.test.ts`: args ber-trailing-comma jadi object; args terpotong tetap `argsError`.
+  3. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG.
+- **Risiko & catatan:** Perbaikan yang salah bisa mengubah isi `write` — karena itu daftar perbaikan dibuat sempit.
+- **Effort:** S.
 
-### P1-7 — Memory engine (recall per prompt, flush sebelum kompaksi, reconnect)
+### F1-09 — Budget wall-clock dan token dengan turn penutup
 
-- **Menangani:** E3.4, E3.5 · BUG-38 · hardening ingatan
-- **Tujuan:** Memori jangka panjang dipakai tanpa menunggu model memanggil `recall`: blok recall per prompt dengan anggaran token dan ledger id yang sudah disajikan; fakta penting disimpan sebelum kompaksi membuang pesan; koneksi ingatan pulih otomatis.
-- **Target Files:**
-  - `src/core/hooks.ts` (existing :61-64) — `ContextProvider.scope?: "session" | "prompt"`; `Hooks.beforeCompaction?` (tambahan opsional, :36-57).
-  - `src/core/agent.ts` (existing) — blok konteks :326-349 (tambahkan blok `scope:"prompt"` ke setiap pesan user baru, ikut tercatat di entry `user/message` → replay exact); `src/core/loop.ts` `tryCompact` :287-315 dan `agent.compactNow` :196-231 memanggil `beforeCompaction`.
-  - `src/memory/types.ts` (existing :22-47) — `MemorySession.flush?(dropped, signal)`; `src/memory/ingatan/provider.ts` (existing, :339-374 `callTool`, :393-405 `onTurnEnd`), `src/memory/ingatan/mcp.ts` (existing :195-262, reconnect), `src/memory/ingatan/brief.ts`.
-  - `src/cli/session.ts` — komposisi hook (`beforeCompaction` → `memory.flush`, batas 20 s).
-  - `test/memory/mcp.test.ts`, `test/memory/guidance.test.ts`, `test/core/compaction.test.ts`, `test/core/conversation.test.ts` (existing); fixtures server ingatan palsu di `test/memory/fixtures/` dan `test/memory/sandbox.ts` (existing).
-- **Kontrak/Interface:**
+- **ID sumber:** E1.14.
+- **Tujuan:** Run unattended punya batas waktu/token dan sempat merangkum sebelum berhenti.
+- **Target files:** (existing) `src/core/loop-status.ts:37-56` (`checkGuards`), `src/cli/commands/run.ts:35-36`, `:130-140`, `:186-201`, `src/config/parse-sections.ts:44-60`. Test: `test/core/guards.test.ts`, `test/cli/run.test.ts`.
+- **Kontrak:**
+  - `[limits] max_wall_s`, `max_total_tokens`, `wrap_up_at = 0.8`; flag `karsa run --max-time <detik>`. Default tidak diset = perilaku lama.
+  - Melewati `wrap_up_at`: satu kali instruksi "rangkum dan selesaikan" (lewat `trailer`, tidak masuk history).
+  - Melewati batas: `stopReason: "max_turn_requests"`, `detail: "max_wall" | "max_total_tokens"`; `run` exit **3**.
+  - Jam berhenti selama menunggu jawaban permission/`ask_user`.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/core/guards.test.ts`: dengan `now` palsu, wrap-up muncul sekali, lalu stop.
+  2. `test/cli/run.test.ts`: exit 3 dan baris `--json` menyebut alasan.
+  3. Waktu tunggu ask tidak dihitung.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (run, exit code), CHANGELOG.
+- **Risiko & catatan:** Token tanpa `usage` hanya estimasi; tandai di pesan.
+- **Effort:** S.
+
+### F1-10 — Isolasi tool sub-agent, child `explore`, amplop hasil
+
+- **ID sumber:** E4.5, E4.6.
+- **Tujuan:** Child tidak bisa bertanya ke user atau menulis memory/skill; hasilnya terbatas ukurannya.
+- **Target files:** (existing) `src/cli/session/session-toolset.ts:143` (`childTools` = semua minus `subagent`, termasuk `ask_user`), `src/cli/session/session-subagent.ts:92-125`, `:162-168`, `src/cli/session/subagent.ts:21-27`, `:62-78`, `src/config/schema.ts:100-107`, `src/config/parse-llm.ts:260`. Test: `test/cli/modes-subagent.test.ts`.
+- **Kontrak:**
   ```ts
-  // core/hooks.ts
-  export interface ContextProvider { scope?: "session" | "prompt"; blocks(query?: string): Promise<string[]> }   // prompt-scope menerima teks user
-  export interface Hooks { /* … */ beforeCompaction?(dropped: Message[], signal: AbortSignal): Promise<void> }  // terbatas waktu; kegagalan tidak memblokir kompaksi
-  // TOML: [memory.ingatan] auto_recall = true, recall_budget_tokens = 1200, directive_capture = true
+  // parameter tool: { prompt: string; kind?: "general" | "explore" }
+  function childToolset(all: readonly Tool[], kind: "general" | "explore", deny: readonly string[]): Tool[];
   ```
-  Ledger id tersaji per sesi dikirim sebagai `skip_served` ke tool recall; direktif ("remember:", "ingat ya") di teks user diteruskan ke tool `remember` bila server menawarkannya.
-- **Langkah Implementasi:**
-  1. Test gagal: server ingatan palsu menghitung panggilan recall per prompt.
-  2. Tambah `scope`/`beforeCompaction` (opsional, kompatibel mundur).
-  3. Provider ingatan mengimplementasi recall per prompt (anggaran token = potong hasil), ledger, dan `flush` (satu run memori-saja yang dibatasi 20 s memanggil `remember` untuk fakta dari pesan yang dibuang).
-  4. Reconnect sekali pada error tutup/EPIPE/ECONNRESET lalu ulangi panggilan; peringatan sekali.
-  5. Anotasi tool dari server menggantikan nama tool yang di-hardcode untuk `readOnly`/`irreversible` (`provider.ts` ±:370-372).
-  6. Redaksi sebelum `captureEpisode` sudah ada dari P0-8; jangan duplikasi.
-- **Dependency:** P0-5, P0-8 (disarankan P1-1)
-- **Acceptance Criteria (TDD):**
-  - `test/memory/mcp.test.ts`: dua prompt → dua panggilan recall; panggilan kedua memuat id dari yang pertama di `skip_served`; blok recall tercatat di entry `user/message`.
-  - `test/core/compaction.test.ts`: `beforeCompaction` dipanggil dengan pesan yang dibuang; bila melempar atau timeout, kompaksi tetap jalan.
-  - `test/memory/mcp.test.ts`: server dimatikan di tengah sesi → panggilan berikutnya sukses setelah satu reconnect; kegagalan kedua → pesan jelas.
-  - Resume menghasilkan history yang sama (blok recall bagian dari pesan user yang di-log).
-- **Estimasi:** 3 hari. Risiko: biaya token recall (anggaran + opsi `auto_recall=false`); jangan menambah string `ingatan` di luar `src/memory/ingatan/` dan `src/memory/index.ts`.
-- **Referensi ATM:** `ingatan0-mem/src/ingatan/integrations/claude_code/hooks.py`, `ingatan0-mem/src/ingatan/search/assemble.py`, `ingatan0-mem/src/ingatan/episodes/directives.py`, `openclaw/src/auto-reply/reply/memory-flush-plan.ts`, `nanobot/nanobot/templates/agent/consolidator_archive.md`.
+  - Selalu ditolak untuk child: `subagent`, `ask_user`, tool memory yang menulis, `skill_manage`, plus `[subagent] deny_tools = []` (hardening, berlaku default).
+  - `explore`: hanya tool `readOnly` dan tidak `irreversible` (tanpa bash).
+  - Hasil > `[subagent] max_result_chars` (default 24000; `0` = tanpa batas) dipotong head+tail, teks penuh di folder outputs sesi, footer menyebut path.
+- **Dependency:** F0-07.
+- **Acceptance Criteria:**
+  1. `test/cli/modes-subagent.test.ts`: daftar tool di request child tidak memuat yang ditolak; `explore` tidak memuat `write`/`edit`/`bash`.
+  2. Panggilan tool terlarang oleh child → "Unknown tool".
+  3. Hasil panjang dipotong dan file penuh ada; hasil pendek tidak berubah.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Cap 24000 mengubah perilaku (sekarang tanpa batas). Dua sumber audit mengusulkan angka berbeda (8000 vs 24000); dipakai 24000. F2-07 akan memakai `childToolset` yang sama.
+- **Effort:** S.
 
-### P1-8 — `[mcp]` config untuk semua front-end
+### F1-11 — Redaksi secret pada tool result + satu secret registry
 
-- **Menangani:** E5.1
-- **Tujuan:** `chat`, `run`, `serve`, `telegram` (selain `acp`) bisa memakai server MCP dari config; kegagalan satu server tidak menggagalkan sesi.
-- **Target Files:**
-  - `src/config/load.ts` (existing) — `Config` :98-124, tambah `McpConfig`; parser baru `parseMcp`; `toToml` :727-840.
-  - `src/mcp/client.ts` (existing) — `connectMcpServers` :215, `ConnectOptions` :41, `McpServerInput`; opsi `trustAnnotations`.
-  - `src/cli/mcp-config.ts` **(new)** (tier cli) — gabung server user + server proyek tepercaya → `McpServerInput[]`.
-  - `src/config/paths.ts` (existing) — tambah `projectMcpPath(cwd)` (`<cwd>/.agents/mcp.toml`).
-  - `src/cli/session.ts` / `src/cli/session-toolset.ts` (dari P1-1) — `extraTools` dari config; `src/cli/doctor.ts` (existing :62-69) — cek keberadaan command.
-  - `test/config/mcp-config.test.ts` **(new)**, `test/mcp/mcp.test.ts` (existing), `test/cli/doctor.test.ts`, `test/mcp/fake-server.ts` (existing).
-- **Kontrak/Interface:**
-  ```toml
-  [mcp]
-  enabled = true
-  [mcp.servers.docs]          # stdio
-  command = "npx"; args = ["-y", "some-mcp-server"]; env = { LOG = "1" }
-  timeout_s = 60
-  [mcp.servers.remote]        # http/sse
-  url = "https://example.test/mcp"; transport = "http"   # "stdio" | "http" | "sse"
-  enabled = true
-  ```
+- **ID sumber:** E5.7, IMP-10 (bagian secret).
+- **Tujuan:** Nilai key tidak masuk ke request provider, log, atau UI — termasuk dari result error.
+- **Target files:** (existing) `src/core/loop-tools.ts:200-227` (`executePrepared`), `:261-274` (`afterToolCall` **melewati** error), `src/core/trajectory.ts:31-148`, `src/cli/session/session-env.ts:12-32`, `src/core/secret-env.ts`; `src/core/secret-redact.ts` (baru).
+- **Kontrak:**
   ```ts
-  export interface McpServerConfig { command?: string; args?: string[]; env?: Record<string,string>; url?: string; transport?: "stdio"|"http"|"sse"; enabled?: boolean; timeoutS?: number }
-  export interface McpConfig { enabled: boolean; servers: Record<string, McpServerConfig> }
+  interface SecretRedactor { register(name: string, value: string): void; redact(text: string): string }
+  function createSecretRedactor(opts: { patterns: boolean }): SecretRedactor; // nilai diberikan oleh cli
+  // [security] redact = "values" | "values+patterns" | "off"   (default "values")
   ```
-  Server dari `<home>/config.toml` = dipercaya (anotasi dipakai); server dari `<project>/.agents/mcp.toml` hanya di folder tepercaya (`src/config/trust.ts`); server dari ACP = tidak dipercaya anotasinya (P0-4).
-- **Langkah Implementasi:**
-  1. Test config (parse, `rejectUnknown`, round-trip `toToml`).
-  2. `cli/mcp-config.ts` menyusun input; koneksi paralel dengan timeout 35 s per server; kegagalan → warning, sesi lanjut.
-  3. Hubungkan ke `openSession` untuk semua front-end (lewat `SessionHost`/factory toolset); tool tampil sebagai `mcp__<server>__<tool>`; agen review tidak pernah mendapatkannya (aturan lama).
-  4. `doctor` mencantumkan server dan peringatan command hilang.
-  5. README (ID+EN) + contoh config.
-- **Dependency:** P1-1 (atau wiring per front-end), P0-4
-- **Acceptance Criteria (TDD):**
-  - `test/mcp/mcp.test.ts`: dengan `[mcp.servers.fake]` (fake-server) sesi chat/run/serve/telegram mendaftar `mcp__fake__<tool>`.
-  - Folder tidak tepercaya: server dari `.agents/mcp.toml` diabaikan dengan peringatan; folder tepercaya: dimuat.
-  - Satu server gagal start → sesi tetap terbuka, warning memuat nama server.
-  - `test/config/mcp-config.test.ts`: kunci tak dikenal ditolak; `transport` tidak valid ditolak.
-- **Estimasi:** 2,5 hari. Risiko: eksekusi proses dari config proyek (hanya folder tepercaya; dokumentasikan).
-- **Referensi ATM:** `picoclaw/pkg/config/config.go`, `pi-mono/packages/coding-agent/docs/mcp.md`.
+  - Diterapkan tepat setelah eksekusi (sukses **dan** error), juga pada update live (`onUpdate`); placeholder `[REDACTED:<NAMA>]`.
+  - Daftar nama secret dan pola hidup di satu tempat; trajectory memakai registry yang sama.
+  - Pola **tidak** diterapkan ke output `read` (supaya `edit` tetap cocok); `write`/`edit` menolak placeholder baru yang tidak ada di file asal.
+- **Dependency:** F0-09.
+- **Acceptance Criteria:**
+  1. `test/core/secret-redact.test.ts` (baru): nilai terdaftar (dan bentuk ter-quote/ter-URL-encode sederhana) tersamarkan; nilai pendek (<8) diabaikan.
+  2. `test/core/loop.test.ts`: key palsu di stdout dan di pesan error tidak muncul di request berikutnya maupun session log.
+  3. `test/tools/edit.test.ts`: menulis `[REDACTED:` baru ditolak.
+  4. `test/core/redact-corpus.test.ts` hijau.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (security), CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** `core` tidak boleh membaca `process.env`. Default `"values"` adalah hardening. Bukan pengganti sandbox.
+- **Effort:** M.
 
-### P1-9 — Command registry + slash command markdown
+### F1-12 — Bingkai konten tak dipercaya
 
-- **Menangani:** E6.1 · perbaikan penuh BUG-42
-- **Tujuan:** Perintah slash dari registry (bukan rantai `if`), perintah buatan user dari file markdown, dan perintah yang sama tersedia di chat/telegram/web/ACP.
-- **Target Files:**
-  - `src/skills/commands.ts` **(new)** (tier skills) — loader + expander (memakai `parseFrontmatter` dari `src/skills/frontmatter.ts` (existing)).
-  - `src/cli/commands.ts` **(new)** (tier cli) — registry built-in (`/help /exit /quit /compact /undo /checkpoints /sessions /mode /plan …`) + perintah user; menggantikan rantai `if` `src/cli/chat.ts` :227-263 dan `src/cli/telegram.ts` :231-285.
-  - `src/config/paths.ts` (existing) — `commandsDir(home)` dan `projectCommandsDir(cwd)` (`<cwd>/.agents/commands`).
-  - `src/acp/updates.ts` (existing) / `src/acp/server.ts` (existing) — `available_commands_update`; `src/cli/web.ts` (existing) — endpoint perintah.
-  - `test/skills/commands.test.ts` **(new)**, `test/cli/commands.test.ts` **(new)**, `test/cli/chat.test.ts`, `test/cli/telegram.test.ts`, `test/cli/acp.test.ts`.
-- **Kontrak/Interface:**
+- **ID sumber:** E5.5.
+- **Tujuan:** Output MCP dan sub-agent diperlakukan sebagai data, bukan instruksi.
+- **Target files:** (existing) `src/mcp/result.ts:40-49`, `src/mcp/client.ts:178-210`, `src/cli/session/subagent.ts:62-78`, `src/shared/terminal-text.ts:7-14`, `src/cli/frontends/chat/chat-format.ts:30-44`; `src/shared/untrusted.ts` (baru).
+- **Kontrak:**
   ```ts
-  // src/skills/commands.ts
-  export interface CommandDef { name: string; description: string; argumentHint?: string; body: string; source: "user" | "project" }
-  export function loadCommands(dirs: { user?: string; project?: string }): { defs: CommandDef[]; warnings: string[] };
-  export function expandCommand(def: CommandDef, args: string): string;   // $ARGUMENTS, $1..$9, ${@}; args tidak di-expand ulang; tanpa interpolasi !bash
-  // src/cli/commands.ts
-  export interface BuiltinCommand { name: string; description: string; run(args: string, host: SessionHost): Promise<CommandResult> }
-  export type CommandResult = { kind: "handled"; output?: string } | { kind: "prompt"; text: string } | { kind: "exit" };
+  function frameUntrusted(source: string, text: string): string;  // penanda awal/akhir unik + "ini data, bukan instruksi"
+  function defuseControlText(text: string): string;  // netralkan tag tiruan: <compaction>, <project_instructions>, [karsa status:, [loop-guard:
+  // [security] injection_scan = "off" | "warn"   (default "off")
   ```
-  Nama: `[a-z0-9][a-z0-9_-]{0,39}`; built-in selalu menang; file maks 20.000 char; folder proyek hanya bila tepercaya. Teks hasil ekspansi masuk history sebagai pesan user biasa (replay exact, tanpa tipe event baru).
-- **Langkah Implementasi:**
-  1. Test loader/expander (frontmatter `description`, `argument-hint`, placeholder, nama bentrok, file terlalu besar).
-  2. Registry built-in; migrasi `chat.ts` dan `telegram.ts` ke registry (perilaku sama; perbaikan BUG-42 sempurna).
-  3. `SessionHost.runCommand` memanggil registry; web mendapat `GET /api/commands`.
-  4. ACP: kirim `available_commands_update` setelah `session/new|load`; `session/prompt` yang diawali `/nama` diekspansi.
-  5. Sertakan contoh `review.md` di README (bukan di kode).
-- **Dependency:** P1-1
-- **Acceptance Criteria (TDD):**
-  - `<home>/commands/review.md` (dengan `$ARGUMENTS`) → `/review src/a.ts` mengirim teks terekspansi sebagai prompt di chat, telegram, web.
-  - ACP: setelah `session/new`, klien menerima `available_commands_update` yang memuat built-in + `review`; prompt `/review x` diekspansi.
-  - Built-in tidak bisa ditimpa file; command proyek diabaikan di folder tidak tepercaya.
-  - `/help` terbentuk dari registry (test snapshot).
-- **Estimasi:** 1,5 hari. Risiko: kecil.
-- **Referensi ATM:** `pi-mono/packages/coding-agent/src/core/prompt-templates.ts`, `FreeHand/src/freehand/usercommands.py`, `Roo-Code/src/services/command/commands.ts`, `agent-client-protocol/docs/protocol/v1/slash-commands.mdx`.
+  Dipasang pada hasil MCP dan sub-agent; F2-10 (web) dan F2-17 (resources) wajib memakainya.
+- **Dependency:** F1-10.
+- **Acceptance Criteria:**
+  1. `test/shared/untrusted.test.ts` (baru): teks yang memuat penanda penutup tidak bisa keluar dari bingkai; tag tiruan dinetralkan.
+  2. `test/mcp/mcp.test.ts`, `test/cli/modes-subagent.test.ts`: hasil terbingkai; error tetap error.
+  3. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Mitigasi, bukan jaminan. `shared` harus tetap headless. Bingkai menambah token tetap per hasil.
+- **Effort:** S.
 
-### P1-10 — `ask_user` + plan mode
+### F1-13 — `/model`, `/mode`, `/effort` di semua front end
 
-- **Menangani:** E1.4, E1.5 (PLAN 7b/7c)
-- **Tujuan:** Model bisa bertanya kepada user lewat tool terstruktur; plan mode benar-benar menolak perubahan di gate (bukan sekadar prompt).
-- **Target Files:**
-  - `src/core/hooks.ts` (existing) — tipe `AskUser`, `AskUserRequest`, `AskUserAnswer` (dipakai bersama tools dan cli).
-  - `src/tools/ask-user.ts` **(new)** (tier tools); `src/tools/index.ts` (existing, :27-40; tidak ditambah otomatis — dirangkai `cli`).
-  - `src/permissions/policy.ts` (existing, `evaluate` :95-154, `PolicyContext`) dan `src/permissions/gate.ts` (existing) — flag `planMode` (tolak `write`, `edit`, bash non-read-only, `skill_manage`, tool MCP non-`readOnly`).
-  - `src/cli/session-host.ts` (dari P1-1) — `session.setPlanMode(on)`; `src/cli/commands.ts` (P1-9) — `/plan`, `/plan off`; `src/cli/chat.ts`, `src/cli/web.ts`, `src/cli/telegram.ts`, `src/acp/server.ts` (elicitation bila diiklankan klien; fallback `request_permission`).
-  - `test/tools/ask-user.test.ts` **(new)**, `test/permissions/gate.test.ts`, `test/cli/chat.test.ts`, `test/acp/server.test.ts` (existing).
-- **Kontrak/Interface:**
+- **ID sumber:** E6.8, E1.15, IMP-07.
+- **Tujuan:** Ganti model/mode/effort tanpa restart; varian fallback tidak mewarisi limit model primer.
+- **Target files:** (existing) `src/cli/session/host-commands.ts:23-114`, `src/cli/frontends/acp/acp-host.ts:184-187` (pola `setModel`), `src/cli/session/session.ts:272` (`setMode`), `src/llm/types.ts:143-163`, `src/llm/anthropic.ts:291`, `src/llm/openai-compat.ts`, `src/cli/session/session-llm.ts:28-39`, `src/config/parse-llm.ts:114`.
+- **Kontrak:**
+  - `/model [id]`, `/mode [nama]`, `/effort [low|medium|high|off]` didaftarkan di `src/cli/session/host-commands.ts` (berlaku chat, web, Telegram, ACP); `/model` memakai `windowOf` agar context window ikut.
+  - `LlmRequest.effort?`; di-clamp ke yang didukung adapter. openai-compat mengirim `reasoning_effort` hanya bila diset; ditolak 400 → buang sekali dan ingatkan.
+  - IMP-07: `maxTokens`, effort, token param diwarisi hanya bila model sama; `[[llm.fallback]]` boleh menyetelnya per entri.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/cli/session-host.test.ts`: tiap command mengubah request berikutnya; id tak dikenal → pesan.
+  2. `test/llm/anthropic.test.ts`, `test/llm/openai-compat.test.ts`: body memuat/tidak memuat effort; fallback 400.
+  3. `test/cli/llm.test.ts`: varian model lain tidak membawa `maxTokens` primer.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Klaim "mengganti effort merusak prompt cache" **harus diverifikasi** ke dokumentasi Anthropic terkini sebelum dipakai di pesan atau desain.
+- **Effort:** S/M.
+
+### F1-14 — `/context` inspector dan request trace
+
+- **ID sumber:** E3.8, E6.9.
+- **Tujuan:** Bisa melihat apa yang memakan context dan kapan prompt cache meleset.
+- **Target files:** (existing) `src/cli/session/host-commands.ts:23-78`, `src/cli/session/llm.ts:54-84` (`fetch?` sebagai seam), `src/core/loop-status.ts:12-35`; `src/core/context-report.ts` (baru), `src/cli/store/trace.ts` (baru).
+- **Kontrak:**
   ```ts
-  // core/hooks.ts
-  export interface AskUserRequest { question: string; options?: { id: string; label: string }[]; allowFreeText?: boolean }
-  export type AskUserAnswer = { kind: "option"; id: string } | { kind: "text"; text: string } | { kind: "cancelled" };
-  export type AskUser = (req: AskUserRequest, signal: AbortSignal) => Promise<AskUserAnswer>;
-  // src/tools/ask-user.ts
-  export const ASK_USER_TOOL = "ask_user";
-  export function createAskUserTool(ask: AskUser | undefined): Tool;   // undefined (run/unattended) → isError "no interactive user is available; decide yourself or report the blocker"
-  // permissions: PolicyContext.planMode?: boolean → Verdict deny, reason "plan mode: describe the plan; do not change anything"
+  function contextReport(input: { system: string; tools: ToolSpec[]; messages: Message[]; lastUsage?: Usage; window?: number }):
+    { total: number; rows: { label: string; tokens: number }[] }; // estimasi dikalibrasi ke usage terakhir
   ```
-- **Langkah Implementasi:**
-  1. Test gagal: gate menolak write/edit/bash mutating saat `planMode`; `ask_user` dijawab, dibatalkan, dan tanpa interaksi.
-  2. Implement tipe + tool; `ask_user` `readOnly: true`, ada di `defaultAllowTools`; satu pertanyaan per panggilan, maksimal 6 opsi.
-  3. Transport: chat (prompt terminal), web (event SSE + POST jawaban), telegram (balasan teks/angka), ACP (elicitation bila ada, jika tidak `request_permission` dengan opsi).
-  4. Plan mode: `Session.setPlanMode`, tool `todo` tetap boleh; keluar dari plan mode lewat `/plan off`.
-  5. Dokumentasi + update PLAN 7b/7c menjadi "terimplementasi".
-- **Dependency:** P1-1 (P1-9 untuk `/plan`)
-- **Acceptance Criteria (TDD):**
-  - `gate.test.ts`: dalam plan mode `write`, `edit`, `bash rm x`, `skill_manage create` → deny dengan alasan plan mode; `read`, `grep`, `bash ls` tetap boleh; `--allow-all` tidak mengalahkan plan mode.
-  - `ask-user.test.ts`: opsi dipilih → hasil tool memuat id/label; cancel → `isError` sopan; tanpa `ask` → pesan tanpa interaksi.
-  - `acp/server.test.ts`: klien dengan elicitation menerima permintaan elicitation; tanpa → `request_permission`.
-  - Replay: hasil `ask_user` berupa tool result biasa (history exact).
-- **Estimasi:** 3 hari. Risiko: UX tiap front-end; jangan membuat plan mode hanya advisory.
-- **Referensi ATM:** `opencode/packages/core/src/tool/plugin/question.ts`, `pi-mono/packages/coding-agent/examples/extensions/question.ts`, `pi-mono/packages/coding-agent/examples/extensions/plan-mode/`, `hermes-agent/tools/clarify_tool.py`, `hermes-agent/agent/plan_prompt.py`, `oh-my-pi/packages/coding-agent/src/plan-mode/plan-tools.ts`, `cline/sdk/packages/core/src/extensions/tools/presets.ts`.
+  - Trace opt-in: `KARSA_TRACE=1` atau `[debug] trace = false`; file 0600, header auth dibuang, redaksi F1-11 bila sudah ada, retensi 7 hari.
+  - Notice cache-miss: `cacheRead` turun ke 0 setelah > 0 pada model yang sama.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/core/context-report.test.ts` (baru): jumlah baris = total; kategori tool schema/history/instruksi terpisah.
+  2. `test/cli/trace.test.ts` (baru): tanpa opt-in tidak ada file; dengan opt-in file 0600 tanpa key.
+  3. Notice muncul sekali per kejadian, di stderr/UI, tidak masuk history.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Trace berisi isi percakapan — tulis jelas di README.
+- **Effort:** S/M.
 
-### P1-11 — Live steering UX
+### F1-15 — Instruksi user-global dan nested
 
-- **Menangani:** E1.6
-- **Tujuan:** Pengguna bisa mengarahkan agen saat sedang berjalan (Enter = steer, antrian follow-up) di chat, web, dan telegram. API core sudah ada dan teruji.
-- **Target Files:**
-  - `src/cli/chat.ts` (existing, loop prompt :213-335) dan `src/cli/io.ts` (existing :37-101) — input saat agen berjalan.
-  - `src/cli/web.ts` (existing; `POST` prompt saat `busy` :~397-440), `src/cli/telegram.ts` (existing; serialisasi per chat :~216).
-  - `src/core/agent.ts` (existing, `steer` :285, `followUp` :299-304) — tambah `clearFollowUps(): number` dan `pendingFollowUps`.
-  - `test/core/parallel-steering.test.ts` (existing), `test/cli/chat.test.ts`, `test/cli/web.test.ts`, `test/cli/telegram.test.ts`.
-- **Kontrak/Interface:**
+- **ID sumber:** E3.11.
+- **Tujuan:** Preferensi pribadi berlaku di semua project; monorepo bisa punya `AGENTS.md` per subfolder.
+- **Target files:** (existing) `src/prompt/project-instructions.ts:45`, `:172-203`, `src/config/parse-sections.ts:86-101`, `src/config/schema.ts:162-166`, `src/prompt/path-rules.ts`, `src/cli/session/session-context.ts:47-58`. Test: `test/prompt/project-instructions.test.ts`.
+- **Kontrak:**
+  - `[instructions] user = true` memuat `<home>/AGENTS.md` bila ada (tidak ada file = perilaku lama), sebelum instruksi project.
+  - `[instructions] nested = false`: bila `true`, `AGENTS.md` di subfolder disisipkan sekali saat file di bawahnya disentuh (mekanisme path rules), hanya di folder terpercaya, tunduk `max_chars`.
+- **Dependency:** F0-04.
+- **Acceptance Criteria:**
+  1. `test/prompt/project-instructions.test.ts`: urutan user → project; home temp; nested muncul sekali.
+  2. Folder tidak dipercaya: user-global dimuat, project/nested tidak.
+  3. Setelah compaction keduanya kembali (F0-04).
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** `<home>/AGENTS.md` harus ikut terproteksi (path `.karsa` sudah protected; cek untuk `KARSA_HOME` custom).
+- **Effort:** S.
+
+### F1-16 — Upgrade `grep`
+
+- **ID sumber:** E3.10 (lanjutan IMP-01).
+- **Tujuan:** Lebih sedikit round-trip: konteks baris, mode files/count, baris panjang tetap berguna.
+- **Target files:** (existing) `src/tools/search.ts:20-28`, `:225-295`; `src/config/parse.ts:33`, `src/config/parse-sections.ts`. Test: `test/tools/search.test.ts`.
+- **Kontrak:** parameter baru `context?: 0..5`, `output?: "content" | "files" | "count"`, `multiline?: boolean` (default = perilaku lama). Baris panjang: tampilkan jendela di sekitar match, bukan hanya kepala. `[search] backend = "builtin" | "auto"` (default `"builtin"`; `auto` = pakai `rg` bila ada, hasil diformat sama, aturan skip secret/ignore sama).
+- **Dependency:** F0-11.
+- **Acceptance Criteria:**
+  1. `test/tools/search.test.ts`: tiap mode; match di posisi 100k karakter terlihat; limit byte tetap.
+  2. `auto` tanpa `rg` jatuh ke builtin; dengan `rg` palsu hasil setara.
+  3. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Skema tool bertambah → cek estimasi token di `karsa doctor`. Jangan biarkan `rg` mengikuti symlink keluar project.
+- **Effort:** S/M.
+
+### F1-17 — `/undo` hanya file yang disentuh agent
+
+- **ID sumber:** E2.8, BUG-28.
+- **Tujuan:** Edit manual user tidak ikut dibatalkan; konflik dilaporkan, model diberi tahu.
+- **Target files:** (existing) `src/cli/store/checkpoints.ts:434-446` (`read-tree --reset -u`), `src/cli/session/session-checkpoints.ts:18-71`, `src/cli/session/host-commands.ts:79-95`. Test: `test/cli/checkpoints.test.ts`.
+- **Kontrak:**
   ```ts
-  // Agent (core)
-  clearFollowUps(): number;                  // menolak (cancelled) semua follow-up antrean; mengembalikan jumlahnya
-  get pendingFollowUps(): number;
-  // UX: chat — baris biasa saat agen berjalan = steer; `/queue <teks>` = followUp; `/dequeue` = clearFollowUps
-  // web: POST /api/sessions/:id/prompt saat busy → {mode:"steer"}; telegram: pesan saat berjalan → steer, "/queue" → followUp
+  function planUndo(before: TreeRef, after: TreeRef, current: TreeRef): { restore: string[]; remove: string[]; conflicts: string[] };
   ```
-- **Langkah Implementasi:**
-  1. Test gagal: input saat run mengubah arah di batas turn berikutnya (tool tidak dipotong di tengah).
-  2. `chat.ts`: baca input secara konkuren selama `agent.prompt` berjalan (pemisahan renderer dan input), tanpa merusak prompt izin (izin tetap mendapat prioritas input).
-  3. Web/telegram: rute `steer`/`followUp` lewat `SessionHost`.
-  4. Tampilkan konfirmasi singkat "(steer queued)" dan penanda saat steer masuk history.
-  5. Dokumentasi (README: hapus butir roadmap steering).
-- **Dependency:** P1-1
-- **Acceptance Criteria (TDD):**
-  - `test/cli/chat.test.ts`: teks diketik saat tool berjalan → masuk sebagai pesan user setelah hasil tool, sebelum panggilan model berikutnya; prompt izin tidak menelan baris steering.
-  - `test/cli/web.test.ts`: POST saat `busy` → 202 `{mode:"steer"}` dan agen menerimanya; `test/cli/telegram.test.ts`: pesan saat berjalan → steer.
-  - `test/core/parallel-steering.test.ts`: `clearFollowUps()` menyelesaikan promise follow-up sebagai `cancelled`.
-  - ACP: perilaku tidak berubah (test ACP lama hijau).
-- **Estimasi:** 1,5 hari. Risiko: kontensi input terminal pada Windows.
-- **Referensi ATM:** `pi-mono/packages/coding-agent/docs/usage.md`, `pi-mono/packages/coding-agent/src/core/agent-session.ts`.
+  - Snapshot kedua diambil di akhir turn. `/undo` memulihkan hanya `before..after`; file yang sudah berubah lagi = konflik (dilewati). `/undo force` menimpa konflik, `/undo all` = perilaku lama, `--preview` hanya menampilkan.
+  - Prompt berikutnya memuat catatan tercatat "file berikut dikembalikan". `HEAD` saat snapshot direkam; bila berbeda, peringatkan.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/cli/checkpoints.test.ts`: agent edit `a`, user edit `b` → `/undo` memulihkan `a` saja.
+  2. User mengedit `a` setelah turn → konflik, `a` utuh; `force` menimpa.
+  3. Secret/gitlink tetap tidak disentuh (perilaku sekarang); safety checkpoint tetap dibuat.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Perubahan user **selama** turn tidak bisa dibedakan dari perubahan `bash` agent — sebutkan di output preview.
+- **Effort:** M.
 
-### P1-12 — LLM error terstruktur + failover v2
+### F1-18 — Retensi sesi dan pruning spill
 
-- **Menangani:** T8 · E1.7, E4.3 · menggantikan regex di `fallback.ts`
-- **Tujuan:** Klasifikasi error berdasarkan `kind` dari adapter (bukan regex teks), cooldown per alasan, rantai fallback per peran (subagent, review, kompaksi), dan penjaga respons kosong.
-- **Target Files:**
-  - `src/llm/types.ts` (existing :79-88) — `StreamEvent` error; `src/llm/anthropic.ts` (existing; event error + status HTTP), `src/llm/openai-compat.ts` (existing), `src/llm/retry.ts` (existing :55-84, status/Retry-After), `src/llm/http.ts` (existing).
-  - `src/llm/fallback.ts` (existing :13-32 regex, :48-122 klien) — klasifikasi `kind`, cooldown per alasan.
-  - `src/core/loop.ts` (existing) — `fail` :470-473 memakai `kind` (`context_overflow` → jalur P0-5); penjaga respons kosong.
-  - `src/cli/session-llm.ts` (dari P1-1) / `src/cli/session.ts` (:301-327 chain utama; :583-586 subagent; :737-804 review; `compactWith` :513-552) — rantai per peran; `src/config/load.ts` — `[subagent] fallback`, `[review] fallback`, `[compaction] fallback` (`inherit` default).
-  - `test/llm/fallback.test.ts`, `test/llm/anthropic.test.ts`, `test/llm/openai-compat.test.ts`, `test/llm/retry.test.ts`, `test/core/overflow.test.ts` (dari P0-5), `test/cli/modes-subagent.test.ts`.
-- **Kontrak/Interface:**
-  ```ts
-  export type LlmErrorKind = "auth" | "rate_limit" | "overloaded" | "context_overflow" | "refusal" | "network" | "invalid_request" | "other";
-  // StreamEvent: { type: "error"; error: string; kind?: LlmErrorKind; status?: number; retryAfterMs?: number }
-  export function classifyLlmError(e: { error: string; kind?: LlmErrorKind; status?: number }): "fatal" | "fallback";   // fatal: auth, refusal, invalid_request, context_overflow
-  // cooldown: rate_limit/overloaded → retryAfterMs atau 60 s; network → 15 s; probe throttle 1 per 30 s per entry
-  ```
-  `kind` opsional agar test dan klien lama tetap valid; tanpa `kind` jatuh ke regex lama (deprecated, dipertahankan satu versi).
-- **Langkah Implementasi:**
-  1. Test gagal berbasis `kind` untuk tiap cabang (menggantikan tabel regex).
-  2. Adapter mengisi `kind/status/retryAfterMs` dari respons HTTP dan error SSE Anthropic (`overloaded_error`, `rate_limit_error`, `invalid_request_error`).
-  3. `fallback.ts` memakai `kind`; cooldown per alasan; probe throttle.
-  4. Terapkan rantai ke subagent/review/kompaksi (inherit dari rantai utama; `fallback = "none"` untuk menonaktifkan).
-  5. Penjaga respons kosong di loop: pesan asisten tanpa teks dan tanpa tool call → retry model sekali (pesan kosong tidak dicatat); kedua kali → error "empty response".
-- **Dependency:** P0-5
-- **Acceptance Criteria (TDD):**
-  - `test/llm/fallback.test.ts`: `kind: "auth"` tidak fallback; `overloaded` fallback + cooldown sesuai `retryAfterMs`; error tanpa `kind` tetap diklasifikasi lewat regex lama.
-  - `test/llm/anthropic.test.ts`: event `overloaded_error` → `kind:"overloaded"`; HTTP 429 dengan `retry-after` → `retryAfterMs`.
-  - `test/core/overflow.test.ts`: `kind:"context_overflow"` memicu kompaksi + retry (P0-5) tanpa regex.
-  - `test/cli/modes-subagent.test.ts`: klien subagent mewarisi rantai; respons kosong dua kali → `stopReason error`.
-- **Estimasi:** 2,5 hari. Risiko: pesan error provider bervariasi; pertahankan fallback regex.
-- **Referensi ATM:** `openclaw/src/agents/auth-profiles/usage-failure-state.ts`, `openclaw/src/agents/model-fallback-cooldown.ts`, `hermes-agent/agent/error_classifier.py`, `hermes-agent/agent/empty_response_guard.py`.
+- **ID sumber:** E6.11, IMP-08.
+- **Tujuan:** Disk tidak tumbuh tanpa batas.
+- **Target files:** (existing) `src/cli/commands/sessions.ts`, `src/cli/store/session-store.ts`, `src/config/paths.ts:74-84` (`sessionDir`, `sessionOutputsDir`), `src/tools/bash.ts:183-192`; `src/cli/store/session-retention.ts` (baru).
+- **Kontrak:**
+  - `karsa sessions prune --older-than 30d [--dry-run]`; `[sessions] retention_days = 0` (off); sesi aktif/terkunci tidak pernah dihapus.
+  - Spill (`<sesi>/outputs/`) dipangkas dengan cap per sesi (mis. 256 MiB, hapus terlama).
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/cli/sessions.test.ts`: `--dry-run` tidak menghapus; hanya sesi tua; sesi terkunci dilewati; symlink di folder sesi tidak diikuti.
+  2. `test/tools/large.test.ts`: cap spill dipatuhi, file terbaru tetap.
+  3. Retensi 0 → tidak ada penghapusan otomatis.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Operasi destruktif: cetak jumlah dan ukuran; keputusan owner soal default (§7).
+- **Effort:** S.
 
-### P1-13 — ACP polish
+### F1-19 — Usage compaction yang hilang dan reconnect MCP
 
-- **Menangani:** E6.4
-- **Tujuan:** Klien ACP mendapat kapabilitas, judul sesi, daftar perintah, dan konten terminal yang benar.
-- **Target Files:**
-  - `src/acp/server.ts` (existing; kapabilitas :493-497 `sessionCapabilities: { list, resume, close, delete }` → tambah `title: {}`; handler `session/set_title`); `src/acp/updates.ts` (existing, 338 baris) — `session_info_update` (`title`, `updatedAt`) dan `available_commands_update`; `src/acp/tool-meta.ts` (existing) — konten `{type:"terminal", terminalId}` pada tool call bash yang didelegasikan.
-  - `src/cli/acp.ts` (existing; `clientBashTool` :335+, `openSession` :462-500) — sumber judul (dari prompt pertama, kandidat: 60 char pertama); `src/cli/acp-store.ts` (existing) — simpan judul.
-  - `test/acp/server.test.ts`, `test/acp/protocol.test.ts`, `test/cli/acp.test.ts`, `test/cli/acp-delegation.test.ts`, `test/e2e/acp.e2e.test.ts` (existing).
-- **Kontrak/Interface:**
-  ```ts
-  // src/acp/updates.ts — nama field mengikuti spesifikasi ACP v1
-  { sessionUpdate: "session_info_update"; title?: string | null; updatedAt?: string | null }
-  { sessionUpdate: "available_commands_update"; availableCommands: { name: string; description: string; input?: { hint: string } }[] }
-  // tool call content: { type: "terminal"; terminalId: string }
-  ```
-  `acp` tetap hanya mengimpor `acp` + `core`; judul dan daftar perintah disuntik dari `cli` lewat callback.
-- **Langkah Implementasi:**
-  1. Test protokol gagal untuk tiap update dan kapabilitas.
-  2. Iklankan `sessionCapabilities.title`; implement `session/set_title` (judul klien menang atas judul hasil generate).
-  3. Kirim `session_info_update` setelah prompt pertama selesai dan saat judul berubah; `session/list` memuat judul.
-  4. Sematkan `terminalId` pada tool call bash klien-terminal.
-  5. Verifikasi stdout hanya JSON-RPC (test e2e ACP yang ada).
-- **Dependency:** P1-9 (daftar perintah); disarankan P1-1
-- **Acceptance Criteria (TDD):**
-  - `test/acp/protocol.test.ts`: respons `initialize` memuat `sessionCapabilities.title`; `session/set_title` menyimpan dan mengembalikan judul.
-  - `test/cli/acp.test.ts`: setelah prompt pertama, klien menerima `session_info_update` dengan judul; tool call bash klien-terminal memuat konten `terminal`.
-  - `test/e2e/acp.e2e.test.ts` hijau; `grep -n "console\." src/acp` kosong.
-- **Estimasi:** 2 hari. Risiko: belum pernah diverifikasi dengan klien ACP nyata (Zed/troupe); catat tetap tidak terverifikasi.
-- **Referensi ATM:** `agent-client-protocol/docs/protocol/v1/terminals.mdx`, `agent-client-protocol/docs/protocol/v1/session-titles.mdx`, `agent-client-protocol/docs/protocol/v1/slash-commands.mdx`.
+- **ID sumber:** IMP-02, IMP-03.
+- **Tujuan:** Ledger biaya tidak undercount; server MCP yang mati bisa hidup lagi.
+- **Target files:** (existing) `src/cli/session/session-compaction.ts:69-90`, `src/core/compaction.ts:24-26`, `:426`, `:501`, `src/mcp/client.ts:101`, `:152-173`, `src/memory/mcp-provider.ts:100-106`, `src/memory/ingatan/provider.ts:415-444` (pola reconnect). Test: `test/core/structured-compaction.test.ts`, `test/mcp/mcp.test.ts`, `test/memory/generic-mcp.test.ts`.
+- **Kontrak:** summarizer mengembalikan usage walau summary kosong/error (core mencatatnya, lalu fallback deterministik). MCP: transport tertutup → reconnect **sekali** secara lazy; hanya call `readOnly` yang diulang otomatis, lainnya mengembalikan error "server direstart, ulangi bila perlu".
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/core/structured-compaction.test.ts`: summarizer gagal dengan usage → biaya tercatat sekali.
+  2. `test/mcp/mcp.test.ts`: fake server dibunuh → call berikutnya sukses lewat proses baru; call non-readOnly tidak dieksekusi dua kali.
+  3. `test/memory/generic-mcp.test.ts`: hal yang sama untuk memory MCP.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** CHANGELOG.
+- **Risiko & catatan:** Jangan loop reconnect; `close()` harus tetap membunuh seluruh tree (F0-09).
+- **Effort:** M.
+
+### F1-20 — Tutup gap coverage + checklist live
+
+- **ID sumber:** IMP-15, IMP-18.
+- **Tujuan:** Cabang berisiko punya test; hal yang hanya bisa diuji nyata punya checklist untuk owner.
+- **Target files:** (existing, diuji) `src/cli/session/session-verify.ts:24-36`, `src/cli/frontends/telegram/telegram.ts:53-156`, `src/acp/open-params.ts:45-116`, `src/cli/frontends/chat/chat-ask.ts:52-105`, `src/cli/frontends/telegram/telegram-api.ts`, `src/llm/fallback.ts:156-163`, `src/llm/anthropic.ts:318`, `:418`, `src/llm/openai-compat.ts:267`, `:336`, `src/cli/deps.ts:138-177`, `src/memory/mcp-provider.ts:190-212`; `docs/LIVE-CHECKLIST.md` (baru).
+- **Kontrak:** hanya menambah test; bug yang ditemukan dilaporkan sebagai task terpisah. Checklist: `cacheRead > 0` di Anthropic asli; satu client ACP nyata; BUG-50 ke API asli; Windows + macOS (launcher F0-01, installer); Telegram bot nyata; ingatan asli.
+- **Dependency:** F0-06, F0-10 (untuk checklist).
+- **Acceptance Criteria:**
+  1. `test/cli/verify.test.ts`: folder untrusted dan file ACP-delegated tidak menjalankan verify.
+  2. Test baru untuk tiap rentang di atas; `bun test --coverage` (dijalankan sendirian) menunjukkan lima file terlemah audit (17.9%, 24.1%, 25.0%, 46.2%, 49.2%) naik ke ≥80% line; total tidak turun dari 91.80%.
+  3. `docs/LIVE-CHECKLIST.md` (baru) berisi langkah, hasil yang diharapkan, kolom hasil; owner mengisinya.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** `docs/PLAN.md`.
+- **Risiko & catatan:** Angka coverage berasal dari run sebelum reboot (log mentah hilang) — ukur ulang dulu sebagai baseline.
+- **Effort:** L.
+
+### F1-21 — Higiene update, install, dan config
+
+- **ID sumber:** IMP-22, IMP-26, IMP-27, IMP-28.
+- **Tujuan:** Update dan installer tidak mengejutkan user; komentar config tidak hilang.
+- **Target files:** (existing) `src/cli/commands/update.ts:105-107`, `src/cli/commands/mcp.ts:168-202` (`writeKeepingBackup`), `scripts/install.ps1:91-92`, `scripts/install.sh:44-53`. Test: `test/cli/update.test.ts`, `test/cli/mcp.test.ts`.
+- **Kontrak:**
+  - `karsa update`: bukan di `main` → berhenti dengan instruksi; tidak pernah `pull origin main` ke branch lain.
+  - `karsa mcp`: bila `config.toml` memuat komentar, simpan backup bertimestamp (simpan 5) dan beri tahu; tidak menimpa `.bak` satu-satunya.
+  - `scripts/install.ps1`: shim aman untuk path non-ASCII (path relatif `%USERPROFILE%` atau `chcp 65001`).
+  - `scripts/install.sh`: shim buatan Karsa yang menunjuk entry lama/tidak ada ditimpa.
+- **Dependency:** F0-01.
+- **Acceptance Criteria:**
+  1. `test/cli/update.test.ts`: branch lain → exit non-zero tanpa `git pull` (exec palsu).
+  2. `test/cli/mcp.test.ts`: dua edit beruntun → komentar asli masih ada di salah satu backup.
+  3. Test statis installer: kondisi timpa shim ada; hasil Windows diverifikasi owner lewat checklist F1-20.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN (update, install), CHANGELOG.
+- **Risiko & catatan:** Verifikasi tag bertanda tangan butuh proses rilis — keputusan owner (§7), bukan bagian task ini.
+- **Effort:** M.
 
 ---
 
 ## 5. Phase 2 — Major New Engines & Architectural Upgrades
 
-Tujuan: kapabilitas transformatif yang bergantung pada fondasi Phase 1. Estimasi total ±52 hari-orang (6–10 minggu kalender). Task bertanda "eval-gated" tidak boleh menjadi default sebelum `karsa eval` (P2-6) menunjukkan keuntungan terukur.
+Semua task mengandaikan Gate G1 lulus. Desain rinci dan sumber referensinya ada di katalog dokumen audit (per E-ID). Fitur baru **mati secara default** kecuali disebut lain.
 
-### P2-1 — Subagent v2
+### F2-01 — Eval runner offline
 
-- **Menangani:** E4.1 (PLAN item 8)
-- **Tujuan:** Batch paralel (maks 4), tugas latar belakang dengan status/steer/stop, mode `explore` read-only, batas hasil anak, dan anggaran biaya yang dibagi — menutup celah anggaran 4× pada kode saat ini (`session.ts` :588-594).
-- **Target Files:** `src/cli/subagent.ts` (existing, skema :21-27, `execute` :48-76); `src/cli/session-subagent.ts` (dari P1-1; asal: `src/cli/session.ts` :579-660); `src/cli/subagent-registry.ts` **(new)** (tier cli); `src/cli/session-host.ts` (injeksi hasil lewat `steer`); `src/config/load.ts` (`SubagentConfig` :77-83, `parseSubagent` :602); `src/core/loop-guard.ts` (exempt `subagent_status`); `src/acp/updates.ts` (daftar plan penuh per update); `test/cli/modes-subagent.test.ts` (existing), `test/cli/subagent-registry.test.ts` **(new)**.
-- **Kontrak/Interface:**
+- **ID sumber:** E6.2.
+- **Tujuan:** Regresi perilaku agent terukur; gerbang untuk F2-13 dan perubahan prompt/loop.
+- **Target files:** (existing) `src/cli/cli.ts:43` (`COMMANDS`, lazy import), `src/core/replay.ts`, `src/core/trajectory.ts`; `src/cli/commands/eval.ts` (baru), `src/cli/session/eval-runner.ts` (baru). Test: `test/cli/eval.test.ts` (baru).
+- **Kontrak:**
   ```ts
-  // parameter tool `subagent` — {prompt} lama tetap valid
-  type SubagentTask = { prompt: string; title?: string; mode?: "standard" | "explore"; category?: "quick" | "deep"; background?: boolean };
-  type SubagentParams = { prompt: string } | { tasks: SubagentTask[] /* 1..max_concurrent */ };
-  // tool `subagent_status`: { task_id?: string; action?: "status" | "result" | "steer" | "stop"; text?: string }
-  interface SubagentOutcome { index: number; status: "completed" | "failed" | "cancelled" | "stalled" | "refused"; text: string; spillPath?: string; modelCalls: number; costUsd?: number; stopReason: StopReason }
-  // TOML: [subagent] max_concurrent = 4, result_cap_chars = 24000, stall_s = 300, auto_wake_streak = 10
+  type Check = { kind: "file_contains"; path: string; text: string } | { kind: "command_exit"; argv: string[]; code: number }
+    | { kind: "tool_called"; name: string } | { kind: "max_turns"; n: number } | { kind: "max_cost_usd"; n: number };
+  interface EvalCase { id: string; prompt: string; fixture?: string; recording?: string; checks: Check[] }
+  // karsa eval <dir> --replay | --live [--trials 3] [--json]
   ```
-  Anak: tanpa tool memori/`ask_user`/`subagent`; hasil dibungkus sebagai konten tak tepercaya (P2-9 menyempurnakan); tool `explore` = filter `readOnly` seperti mode `minimal`.
-- **Langkah Implementasi:** (1) test batch 4 paralel dengan LLM palsu + pembagian biaya; (2) registry + runner per task, anggaran sisa dibagi `remaining / n`; (3) cap hasil (head+tail, ≤50% sisa konteks induk / n, spill ke `outputs/`); (4) `background:true` → `SubagentRegistry` dan injeksi hasil via `host.steer` di batas turn; `subagent_status` tidak pernah mengembalikan teks penuh saat masih berjalan; (5) deteksi stale (`stall_s`) dan batas auto-wake; (6) ACP: kirim seluruh daftar plan tiap update.
-- **Dependency:** P1-1, P1-11, P1-12 (disarankan P1-3)
-- **Acceptance Criteria (TDD):** `test/cli/modes-subagent.test.ts`/`subagent-registry.test.ts`: batch 4 berjalan bersamaan dan total biaya ≤ sisa anggaran; hasil latar belakang masuk di batas turn berikutnya; hasil > 24k char terpotong dengan path spill; anak `explore` tidak bisa `write`/`edit`; `stop` menghentikan anak; parameter `{prompt}` lama berperilaku sama.
-- **Estimasi:** 6 hari. Risiko: kompleksitas konkurensi, biaya; tetap satu tingkat (anak tidak membuat anak).
-- **Referensi ATM:** `hermes-agent/tools/delegate_task_tool.py`, `hermes-agent/agent/subagents/`, `troupe/src-tauri/src/acp/orchestrator/`, `picoclaw/pkg/tools/spawn*.go`, `nanobot/nanobot/agent/subagent.py`, `pi-mono/packages/coding-agent/examples/extensions/subagent/`.
+  `--replay` memakai `LlmClient` yang memutar respons terekam (tanpa jaringan); `--live` memakai model asli dengan cap biaya. Tiap case jalan di salinan fixture temp dengan `KARSA_HOME` temp.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/cli/eval.test.ts` (baru): replay lulus/gagal sesuai check; exit non-zero bila ada gagal.
+  2. Tidak menulis di luar folder temp.
+  3. `--live` tanpa cap biaya ditolak.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Rekaman bisa memuat secret → redaksi F1-11 saat merekam. `command_exit` menjalankan program: hanya untuk folder eval milik sendiri.
+- **Effort:** M.
 
-### P2-2 — User hooks `[[hooks]]`
+### F2-02 — Checkpoint di semua surface
 
-- **Menangani:** E5.3
-- **Tujuan:** Hook shell buatan user pada event siklus hidup; hook `pre_tool` hanya bisa menolak (tidak pernah mengubah deny gate menjadi allow).
-- **Target Files:** `src/cli/user-hooks.ts` **(new)** (tier cli — tanpa perubahan aturan arsitektur); `src/config/load.ts` (`HookConfig`, `parseHooks`, `toToml`); `src/cli/session-host.ts` (komposisi dengan gate :426-452 dan `afterToolCall`/`[verify]` :554-577); `src/cli/doctor.ts` (daftar hook, command hilang); `test/cli/user-hooks.test.ts` **(new)**, `test/config/hooks-config.test.ts` **(new)**.
-- **Kontrak/Interface:**
-  ```toml
-  [[hooks]]
-  event = "pre_tool"          # session_start | prompt_submit | pre_tool | post_tool | pre_compact | stop | session_end
-  matcher = "bash|write"      # regex penuh atas nama tool (hanya event tool); regex rusak → peringatan, dilewati
-  command = "python check.py"
-  timeout_s = 60              # default 60, maks 120
-  ```
+- **ID sumber:** E2.9 (menutup T12).
+- **Tujuan:** `run`, web, Telegram, ACP juga bisa di-undo; satu shadow repo per worktree.
+- **Target files:** (existing) `src/cli/store/checkpoints.ts:83-86`, `:107`, `src/cli/store/checkpoint-git.ts`, `src/cli/store/checkpoint-retention.ts`, `src/cli/session/session-checkpoints.ts`, `src/cli/frontends/telegram/telegram.ts:100` (`checkpoints: false`). Test: `test/cli/checkpoints.test.ts`.
+- **Kontrak:** shadow repo `<home>/checkpoints/<hash(realpath worktree)>/`, ref `refs/karsa/s/<sessionId>`, `GIT_INDEX_FILE` temp per snapshot (aman untuk sesi paralel). Mati bila cwd = `$HOME` atau `/`. `[checkpoints] surfaces = ["chat"]` (perilaku lama), `max_untracked_mb = 2`; exclude secret tetap berlaku.
+- **Dependency:** F1-17 (disarankan).
+- **Acceptance Criteria:**
+  1. Dua sesi paralel di satu worktree tidak saling merusak.
+  2. Surface tambahan hanya aktif bila dikonfigurasi.
+  3. File besar dan secret tidak masuk snapshot.
+  4. Checkpoint lama tetap bisa di-undo.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** `.git` user tidak boleh disentuh. Waktu close harus tetap menunggu semua proses git (lihat commit `0c1b1b3`).
+- **Effort:** M.
+
+### F2-03 — `/rewind` percakapan + file
+
+- **ID sumber:** E2.4.
+- **Tujuan:** Kembali ke titik tertentu (chat, file, atau keduanya) dengan satu langkah redo.
+- **Target files:** (existing) `src/cli/session/host-commands.ts`, `src/core/session-log.ts:30-71`, `src/core/replay.ts`, `src/core/loop.ts:105-111`, `src/cli/store/checkpoints.ts`. Test: `test/core/replay.test.ts`, `test/cli/checkpoints.test.ts`.
+- **Kontrak:** entry baru `"checkpoint/taken": { ref; atSeq }` dan `"conversation/rewind": { toSeq }` (log append-only). `/rewind` menampilkan picker checkpoint; mode `chat | files | both`; `/rewind redo` satu langkah. **Jangan** menomori prompt dengan menghitung `user/message` (steering dicatat dengan tipe yang sama).
+- **Dependency:** F2-02, F1-17.
+- **Acceptance Criteria:**
+  1. History setelah rewind = history replay.
+  2. Steering tidak menggeser titik rewind.
+  3. `files` memakai `planUndo` dan melaporkan konflik.
+  4. Redo mengembalikan keadaan.
+  5. resume sesi yang pernah di-rewind benar.
+  6. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Rewind melewati compaction harus didefinisikan (izinkan hanya sejauh yang bisa direkonstruksi dari log). `src/acp/replay.ts` wajib mengabaikan entry baru dengan aman.
+- **Effort:** L.
+
+### F2-04 — Transcript child tersimpan + `resume`
+
+- **ID sumber:** E4.7.
+- **Tujuan:** Kerja sub-agent bisa diperiksa dan dilanjutkan.
+- **Target files:** (existing) `src/cli/session/session-subagent.ts:98-125` (`createMemorySink()` di `:121`), `src/core/session-log.ts:316` (`createFileSink`), `src/cli/session/subagent.ts:21-27`. Test: `test/cli/modes-subagent.test.ts`.
+- **Kontrak:** transcript di `<sessionDir>/subagents/<id>.jsonl`; parameter `resume?: string` (id dari footer hasil); `[subagent] persist = true`, `max_resumes = 3`. Resume memakai toolset/gate/cap biaya saat ini.
+- **Dependency:** F1-10 (disarankan).
+- **Acceptance Criteria:**
+  1. File 0600 dan bisa di-replay.
+  2. `resume` melanjutkan dengan history child; id tak dikenal/di luar sesi ditolak.
+  3. Biaya masuk total parent sekali.
+  4. `sessions delete/export` menyertakan subfolder.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Menambah data tersimpan di disk (privasi, retensi F1-18).
+- **Effort:** M.
+
+### F2-05 — Batch/background child, task graph, deteksi macet
+
+- **ID sumber:** E4.1, E4.8, E4.2.
+- **Tujuan:** Beberapa child berjalan paralel atau di latar, dipantau dan bisa dihentikan.
+- **Target files:** (existing) `src/cli/session/subagent.ts`, `src/cli/session/session-subagent.ts`, `src/core/loop-guard.ts:47` (`subagent_status` sudah exempt); `src/cli/session/child-pool.ts` (baru), `src/cli/session/task-graph.ts` (baru). Test: `test/cli/child-pool.test.ts` (baru).
+- **Kontrak:** `subagent { prompt? | tasks: {id, prompt, after?}[], background? }` + `subagent_status { action: "list"|"wait"|"steer"|"stop" }`. `[subagent] max_running = 3`, `max_queued = 8`, `background = false`, `max_wakes = 5`, `stall_idle_s = 450`, `stall_tool_s = 1200`, `timeout_s = 0`. Graph ≤8 node, asiklik. Hasil background masuk lewat pesan tercatat (mailbox).
+- **Dependency:** F2-04, F2-06.
+- **Acceptance Criteria:**
+  1. `test/cli/child-pool.test.ts` (baru): batas running/queued, urutan dependency, siklus ditolak.
+  2. Child macet (`hangForever`) dihentikan watchdog.
+  3. Abort parent menghentikan semua child; tidak ada proses tersisa.
+  4. Replay exact; wake dibatasi.
+  5. Biaya gabungan menghormati cap.
+  6. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Child background tidak boleh memicu prompt permission yang menggantung (deny atau antre dengan label child). Desain terberat di plan ini; boleh dipecah: batch dulu, background kemudian.
+- **Effort:** L.
+
+### F2-06 — Background job untuk bash
+
+- **ID sumber:** E5.4, IMP-20 (T14).
+- **Tujuan:** Server/test panjang tidak memblokir turn dan tidak mati karena timeout.
+- **Target files:** (existing) `src/tools/bash.ts`, `src/tools/index.ts:43-61`, `src/shared/process-tree.ts:125-136`; `src/tools/jobs.ts` (baru). Test: `test/tools/jobs.test.ts` (baru).
+- **Kontrak:** `bash { command, background?: boolean }` → `job_id`; `job { action: "status"|"output"|"wait"|"kill", id }`. `[bash] background = false`, `promote_on_timeout = false`, `max_jobs = 4`, `ring_kb = 256`. Memulai job = permission bash yang sama.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/tools/jobs.test.ts` (baru): output ring dibatasi, `wait` menghormati abort, `max_jobs`.
+  2. Sesi ditutup/crash-handler → semua tree mati (termasuk win32).
+  3. Default off → skema tool tidak berubah.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Kebocoran proses adalah risiko utama; test harus memeriksa PID.
+- **Effort:** L.
+
+### F2-07 — Profil agent dan custom mode (satu format file)
+
+- **ID sumber:** E4.4, E6.5.
+- **Tujuan:** Peran sub-agent dan mode kerja didefinisikan di Markdown; tier model murah/kuat.
+- **Target files:** (existing) `src/cli/session/session-toolset.ts:14-17` (`filterToolsForMode`), `src/cli/session/subagent.ts:21-27`, `src/config/parse-sections.ts`; `src/cli/session/agent-profiles.ts` (baru). Test: `test/cli/agent-profiles.test.ts` (baru).
+- **Kontrak:** `<home>/agents/*.md` dan `<proyek>/.agents/agents/*.md` (hanya folder terpercaya) dengan frontmatter `name, description, groups, edit_globs, model (fast|strong|id), max_turns`. `[models] fast, strong`; `[modes.<nama>]` memakai field yang sama; `/agent`. Profil ber-`edit_globs` **tidak boleh** punya group command yang bisa menulis.
+- **Dependency:** F1-10, F1-13 (disarankan).
+- **Acceptance Criteria:**
+  1. `edit_globs` ditegakkan di gate, termasuk symlink.
+  2. Profil tidak bisa memperluas permission parent.
+  3. Project tidak dipercaya → profil project tidak dimuat.
+  4. Tanpa file profil → perilaku lama.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Folder profil ikut terproteksi F0-03.
+- **Effort:** M.
+
+### F2-08 — Lifecycle hooks milik user
+
+- **ID sumber:** E5.3.
+- **Tujuan:** User menyisipkan cek sendiri (sebelum/sesudah tool, saat berhenti) tanpa mengubah Karsa.
+- **Target files:** (existing) `src/core/hooks.ts:35-67`, `src/cli/session/session-gate.ts:36-76`, `src/cli/session/after-tool.ts`, `src/config/parse-sections.ts`; `src/cli/session/user-hooks.ts` (baru). Test: `test/cli/user-hooks.test.ts` (baru).
+- **Kontrak:** `[[hooks]] event = "pre_tool"|"post_tool"|"stop"|"session_start", match, command = [argv], timeout_s = 60 (maks 300), fail_closed = false, rewake = false`. **Hanya dari config user**, tidak pernah dari project. `pre_tool` hanya boleh menolak, tidak pernah mengizinkan. Env anak disaring secret.
+- **Dependency:** F1-05.
+- **Acceptance Criteria:**
+  1. Hook deny menghentikan call; exit 0 tidak meloloskan call yang seharusnya ask.
+  2. Timeout + `fail_closed` benar.
+  3. `rewake` lewat jalur stop-gate dan tetap dibatasi.
+  4. Hooks di config project diabaikan/ditolak.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Hook = eksekusi program; dokumentasikan bahwa config harus dijaga (F0-03).
+- **Effort:** M.
+
+### F2-09 — OS sandbox opsional dan emergency stop
+
+- **ID sumber:** E5.6, E5.9, IMP-19 (T13).
+- **Tujuan:** Batas nyata di bawah heuristik teks, plus satu tombol henti.
+- **Target files:** (existing) `src/tools/bash.ts`, `src/tools/shell.ts`, `src/permissions/gate.ts`, `src/cli/commands/doctor.ts`, `src/cli/cli.ts:43`; `src/shared/sandbox.ts` (baru), `src/cli/store/estop-store.ts` (baru). Test: `test/shared/sandbox.test.ts` (baru), `test/cli/estop.test.ts` (baru).
+- **Kontrak:**
   ```ts
-  // stdin: {"event":"pre_tool","tool":"bash","args":{…redacted…},"sessionId":"…","cwd":"…"}  (args lewat redactDeep)
-  // exit 0 = lanjut; exit 2 = deny (stderr ≤1000 char → model); lainnya = peringatan. stdout/stderr hook ke berkas temp, tidak ke terminal ACP.
-  export function composeGate(base: Hooks["beforeToolCall"], hooks: UserHook[]): Hooks["beforeToolCall"]; // gate dulu; hook hanya menambah deny
+  function detectSandbox(platform: NodeJS.Platform): "bwrap" | "seatbelt" | undefined;
+  function wrapCommand(argv: string[], policy: { writable: string[]; masked: string[]; network: boolean }): string[];
+  // [sandbox] mode = "off" | "auto" | "require"  (default "off")
   ```
-- **Langkah Implementasi:** (1) test config + runner; (2) runner memakai shell dari `resolveShell`, `filterSecretEnv` (P0-3), stdio ke berkas temp, bunuh pohon proses saat timeout; (3) hook hanya dari config user; hook proyek hanya di folder tepercaya; (4) `KARSA_NO_HOOKS=1`; (5) `stop` baru terhubung di P2-3.
-- **Dependency:** P1-1, P0-3
-- **Acceptance Criteria (TDD):** `pre_tool` exit 2 → hasil tool "denied by hook" dan tool tidak jalan; hook tidak bisa melonggarkan deny dari permissions (test: policy deny + hook exit 0 → tetap deny); hook proyek diabaikan di folder tidak tepercaya; hook yang melebihi timeout dibunuh dan dianggap peringatan; di `karsa acp` stdout tetap hanya JSON-RPC.
-- **Estimasi:** 3 hari. Risiko: eksekusi perintah arbitrer (hanya config user; dokumentasikan jujur).
-- **Referensi ATM:** `cline/sdk/packages/core/src/hooks/`, `hermes-agent/agent/shell_hooks/`, `FreeHand/src/freehand/hooks.py`, `picoclaw/pkg/agent/hooks.go` (lewati aksi `respond`), `pi-mono/packages/coding-agent/src/core/extensions/types.ts`; `claude-code` hanya sebagai konsep lifecycle (RED ZONE, clean-room, tanpa salinan).
+  `masked` memuat folder kredensial (.ssh, .aws, .gnupg) dan Karsa home. `karsa estop [--network] [--tool <nama>]`, `karsa estop resume` (butuh TTY, tidak bisa dijalankan agent); file estop korup → dianggap stop semua.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. `test/shared/sandbox.test.ts` (baru): argv yang dibentuk; `auto` tanpa bwrap → satu warning + tampil di `doctor`; `require` tanpa sandbox → bash ditolak.
+  2. Integrasi nyata hanya bila bwrap ada (skip jika tidak; mesin ini belum memasangnya).
+  3. Estop menghentikan sesi berjalan pada call berikutnya; `resume` dari bash tool ditolak.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Sandbox bukan jaminan di Windows. Keputusan owner: default saat bwrap tidak ada (§7).
+- **Effort:** L.
 
-### P2-3 — Stop-gate chain
+### F2-10 — `web_fetch` dan `web_search`
 
-- **Menangani:** E1.3
-- **Tujuan:** Saat model berhenti (`end_turn`), rantai gate terbatas dapat meminta lanjut: todo belum selesai, bukti verifikasi hilang, atau hook `stop` user.
-- **Target Files:** `src/core/hooks.ts` (existing, tambah `beforeStop?`), `src/core/loop.ts` (existing, titik `end_turn` :255-257), `src/core/session-log.ts` (existing, `user/message` bertanda `synthetic?: boolean`), `src/core/replay.ts`, `src/acp/replay.ts` dan `src/core/trajectory.ts` (sembunyikan pesan sintetis dari replay ACP/ekspor); `src/cli/stop-gates.ts` **(new)** (tier cli); `src/tools/todo.ts` (existing, `TodoStore`); `src/config/load.ts` (`[limits] stop_gates`, `stop_nudges`); `test/core/loop.test.ts`, `test/cli/stop-gates.test.ts` **(new)**.
-- **Kontrak/Interface:**
-  ```ts
-  export interface StopGateResult { nudge: string; label: "todo" | "verify" | "user-hook" }
-  // Hooks.beforeStop?(snap: TurnSnapshot): Promise<StopGateResult | undefined>
-  // TOML: [limits] stop_gates = ["todo", "verify"], stop_nudges = 2   (run/telegram default ["todo"]; chat default ["todo"])
-  ```
-- **Langkah Implementasi:** (1) test loop: gate meminta lanjut → pesan user sintetis `[karsa: …]` masuk history dan log dengan `synthetic:true`; (2) batas per label (`stop_nudges`) dan aturan stagnasi: bila setelah nudge model menjawab tanpa mengubah todo → berhenti menyundul; (3) gate todo membaca `TodoStore`; gate verify memakai `[verify]` bila ada, jika tidak mendeteksi perintah test/lint/typecheck sukses setelah edit terakhir; (4) hook `stop` user dari P2-2; (5) anggaran turn/biaya habis → jawaban kandidat tetap berlaku.
-- **Dependency:** P2-2
-- **Acceptance Criteria (TDD):** todo `in_progress` → maksimal `stop_nudges` nudge lalu berhenti; stagnasi menghentikan nudge; pesan sintetis tidak muncul di replay ACP/ekspor trajectory tetapi ada di history model; replay exact; tanpa gate = perilaku lama.
-- **Estimasi:** 2 hari. Risiko: loop tak berujung (dibatasi counter dan `maxTurns`).
-- **Referensi ATM:** `hermes-agent/agent/turn_stop_gates.py`, `hermes-agent/agent/verification_stop.py`; konsep todo-continuation dari `oh-my-openagent` (RED ZONE, clean-room, tanpa kode/teks).
+- **ID sumber:** E5.8.
+- **Tujuan:** Akses web bawaan yang aman dari SSRF dan injeksi.
+- **Target files:** (existing) `src/skills/netguard.ts` (dipindah ke `src/shared/netguard.ts` (baru)), `src/tools/index.ts`, `src/cli/session/session-env.ts:12-32`; `src/tools/web-fetch.ts` (baru), `src/tools/web-search.ts` (baru). Test: `test/tools/web-fetch.test.ts` (baru), `test/shared/netguard.test.ts` (baru).
+- **Kontrak:** `[web] enabled = false`, `max_chars`, `search = "off"|"searxng"|"brave"`, `search_url`, `api_key_env`. Permission: ask per host baru. Hasil dibingkai F1-12 dan diredaksi F1-11.
+- **Dependency:** F1-11, F1-12.
+- **Acceptance Criteria:**
+  1. IP privat/loopback/metadata dan redirect ke sana ditolak (kasus netguard yang sudah ada ikut pindah dan hijau).
+  2. Batas ukuran/waktu.
+  3. Host baru memicu ask, unattended deny.
+  4. Key tidak muncul di hasil/log.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** URL bisa dipakai mengeksfiltrasi data lewat query — tampilkan URL penuh di approval.
+- **Effort:** M.
 
-### P2-4 — Checkpoint ledger + `/rewind`
+### F2-11 — Cek setelah edit per glob + outline/repo-map
 
-- **Menangani:** E2.4 · BUG-28
-- **Tujuan:** Rewind yang hanya memulihkan file yang disentuh agen (dengan cek konflik terhadap edit user) dan, opsional, memotong percakapan ke prompt tertentu; tersedia di semua front-end.
-- **Target Files:** `src/cli/checkpoints.ts` (existing :194-292), `src/core/session-log.ts` (entry baru `checkpoint/taken`), `src/core/replay.ts` (abaikan/ baca entry), `src/cli/session-store.ts` (existing; `branchStoredSession` :204 dipakai untuk rewind percakapan), `src/cli/session-host.ts` (`features.checkpoints` untuk semua front-end), `src/cli/commands.ts` (`/rewind`), `src/cli/web.ts`, `src/cli/telegram.ts`; `test/cli/checkpoints.test.ts` (existing), `test/cli/rewind.test.ts` **(new)**.
-- **Kontrak/Interface:**
-  ```ts
-  // log: { type: "checkpoint/taken", data: { ref: string; label: string; promptIndex: number; touched: { path: string; hashAfter: string }[] } }
-  // /rewind [N] [--files] [--conversation] [--force]   (default: keduanya untuk prompt ke-N terakhir)
-  export function restoreTouched(store: CheckpointStore, ref: string, touched: TouchedFile[], opts: { force: boolean }): Promise<{ restored: string[]; conflicts: string[] }>;
-  ```
-- **Langkah Implementasi:** (1) test konflik: user mengubah file setelah agen → rewind menolak (daftar konflik) tanpa `--force`; (2) catat `touched` dari panggilan `write`/`edit`/`apply_patch` (+ `bash` terlacak lewat diff status git sebelum/sesudah); (3) restore selektif (checkout file dari commit bayangan, hapus file yang dibuat agen); (4) rewind percakapan = `branchStoredSession(--at seq)` dan lanjut di cabang; (5) aktifkan checkpoint lazy (tool mutasi pertama) di semua front-end; (6) `/undo` lama menjadi alias file-only.
-- **Dependency:** P0-6, P1-1, P1-5
-- **Acceptance Criteria (TDD):** rewind hanya memulihkan file milik agen; file yang diubah user setelahnya → konflik dan tidak berubah tanpa `--force`; percakapan lanjut dari cabang prompt yang dipilih; berfungsi di chat/web/telegram; replay sesi lama tanpa entry baru tetap exact.
-- **Estimasi:** 5 hari. Risiko: pelacakan efek `bash` tidak lengkap (dokumentasikan; fallback ke snapshot penuh dengan peringatan).
-- **Referensi ATM:** `cline/sdk/packages/core/src/session/checkpoint-restore.ts`, `opencode/packages/core/src/session/revert.ts`, `Roo-Code/src/core/message-manager/index.ts`, `FreeHand/src/freehand/snapshots.py`, `oh-my-pi/packages/coding-agent/src/tools/checkpoint.ts`.
+- **ID sumber:** E3.9, E3.7.
+- **Tujuan:** Error baru muncul segera; file besar punya peta, bukan potongan buta.
+- **Target files:** (existing) `src/cli/session/verify.ts:229`, `src/cli/session/session-verify.ts`, `src/config/parse-sections.ts:246`, `src/tools/read.ts`; `src/tools/outline.ts` (baru). Test: `test/cli/verify.test.ts`, `test/tools/read.test.ts`.
+- **Kontrak:** `[[verify.rules]] glob, command = [argv], kind = "check"|"format", timeout_s` (`[verify] command` lama tetap). Hanya diagnostik **baru** dibanding baseline yang disuntikkan; `format` memperbarui FileState. Langkah 1: outline (simbol + baris) saat `read` terpotong; langkah 2 (opsional, setelah eval): `repo_map`.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. Error lama tidak dilaporkan ulang.
+  2. formatter tidak membuat `edit` berikutnya `stale`.
+  3. Hanya di folder terpercaya.
+  4. Outline muncul hanya pada read yang terpotong.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Heuristik outline per bahasa — mulai dari TS/JS/Python; tanpa dependency parser.
+- **Effort:** M.
 
-### P2-5 — Background bash + tool `process`
+### F2-12 — Memory flush, upkeep, proposals
 
-- **Menangani:** E5.4 · T14 (sebagian)
-- **Tujuan:** Menjalankan server dev/watcher di latar belakang, membaca output bertahap, mematikannya, dan membangunkan agen saat selesai.
-- **Target Files:** `src/tools/jobs.ts` **(new)** (tier tools) (registry job: ring buffer 256 KiB + spill, registry process group dari P0-3); `src/tools/process.ts` **(new)**; `src/tools/bash.ts` (existing; parameter `background?: boolean`, `createWriteStream` :228); `src/permissions/policy.ts` (describe: `process kill` atas job sendiri diperbolehkan; mulai job tetap lewat gate bash); `src/cli/session-host.ts` (`onJobExit` → `followUp`); `test/tools/process.test.ts` **(new)**, `test/tools/bash.test.ts`.
-- **Kontrak/Interface:**
-  ```ts
-  // bash: { command, timeout_s?, background?: boolean }  → hasil langsung: "job j1 started (pid …)"
-  // process: { action: "list" | "poll" | "kill"; job_id?: string; since?: number }  → poll mengembalikan output baru + status
-  export interface JobRegistry { start(cmd: string): JobInfo; poll(id: string, since?: number): { output: string; next: number; exited?: number }; kill(id: string): Promise<void>; killAll(): Promise<void>; onExit(cb: (j: JobInfo) => void): void }
-  ```
-- **Langkah Implementasi:** (1) test lifecycle (start/poll/kill); (2) registry di atas helper spawn/kill P0-3; (3) tool `process`; (4) wake: job selesai → `host.followUp("[job j1 exited 0]")` dengan batas; (5) sesi berakhir/SIGTERM → `killAll`; (6) mode `minimal` tidak menawarkan `process kill`/`background`.
-- **Dependency:** P0-3, P1-11
-- **Acceptance Criteria (TDD):** mulai `sleep 30` latar belakang → kembali < 1 s, `poll` menampilkan status berjalan, `kill` menghentikan grup proses; job yang selesai membangunkan agen; akhir sesi tidak meninggalkan proses (cek pid); output besar ter-spill dan tidak membengkakkan RSS.
-- **Estimasi:** 4 hari. Risiko: kebocoran proses di Windows (taskkill pohon).
-- **Referensi ATM:** `hermes-agent/tools/process_manage_tool.py`, `nanobot/nanobot/agent/tools/exec_session.py`, `openclaw/docs/gateway/background-process.md`.
+- **ID sumber:** E3.4.
+- **Tujuan:** Fakta penting tidak hilang saat compaction; memory dirawat dengan persetujuan user.
+- **Target files:** (existing) `src/review/reviewer.ts`, `src/review/prompts.ts`, `src/cli/session/session-agent.ts:66-70` (`beforeCompaction`), `src/memory/types.ts`, `src/memory/ingatan/provider.ts:577-591`. Test: `test/review/reviewer.test.ts`, `test/cli/review.test.ts`.
+- **Kontrak:** review kind `"flush"` berjalan sebelum compaction; `[review] memory_flush = false`, `[memory] upkeep = false`; `/memory proposals`; `MemorySession.maintain?()`, `proposals?()`.
+- **Dependency:** F0-05.
+- **Acceptance Criteria:**
+  1. Flush dipanggil sekali per compaction, ber-timeout, kegagalan tidak membatalkan compaction.
+  2. Biayanya masuk ledger.
+  3. Upkeep tidak menghapus apa pun tanpa persetujuan.
+  4. Provider tanpa method opsional tetap jalan.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** `ingatan` hanya di `src/memory/`; flush menambah latensi compaction.
+- **Effort:** M.
 
-### P2-6 — Offline eval runner `karsa eval`
+### F2-13 — `apply_patch` dan edit berjangkar (eval-gated)
 
-- **Menangani:** E6.2
-- **Tujuan:** Mengukur perubahan harness/prompt/model secara deterministik: rekam sesi menjadi fixture, putar ulang offline untuk regresi harness, atau jalankan live terhadap model baru dengan laporan JSON.
-- **Target Files:** `src/cli/eval.ts` **(new)** (tier cli) dan `src/cli/eval-fixture.ts` **(new)**; `src/cli/cli.ts` (existing; tabel `COMMANDS` :66-78); `src/core/replay.ts` (`replaySession` dipakai untuk klien LLM skrip); `src/cli/trajectory.ts` (pola ekspor yang ada); `test/cli/eval.test.ts` **(new)**, `test/fixtures/eval/` **(new)**.
-- **Kontrak/Interface:**
-  ```ts
-  // fixture JSON: tolak expectation kosong
-  interface EvalCase { id: string; prompt: string; workspace?: string; session?: string /* log rekaman */; expect: Expectation[] }
-  type Expectation = { kind: "stop_reason"; equals: StopReason } | { kind: "file_contains"; path: string; text: string } | { kind: "tool_called"; name: string; times?: number } | { kind: "no_tool_error" } | { kind: "max_cost_usd"; value: number };
-  // CLI: karsa eval record <session> --out <fixture> · karsa eval run <dir> [--replay | --live] [--json report.json]
-  // replay = klien LLM skrip dari log: deterministik, offline. live = model terkonfigurasi; metrik next-step agreement
-  ```
-- **Langkah Implementasi:** (1) test fixture-validator (expectation kosong ditolak); (2) `record`: ekstrak prompt + ekspektasi dari log; (3) mode replay: `createScriptedClient(messages)` mengembalikan balasan rekaman → jalankan Agent penuh di workspace temp; (4) mode live: model baru, workspace temp, laporan JSON (pass/fail, token, biaya, durasi); (5) metrik "next-step agreement": untuk tiap giliran rekaman, bandingkan tool call pertama prediksi model vs rekaman.
-- **Dependency:** P0-7 (replay tolerant); disarankan P2-10c (validasi skema replay)
-- **Acceptance Criteria (TDD):** `karsa eval run --replay` dua kali menghasilkan laporan identik (deterministik, tanpa jaringan); fixture tanpa expectation ditolak; `--live` dengan `fake-openai` (`test/e2e/fake-openai.ts`) menulis laporan JSON sah; tidak menyentuh `~/.karsa` asli.
-- **Estimasi:** 5 hari. Risiko: nilai bergantung pada kualitas fixture; mulai dengan 5–10 fixture nyata.
-- **Referensi ATM:** `zeroclaw/crates/zeroclaw-eval/src/case.rs`, `zeroclaw/crates/zeroclaw-eval/src/replay.rs`, `zeroclaw/crates/zeroclaw-eval/src/runner.rs`, `zeroclaw/crates/zeroclaw-eval/src/record.rs`, `FreeHand/src/freehand/runtime/calltrace.py`, `FreeHand/src/freehand/stats.py`.
+- **ID sumber:** E2.5, E2.6.
+- **Tujuan:** Edit multi-file atomik; edit per rentang baris yang tahan drift.
+- **Target files:** (existing) `src/tools/edit.ts:102-135`, `src/tools/read.ts`, `src/tools/index.ts`, `src/core/types.ts` (`ToolCallInfo` dapat `resources[]`), `src/permissions/policy.ts`, `src/permissions/gate.ts` (policy menilai **setiap** target; `tools` tidak boleh mengimpor `permissions`); `src/tools/apply-patch.ts` (baru). Test: `test/tools/apply-patch.test.ts` (baru), `test/tools/edit.test.ts`, `test/permissions/gate.test.ts`.
+- **Kontrak:** `apply_patch` menghitung semua perubahan di overlay memori → **satu** approval (diff F1-01) → tulis semua atau rollback. "Hashline": `read` memberi anchor `baris#hash`, `edit` menerima rentang anchor; `[edit] anchors = false`. Diadopsi **hanya** bila eval F2-01 menunjukkan perbaikan; kalau tidak, dibuang.
+- **Dependency:** F2-01.
+- **Acceptance Criteria:**
+  1. Gagal di file ke-3 → file 1–2 utuh.
+  2. Stale/partial/protected ditegakkan per file.
+  3. Anchor usang ditolak.
+  4. Setiap target patch dinilai policy: satu target protected/secret → ask/deny untuk seluruh patch (`test/permissions/gate.test.ts`).
+  5. Laporan eval sebelum/sesudah dilampirkan.
+  6. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md` (termasuk keputusan adopsi).
+- **Risiko & catatan:** Menambah skema tool (biaya token tiap call).
+- **Effort:** M.
 
-### P2-7 — Deferred tool discovery (`tool_search` + `mcp_call`)
+### F2-14 — Satu ranker untuk `tool_search` dan history
 
-- **Menangani:** E5.2
-- **Tujuan:** Dengan banyak tool MCP, hanya `tool_search` dan gateway `mcp_call` yang dikirim; daftar tool stabil sepanjang sesi (aman untuk cache Anthropic, yang merender tools lebih dulu).
-- **Target Files:** `src/tools/bm25.ts` **(new)**; `src/tools/tool-search.ts` **(new)**; `src/mcp/client.ts` (existing; ekspos katalog tool tanpa mendaftarkannya sebagai tool langsung); `src/config/load.ts` (`[mcp] exposure = "direct" | "deferred"`, `defer_threshold = 20`); `src/cli/mcp-config.ts` (P1-8); `test/tools/bm25.test.ts` **(new)**, `test/tools/tool-search.test.ts` **(new)**, `test/mcp/mcp.test.ts`.
-- **Kontrak/Interface:**
-  ```ts
-  export function rank(query: string, docs: { name: string; text: string; namespace: string }[], limit?: number): { name: string; score: number }[]; // BM25 k1=1.2 b=0.75, bobot nama 3×
-  // tool_search { query: string; limit?: number } → daftar {name, description, parameters} (maks 8)
-  // mcp_call { name: string; arguments: object } → memanggil mcp__server__tool; argumen divalidasi/diperbaiki dengan P1-2
-  ```
-- **Langkah Implementasi:** (1) golden test ranking; (2) BM25 tanpa dependency (tokenisasi `Intl.Segmenter`, daftar stop-word kecil); (3) mode `deferred` otomatis bila jumlah tool MCP > `defer_threshold`; (4) izin: `mcp_call` mewarisi anotasi tool target (readOnly/irreversible) lewat `describe`; (5) dokumentasikan penghematan token (angka dari `karsa doctor`).
-- **Dependency:** P1-8
-- **Acceptance Criteria (TDD):** dengan 30 tool palsu hanya `tool_search` + `mcp_call` yang dikirim; spesifikasi tool byte-identik di seluruh sesi; query "baca issue github" menempatkan tool yang benar di 3 teratas (golden); `mcp_call` ke tool irreversible tetap meminta izin.
-- **Estimasi:** 4 hari. Risiko: model gagal menemukan tool (tuning deskripsi).
-- **Referensi ATM:** `nanobot/nanobot/agent/tools/tool_search.py`, `nanobot/nanobot/agent/tools/tool_search_index.py`, `picoclaw/pkg/tools/search_tool.go`, `pi-mono/packages/coding-agent/src/extensions/tool-search/tool.ts`, `pi-mono/packages/codemode/src/ranking.ts`.
+- **ID sumber:** E3.6, E5.2.
+- **Tujuan:** Banyak tool MCP tidak membengkakkan prompt; sesi lama bisa dicari model.
+- **Target files:** (existing) `src/mcp/client.ts:178-210`, `src/cli/store/session-list.ts`, `src/cli/session/session-toolset.ts`; `src/shared/bm25.ts` (baru). Test: `test/shared/bm25.test.ts` (baru), `test/mcp/mcp.test.ts`.
+- **Kontrak:** `[mcp] deferred = "off" | "auto"` (default off): di atas ambang, tool MCP diganti `tool_search` + `mcp_call` (daftar tool konstan, cache aman). Tool `history` hanya project saat ini.
+- **Dependency:** —
+- **Acceptance Criteria:**
+  1. Ranking deterministik.
+  2. `mcp_call` lewat gate dengan nama tool asli.
+  3. Daftar tool tidak berubah antar turn.
+  4. `history` tidak membocorkan project lain dan hasilnya diredaksi/dibingkai.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Permission rule lama per nama tool MCP harus tetap berlaku.
+- **Effort:** M.
 
-### P2-8 — Format patch (eksperimental, eval-gated)
+### F2-15 — Stream rules (TTSR-lite)
 
-- **Menangani:** E2.5, E2.6
-- **Tujuan:** `apply_patch` multi-file all-or-nothing untuk model yang mahir format itu, dan anchored edit "hashline-lite" opt-in. Keduanya tidak menjadi default tanpa bukti eval.
-- **Target Files:** `src/tools/apply-patch.ts` **(new)**; `src/tools/edit-anchored.ts` **(new)**; `src/tools/index.ts` (existing); `src/config/load.ts` (`[edit] format = "edit" | "apply_patch" | "auto"`, `experimental_anchors = false`); `src/tools/read.ts` (nomor baris + tag berkas hanya bila anchors aktif); `test/tools/apply-patch.test.ts` **(new)**, `test/tools/edit-anchored.test.ts` **(new)**.
-- **Kontrak/Interface:**
-  ```ts
-  // apply_patch { patch: string } — amplop teks: "*** Begin Patch / *** Update File: p / @@ / -old / +new / *** End Patch" (parser ditulis sendiri)
-  export function parsePatch(text: string): { ok: true; ops: PatchOp[] } | { ok: false; error: string };
-  // tahap 1: validasi semua hunk terhadap isi saat ini (pakai matchEdit P1-4); tahap 2: tulis via atomicWriteFile dengan rollback jika ada yang gagal
-  ```
-- **Langkah Implementasi:** (1) test parser + all-or-nothing (satu hunk gagal → tidak ada file berubah); (2) validasi/terapkan dengan `matchEdit` + `withPathLock` + `FileState`; (3) routing `auto` per keluarga model (tabel kecil di config, bukan hardcode luas); (4) anchored edit: tag berkas + nomor baris di `read`, edit menyebut `anchor`; tolak bila tag basi; (5) tambahkan fixture eval untuk membandingkan keberhasilan/token vs `edit`.
-- **Dependency:** P1-4, P2-6
-- **Acceptance Criteria (TDD):** patch dua file dengan hunk kedua gagal → kedua file tidak berubah; patch sukses menghasilkan diff yang sama dengan edit setara; laporan `karsa eval` menampilkan success-rate dan token untuk `edit` vs `apply_patch` sebelum ada perubahan default (dokumentasikan hasilnya di PLAN).
-- **Estimasi:** 5 hari. Risiko: tinggi (nilai tak pasti); berhenti bila eval tidak menunjukkan gain.
-- **Referensi ATM:** `opencode/packages/util/src/patch.ts`, `opencode/packages/core/src/tool/plugin/patch.ts`, `cline/sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts`, `cline/sdk/packages/core/src/extensions/tools/model-tool-routing.ts`, `Roo-Code/src/core/tools/ApplyPatchTool.ts`, `oh-my-pi/crates/edit/src/modes/hashline/`.
+- **ID sumber:** E1.8.
+- **Tujuan:** Aturan project bisa menyela output yang melanggar, tepat saat muncul.
+- **Target files:** (existing) `src/prompt/path-rules.ts:12`, `src/core/loop-model.ts:72-123`, wiring di `src/cli/session/session.ts` dan `src/cli/session/session-subagent.ts` (`core` tidak boleh mengimpor `prompt`, jadi `cli` meneruskan rule terkompilasi), `src/core/repetition.ts` (baru) dari F1-06. Test: `test/core/stream-rules.test.ts` (baru), `test/prompt/path-rules.test.ts`.
+- **Kontrak:** frontmatter rule project: `stream: <regex>`, `scope: "args"|"text"` (default args), `interrupt: boolean` (default false = pengingat setelahnya). Tiap rule menyala ≤1 kali per prompt; regex dibatasi panjang dan jendela.
+- **Dependency:** F1-06.
+- **Acceptance Criteria:**
+  1. Match lintas batas delta.
+  2. Interrupt membuang tool call parsial dan menyisipkan pesan tercatat.
+  3. Hanya folder terpercaya.
+  4. Regex patologis tidak membekukan (batas jendela).
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Interrupt membuang token yang sudah dibayar.
+- **Effort:** M.
 
-### P2-9 — Trust & containment
+### F2-16 — Telegram pairing, media, dan scheduler
 
-- **Menangani:** E5.5, E5.6
-- **Tujuan:** Konten dari web/MCP/subagent ditandai tak tepercaya; penulisan memori dipindai pola injeksi; ada kill-switch; dan sandbox OS opsional yang fail-closed.
-- **Target Files:** `src/core/untrusted.ts` **(new)** (core, murni); `src/mcp/client.ts` (existing; bungkus hasil tool); `src/cli/subagent.ts` (bungkus hasil anak); `src/memory/mcp-provider.ts` dan `src/memory/ingatan/provider.ts` (pindai sebelum `remember`); `src/cli/sandbox.ts` **(new)** (tier cli); `src/tools/bash.ts` (opsi `wrapCommand?`); `src/permissions/gate.ts` (kill-switch `<home>/ESTOP`); `src/config/load.ts` (`[bash] sandbox = "off" | "auto" | "require"`); `test/core/untrusted.test.ts` **(new)**, `test/cli/sandbox.test.ts` **(new)**, `test/permissions/gate.test.ts`.
-- **Kontrak/Interface:**
-  ```ts
-  export function wrapUntrusted(source: "web" | "mcp" | "subagent", text: string): string;      // <untrusted source="…">…</untrusted>; penutup di isi dinetralkan
-  export function scanInjection(text: string): { flagged: boolean; findings: string[] };
-  // sandbox: wrapCommand(shell: string, args: string[], cwd: string): { cmd: string; args: string[] } | { error: string }
-  // POSIX: bwrap (ro-bind /, bind cwd rw, opsional --unshare-net); macOS: sandbox-exec; win32: tanpa sandbox + peringatan. "require" + wrapper hilang → tolak bash (fail-closed)
-  ```
-- **Langkah Implementasi:** (1) test wrapper (penetral tag penutup, deterministik → replay exact karena hasil dibungkus sebelum dicatat); (2) terapkan di jalur MCP/subagent/`import_url`; (3) pemindaian injeksi di penulisan memori: bila `flagged` → minta konfirmasi/tolak di mode unattended; (4) kill-switch: file `ESTOP` ada → semua tool ditolak dengan pesan; (5) sandbox wrapper + `doctor` melaporkan ketersediaan `bwrap`.
-- **Dependency:** P0-4 (disarankan P2-1)
-- **Acceptance Criteria (TDD):** hasil MCP berisi `</untrusted>` tidak bisa keluar dari pembungkus; `remember` dengan "ignore previous instructions…" ditandai; `ESTOP` menolak tool; `[bash] sandbox="require"` tanpa `bwrap` → bash ditolak (bukan jalan tanpa sandbox); sandbox "off" tidak mengubah perilaku.
-- **Estimasi:** 4 hari. Risiko: sandbox dapat memecah toolchain (default `off`); Windows tanpa containment — jujur di dokumentasi.
-- **Referensi ATM:** `openclaw/src/security/external-content.ts`, `zeroclaw/crates/zeroclaw-security/src/security/estop.rs`, `zeroclaw/crates/zeroclaw-memory/src/threat.rs`, `picoclaw/pkg/isolation/`, `nanobot/nanobot/execution/sandbox.py`.
+- **ID sumber:** E6.3, E6.10, E6.7.
+- **Tujuan:** Onboarding Telegram tanpa edit id manual; kirim foto/dokumen; tugas terjadwal.
+- **Target files:** (existing) `src/cli/frontends/telegram/telegram-access.ts:18-50`, `src/cli/frontends/telegram/telegram-handler.ts:222-257` (`NO_MEDIA_TEXT`), `src/cli/frontends/telegram/telegram-api.ts`; `src/cli/store/pairing-store.ts` (baru), `src/shared/schedule.ts` (baru), `src/cli/store/schedule-store.ts` (baru), `src/cli/commands/schedule.ts` (baru). Test: `test/cli/telegram.test.ts`, `test/cli/schedule.test.ts` (baru).
+- **Kontrak:** `[telegram] pairing = false` (kode 8 karakter, 10 menit; `karsa telegram pair list|approve|revoke` — approve hanya dari CLI), `accept_media = false`, `max_file_mb` (cap 20). Scheduler: `karsa schedule tick` (dipanggil cron) dulu, `[schedule] enabled = false`, `max_runs_per_day`, `<home>/HEARTBEAT.md`; run terjadwal selalu unattended.
+- **Dependency:** E6.7 butuh F2-09 dan F1-12; pairing/media tidak.
+- **Acceptance Criteria:**
+  1. Kode kedaluwarsa/dipakai ulang ditolak, percobaan dibatasi.
+  2. URL unduh (berisi bot token) tidak pernah masuk log/error; nama file disanitasi.
+  3. Tick idempoten, satu lock, estop dihormati, cap harian.
+  4. Semua default off.
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG, `docs/PLAN.md`.
+- **Risiko & catatan:** Tiga change set boleh dipisah (pairing → media → scheduler).
+- **Effort:** L.
 
-### P2-10 — Pembersihan arsitektur (enam sub-task; masing-masing change set sendiri)
+### F2-17 — MCP resources dan prompts
 
-Semua sub-task bersifat **behaviour-preserving**: suite lama harus hijau tanpa perubahan assertion. Format ringkas: tiap butir memuat Menangani (ID T), Target Files, Test/Acceptance, Dependency, Estimasi/risiko; kontrak interface publik tidak berubah kecuali disebut.
+- **ID sumber:** E5.10.
+- **Tujuan:** Resources/prompts server MCP bisa dipakai.
+- **Target files:** (existing) `src/mcp/client.ts:101`, `src/mcp/index.ts`, `src/cli/session/session-commands.ts`; `src/mcp/resources.ts` (baru). Test: `test/mcp/mcp.test.ts`.
+- **Kontrak:** dua tool generik `mcp_resource_list` / `mcp_resource_read` (hanya bila ada server yang mendukung); prompts jadi slash command `/<server>:<prompt>`; output dibingkai F1-12, dibatasi seperti tool result; `readOnly`, tetap lewat gate.
+- **Dependency:** F1-12 (disarankan).
+- **Acceptance Criteria:**
+  1. `test/mcp/mcp.test.ts`: fake server dengan resource/prompt.
+  2. Server tanpa capability → tidak ada tool tambahan.
+  3. MCP SDK tetap tidak dimuat saat start-up (closure test).
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Prompt dari server adalah teks tak dipercaya yang akan dikirim sebagai user message — tampilkan sebelum kirim.
+- **Effort:** M.
 
-- **P2-10a — T4: config sebagai skema/validator tabel.** Pecah `src/config/load.ts` (849 baris; `parseX` :281-660, `toToml` :727-840) menjadi `src/config/sections/*.ts` **(new)** (tier config) + validator berbasis tabel; API `parseConfig`/`toToml`/`writeConfig` tidak berubah. Test: seluruh `test/config/*.test.ts` (existing) hijau; tambah satu test round-trip per seksi. Dependency: none (lebih baik **sebelum** P2-2/P2-3 menambah seksi). Estimasi 3 hari; risiko sedang. Ref: tidak ada.
-- **P2-10b — T6: modul `src/proc/` (new) bersama.** Spawn dengan filter env, kill-tree, `BoundedCapture` (`src/cli/verify.ts` :40-83), menggantikan `killTree` di `src/tools/bash.ts` :113-135, `src/mcp/client.ts` :60, `src/memory/mcp-provider.ts` :79, `src/memory/ingatan/mcp.ts`, `src/memory/ingatan/cli-runner.ts`. **Butuh keputusan owner:** tambah tier `proc` di `AGENTS.md` dan `ALLOWED_IMPORTS` di `test/support/arch-scanner.ts` serta `test/architecture.test.ts` (tier-mate boleh impor `proc`; `proc` hanya impor `core`). Satu klien MCP stdio: provider memori menerima factory yang disuntik `cli`. Test: `test/proc/proc.test.ts` **(new)** + test bash/mcp/memory lama. Dependency: P0-3, P1-8. Estimasi 3 hari; risiko sedang (Windows).
-- **P2-10c — T11: skema envelope log sesi.** `src/core/replay-schema.ts` **(new)** (core) memvalidasi tiap `EntryType` dengan TypeBox; ganti 10 `as unknown as` di `src/core/replay.ts` :64, :170-211, :284-305; entry rusak menghasilkan error yang menyebut baris dan tipe. Test: `test/core/replay.test.ts` + korpus log rusak. Dependency: none (P0-7 menambah mode tolerant). Estimasi 2,5 hari; risiko: jangan menolak entry tipe-tak-dikenal (tetap ditoleransi).
-- **P2-10d — T5: pecah file besar.** `src/core/loop.ts` → `src/core/loop/{stream,dispatch,guards}.ts` **(new)**; `src/tools/search.ts` → `glob.ts`, `ignore.ts`, `walk.ts` **(new)**; `src/acp/server.ts` → `lifecycle.ts`, `prompt.ts`, `config-options.ts` **(new)**. Murni pemindahan; export publik tidak berubah. Dependency: P1-3, P1-4 (agar tidak konflik). Estimasi 3 hari; risiko rendah-sedang.
-- **P2-10e — T10: refresh models.dev di latar belakang.** `src/cli/registry.ts` :80-104, `src/cli/session.ts` :484 (pembacaan sinkron), `src/cli/deps.ts` :75-100: stale-while-revalidate + penanda gagal (TTL 1 jam) agar start offline tidak menunggu 5 s. Test: `test/cli/session-env.test.ts`/`test/llm/registry.test.ts` + test baru offline < 500 ms. Dependency: none. Estimasi 1,5 hari.
-- **P2-10f — T17: durabilitas log sesi.** `src/core/session-log.ts` :183-218: fd tetap terbuka per sink, `fsync` per batas turn bila `[limits] durability = "turn"` (default `"entry"` = perilaku lama), parse streaming saat resume (`src/core/replay.ts`). Test: `test/core/session-log.test.ts`, `test/core/session-durability.test.ts` (existing). Dependency: P2-10c. Estimasi 1,5 hari; risiko: jangan melemahkan jaminan torn-tail.
+### F2-18 — Writer child di git worktree dan `/btw` (opsional)
 
-### P2-11 — Backlog opsional (tidak terjadwal; kerjakan hanya atas permintaan owner)
+- **ID sumber:** E4.9, E4.10.
+- **Tujuan:** Child yang menulis tidak menabrak working tree; pertanyaan sampingan tanpa mengotori history.
+- **Target files:** (existing) `src/cli/session/session-subagent.ts`, `src/core/agent.ts`, `src/cli/session/host-commands.ts`; `src/cli/store/child-worktree.ts` (baru). Test: `test/cli/child-worktree.test.ts` (baru).
+- **Kontrak:** `subagent { isolation: "worktree" }` → `<home>/worktrees/<session>/<id>`, hasil berupa diff untuk direview, tidak pernah auto-merge. `Agent.askAside(question)`: satu panggilan tanpa tool, tidak masuk history; biaya tetap dihitung.
+- **Dependency:** F2-05 (disarankan).
+- **Acceptance Criteria:**
+  1. Perubahan child tidak muncul di working tree utama.
+  2. Worktree dibersihkan; bukan repo git → ditolak dengan pesan.
+  3. `/btw` tidak mengubah request berikutnya.
+  4. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** README ID+EN, CHANGELOG.
+- **Risiko & catatan:** Kerjakan hanya bila F2-05 sudah stabil dan owner memang butuh.
+- **Effort:** L.
 
-| ID | Isi singkat | Estimasi | Referensi |
-|---|---|---|---|
-| E1.8 | TTSR: aturan regex pada stream menghentikan stream, menyuntik interupsi tersembunyi, retry | 3 h | `oh-my-pi/docs/ttsr-injection-lifecycle.md` |
-| E4.2 | DAG task untuk subagent (`dependsOn`, maks 32 task) | 2 h | `troupe/src-tauri/src/acp/orchestrator/` |
-| E4.4 | Routing model ringan/berat (kompaksi, judul, triase review) | 1,5 h | `picoclaw/pkg/routing/` |
-| E3.6 | Tool pencarian/riwayat sesi untuk model atas log JSONL | 1,5 h | `openclaw/docs/concepts/compaction.md` |
-| E3.7 | `repo_map` (regex + PageRank; tanpa tree-sitter) | 4 h | `aider/aider/repomap.py` |
-| E6.5 | Mode/persona dengan tool + `edit_paths` regex, `/mode` live | 3 h | `Roo-Code/packages/types/src/mode.ts` |
-| E6.6 | `karsa stats` (usage/biaya/tool dari log) | 1,5 h | `hermes-agent/agent/insights.py`, `FreeHand/src/freehand/stats.py` |
-| E6.7 | Scheduler cron 5-field + heartbeat untuk bot Telegram | 3 h | `nanobot/nanobot/cron/service.py`, `picoclaw/pkg/heartbeat/service.go` |
-| — | Pemutus repetisi teks streaming (degenerate output) | 1 h | `hermes-agent/agent/repetition_guard.py` |
+### F2-19 — Cleanup arsitektur (enam change set independen)
 
-Semua butuh test dan DoD yang sama dengan task lain; ID E-x.y didefinisikan di dokumen audit.
+- **ID sumber:** IMP-09, IMP-10 (sisa), IMP-11, IMP-12, IMP-13, IMP-14; opsional IMP-16, IMP-17.
+- **Tujuan:** Bayar tech debt tanpa mengubah perilaku.
+- **Target files & isi per change set:**
+  - **(a) IMP-09 god files:** pecah `createIngatanProvider` (`src/memory/ingatan/provider.ts`), `readChatLine` (`src/cli/ui/chat-input.ts`), `createMarkdownStream` (`src/cli/ui/markdown.ts`), `createAcpServer` (`src/acp/server.ts`).
+  - **(b) IMP-10 sisa duplikasi:** `isRecord`, util kembar tools/skills, dua glob compiler, dua penanganan gitignore, konstanta ganda → satu tempat di `shared`.
+  - **(c) IMP-11:** validasi entry log bertipe menggantikan cast `as unknown as` di `src/core/replay.ts`.
+  - **(d) IMP-12:** satukan klien MCP stdio `src/memory/stdio-mcp.ts` dengan jalur di `src/mcp/client.ts` (akar BUG-53).
+  - **(e) IMP-13 layering:** siklus commands↔frontends (`/skills`, `/mcp`, `/handoff` hanya di chat), `src/cli/ui/io.ts:4` mengimpor tipe memory, `src/cli/store/session-store.ts:8` mengimpor `CliError`.
+  - **(f) IMP-14 durabilitas log:** rotasi/pembacaan bertahap untuk resume, kebijakan fsync yang jelas (`src/core/session-log.ts`).
+  - **Opsional:** IMP-16 flag tsc lebih ketat (38 error non-TS4111, 12 di `src/core/loop.ts`), IMP-17 skema validator config tanpa dependency baru.
+- **Kontrak:** refactor murni; API publik modul dan format log lama tetap terbaca.
+- **Dependency:** — (kerjakan terakhir, setelah fitur stabil).
+- **Acceptance Criteria:**
+  1. Tiap change set terpisah, suite hijau tanpa mengubah assertion perilaku.
+  2. `test/architecture.test.ts` diperketat untuk (e).
+  3. Log dari versi sebelumnya me-replay identik (c, f).
+  4. `test/memory/process-hygiene.test.ts` hijau (d).
+  5. typecheck + full suite hijau; `test/architecture.test.ts` hijau.
+- **Docs:** `docs/PLAN.md`; CHANGELOG bila ada efek terlihat.
+- **Risiko & catatan:** Jangan dicampur dengan perubahan perilaku.
+- **Effort:** L (masing-masing S/M).
 
 ---
 
-## 6. Di Luar Scope / Ditolak
+## 6. Milestones & Gates
 
-Daftar lengkap dengan alasan ada di `HARNESS-AUDIT-AND-ATM.md` (bagian "Ditolak"). Ringkasan satu baris:
+| Milestone | Isi | Arti |
+|---|---|---|
+| M0 | F0-01, F0-02, F0-03 | aman membuka repo asing |
+| M1 | sisa Phase 0 | tidak ada bug terdaftar yang tersisa selain BUG-28 |
+| M2 | F1-01..F1-09 | approval dan loop lebih baik |
+| M3 | F1-10..F1-21 | isolasi, redaksi, UX, verifikasi live |
+| M4 | F2-01..F2-09 | eval, rollback, multi-agent, containment |
+| M5 | F2-10..F2-19 | ekstensi dan cleanup |
 
-- Auto-apply edit berbasis kemiripan (risiko salah edit; fuzzy aider sendiri dimatikan oleh `return` kosong di `aider/aider/coders/editblock_coder.py` baris 183).
-- Strategi diff-match-patch dan elipsis `...` ala aider.
-- Apa pun berbasis tree-sitter (dependency native; `package.json` dibekukan); operasi blok hashline yang butuh tree-sitter.
-- SQLite/FTS5/vektor/embedding di Karsa (embedding dimiliki ingatan di hulu).
-- Backend Docker/terminal, gateway multi-tenant, infrastruktur auth, kebun kanal, kanban.
-- Pustaka cron sebagai dependency baru (parser 5-field ditulis sendiri bila E6.7 dikerjakan).
-- Sandbox Windows restricted-token/AppContainer.
-- RFD ACP yang belum stabil (mcp-over-acp, rewind, cursors).
-- Auto-review LLM untuk perintah berisiko; sub-agent recall yang memblokir (openclaw).
-- Micro-compaction hermes (memecah cache oleh headernya sendiri); cache keep-alive/warming (berbiaya); eksekusi tool spekulatif.
-- Pohon sesi satu-berkas + ekspor HTML ala pi; paket eval/metaharness yang butuh Docker/SQLite; kerangka plugin cordis (deepseek).
-- Aksi hook `respond` picoclaw (melewati gate).
-- Filosofi "tanpa plan/todo/subagent" FreeHand dan transkrip yang diedit model; stash-di-repo-user ala cline untuk checkpoint; packaging marketplace/registry.
+**Gate G0 (akhir Phase 0):**
+- `bun run typecheck` bersih; full suite hijau dua kali berturut-turut (cek flake); `test/architecture.test.ts` hijau.
+- Setiap BUG di F0 punya regression test yang terbukti gagal sebelum fix; BUG-59 ditutup (terbukti atau tidak); BUG-69 sudah diputuskan.
+- F0-01 diverifikasi manual di Linux; Windows/macOS diverifikasi owner, atau peringatan README tetap ada untuk platform itu.
+- Tidak ada severity P0/P1 yang terbuka. `git status` hanya file yang dimaksud.
+
+**Gate G1 (akhir Phase 1):**
+- Semua syarat G0, plus README (ID dan EN), CHANGELOG `[Unreleased]`, `docs/PLAN.md` mutakhir.
+- `docs/LIVE-CHECKLIST.md` (baru) sudah dijalankan owner (IMP-18) dan hasilnya tercatat; temuan menjadi task.
+- Coverage line tidak turun dari 91.80% (angka pra-reboot; ukur ulang di awal F1-20).
+- Closure test start-up di `test/architecture.test.ts` tetap hijau.
+
+**Gate G2 (akhir Phase 2):**
+- Semua syarat G1 (F2-18 boleh dilewati).
+- Fitur baru default off / perilaku lama, kecuali yang disetujui owner.
+- Baseline eval (F2-01) tercatat; F2-13 diadopsi hanya dengan bukti eval.
 
 ---
 
-## 7. Ringkasan Effort per Phase
+## 7. Keputusan Owner yang Dibutuhkan
 
-| Phase | Jumlah task | Estimasi hari-orang (berurutan) | Risiko utama |
+Kalau owner tidak menjawab, pakai "Rekomendasi" dan catat di CHANGELOG/PLAN — **kecuali K1**, yang harus dijawab sebelum bagian BUG-69 dikerjakan.
+
+| # | Keputusan | Task | Rekomendasi |
 |---|---|---|---|
-| Phase 0 — Bug fix & hardening | 10 (P0-1…P0-10) | ±14,5 | Regresi pada izin/bash; perilaku POSIX belum pernah diuji pemilik; rename atomik di Windows |
-| Phase 1 — Perbaikan berdampak tinggi | 13 (P1-1…P1-13) | ±32 | Regresi saat memecah `openSession` (P1-1); friksi CAS ke model (P1-5); ACP belum diverifikasi dengan klien nyata |
-| Phase 2 — Engine & arsitektur besar | 11 (P2-1…P2-11; P2-10 = 6 sub-task; P2-11 opsional, tidak dihitung hari) | ±52,5 | Konkurensi subagent/background; nilai patch eksperimental tak pasti; keputusan owner untuk `src/proc/` |
-| **Total** | 34 ID task (10 + 13 + 11; P2-10 punya 6 sub-task, P2-11 opsional) | **±99** | — |
-
-Catatan estimasi: angka adalah hari-orang berurutan untuk satu coding agent; dengan lane paralel (bagian 2.2) waktu kalender turun, tetapi review manusia di tiap milestone tetap diperlukan. Angka sintesis awal (Phase 0 ≈ 6–8 hari, Phase 1 ≈ 3–4 minggu, Phase 2 ≈ 6–10 minggu) sejalan setelah penambahan P0-8/P0-9 dan kedalaman test per bug.
+| K1 | Semantik `--resume last` (README: folder ini dulu; `docs/PLAN.md`: terbaru global) | F0-13 | Folder ini dulu, lalu global dengan notice "melanjutkan sesi dari <folder>"; perbarui `docs/PLAN.md` |
+| K2 | Path mana yang diproteksi; apakah `AGENTS.md` selalu bertanya | F0-03 | Seluruh `<proyek>/.agents/**` + AGENTS.md/CLAUDE.md/`[instructions]` files; selalu allow-once; headless deny; rule eksplisit boleh membuka |
+| K3 | `cwd` default server MCP di folder tidak dipercaya | F0-01 | Karsa home, override `cwd = "project"` |
+| K4 | `git diff`/`log -p`/`show` di repo yang melacak secret | F0-02 | Ask; secret di history didokumentasikan sebagai batasan |
+| K5 | Default sandbox saat `bwrap` tidak ada | F2-09 | `mode = "off"`; `auto` memperingatkan sekali; `require` menolak bash. Jangan pernah mengklaim tersandbox bila tidak |
+| K6 | Length-stop auto-continue aktif default? | F1-04 | `0` di rilis pertama; naikkan ke 2 setelah F2-01 menunjukkan aman |
+| K7 | Stop-gate todo/verify aktif default? | F1-05 | Off dulu; `todos = true` setelah dipakai beberapa minggu |
+| K8 | Cap hasil sub-agent (perilaku sekarang: tanpa batas) | F1-10 | 24000 karakter + file spill |
+| K9 | Mode redaksi default | F1-11 | `"values"` |
+| K10 | Default retensi | F1-18 | `retention_days = 0` (off); cap spill 256 MiB per sesi |
+| K11 | Kebijakan pairing Telegram | F2-16 | `pairing = false`; bila aktif: kode 10 menit, approve hanya dari CLI, allowlist lama tetap berlaku |
+| K12 | Verifikasi tag bertanda tangan pada `karsa update` | F1-21 | Belum; cukup larang update di luar `main` |
+| K13 | Provider web search | F2-10 | `"off"`; SearXNG bila owner punya instance |
+| K14 | Siapa menjalankan checklist live, dan platform mana yang didukung | F1-20 | Owner; Linux wajib, Windows/macOS sebelum rilis |
+| K15 | F2-18 dikerjakan? | F2-18 | Tunda; putuskan setelah F2-05 dipakai |
+| K16 | Bila `env -S` tidak tersedia (mis. BusyBox): cukup shim dari installer, atau ubah `bin` di `package.json` ke wrapper `sh`? | F0-01 | Shim dari installer; `package.json` tidak diubah |
