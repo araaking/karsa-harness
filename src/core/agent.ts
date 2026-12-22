@@ -403,11 +403,26 @@ export class Agent {
     await this.log.writeHeader();
     await this.emit({ type: "agent_start" });
     const costBefore = this.tracker.knownCost;
+    // A cap that cannot be checked refuses: the prompt must not run unmetered.
+    const unchecked = (err: unknown): string => {
+      this.internalError(err);
+      return `Refused: the spend cap could not be checked (${errorMessage(err)}).`;
+    };
     let spendCheck: ((promptCost: number) => string | undefined) | undefined;
     try {
-      spendCheck = await hooks.spendCheck?.();
+      const check = await hooks.spendCheck?.();
+      spendCheck =
+        check &&
+        ((promptCost) => {
+          try {
+            return check(promptCost);
+          } catch (err) {
+            return unchecked(err);
+          }
+        });
     } catch (err) {
-      this.internalError(err);
+      const refusal = unchecked(err);
+      spendCheck = () => refusal;
     }
     const overCap = spendCheck?.(0);
     if (hooks.onPromptStart && overCap === undefined) {

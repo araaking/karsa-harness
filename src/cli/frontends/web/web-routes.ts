@@ -26,11 +26,18 @@ async function prompt(ctx: RouteContext, ws: WebSession, req: IncomingMessage, r
   const text = typeof body.text === "string" ? body.text : "";
   if (text.trim() === "") return json(res, 400, { error: "text is required" });
   if (ctx.sessions.get(ws.id) !== ws) return json(res, 404, { error: `no such web session: ${ws.id}` });
-  const steer = () => {
-    ws.host.steer(text);
+  const steer = (line: string) => {
+    ws.host.steer(line);
     json(res, 202, { mode: "steer" });
   };
-  if (ws.busy) return steer();
+  // While a turn runs a slash line is still a command: only plain text steers it.
+  const midTurn = async () => {
+    const next = await ws.host.dispatchMidTurn(text);
+    if (next.kind === "unknown") return steer(text);
+    if (next.kind === "prompt") return steer(next.text);
+    json(res, 200, { handled: true, output: next.output });
+  };
+  if (ws.busy) return midTurn();
   // A command (`/compact`) can hold the agent without a turn that steering could join.
   if (ws.host.session.agent.running) return json(res, 409, { error: "the session is busy with a command; try again when it is done" });
   ws.active++;
@@ -38,7 +45,7 @@ async function prompt(ctx: RouteContext, ws: WebSession, req: IncomingMessage, r
   try {
     const next = await ws.host.dispatchLine(text);
     if (next.kind === "output" || next.kind === "exit") return json(res, 200, { handled: true, output: next.output });
-    if (ws.busy) return steer();
+    if (ws.busy) return await midTurn();
     ws.busy = true;
     try {
       const result = await ws.host.session.agent.prompt(next.kind === "prompt" ? next.text : text);

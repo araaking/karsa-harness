@@ -96,6 +96,26 @@ function normalizeDigits(text: string): string {
   return text.replace(/\d+/g, "#");
 }
 
+/** Arguments that say which file or which page is meant: two values are two different attempts. */
+const PLACE_ARGS: ReadonlySet<string> = new Set(["path", "offset", "limit", "page", "cursor"]);
+
+/** A piece of a command or other string that names a file: it has a letter, and a separator or an extension. */
+function looksLikePath(token: string): boolean {
+  return /[A-Za-z]/.test(token) && /[\\/]|\.[A-Za-z]\w{0,7}$/.test(token);
+}
+
+/** The arguments without their volatile digits; `v1/a.ts` and `v2/a.ts` stay different. */
+function normalizeArgs(value: unknown, key = ""): unknown {
+  if (PLACE_ARGS.has(key)) return value;
+  if (typeof value === "number") return "#";
+  if (typeof value === "string") {
+    return value.replace(/[^\s"'`()[\]{}<>,;|&=?#:]+/g, (t) => (looksLikePath(t) ? t : normalizeDigits(t)));
+  }
+  if (Array.isArray(value)) return value.map((v) => normalizeArgs(v));
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, normalizeArgs(v, k)]));
+}
+
 function resultText(result: ToolResult): string {
   let out = "";
   for (const c of result.content) {
@@ -201,7 +221,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     if (progressed) {
       progressReset();
     } else if (isError) {
-      const sig = `${call.name}\n${normalizeDigits(argsKey)}\n${normalizeDigits(text).slice(0, 200)}`;
+      const sig = `${call.name}\n${stableStringify(normalizeArgs(call.args))}\n${normalizeDigits(text).slice(0, 200)}`;
       const same = (identicalFailures.get(sig) ?? 0) + 1;
       identicalFailures.set(sig, same);
       const perTool = (toolFailures.get(call.name) ?? 0) + 1;

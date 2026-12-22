@@ -136,6 +136,38 @@ describe("loop guard v2: detectors (pure)", () => {
     expect(v2.kind).toBe("remind");
   });
 
+  test("BUG-59: the same error on v1/a.ts and v2/a.ts is not one repeated failure", () => {
+    const attempts: [unknown, unknown][] = [
+      [{ path: "v1/a.ts" }, { path: "v2/a.ts" }],
+      [{ path: "v1" }, { path: "v2" }],
+      [{ command: "cat src/v1/a.ts" }, { command: "cat src/v2/a.ts" }],
+      [{ command: "node step1.js" }, { command: "node step2.js" }],
+      [{ path: "/a", offset: 100 }, { path: "/a", offset: 200 }],
+    ];
+    for (const [first, second] of attempts) {
+      const g = mk();
+      g.observe({ name: "read", args: first }, errR("no such file"));
+      expect([first, g.observe({ name: "read", args: second }, errR("no such file")).kind]).toEqual([first, "none"]);
+    }
+  });
+
+  test("BUG-59: ids, ports, line numbers and temp paths in the output still count as the same failure", () => {
+    const attempts: [unknown, unknown][] = [
+      [{ command: "curl localhost:8080/job?id=17" }, { command: "curl localhost:8080/job?id=18" }],
+      [{ command: "sleep 1\necho 2" }, { command: "sleep 3\necho 4" }],
+      [{ command: "make" }, { command: "make" }],
+    ];
+    for (const [first, second] of attempts) {
+      const g = mk();
+      g.observe({ name: "bash", args: first }, errR("job 17 failed: /tmp/build-111/x.o:12"));
+      const v = g.observe({ name: "bash", args: second }, errR("job 17 failed: /tmp/build-111/x.o:99"));
+      expect([first, v.kind]).toEqual([first, "remind"]);
+    }
+    const g = mk();
+    g.observe({ name: "bash", args: { command: "make" } }, errR("error in /tmp/build-111/x.o"));
+    expect(g.observe({ name: "bash", args: { command: "make" } }, errR("error in /tmp/build-222/x.o")).kind).toBe("remind");
+  });
+
   test("two identical read results >= 512 chars: the second becomes a stub naming tool and args", () => {
     const g = mk();
     const c = { name: "read", args: { path: "/big.txt" } };

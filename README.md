@@ -65,6 +65,7 @@ Status: **v0.5-dev, eksperimental.** Belum ada paket npm yang diterbitkan; versi
 - Biaya terkendali: pagu per sesi, per hari, dan per bulan untuk semua front-end, dan `karsa stats` untuk melihat pemakaian per hari, model, dan permukaan.
 - Setelah setiap turn, chat menampilkan ringkasan berkas yang berubah; `/diff` menampilkan isinya, `/undo` membatalkannya, dan `/handoff` melanjutkan di sesi baru dengan ringkasan singkat.
 - Tool inti — `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` — plus `todo` (checklist sesi) dan tool `subagent` bawaan untuk mendelegasikan satu tugas terbatas. Pencarian berjalan in-process (melewati `.git`/`node_modules`/file terignore) tanpa dependensi ripgrep/fd. `edit` dan `write` menolak berkas yang belum dibaca atau sudah berubah sejak dibaca; `write` juga menolak berkas yang baru dibaca sebagian (lewat `offset`/`limit`, atau ada baris yang terpotong) — baca sisanya, atau pakai `edit`.
+- `grep` dengan `regex: true` mencocokkan di proses terpisah, jadi pola yang meledak (mis. `(a+)+$`) tidak membekukan sesi: Ctrl+C menghentikannya, dan setelah 10 detik pencocokan hasil sebagian dikembalikan dengan catatan.
 - Dua jalur model: server kompatibel OpenAI Chat Completions apa pun dan Anthropic (klien HTTP tulisan sendiri, parser SSE sendiri).
 - Izin berurutan yang jelas: deny keras → aturan deny → aturan allow/`--allow`/`--allow-all` → jawaban “selalu” tersimpan → grant sesi → allow bawaan read-only → tanya. Ditambah pemindai shell statis dan perlindungan berkas rahasia (`.env`, `*.pem`, kunci SSH, dst.). `karsa perm test "<perintah>"` menjelaskan keputusan untuk satu perintah tanpa menjalankannya.
 - Memori pluggable lewat `MemoryProvider`: `ingatan` (bawaan), server MCP generik (`provider = "mcp"`), atau `none`. `config.toml` hanya menyimpan **nama** env var; API key boleh dari shell env atau disimpan terpisah di `~/.karsa/.env` (mode `0600` di POSIX) saat `karsa setup`.
@@ -392,6 +393,8 @@ Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer fu
 
 Alt+Enter atau Ctrl+J membuat baris baru, dan teks multi-baris yang di-paste tetap satu pesan. Yang kamu ketik saat model bekerja mengarahkan turn itu; yang belum dikirim muncul lagi di composer berikutnya. `/undo` yang diulang mundur satu checkpoint lagi; file yang di-gitignore dan file rahasia tidak ikut dipulihkan. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
 
+Perintah slash saat turn berjalan: `/plan`, `/perm`, `/queue`, `/dequeue`, dan `/help` langsung berlaku (di web hanya `/plan`; `/perm` tanpa argumen menampilkan daftar, bukan picker). Perintah lain dijawab dengan pesan dan tidak dikirim ke model; hanya teks biasa yang mengarahkan turn.
+
 #### Izin
 
 > **Ini guard kenyamanan, BUKAN sandbox.** Karsa membaca teks perintah untuk memutuskan izin; perintah yang tampak aman bisa tetap berbahaya. Jangan jalankan di mesin/folder yang kesalahan di dalamnya katastrofik; untuk itu pakai container/VM.
@@ -623,6 +626,7 @@ Status: **v0.5-dev, experimental.** No npm package has been published; versions 
 - Spending under control: caps per session, per day and per month across every front end, and `karsa stats` for usage per day, model and surface.
 - After each turn, chat shows a summary of the files that changed; `/diff` shows the changes, `/undo` takes them back, and `/handoff` continues in a new session from a short brief.
 - Core tools — `read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls` — plus `todo` (a session checklist) and a built-in `subagent` tool for delegating one bounded task. Search runs in-process (skipping `.git`/`node_modules`/ignored files) with no ripgrep/fd dependency. `edit` and `write` refuse a file that was not read or has changed since it was; `write` also refuses a file only read in part (through `offset`/`limit`, or with a line that was cut) — read the rest, or use `edit`.
+- `grep` with `regex: true` matches in a separate process, so a runaway pattern (e.g. `(a+)+$`) cannot freeze the session: Ctrl+C stops it, and after 10 seconds of matching the partial result comes back with a note.
 - Two model paths: any OpenAI-compatible Chat Completions server, and Anthropic (hand-written HTTP client and SSE parser).
 - An explicit permission order: hard deny → deny rules → allow rules/`--allow`/`--allow-all` → saved “always” answers → session grants → built-in read-only allows → ask. Plus a static shell scan and secret-file protection (`.env`, `*.pem`, SSH keys, …). `karsa perm test "<command>"` explains the decision for one command without running it.
 - Pluggable memory via `MemoryProvider`: `ingatan` (default), any MCP stdio server (`provider = "mcp"`), or `none`. `config.toml` stores only the environment variable **name**; API keys come from your shell env or an optional `~/.karsa/.env` file (`0600` on POSIX) written during `karsa setup`.
@@ -949,6 +953,8 @@ On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-wi
 | `/skills`, `/mcp`, `/paste`, `/help`, `/exit` | Skills, MCP servers, image from the clipboard, help, leave |
 
 Alt+Enter or Ctrl+J starts a new line, and a pasted multi-line block stays one message. What you type while the model works steers that turn; what you did not send is back in the next composer. Repeating `/undo` goes one checkpoint further back; gitignored and secret files are not restored. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
+
+Slash commands while a turn runs: `/plan`, `/perm`, `/queue`, `/dequeue` and `/help` act at once (on the web only `/plan`; `/perm` without an argument lists the modes instead of opening the picker). Any other command is answered with a message and not sent to the model; only plain text steers the turn.
 
 #### Permissions
 

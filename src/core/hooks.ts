@@ -43,6 +43,7 @@ export interface Hooks {
   /**
    * Optional spending cap: called at the start of every `prompt()`. The returned check gets the cost
    * of this prompt so far; a message from it refuses the prompt, or ends it before the next model call.
+   * A throw, here or in the check, does the same (fail closed): return `undefined` when there is no cap.
    */
   spendCheck?(): Promise<((promptCost: number) => string | undefined) | undefined>;
   /** Called before each tool call that passes validation. A denied call is never executed. */

@@ -40,7 +40,7 @@ export function registerHostCommands(i: HostCommandInputs): void {
       }
       return { handled: true, output: "Usage: /plan [on|off|status]" };
     },
-    { description: "Toggle read-only plan mode", argumentHint: "[on|off]", builtin: true },
+    { description: "Toggle read-only plan mode", argumentHint: "[on|off]", builtin: true, midTurn: true },
   );
   registry.register(
     "compact",

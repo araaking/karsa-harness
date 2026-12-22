@@ -1,4 +1,5 @@
-// Runs one turn; on an interactive terminal, what is typed meanwhile steers it.
+// Runs one turn; on an interactive terminal, what is typed meanwhile steers it, and slash commands
+// that are safe mid-turn run.
 
 import type { ChatScope } from "./chat-scope";
 import { createSteerInput } from "./chat-steer";
@@ -9,7 +10,6 @@ import { errorMessage } from "../../deps";
 // buffered lines like "/exit" belong to the main prompt loop).
 export async function runTurnWithSteering(scope: ChatScope, start: () => Promise<unknown>): Promise<void> {
   const { ui, host } = scope;
-  const { agent } = host.session;
   const { deps, reader } = ui;
   if (deps.stdin.isTTY !== true) {
     await start();
@@ -21,17 +21,22 @@ export async function runTurnWithSteering(scope: ChatScope, start: () => Promise
   const submit = (typed: string, print: (line: string) => void): void => {
     const trimmed = typed.trim();
     if (trimmed === "") return;
-    const sl = parseSlashInput(trimmed);
-    if (sl?.name === "queue" && sl.args !== "") {
-      void host.followUp(sl.args).catch((e) => ui.warn(`queued follow-up failed: ${errorMessage(e)}`));
-      print("(follow-up queued)");
-    } else if (sl?.name === "dequeue") {
-      const n = agent.clearFollowUps();
-      print(n === 0 ? "No queued follow-ups." : `Cleared ${n} queued follow-up(s).`);
-    } else {
+    const steer = (): void => {
       host.steer(trimmed);
       print("(steer queued)");
-    }
+    };
+    // Plain text steers at once; a slash line is looked at first.
+    if (parseSlashInput(trimmed) === undefined) return steer();
+    const run = async (): Promise<void> => {
+      const next = await host.dispatchMidTurn(trimmed);
+      if (next.kind === "unknown") return steer();
+      // A command that wants a turn (`/queue` just as this one ends) gets it after this one.
+      if (next.kind === "prompt") {
+        void host.followUp(next.text).catch((e) => ui.warn(`queued follow-up failed: ${errorMessage(e)}`));
+        print("(follow-up queued)");
+      } else if (next.output !== "") print(next.output);
+    };
+    void run().catch((e) => ui.warn(`command failed: ${errorMessage(e)}`));
   };
 
   const raw = ui.rawTty

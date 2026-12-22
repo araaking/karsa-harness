@@ -20,6 +20,18 @@ entries are keyed by commit until the first release.
 - **A Bot API request that never got a reply held up its chat.** Each request now gives up after 30 s
   (the long poll after 45 s), and request errors no longer risk quoting the URL, which holds the bot token.
   A slow status line no longer builds up a backlog of requests.
+### Fixed — small correctness (F0-11: BUG-57, BUG-59, BUG-60, IMP-01)
+
+- **A slash command typed while the model worked was sent to it as text** (terminal chat and web UI), so
+  `/plan on` or `/perm ask` did nothing just when you wanted to tighten things. `/plan`, `/perm`, `/help`,
+  `/queue` and `/dequeue` now run mid-turn (the web UI has `/plan` only); other commands are answered with
+  a message. Only plain text steers the turn. A line that starts with an existing path is still text.
+- **The loop guard took `v1/a.ts` and `v2/a.ts` for the same failing call.** Digits are kept in `path` and
+  paging arguments and in words that name a file; ids and timestamps are still ignored.
+- **A spending cap that could not be checked let the prompt run without one.** It now refuses the prompt,
+  or ends it before the next model call, and says why.
+- **A runaway regular expression in `grep` froze the UI and Ctrl+C.** Regex matching now runs in its own
+  process, stopped by an abort or after 10 seconds of matching, with the partial result and a note.
 
 ### Fixed — stale-file checks per agent and partial reads (F0-07: BUG-51, IMP-05)
 

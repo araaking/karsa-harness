@@ -67,6 +67,7 @@ export const CHAT_COMMANDS_HELP = `Commands:
   /exit                 Leave the chat (also /quit, or Ctrl+C at the prompt)
 Alt+Enter or Ctrl+J starts a new line; a pasted block stays one message.
 Ctrl+C while the model is working stops that turn.
+While a turn runs, /plan, /perm, /help, /queue and /dequeue work; other commands wait for it to end.
 Anything else you type is sent to the model (while running in a terminal, lines you type steer the turn).`;
 
 export const CHAT_OPTIONS = {
