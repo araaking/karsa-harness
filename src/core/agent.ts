@@ -2,6 +2,7 @@ import type { Content, LlmClient, Message, Usage } from "../llm/types";
 import {
   estimateMessagesChars,
   executeCompaction,
+  isBareSummary,
   resolveCompactionSettings,
   type CompactionSettings,
   type CompactionSummaryResult,
@@ -111,7 +112,8 @@ export class Agent {
     if (resume) {
       this.history.push(...resume.messages);
       this.started = resume.messages.length > 0;
-      this.sessionContextPending = !this.started;
+      // A handed-off session starts from a brief alone: it has not been given the context yet.
+      this.sessionContextPending = !this.started || isBareSummary(resume.messages);
       this.sessionStartCalled = this.started;
       if (resume.usage) this.tracker.restore(resume.usage);
       if (resume.outputPaths) {
@@ -225,9 +227,12 @@ export class Agent {
     const ctl = new AbortController();
     this.controller = ctl;
     try {
+      const context = await this.sessionContextNow(ctl.signal, createAbortedPromise(ctl.signal));
+      if (ctl.signal.aborted) return false;
       const outcome = await executeCompaction({
         messages: this.history,
         settings,
+        context,
         ...(options.focus?.trim() ? { focus: options.focus.trim() } : {}),
         ...(this.currentContextWindow !== undefined ? { contextWindow: this.currentContextWindow } : {}),
         model: this.currentModel,
@@ -249,6 +254,7 @@ export class Agent {
         }
       }
       this.history.splice(0, this.history.length, ...outcome.messages);
+      if (outcome.context !== undefined) this.sessionContextPending = false;
       this.tracker.clearLastCall();
       this.compactionState.mark = estimateMessagesChars(this.history) / 4;
       await this.append("compaction/run", {
@@ -256,6 +262,7 @@ export class Agent {
         keepRecent: outcome.keepRecent,
         droppedMessages: outcome.droppedMessages,
         via: outcome.via,
+        ...(outcome.context !== undefined ? { context: outcome.context } : {}),
         ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
         ...(outcome.cost !== undefined ? { cost: outcome.cost } : {}),
       });
@@ -427,14 +434,9 @@ export class Agent {
         const perPrompt = provider.scope === "prompt";
         if (!this.sessionContextPending && !perPrompt) continue;
         if (signal.aborted) break;
-        try {
-          // A provider that ignores the signal must still not keep a cancelled prompt waiting.
-          const blocks = await Promise.race([provider.blocks(perPrompt ? input.text : undefined, signal), aborted]);
-          if (blocks === ABORTED) break;
-          contextBlocks.push(...blocks);
-        } catch (err) {
-          this.internalError(err);
-        }
+        const blocks = await this.blocksFrom(provider, perPrompt ? input.text : undefined, signal, aborted);
+        if (blocks === ABORTED) break;
+        contextBlocks.push(...blocks);
       }
 
       const userMessage: Message = {
@@ -496,6 +498,35 @@ export class Agent {
     return result;
   }
 
+  /** One provider's blocks: none when it fails, `ABORTED` when the cancel comes first. */
+  private async blocksFrom(
+    provider: ContextProvider,
+    query: string | undefined,
+    signal: AbortSignal,
+    aborted: LoopEnv["aborted"],
+  ): Promise<string[] | typeof ABORTED> {
+    try {
+      // A provider that ignores the signal must still not keep a cancelled prompt waiting.
+      return await Promise.race([provider.blocks(query, signal), aborted]);
+    } catch (err) {
+      this.internalError(err);
+      return [];
+    }
+  }
+
+  /** The session-scoped blocks as they read now, for the summary message a compaction writes. */
+  private async sessionContextNow(signal: AbortSignal, aborted: LoopEnv["aborted"]): Promise<string[]> {
+    const out: string[] = [];
+    for (const provider of this.opts.contextProviders ?? []) {
+      if (provider.scope === "prompt") continue;
+      if (signal.aborted) break;
+      const blocks = await this.blocksFrom(provider, undefined, signal, aborted);
+      if (blocks === ABORTED) break;
+      out.push(...blocks);
+    }
+    return out;
+  }
+
   private runLoopFor(
     signal: AbortSignal,
     aborted: LoopEnv["aborted"],
@@ -529,6 +560,7 @@ export class Agent {
       emit: (event) => this.emit(event),
       log: (type, data) => this.append(type, data),
       internalError: (err) => this.internalError(err),
+      sessionContext: () => this.sessionContextNow(signal, aborted),
       takeSteering: () => this.steeringQueue.splice(0),
       hasSteering: () => this.steeringQueue.length > 0,
       spillPath: (id) => this.outputPaths.get(id),

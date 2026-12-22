@@ -55,6 +55,8 @@ export interface EntryDataMap {
     via?: "llm" | "deterministic";
     /** Set when oversized tool results in the kept tail were cut to this many chars (replay repeats the cut). */
     tailTrimChars?: number;
+    /** Session context attached again in front of the summary (replay repeats it). Absent in older logs. */
+    context?: string[];
     usage?: Usage;
     cost?: number;
   };

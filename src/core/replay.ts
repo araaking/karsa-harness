@@ -242,7 +242,8 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
               : 20;
           const trim = (e.data as { tailTrimChars?: unknown }).tailTrimChars;
           const tailTrim = typeof trim === "number" && Number.isFinite(trim) && trim > 0 ? Math.floor(trim) : undefined;
-          const compacted = applyCompaction(raw, d.summary, keep, tailTrim);
+          const context = Array.isArray(d.context) ? d.context.filter((b) => typeof b === "string") : [];
+          const compacted = applyCompaction(raw, d.summary, keep, tailTrim, context);
           raw.splice(0, raw.length, ...compacted);
           // The token count that triggered the compaction no longer describes the window.
           lastCall = undefined;

@@ -1,7 +1,7 @@
 // Context compaction: when the conversation grows past a fraction of the model's window, the
 // older part is replaced by a one-message summary so the session can continue instead of
 // stopping. Pure data-in/data-out so replay can reproduce exactly what the agent did, from
-// the `compaction/run` log entry alone (summary + keepRecent).
+// the `compaction/run` log entry alone (summary, keepRecent, and the session context re-attached).
 
 import type { Content, Message, Usage } from "../llm/types";
 
@@ -84,14 +84,44 @@ function cutMiddle(text: string, max: number): string {
 /** The summary inside an earlier compaction's message, or `undefined` for any other message. */
 function previousSummaryOf(message: Message): string | undefined {
   if (message.role !== "user") return undefined;
-  const text = textOf(message.content);
-  if (!text.startsWith("<compaction>")) return undefined;
+  // The re-attached session context comes first; the summary is always the last part.
+  const last = message.content.at(-1);
+  if (last?.type !== "text" || !last.text.startsWith("<compaction>")) return undefined;
+  const text = last.text;
   const inner = text
     .replace(/^<compaction>\n?/, "")
     .replace(/\n?<\/compaction>$/, "")
     .replace(COMPACTION_PREFIX, "")
     .trim();
   return inner === "" ? undefined : inner;
+}
+
+/** Whether a history is only a summary, with no session context yet: what a handed-off session starts from. */
+export function isBareSummary(messages: readonly Message[]): boolean {
+  const only = messages.length === 1 ? messages[0]! : undefined;
+  return only?.content.length === 1 && previousSummaryOf(only) !== undefined;
+}
+
+const OPENING_TAG_RE = /^<([A-Za-z][\w-]*)/;
+
+/**
+ * `messages` without the blocks of the kinds (by opening tag) that `context` is about to attach again,
+ * so a summary does not carry a second, cut copy of them. A message's last part is never removed.
+ */
+function withoutContext(messages: readonly Message[], context: readonly string[]): readonly Message[] {
+  const tags = new Set(context.map((block) => OPENING_TAG_RE.exec(block)?.[1]));
+  tags.delete(undefined);
+  if (tags.size === 0) return messages;
+  return messages.map((m) =>
+    m.role !== "user"
+      ? m
+      : {
+          ...m,
+          content: m.content.filter(
+            (c, i) => i === m.content.length - 1 || c.type !== "text" || !tags.has(OPENING_TAG_RE.exec(c.text)?.[1]),
+          ),
+        },
+  );
 }
 
 /**
@@ -255,18 +285,25 @@ export function trimToolResults(messages: readonly Message[], maxChars: number):
  * Replaces everything before the kept tail with one summary user message. This is the exact
  * operation both the live agent and replay perform, so both histories stay identical.
  * `tailTrimChars` (recorded in the log when it was needed) also cuts oversized tool results in the kept tail.
+ * `context` (the session-scoped blocks, recorded in the log too) goes before the summary in that
+ * message, except a block the kept tail still carries.
  */
 export function applyCompaction(
   messages: readonly Message[],
   summary: string,
   keepRecent: number,
   tailTrimChars?: number,
+  context: readonly string[] = [],
 ): Message[] {
   const start = compactionSplitIndex(messages, keepRecent);
   if (start === 0) return messages.slice();
   const tail = messages.slice(start);
+  const carried = new Set(
+    tail.flatMap((m) => (m.role === "user" ? m.content.map((c) => (c.type === "text" ? c.text : "")) : [])),
+  );
+  const parts = [...context.filter((block) => !carried.has(block)), compactionText(summary)];
   return [
-    { role: "user", content: [{ type: "text", text: compactionText(summary) }] },
+    { role: "user", content: parts.map((text) => ({ type: "text" as const, text })) },
     ...(tailTrimChars !== undefined && tailTrimChars > 0 ? trimToolResults(tail, tailTrimChars) : tail),
   ];
 }
@@ -286,11 +323,12 @@ export function tryCompactMessages(
   messages: readonly Message[],
   settings: CompactionSettings,
   tailTrimChars?: number,
+  context: readonly string[] = [],
 ): CompactionResult | undefined {
   const start = compactionSplitIndex(messages, settings.keepRecent);
   if (start === 0) return undefined;
-  const summary = buildCompactionSummary(messages.slice(0, start));
-  const next = applyCompaction(messages, summary, settings.keepRecent, tailTrimChars);
+  const summary = buildCompactionSummary(withoutContext(messages.slice(0, start), context));
+  const next = applyCompaction(messages, summary, settings.keepRecent, tailTrimChars, context);
   if (estimateMessagesChars(next) >= estimateMessagesChars(messages)) return undefined;
   return { messages: next, summary, droppedMessages: start };
 }
@@ -426,6 +464,8 @@ export interface ExecuteCompactionParams {
   compactWith?: (prompt: string, signal: AbortSignal) => Promise<CompactionSummaryResult | undefined>;
   /** What the user asked to keep (manual compaction). */
   focus?: string;
+  /** The session-scoped context blocks, attached again in front of the summary. */
+  context?: readonly string[];
   /** Tokens besides the messages that share the window: system prompt, tool specs, room for the answer. */
   overheadTokens?: number;
   /** Size in chars of a history as it will be sent (after request pruning). Default `estimateMessagesChars`. */
@@ -445,6 +485,8 @@ export interface ExecuteCompactionOutcome {
   keepRecent: number;
   /** Set when oversized tool results in the kept tail were cut (recorded in the log for exact replay). */
   tailTrimChars?: number;
+  /** The session context that was attached (recorded in the log for exact replay). */
+  context?: string[];
   usage?: Usage;
   cost?: number;
 }
@@ -461,6 +503,16 @@ export const COMPACTION_TARGET_FRACTION = 0.6;
  * A manual compaction tries the configured cut only.
  */
 export async function executeCompaction(params: ExecuteCompactionParams): Promise<ExecuteCompactionOutcome | undefined> {
+  const outcome = await compactHistory(params);
+  if (outcome || !params.requireFit || !params.context?.length || params.signal.aborted) return outcome;
+  // A tiny window, or instructions bigger than what there is to drop: going on without them beats
+  // stopping the session at the context limit.
+  const bare = await compactHistory({ ...params, context: [] });
+  if (bare) params.internalError(new Error("The session context did not fit after compacting and was left out."));
+  return bare;
+}
+
+async function compactHistory(params: ExecuteCompactionParams): Promise<ExecuteCompactionOutcome | undefined> {
   const { signal, messages, contextWindow } = params;
   // A token budget becomes the equivalent message count first: everything below (and the log, and
   // replay) works on counts, so the cut is reproduced exactly.
@@ -482,7 +534,7 @@ export async function executeCompaction(params: ExecuteCompactionParams): Promis
   for (const trim of [undefined, ...TAIL_TRIM_LADDER]) {
     for (const keep of keeps) {
       if (signal.aborted) return undefined;
-      const cut = tryCompactMessages(messages, { ...settings, keepRecent: keep }, trim);
+      const cut = tryCompactMessages(messages, { ...settings, keepRecent: keep }, trim, params.context);
       if (!cut) continue;
       const tokens = measure(cut.messages) / 4;
       if (tokens >= window) continue;
@@ -499,15 +551,16 @@ async function attemptCompaction(
   tailTrimChars: number | undefined,
 ): Promise<ExecuteCompactionOutcome | undefined> {
   const { messages, contextWindow, model, signal, compactWith, costOf, recordUsage, internalError, requireFit, focus } = params;
+  const context = params.context ?? [];
   const measure = params.measure ?? estimateMessagesChars;
-  const deterministic = tryCompactMessages(messages, settings, tailTrimChars);
+  const deterministic = tryCompactMessages(messages, settings, tailTrimChars, context);
   if (!deterministic) return undefined;
 
   const originalChars = estimateMessagesChars(messages);
   const dropped = messages.slice(0, deterministic.droppedMessages);
   const kept = focus ? `Keep (asked by the user): ${cutMiddle(focus, FOCUS_CHARS)}\n` : "";
   const detSummary = withFileOps(`${kept}${deterministic.summary}`, dropped);
-  const detMessages = applyCompaction(messages, detSummary, settings.keepRecent, tailTrimChars);
+  const detMessages = applyCompaction(messages, detSummary, settings.keepRecent, tailTrimChars, context);
   const detFits =
     (!requireFit || contextWindow === undefined || measure(detMessages) / 4 < contextWindow) &&
     estimateMessagesChars(detMessages) < originalChars;
@@ -519,12 +572,13 @@ async function attemptCompaction(
     droppedMessages: deterministic.droppedMessages,
     keepRecent: settings.keepRecent,
     ...(tailTrimChars !== undefined ? { tailTrimChars } : {}),
+    ...(context.length > 0 ? { context: [...context] } : {}),
   };
   let spentUsage: Usage | undefined;
   let spentCost: number | undefined;
   if (settings.llmSummary !== false && compactWith) {
     try {
-      const llmResult = await compactWith(buildStructuredCompactionPrompt(dropped, focus), signal);
+      const llmResult = await compactWith(buildStructuredCompactionPrompt(withoutContext(dropped, context), focus), signal);
       if (llmResult?.usage) {
         let cost: number | undefined;
         try {
@@ -540,7 +594,7 @@ async function attemptCompaction(
       const llmSummary = llmResult?.summary?.trim();
       if (llmSummary) {
         const candidate = withFileOps(llmSummary, dropped);
-        const candidateMessages = applyCompaction(messages, candidate, settings.keepRecent, tailTrimChars);
+        const candidateMessages = applyCompaction(messages, candidate, settings.keepRecent, tailTrimChars, context);
         const fits = contextWindow === undefined || measure(candidateMessages) / 4 < contextWindow;
         if (fits && estimateMessagesChars(candidateMessages) < originalChars) {
           return {

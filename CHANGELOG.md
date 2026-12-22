@@ -7,6 +7,22 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Fixed — project context after a compaction (F0-04: BUG-47)
+
+- **The first compaction dropped the environment block, the project's `AGENTS.md` and the skills index for
+  the rest of the session.** Every compaction (automatic, after a context overflow, and `/compact`) now
+  reads the session context again and puts it in front of the summary, once. Instructions, date and skills
+  are the current ones, and the summarizer is no longer fed a cut copy of them.
+- A `/handoff` session starts from the brief alone and never got that context either; it now gets it with
+  its first prompt.
+- The `compaction/run` log entry has a new optional `context` field, so a resumed or replayed session
+  rebuilds the same request. Older logs replay as before; a session compacted by an older version gets
+  its context back at its next compaction.
+- `[memory.mcp] context_tool` is now called again at each compaction. The `ingatan` brief is still sent
+  only once.
+- If the context cannot fit the window even after compacting, the session goes on without it and says so.
+- The preview of a resumed chat showed the text of `AGENTS.md` instead of what you typed.
+
 ### Security — agent instructions and config, folder trust (F0-03: BUG-49, BUG-71, IMP-29)
 
 **Behaviour that changes:** writing agent instructions or config always asks (and `karsa run` denies it),

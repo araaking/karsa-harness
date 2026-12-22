@@ -67,8 +67,9 @@ export interface Hooks {
 }
 
 /**
- * Supplies tagged blocks prepended to user messages. `session` (default) runs once on the first
- * prompt; `prompt` runs on every prompt and receives the user's own text.
+ * Supplies tagged blocks prepended to user messages. `session` (default) runs on the first prompt
+ * and again at each compaction (which drops that message); `prompt` runs on every prompt and
+ * receives the user's own text.
  */
 export interface ContextProvider {
   scope?: "session" | "prompt";

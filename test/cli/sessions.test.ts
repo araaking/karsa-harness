@@ -5,6 +5,7 @@ import { describeCoverage, searchStoredSessionsDetailed } from "../../src/cli/co
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { loadSessionForChat } from "../../src/cli/store/session-store";
+import { previewResumedMessages } from "../../src/cli/frontends/chat/chat-format";
 import { listStoredSessions } from "../../src/cli/store/session-list";
 import { makeHarness, makeSandbox, scriptedStdin, writeTestConfig, type Sandbox } from "./helpers";
 import { textReply, toolCallTurn } from "../support/fake-llm";
@@ -167,6 +168,29 @@ describe("karsa sessions", () => {
     const stored = await loadSessionForChat(sb.home, sb.cwd, "sess0001");
     expect(JSON.stringify(stored.entries.map((e) => e.type))).toContain("compaction/run");
     expect(JSON.stringify(stored.replay.messages[0])).toContain("<compaction>");
+  });
+
+  test("after /compact the project instructions and the environment are still sent (BUG-47)", async () => {
+    await Bun.write(join(sb.cwd, "AGENTS.md"), "# Rules\nPROJECT-RULE-MARKER: never push to main\n");
+    await Bun.write(join(sb.cwd, "big.txt"), "x".repeat(6000));
+    const turns = [
+      ...Array.from({ length: 12 }, (_, i) => toolCallTurn([{ id: `r${i}`, name: "read", args: { path: "big.txt" } }])),
+      textReply("done reading"),
+      textReply("## Goal\nread the file"), // the /compact summarizer
+      textReply("still here"),
+    ];
+    const h = makeHarness(sb, { turns, stdin: scriptedStdin(["read it", "/compact", "go on", "/exit"]) });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    expect(h.out.text()).toContain("Conversation compacted.");
+    const sent = JSON.stringify(h.llm.requests.at(-1)!.messages);
+    expect(sent).toContain("<compaction>");
+    expect(sent.split("PROJECT-RULE-MARKER")).toHaveLength(2);
+    expect(sent.split("<environment>")).toHaveLength(2);
+    const stored = await loadSessionForChat(sb.home, sb.cwd, "sess0001");
+    // Replay rebuilds the request the live session sent after compacting (the reply comes after it).
+    expect(stored.replay.messages.slice(0, -1)).toEqual(h.llm.requests.at(-1)!.messages);
+    const shown = previewResumedMessages(stored.replay.messages.slice(0, 1));
+    expect(shown).toEqual(["  you: (summary of earlier work)"]);
   });
 
   test("--search tolerates corrupt lines, strips ANSI from snippet, and rejects --model without --resume", async () => {

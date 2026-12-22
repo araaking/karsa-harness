@@ -305,3 +305,61 @@ describe("parseSessionLog", () => {
     expect(ok("x")).toBeDefined();
   });
 });
+
+describe("replay: session context re-injected by a compaction (BUG-47)", () => {
+  const block = "<project_instructions>\nRULE\n</project_instructions>";
+  const limits = { contextWindow: 100_000, compaction: { keepRecent: 4 } };
+  const big = textTool("t", () => "x".repeat(1000));
+  const usage = (input: number) => ({ input, output: 3, cacheRead: 0, cacheWrite: 0 });
+  const calls = (from: number, n: number, last = 10) =>
+    Array.from({ length: n }, (_, i) =>
+      toolCallTurn([{ id: `c${from + i}`, name: "t", args: {} }], { usage: usage(i === n - 1 ? last : 10) }),
+    );
+
+  test("an automatic and then a manual compaction replay to the very same history", async () => {
+    const long = textReply("word ".repeat(400), { usage: usage(10) });
+    const h = makeAgent([...calls(0, 3, 90_000), long, long, long], {
+      tools: [big],
+      limits,
+      contextProviders: [{ blocks: async () => [block] }],
+    });
+    await h.agent.prompt("go");
+    expectSameHistory(h);
+    expect(h.agent.messages[0]!.content[0]).toEqual({ type: "text", text: block });
+    await h.agent.prompt("more");
+    await h.agent.prompt("and more");
+    expect(await h.agent.compactNow()).toBe(true);
+    expectSameHistory(h);
+    expect(h.agent.messages[0]!.content[0]).toEqual({ type: "text", text: block });
+  });
+
+  const header = { type: "session", version: 1, id: "s", createdAt: 1, cwd: "/w", model: "m" };
+  const entry = (type: string, seq: number, data: unknown) => ({ type, seq, time: seq, data });
+  const log = (data: Record<string, unknown>) =>
+    [
+      header,
+      entry("user/message", 1, { text: "one" }),
+      entry("assistant/message", 2, { message: { role: "assistant", content: [{ type: "text", text: "a" }] } }),
+      entry("user/message", 3, { text: "two" }),
+      entry("compaction/run", 4, { summary: "sum", keepRecent: 1, droppedMessages: 2, ...data }),
+    ]
+      .map((e) => JSON.stringify(e))
+      .join("\n") + "\n";
+  const firstParts = (text: string): unknown[] => {
+    const r = replaySession(text);
+    if (!r.ok) throw new Error(r.error);
+    return r.replay.messages[0]!.content;
+  };
+
+  test("a log without `context` (the old format) replays as before", () => {
+    expect(firstParts(log({}))).toEqual([{ type: "text", text: expect.stringMatching(/^<compaction>/) }]);
+  });
+
+  test("`context` comes back before the summary; anything that is not text in it is ignored", () => {
+    expect(firstParts(log({ context: ["<environment>e</environment>", 7, null] }))).toEqual([
+      { type: "text", text: "<environment>e</environment>" },
+      { type: "text", text: expect.stringMatching(/^<compaction>/) },
+    ]);
+    expect(firstParts(log({ context: "nope" }))).toHaveLength(1);
+  });
+});

@@ -31,7 +31,7 @@ export function previewResumedMessages(messages: readonly Message[], limit = 4):
     const joined = m.content
       .filter((c): c is { type: "text"; text: string } => c.type === "text")
       .map((c) => c.text)
-      .filter((t) => !t.startsWith("<environment>") && !t.startsWith("<skills>") && !t.startsWith("<project_instructions>") && !t.startsWith("<memory"))
+      .filter((t) => !t.startsWith("<environment>") && !t.startsWith("<skills>") && !t.startsWith("<project_instructions") && !t.startsWith("<memory"))
       .join(" ");
     // A summary of compacted or handed-off history is not something the user typed.
     const said = joined.startsWith("<compaction>") ? "(summary of earlier work)" : joined;

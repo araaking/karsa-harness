@@ -161,9 +161,11 @@ function outputReserve(env: LoopEnv): number {
 async function tryCompact(env: LoopEnv, specs: ToolSpec[]): Promise<boolean> {
   const settings = resolveCompactionSettings(env.limits.compaction);
   if (!settings.enabled) return false;
+  const context = (await env.sessionContext?.()) ?? [];
   const outcome = await executeCompaction({
     messages: env.messages,
     settings,
+    context,
     ...(env.limits.contextWindow !== undefined ? { contextWindow: env.limits.contextWindow } : {}),
     model: env.model,
     signal: env.signal,
@@ -197,6 +199,7 @@ async function tryCompact(env: LoopEnv, specs: ToolSpec[]): Promise<boolean> {
     droppedMessages: outcome.droppedMessages,
     via: outcome.via,
     ...(outcome.tailTrimChars !== undefined ? { tailTrimChars: outcome.tailTrimChars } : {}),
+    ...(outcome.context !== undefined ? { context: outcome.context } : {}),
     ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
     ...(outcome.cost !== undefined ? { cost: outcome.cost } : {}),
   };

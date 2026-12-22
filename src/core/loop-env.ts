@@ -63,6 +63,8 @@ export interface LoopEnv {
   compaction: { mark?: number };
   /** Optional LLM summarizer for structured compaction (injected by the wiring layer). */
   compactWith?: (prompt: string, signal: AbortSignal) => Promise<CompactionSummaryResult | undefined>;
+  /** The session-scoped context blocks as they read now; a compaction attaches them again. */
+  sessionContext?: () => Promise<string[]>;
   /** Looks up the spill file saved for a previous tool call (for hard-cleared stubs). */
   spillPath?: (toolCallId: string) => string | undefined;
   /** Records the spill file path emitted by a tool result (so later requests can name it). */

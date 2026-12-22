@@ -279,6 +279,18 @@ describe("/handoff", () => {
     expect(JSON.parse(log.split("\n")[0]!).parentId).toBe("sess0001");
   });
 
+  test("the handed-off session is sent the project instructions with its first prompt (BUG-47)", async () => {
+    await Bun.write(join(sb.cwd, "AGENTS.md"), "HANDOFF-RULE-MARKER\n");
+    const h = makeHarness(sb, {
+      turns: [textReply("first answer"), textReply("THE-BRIEF"), textReply("continuing")],
+      stdin: scriptedStdin(["start", "/handoff", "go on", "/exit"]),
+    });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    const next = userTexts(h.llm.requests[2]!);
+    expect(next.join("").split("HANDOFF-RULE-MARKER")).toHaveLength(2);
+    expect(next.some((t) => t.startsWith("<environment>"))).toBe(true);
+  });
+
   test("its cost is in the spend ledger, and a reached cap refuses it and /compact", async () => {
     const extra = `[limits]\nmax_cost_usd_per_day = 1.5\n[pricing."fake-model"]\ninput = 1\noutput = 2`;
     await writeTestConfig(sb, { extra, contextWindow: 10_000_000 });

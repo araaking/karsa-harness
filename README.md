@@ -437,7 +437,7 @@ karsa setup --memory none      # matikan memori
 karsa setup --memory ingatan   # nyalakan lagi (bawaan)
 ```
 
-Dengan `provider = "mcp"`, server MCP stdio apa pun menjadi provider memori: tool-nya muncul sebagai `memory__<tool>`, anotasi `readOnlyHint`/`destructiveHint` dihormati, dan `context_tool` opsional dipanggil sekali per sesi. Bila provider gagal start, sesi lanjut tanpa memori dengan peringatan. Prompt menunggu ingatan paling lama 3 detik.
+Dengan `provider = "mcp"`, server MCP stdio apa pun menjadi provider memori: tool-nya muncul sebagai `memory__<tool>`, anotasi `readOnlyHint`/`destructiveHint` dihormati, dan `context_tool` opsional dipanggil di awal sesi dan sekali lagi setiap kompaksi. Bila provider gagal start, sesi lanjut tanpa memori dengan peringatan. Prompt menunggu ingatan paling lama 3 detik.
 
 Perintah seperti "ingat: …" disimpan langsung hanya bila ada di baris pertama prompt yang pendek (maks. 3 baris dan 400 karakter) dan tidak tampak berisi rahasia.
 
@@ -995,7 +995,7 @@ karsa setup --memory none      # turn memory off
 karsa setup --memory ingatan   # turn it back on (default)
 ```
 
-With `provider = "mcp"`, any MCP stdio server becomes the memory provider: its tools appear as `memory__<tool>`, `readOnlyHint`/`destructiveHint` are honoured, and an optional `context_tool` is called once per session. If a provider fails to start, the session continues without memory with a warning. A prompt waits for memory for at most 3 seconds.
+With `provider = "mcp"`, any MCP stdio server becomes the memory provider: its tools appear as `memory__<tool>`, `readOnlyHint`/`destructiveHint` are honoured, and an optional `context_tool` is called at the start of a session and again at each compaction. If a provider fails to start, the session continues without memory with a warning. A prompt waits for memory for at most 3 seconds.
 
 An instruction such as "remember: …" is saved directly only when it is the first line of a short prompt (at most 3 lines and 400 characters) and does not look like it holds a secret.
 
