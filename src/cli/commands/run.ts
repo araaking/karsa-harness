@@ -74,8 +74,8 @@ type RunValues = ReturnType<typeof parseArgs<{ options: typeof RUN_OPTIONS }>>["
 
 const MAX_STDIN_PROMPT_BYTES = 1024 * 1024;
 const MAX_DENIED_LINES = 5;
-/** `/model`, alone or with one word. */
-const MODEL_LINE = /^\/model([ \t]+\S+)?$/i;
+/** `/model` alone, with one word (and `@` filters), or `fav` / `unfav` of one. Longer text is a prompt. */
+const MODEL_LINE = /^\/model([ \t]+(fav|unfav))?([ \t]+@\S+)*([ \t]+[^@\s]\S*)?([ \t]+@\S+)*$/i;
 
 interface Denied {
   tool: string;

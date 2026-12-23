@@ -107,7 +107,7 @@ async function runChatSession(
     ui,
     loaded,
     cwd,
-    model: kind === "karsa" ? (values.model ?? loaded.config.llm.model) : engineLabel(loaded.config, kind),
+    model: kind === "karsa" ? (values.model ?? resume?.replay.modelSwitch?.model ?? loaded.config.llm.model) : engineLabel(loaded.config, kind),
     ...(kind === "karsa" ? {} : { engine: engineLabel(loaded.config, kind) }),
     starting: {
       permissionMode: values["allow-all"] ? "auto" : (permissionMode ?? loaded.config.permissions.defaultMode ?? "ask"),

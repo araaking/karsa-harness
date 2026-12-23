@@ -7,6 +7,25 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added — `/model` favorites, providers and search (owner request)
+
+- Favorites: Ctrl+F in the picker, or `/model fav [id|n]`, `/model unfav <id>`, `/model favs` everywhere. A favorite is
+  a model on one provider; they are kept in `<home>/model-favorites.json` (`config.toml` is not touched).
+- Sections: Favorites, Recently used, then one per configured provider (`[llm]`, then each distinct
+  `[[llm.fallback]]` by `provider` + `base_url` + `api_key_env`), an aggregator's by vendor. Each provider's list is
+  asked with its own key at its own URL only.
+- Picking a model of another configured provider moves the session's client there and keeps the history. Signed
+  thinking, opaque blocks and tool-call extras are only sent to the provider that made them (marked `origin` in the
+  log); tool ids are made acceptable to the Anthropic API. Refused while a turn runs. Model roles the config names
+  stay on the primary provider.
+- New log entry `model/switch` (model, provider id and name). A resumed session continues on it; `--model` wins.
+  Older logs replay as before. Behaviour change: a `/model` choice now survives `--resume`.
+- Search is fuzzy and ranked (exact, prefix, substring, subsequence) with `@provider` / `@vendor` filters. A loose
+  match of something typed like a whole id is only suggested.
+- Messages now read `Switched to <model> on <provider>.` (was `Model switched to <model>.`).
+- Not run against real providers: all tests use fake providers and local servers. Display names from a provider's
+  listing are not read; search matches ids, vendors and provider names.
+
 ### Added — model picker, plain `karsa`, launcher refresh (owner request)
 
 - `/model` with no argument chooses from a list: a type-to-filter picker in chat on a terminal (and completions

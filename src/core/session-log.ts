@@ -84,6 +84,11 @@ export interface EntryDataMap {
   "checkpoint/taken": { ref: string; atSeq: number };
   /** The external engine continues in another conversation of its own (the old one was lost). */
   "engine/rebind": { externalId: string; reason: string };
+  /**
+   * The user switched model (`/model`, ACP set_model): what a resumed session goes back to, on the
+   * configured provider it names. Older logs have none.
+   */
+  "model/switch": { model: string; provider?: { id: string; name: string } };
   /** How a turn of the external engine ended. `costEstimateUsd` is this turn's share of its running total. */
   "engine/result": { subtype: string; isError: boolean; numTurns?: number; durationMs?: number; costEstimateUsd?: number };
   /** Append-only conversation rewind marker (F2-03 `/rewind`). */
@@ -449,6 +454,11 @@ export class SessionLog {
       createdAt: this.opts.now(),
       ...this.opts.header,
     });
+  }
+
+  /** True once the header is in the log (or about to be). */
+  get hasHeader(): boolean {
+    return this.headerWritten;
   }
 
   /** Highest `seq` assigned so far. */

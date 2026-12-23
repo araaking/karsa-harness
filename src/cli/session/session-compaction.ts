@@ -108,14 +108,23 @@ export async function writeHandoffBrief(inputs: {
   focus: string;
   signal: AbortSignal;
   onWarning: (message: string) => void;
+  /** The session's clients when `/model` moved it off the primary provider. */
+  on?: { chain: LlmClient; client: LlmClient } | undefined;
 }): Promise<CompactionSummaryResult | { refused: string }> {
   const { config, deps, signal, onWarning } = inputs;
   if (config.compaction?.enabled === false || config.compaction?.llmSummary === false) {
     return { refused: "the summarizer is off ([compaction] in config.toml)" };
   }
-  const apiKey = resolveApiKey(config, deps.env);
-  const chain = buildLlmChain({ config, deps, apiKey, onWarning });
-  const summarize = buildCompactionSummarizer(resolveCompactionLlm({ config, chain, apiKey, mainModel: () => inputs.model }));
+  const resolved = (): CompactionOptions => {
+    // A pinned summarizer model is the configured primary's; else the model in use, where it is.
+    if (inputs.on && config.compaction?.model === undefined) {
+      return { llm: config.compaction?.fallback === "none" ? inputs.on.client : inputs.on.chain, model: () => inputs.model };
+    }
+    const apiKey = resolveApiKey(config, deps.env);
+    const chain = buildLlmChain({ config, deps, apiKey, onWarning });
+    return resolveCompactionLlm({ config, chain, apiKey, mainModel: () => inputs.model });
+  };
+  const summarize = buildCompactionSummarizer(resolved());
   const result = await summarize(buildStructuredCompactionPrompt(inputs.messages, inputs.focus || undefined), signal);
   if (signal.aborted) return { refused: "cancelled" };
   if (!result || result.summary.trim() === "") return { refused: "the summarizer failed" };

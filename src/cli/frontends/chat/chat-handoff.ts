@@ -39,6 +39,7 @@ export function registerHandoffCommand(scope: ChatScope): void {
           deps: ui.deps,
           messages,
           model: session.agent.model,
+          on: session.providers?.current().primary === false ? session.providers.active() : undefined,
           focus,
           signal: AbortSignal.any([cancel.signal, ui.stop.signal]),
           onWarning: (m) => ui.warn(m),
@@ -60,6 +61,7 @@ export function registerHandoffCommand(scope: ChatScope): void {
           newId: ui.deps.newSessionId?.() ?? randomUUID().slice(0, 8),
           nowMs: ui.deps.now(),
           model: session.agent.model,
+          modelSwitch: session.modelChoice?.(),
           text,
           ...(usage
             ? {

@@ -38,7 +38,11 @@ In the chat:
                         further back (gitignored and secret files are not restored)
   /rewind [n] [chat|files|both]
                         Go back to the start of prompt n (/rewind redo returns)
-  /model [id|n|text]    Pick a model (type to filter on a terminal), or switch by id, number or text
+  /model [id|n|text]    Pick a model of any configured provider (type to search on a terminal,
+                        Ctrl+F stars it), or switch by id, number or text; @anthropic opus
+                        narrows by provider or vendor
+  /model fav|unfav <id>, favs
+                        Star a model, unstar it, list the favorites
   /mode, /effort        Show or switch the session mode, the reasoning effort
   /plan [on|off]        Toggle read-only plan mode (mutating tools are blocked)
   /perm [mode]          Set permission mode: strict | ask | auto-edit | auto
@@ -67,7 +71,8 @@ export const CHAT_COMMANDS_HELP = `Commands:
   /undo [force|all]     Take back the agent's changes of the last prompt (repeat to go further
                         back; --preview only shows; gitignored and secret files are not restored)
   /rewind [n]           Go back to the start of prompt n: conversation and files (/rewind redo)
-  /model [id|n|text]    Pick a model from a list, or switch by id, number or text
+  /model [id|n|text]    Pick a model of any provider, or switch by id, number or text (@provider)
+  /model fav|unfav <id> Star or unstar a model (/model favs lists them, Ctrl+F in the picker)
   /mode /effort         Show or switch the session mode, the reasoning effort
   /plan                 Toggle read-only plan mode (/plan on|off|status)
   /perm [mode]          Set permission mode: strict | ask | auto-edit | auto

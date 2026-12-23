@@ -56,11 +56,12 @@ async function writeRegistry(providers: Record<string, { api?: string; models: s
 const GREEK = async () => ["alpha-1", "beta-2", "gamma-3"];
 
 describe("/model without a terminal: a numbered list", () => {
-  test("the current model, the configured ones, then the provider's, each once", async () => {
+  test("the provider's section holds the current model, the configured ones, then the listed ones, each once", async () => {
     await writeTestConfig(sb, { extra: '[models]\nfast = "beta-2"\nstrong = "strong-model"\n\n[pricing."beta-2"]\ninput = 1.5\noutput = 6\n' });
     const { line } = await start({ listModels: GREEK });
     const out = await line("/model");
-    expect(out).toContain("Current model: fake-model");
+    expect(out).toContain("Current model: fake-model on localhost:1");
+    expect(out).toContain("localhost:1 (primary)");
     const ids = [...out.matchAll(/^\s*\d+\. (\S+)/gm)].map((m) => m[1]);
     expect(ids).toEqual(["fake-model", "beta-2", "strong-model", "alpha-1", "gamma-3"]);
     expect(out).toMatch(/1\. fake-model .*current.*100k ctx/);
@@ -70,10 +71,10 @@ describe("/model without a terminal: a numbered list", () => {
   test("/model <n> picks by the number shown", async () => {
     const { host, line } = await start({ listModels: GREEK });
     await line("/model");
-    expect(await line("/model 3")).toContain("Model switched to beta-2.");
+    expect(await line("/model 3")).toContain("Switched to beta-2 on localhost:1.");
     expect(host.session.agent.model).toBe("beta-2");
     // The numbers still mean what was listed, though the current model changed.
-    expect(await line("/model 4")).toContain("Model switched to gamma-3.");
+    expect(await line("/model 4")).toContain("Switched to gamma-3 on localhost:1.");
     const out = await line("/model 99");
     expect(out).toContain("No model number 99");
     expect(host.session.agent.model).toBe("gamma-3");
@@ -81,23 +82,23 @@ describe("/model without a terminal: a numbered list", () => {
 
   test("/model <text> picks the one match, and lists several with their numbers", async () => {
     const { host, line } = await start({ listModels: GREEK });
-    expect(await line("/model GAMMA")).toContain("Model switched to gamma-3.");
+    expect(await line("/model GAMMA")).toContain("Switched to gamma-3 on localhost:1.");
     const many = await line("/model a-");
     expect(many).toContain('match "a-"');
     expect(many).toMatch(/\d+\. alpha-1/);
     expect(many).toMatch(/\d+\. beta-2/);
     expect(host.session.agent.model).toBe("gamma-3");
     const number = Number(/(\d+)\. alpha-1/.exec(many)![1]);
-    expect(await line(`/model ${number}`)).toContain("Model switched to alpha-1.");
+    expect(await line(`/model ${number}`)).toContain("Switched to alpha-1 on localhost:1.");
   });
 
   test("an id only the provider lists needs no --force; an id nobody lists is refused as before", async () => {
     const { host, line } = await start({ listModels: GREEK });
-    expect(await line("/model alpha-1")).toContain("Model switched to alpha-1.");
+    expect(await line("/model alpha-1")).toContain("Switched to alpha-1 on localhost:1.");
     const refused = await line("/model nothing-like-it");
     expect(refused).toContain('Unknown model "nothing-like-it"');
     expect(refused).toContain("--force");
-    expect(await line("/model nothing-like-it --force")).toContain("switched");
+    expect(await line("/model nothing-like-it --force")).toContain("Switched to nothing-like-it on localhost:1.");
     expect(host.session.agent.model).toBe("nothing-like-it");
   });
 
@@ -110,6 +111,16 @@ describe("/model without a terminal: a numbered list", () => {
     expect([...(await line("/model bulk-")).matchAll(/^\s*\d+\. /gm)]).toHaveLength(30);
   });
 
+  test("a lone loose match is taken for a search word, not for something typed like an id", async () => {
+    const { host, line } = await start({ listModels: async () => ["claude-sonnet-4-5", "gpt-4o"] });
+    const typo = await line("/model claude-sonet");
+    expect(typo).toContain('Unknown model "claude-sonet"');
+    expect(typo).toMatch(/closest:\n.*\n\s+1\. claude-sonnet-4-5/);
+    expect(host.session.agent.model).toBe("fake-model");
+    expect(await line("/model sonet")).toContain("Switched to claude-sonnet-4-5 on localhost:1.");
+    expect(host.modelCompletions("claude-sonet")).toEqual([]);
+  });
+
   test("an id that holds terminal controls or spaces is not offered", async () => {
     const { line } = await start({ listModels: async () => ["ok-1", "bad\x1b[2J", "has space", "ok-2"] });
     const out = await line("/model");
@@ -118,13 +129,15 @@ describe("/model without a terminal: a numbered list", () => {
     expect([...out.matchAll(/^\s*\d+\. (\S+)/gm)].map((m) => m[1])).toEqual(["fake-model", "ok-1", "ok-2"]);
   });
 
-  test("recently used models come before the provider's list; ones it does not offer are left out", async () => {
+  test("recently used models come in a section before the provider's; ones it does not offer are left out of it", async () => {
     const entry = { surface: "chat" as const, session: "s", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, cost: 0, kind: "prompt" as const };
     await appendSpend(sb.home, { ...entry, t: Date.UTC(2026, 11, 8), model: "gamma-3" });
     await appendSpend(sb.home, { ...entry, t: Date.UTC(2026, 11, 9), model: "other-provider-model" });
     const { line } = await start({ listModels: GREEK });
-    const ids = [...(await line("/model")).matchAll(/^\s*\d+\. (\S+)/gm)].map((m) => m[1]);
-    expect(ids).toEqual(["fake-model", "gamma-3", "alpha-1", "beta-2"]);
+    const out = await line("/model");
+    expect(out.indexOf("Recently used")).toBeLessThan(out.indexOf("localhost:1 (primary)"));
+    const ids = [...out.matchAll(/^\s*\d+\. (\S+)/gm)].map((m) => m[1]);
+    expect(ids).toEqual(["gamma-3", "fake-model", "alpha-1", "beta-2", "gamma-3"]);
   });
 
   test("a known id is switched to without asking the provider", async () => {
@@ -175,7 +188,7 @@ describe("/model: the provider's list", () => {
     expect(out).not.toContain("not-mine");
     expect(out).toContain("could not be fetched");
     expect(out).not.toContain(KEY_VALUE);
-    expect(await line("/model from-reg")).toContain("Model switched to from-registry.");
+    expect(await line("/model from-reg")).toContain("Switched to from-registry on localhost:1.");
   });
 
   test("and when models.dev has nothing either, only the configured models", async () => {
@@ -230,7 +243,7 @@ describe("/model in chat on a terminal", () => {
     c.type("gam");
     await c.seen("Filter:");
     c.type("\r");
-    await c.seen("Model switched to gamma-3.");
+    await c.seen("Switched to gamma-3 on localhost:1.");
     c.type("hi\r");
     await c.seen("ANSWERED");
     await c.seen("Ask anything", c.tty.text().indexOf("ANSWERED"));
@@ -256,13 +269,13 @@ describe("/model in chat on a terminal", () => {
     c.type("/model bet");
     await c.seen("/model beta-2");
     c.type("\r");
-    await c.seen("Model switched to beta-2.");
+    await c.seen("Switched to beta-2 on localhost:1.");
     const mark = c.tty.text().length;
     c.type("/model 2");
     await c.seen("/model 2", mark);
     c.type("\r");
     // The second of the list (the current model is first), not the first id holding a "2".
-    await c.seen("Model switched to fake-model.", mark);
+    await c.seen("Switched to fake-model on localhost:1.", mark);
     c.type("/exit\r");
     expect(await c.done).toBe(0);
   });
@@ -298,6 +311,19 @@ describe("karsa run", () => {
     expect(h.out.text()).toContain("alpha-1");
     expect(h.out.text()).toContain("--model <id>");
     expect(h.llm.requests).toHaveLength(0);
+  });
+
+  test("-p /model fav and favs work, and an @ filter is part of the command", async () => {
+    const run = async (prompt: string) => {
+      const h = makeHarness(sb, { listModels: GREEK });
+      expect(await runCli(["run", "-p", prompt], h.deps)).toBe(0);
+      expect(h.llm.requests).toHaveLength(0);
+      return h.out.text();
+    };
+    expect(await run("/model fav beta-2")).toContain("Added beta-2 (localhost:1) to favorites.");
+    expect(await run("/model favs")).toContain("1. beta-2 ★");
+    expect(await run("/model @localhost alp")).toContain("Switched to alpha-1 on localhost:1.");
+    expect(await run("/model unfav beta-2")).toContain("Removed beta-2");
   });
 
   test("a prompt that only begins with /model goes to the model", async () => {

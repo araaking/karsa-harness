@@ -259,6 +259,8 @@ export interface SeedOptions {
   newId: string;
   nowMs: number;
   model: string;
+  /** The model the user picked in the parent (`/model`), which the new session goes on with. */
+  modelSwitch?: { model: string; provider?: { id: string; name: string } } | undefined;
   /** The first message of the new session. */
   text: string;
   /** What writing `text` cost, so the new session's totals include it. */
@@ -290,6 +292,7 @@ export async function createSeededSession(home: string, parent: StoredSession, o
           },
         ]
       : []),
+    ...(opts.modelSwitch ? [{ type: "model/switch", data: opts.modelSwitch }] : []),
     { type: "user/message", data: { text: opts.text } },
   ].map((entry, i) => ({ type: entry.type, seq: i + 1, time: nowMs, data: entry.data }));
   const dir = sessionDir(home, cwd, newId, nowMs);

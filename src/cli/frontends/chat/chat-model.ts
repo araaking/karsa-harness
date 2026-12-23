@@ -6,14 +6,14 @@ import type { ChatUi } from "./chat-ui";
 
 export const createModelPicker =
   (ui: ChatUi): ModelPicker =>
-  async (choices, note) => {
+  async (list, toggleFavorite, note) => {
     ui.releaseReader();
     try {
-      return await interactiveSelect(ui.deps.stdin, ui.deps.stdout, "Switch model", choices, 0, ui.color, {
-        ...(note ? { subtitle: note } : {}),
-        search: true,
-        showDefaultTag: false,
-        footer: "type to filter · ↑/↓ move · enter switch · esc cancel",
+      return await interactiveSelect(ui.deps.stdin, ui.deps.stdout, "Switch model", list("").items, 0, ui.color, {
+        subtitle: ["type to filter; @provider or @vendor narrows", note].filter(Boolean).join("\n"),
+        view: list,
+        onCtrlF: toggleFavorite,
+        footer: "↑/↓ move · Enter switch · Ctrl+F favorite · Esc cancel",
         signal: ui.stop.signal,
       });
     } catch (e) {

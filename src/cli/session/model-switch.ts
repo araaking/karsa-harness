@@ -3,6 +3,7 @@
 
 import type { Config } from "../../config";
 import { costOf, type PriceOverrides } from "../../llm";
+import { fallbackLlmConfig, providerId } from "./session-llm";
 
 export interface ModelLimits {
   maxTokens: number | undefined;
@@ -40,10 +41,16 @@ export function isKnownModel(
   );
 }
 
-/** What a request for `model` may carry: what the config says about THAT model, nothing of another's. */
-export function modelLimits(config: Config, model: string): ModelLimits {
-  if (model === config.llm.model) return { maxTokens: config.llm.maxTokens, effort: config.llm.effort };
-  const fallback = config.llm.fallbacks?.find((f) => f.model === model);
+/**
+ * What a request for `model` may carry: what the config says about THAT model, nothing of another's.
+ * `provider` is the configured provider's id, when the session is on a known one.
+ */
+export function modelLimits(config: Config, model: string, provider?: string): ModelLimits {
+  const onPrimary = provider === undefined || provider === providerId(config.llm);
+  if (onPrimary && model === config.llm.model) return { maxTokens: config.llm.maxTokens, effort: config.llm.effort };
+  const fallback = config.llm.fallbacks?.find(
+    (f) => f.model === model && (provider === undefined || providerId(fallbackLlmConfig(config.llm, f)) === provider),
+  );
   // "off" rather than nothing: the client built for the main model would add the main model's effort.
   return { maxTokens: fallback?.maxTokens, effort: fallback?.effort ?? "off" };
 }

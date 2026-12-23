@@ -8,6 +8,7 @@ import type { MemorySession } from "../../memory";
 import type { Skills } from "../../skills";
 import type { CliDeps } from "../deps";
 import type { ReviewKit } from "./review";
+import type { ProviderSwitch } from "./session-providers";
 import type { RedoneRewind, RewindRecord, UndoOptions, UndoResult } from "./session-checkpoints";
 import type { PlanUpdate } from "./session-subagent";
 import type { SpendSurface } from "../store/spend";
@@ -123,8 +124,16 @@ export interface Session {
   windowOf: (modelId: string) => number | undefined;
   /** True when the config or the model catalog knows `modelId`. */
   knowsModel: (modelId: string) => boolean;
-  /** Switches the model, with that model's context window, max_tokens and effort. */
-  setModel: (modelId: string) => void;
+  /**
+   * Switches the model, with that model's context window, max_tokens and effort; `providerId` also
+   * moves to that configured provider. Without it, a model only one provider names goes there.
+   * Throws why it cannot.
+   */
+  setModel: (modelId: string, providerId?: string) => void;
+  /** The configured providers and the one in use; none with an external engine. */
+  providers?: ProviderSwitch | undefined;
+  /** The model the user last picked, here or before the session was resumed. */
+  modelChoice?: (() => { model: string; provider?: { id: string; name: string } } | undefined) | undefined;
   /** For an external engine whose model Karsa switches (ACP); else `/model` is the engine's own command. */
   setEngineModel?: ((model: string) => Promise<void>) | undefined;
   memory: MemorySession;

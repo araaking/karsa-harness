@@ -87,6 +87,11 @@ export function modelRegistryCachePath(home: string): string {
 }
 
 /** `<home>/cache/provider-models.json`: each configured provider's own model list, with its fetch time. */
+/** `<home>/model-favorites.json`: the models starred in `/model`. */
+export function modelFavoritesPath(home: string): string {
+  return join(home, "model-favorites.json");
+}
+
 export function providerModelsCachePath(home: string): string {
   return join(home, "cache", "provider-models.json");
 }

@@ -24,6 +24,8 @@ export type ThinkingContent = {
   signature?: string;
   /** Set when the server (DeepSeek) wants this reasoning sent back under that field on later requests. */
   field?: "reasoning_content";
+  /** The configured provider that made it, where a session has several (see `bindToProvider`). */
+  origin?: string;
 };
 
 /** A base64 image. OpenAI-compatible servers get a `data:` URL; Anthropic gets a base64 source. */
@@ -41,13 +43,15 @@ export type ToolCallContent = {
   argsError?: string;
   /** Provider-specific extra fields of the tool call, sent back unchanged to the same provider. */
   providerData?: unknown;
+  /** The configured provider `providerData` came from, where a session has several. */
+  origin?: string;
 };
 
 /**
  * A provider-specific block (for example an Anthropic thinking block) that is replayed unchanged to
  * the same provider and ignored by everyone else; never shown as text.
  */
-export type OpaqueContent = { type: "opaque"; provider: string; data: unknown };
+export type OpaqueContent = { type: "opaque"; provider: string; data: unknown; origin?: string };
 
 export type Content = TextContent | ThinkingContent | ImageContent | ToolCallContent | OpaqueContent;
 

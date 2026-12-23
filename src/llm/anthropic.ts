@@ -75,6 +75,9 @@ interface WireMessage {
   content: WireBlock[];
 }
 
+/** Another provider's tool ids may hold characters this API refuses; the same id maps the same way every time. */
+const wireId = (id: string): string => id.replace(/[^a-zA-Z0-9_-]/g, "_");
+
 /**
  * Internal messages to wire messages. Tool messages become `tool_result` blocks of a user message;
  * consecutive messages of the same wire role are merged (the API wants alternating roles, and all
@@ -95,7 +98,7 @@ export function toWireMessages(messages: Message[], anchors?: readonly number[])
     marked = anchors?.includes(index) === true;
     if (m.role === "tool") {
       const text = textOf(m.content);
-      const block: WireBlock = { type: "tool_result", tool_use_id: m.toolCallId };
+      const block: WireBlock = { type: "tool_result", tool_use_id: wireId(m.toolCallId) };
       const hasImage = m.content.some((c) => c.type === "image");
       if (hasImage) {
         // Images inside a tool result (MCP screenshots…) become content blocks — dropping them
@@ -124,7 +127,7 @@ export function toWireMessages(messages: Message[], anchors?: readonly number[])
         if (c.type === "text") {
           if (c.text.trim() !== "") blocks.push({ type: "text", text: c.text });
         } else if (c.type === "tool_call") {
-          blocks.push({ type: "tool_use", id: c.id, name: c.name, input: isRecord(c.args) ? c.args : {} });
+          blocks.push({ type: "tool_use", id: wireId(c.id), name: c.name, input: isRecord(c.args) ? c.args : {} });
         } else if (c.type === "thinking") {
           // Only signed thinking may be replayed; the API rejects unsigned blocks.
           if (c.signature !== undefined && c.signature !== "") {

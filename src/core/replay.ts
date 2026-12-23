@@ -6,7 +6,7 @@ import { isRecord } from "../shared/is-record";
 import { applyCompaction } from "./compaction";
 import { stripImageBlocks } from "./images";
 import { INTERRUPTED_TEXT } from "./loop";
-import type { SessionEngineRef, SessionHeader } from "./session-log";
+import type { EntryDataMap, SessionEngineRef, SessionHeader } from "./session-log";
 import type { StopReason } from "./types";
 import { addUsage, emptyUsage } from "./usage";
 
@@ -88,6 +88,7 @@ function parseContentArray(raw: unknown): Content[] {
   const out: Content[] = [];
   for (const item of raw) {
     if (!isRecord(item) || typeof item.type !== "string") continue;
+    const origin = typeof item.origin === "string" ? { origin: item.origin } : {};
     if (item.type === "text" && typeof item.text === "string") {
       out.push({ type: "text", text: item.text });
     } else if (item.type === "image" && typeof item.data === "string" && typeof item.mediaType === "string") {
@@ -98,6 +99,7 @@ function parseContentArray(raw: unknown): Content[] {
         text: item.text,
         ...(typeof item.signature === "string" ? { signature: item.signature } : {}),
         ...(item.field === "reasoning_content" ? { field: "reasoning_content" } : {}),
+        ...origin,
       });
     } else if (item.type === "tool_call" && typeof item.id === "string" && typeof item.name === "string") {
       out.push({
@@ -107,9 +109,10 @@ function parseContentArray(raw: unknown): Content[] {
         args: item.args,
         ...(typeof item.argsError === "string" ? { argsError: item.argsError } : {}),
         ...(item.providerData !== undefined ? { providerData: item.providerData } : {}),
+        ...origin,
       });
     } else if (item.type === "opaque" && typeof item.provider === "string") {
-      out.push({ type: "opaque", provider: item.provider, data: item.data });
+      out.push({ type: "opaque", provider: item.provider, data: item.data, ...origin });
     }
   }
   return out;
@@ -278,6 +281,8 @@ export interface ReplayResult {
   lastReason?: StopReason;
   repaired: number;
   outputPaths?: Record<string, string>;
+  /** The model the user last switched to (`model/switch`); absent when they never did. */
+  modelSwitch?: EntryDataMap["model/switch"];
   /** Checkpoints recorded in the log (`checkpoint/taken`). */
   checkpoints?: { ref: string; atSeq: number }[];
 }
@@ -389,6 +394,20 @@ export function messageFromEntry(type: string, data: unknown): Message | undefin
   }
 }
 
+/** The user's last model choice. A rewind drops messages, not the choice, so every entry counts. */
+function lastModelSwitch(entries: readonly LogEnvelope[]): EntryDataMap["model/switch"] | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]!;
+    if (e.type !== "model/switch" || !isRecord(e.data) || typeof e.data.model !== "string" || e.data.model === "") continue;
+    const p = e.data.provider;
+    return {
+      model: e.data.model,
+      ...(isRecord(p) && typeof p.id === "string" && typeof p.name === "string" ? { provider: { id: p.id, name: p.name } } : {}),
+    };
+  }
+  return undefined;
+}
+
 /** Replays parsed envelopes into the history the model saw. */
 export function replayEntries(header: SessionHeader, entries: readonly LogEnvelope[]): ReplayResult {
   const { active, maxSeq } = applyRewinds(entries);
@@ -455,6 +474,7 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
   }
 
   const fixed = repairMessages(raw);
+  const modelSwitch = lastModelSwitch(entries);
   return {
     header,
     messages: fixed.messages,
@@ -464,6 +484,7 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
     repaired: fixed.repaired,
     ...(Object.keys(outputPaths).length > 0 ? { outputPaths } : {}),
     ...(checkpoints.length > 0 ? { checkpoints } : {}),
+    ...(modelSwitch ? { modelSwitch } : {}),
   };
 }
 

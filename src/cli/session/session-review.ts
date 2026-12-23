@@ -8,6 +8,7 @@ import { costOf, type LlmClient, type PriceOverrides } from "../../llm";
 import type { CliDeps } from "../deps";
 import type { ReviewKit } from "./review";
 import { buildVariantLlmConfig } from "./session-llm";
+import type { ProviderSwitch } from "./session-providers";
 import type { SpendMeter } from "../store/spend";
 
 export interface ReviewLlmInputs {
@@ -20,6 +21,8 @@ export interface ReviewLlmInputs {
   contextWindow: number | undefined;
   apiKey: string;
   buildClient: (llm: Config["llm"], apiKey: string) => LlmClient;
+  /** A review reads the session's history, which may hold another provider's blocks. */
+  bind?: ((client: LlmClient, llm: Config["llm"]) => LlmClient) | undefined;
   windowOf: (model: string) => number | undefined;
   onWarning: (message: string) => void;
 }
@@ -30,18 +33,42 @@ export interface ReviewLlm {
   contextWindow: number | undefined;
 }
 
+/** `[review]` names its own model or provider: a `/model` switch of the session does not move it. */
+function hasReviewOverride(review: Config["review"]): boolean {
+  return [review.model, review.provider, review.baseUrl, review.apiKeyEnv, review.contextWindow].some((v) => v !== undefined);
+}
+
+/**
+ * Keeps a review without a model of its own where the session is: on the primary provider it runs as
+ * it started, elsewhere on the session's provider and model. Call after every switch.
+ */
+export function createReviewFollow(i: {
+  kit: ReviewKit;
+  config: Config;
+  providers: ProviderSwitch;
+  model: () => string;
+  /** The model reviews use while the session is on the primary provider. */
+  primaryModel: string;
+  windowOf: (model: string) => number | undefined;
+}): () => void {
+  return () => {
+    if (hasReviewOverride(i.config.review)) return;
+    const { chain, client } = i.providers.active();
+    const model = i.providers.current().primary ? i.primaryModel : i.model();
+    i.kit.llm = i.config.review.fallback === "none" ? client : chain;
+    i.kit.model = model;
+    const window = i.windowOf(model);
+    if (window === undefined) delete i.kit.contextWindow;
+    else i.kit.contextWindow = window;
+  };
+}
+
 /** The client/model/window reviews run on. Never presents the main provider's key to a different endpoint. */
 export function resolveReviewLlm(inputs: ReviewLlmInputs): ReviewLlm {
   const { config, deps, onWarning } = inputs;
   const reviewCfg = config.review;
   const same: ReviewLlm = { llm: inputs.mainLlm, model: inputs.model, contextWindow: inputs.contextWindow };
-  const hasOverride =
-    reviewCfg.model !== undefined ||
-    reviewCfg.provider !== undefined ||
-    reviewCfg.baseUrl !== undefined ||
-    reviewCfg.apiKeyEnv !== undefined ||
-    reviewCfg.contextWindow !== undefined;
-  if (!hasOverride) {
+  if (!hasReviewOverride(reviewCfg)) {
     return reviewCfg.fallback === "none" ? { ...same, llm: inputs.primaryLlm ?? inputs.mainLlm } : same;
   }
   const sameEndpoint =
@@ -74,7 +101,8 @@ export function resolveReviewLlm(inputs: ReviewLlmInputs): ReviewLlm {
     ...(reviewCfg.contextWindow !== undefined ? { contextWindow: reviewCfg.contextWindow } : {}),
   });
   const model = reviewCfg.model ?? inputs.model;
-  const raw = inputs.buildClient(llmConfig, reviewKey);
+  const built = inputs.buildClient(llmConfig, reviewKey);
+  const raw = inputs.bind?.(built, llmConfig) ?? built;
   const llm = sameEndpoint && inputs.wrapFallbacks ? inputs.wrapFallbacks(raw, reviewCfg.fallback) : raw;
   return {
     llm,

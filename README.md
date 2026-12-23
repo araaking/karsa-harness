@@ -477,7 +477,7 @@ Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer fu
 | `/diff [all]` | Perubahan berkas sejak prompt terakhir, atau sejak awal sesi |
 | `/undo [--preview] [force\|all]`, `/checkpoints` | Batalkan perubahan agent dari prompt terakhir; daftar checkpoint |
 | `/rewind [n] [chat\|files\|both]`, `/rewind redo` | Kembali ke awal prompt ke-n (percakapan, berkas, atau keduanya) |
-| `/model`, `/mode [nama]`, `/effort [level]` | Pilih model dari daftar; ganti mode atau effort tanpa restart |
+| `/model`, `/mode [nama]`, `/effort [level]` | Pilih, cari, atau favoritkan model dari semua provider; ganti mode atau effort tanpa restart |
 | `/compact [yang dijaga]` | Ringkas percakapan sekarang |
 | `/context` | Apa yang mengisi jendela konteks, per kategori |
 | `/handoff [fokus]` | Sesi baru yang dimulai dari ringkasan sesi ini; sesi lama tetap utuh |
@@ -666,14 +666,30 @@ Sesi yang mengambil checkpoint (termasuk web, Telegram, dan ACP) punya `/undo`, 
 
 `/model <id>`, `/mode minimal|standard|parallel` (atau nama [custom mode](#id-mode)), dan `/effort low|medium|high|xhigh|max|off` berlaku untuk permintaan berikutnya di chat, web, Telegram, dan ACP.
 
-**Memilih model.** `/model` tanpa argumen:
+**Memilih model.** `/model` tanpa argumen menampilkan semua model dari semua provider yang dikonfigurasi, dalam bagian berurutan: **★ Favorites**, **Recently used** (30 hari terakhir), lalu satu bagian per provider: `[llm]` dulu (`primary`), lalu tiap provider berbeda di `[[llm.fallback]]` (`fallback`; berbeda artinya `provider` + `base_url` + `api_key_env` berbeda). Di bagian aggregator seperti OpenRouter, model dikelompokkan lagi per vendor (`anthropic/`, `deepseek/`, …). Model yang dipakai ditandai `current`, favorit ditandai ★; jendela konteks dan harga per juta token ditampilkan bila diketahui.
 
-- **Di chat pada terminal:** membuka picker. Ketik untuk menyaring, ↑/↓ memilih, Enter mengganti, Esc batal. Model yang dipakai ditandai `current`; jendela konteks dan harga per juta token ditampilkan bila diketahui. Mengetik `/model ` juga memunculkan pelengkapan di dropdown.
-- **Di luar terminal (pipe, web, Telegram, ACP, `karsa run -p /model`):** daftar bernomor, paling banyak 30. `/model <nomor>` memilih dari daftar itu, `/model <teks>` memilih satu-satunya yang cocok atau menampilkan semua yang cocok. `karsa run` berakhir setelah satu prompt, jadi di sana pakai `--model <id>`.
+- **Di chat pada terminal:** picker. Ketik untuk mencari, ↑/↓ memilih, Enter mengganti, **Ctrl+F** menambah/menghapus favorit, Esc batal. Mengetik `/model ` juga memunculkan pelengkapan di dropdown.
+- **Di luar terminal (pipe, web, Telegram, ACP, `karsa run -p /model`):** daftar bernomor dengan bagian yang sama, paling banyak 30. `/model <nomor>` memilih dari daftar terakhir.
 
-Isi daftar, berurutan tanpa duplikat: model sekarang, model di config (`[models]`, fallback, mode, `[pricing]`, dst.), model yang dipakai 30 hari terakhir, lalu daftar dari provider (`GET …/models`, seperti `karsa setup`). Daftar provider di-cache 24 jam di `cache/provider-models.json` dan ditunggu paling lama ±3 detik; bila gagal dipakai katalog `models.dev` untuk provider itu, dan bila itu pun kosong hanya model config dan yang baru dipakai. API key hanya dikirim ke provider yang dikonfigurasi (redirect ditolak). Engine eksternal memakai perilaku `/model`-nya sendiri.
+```
+/model                        # daftar / picker
+/model sonet                  # pencarian longgar: menemukan claude-sonnet
+/model @anthropic opus        # @provider atau @vendor mempersempit
+/model @deepseek flash
+/model 3                      # nomor dari daftar terakhir
+/model fav                    # jadikan model sekarang favorit
+/model fav openai/gpt-5       # atau model lain (juga nomor, atau @provider <id>)
+/model unfav openai/gpt-5
+/model favs                   # daftar favorit
+```
 
-`/model` menolak id yang tidak dikenal config, katalog model, maupun daftar provider (`/model <id> --force` untuk memaksa). Setiap model memakai batasnya sendiri: `max_tokens` dan `effort` dari `[llm]` hanya untuk model utama, dari `[[llm.fallback]]` untuk model cadangan itu; model lain tidak membawa keduanya. Server `openai-compat` yang menolak `reasoning_effort` membuatnya tidak dikirim lagi, dengan satu peringatan.
+**Pencarian** mencocokkan id model, nama tanpa prefix vendor, vendor, dan provider; urutannya: persis, awalan, potongan, lalu huruf berurutan (fuzzy). Satu-satunya yang cocok langsung dipakai; bila lebih, semuanya ditampilkan bernomor. Kecocokan longgar untuk teks yang diketik seperti id utuh (ada `-`, `/`, `.`) tidak pernah dipakai otomatis: itu dianggap salah ketik dan yang terdekat hanya disarankan.
+
+**Pindah provider.** Memilih model di bagian provider lain memindahkan sesi ke provider itu (`Switched to <model> on <provider>`), dengan riwayat percakapan tetap utuh. Tiap API key hanya dikirim ke provider-nya sendiri, dan provider yang tidak ada di config tidak bisa dipilih. Blok thinking bertanda tangan dan data khusus provider tidak dikirim ke provider lain (tetap disimpan, dan dikirim lagi bila kamu kembali). Pindah provider ditolak selagi turn berjalan. Rantai `[[llm.fallback]]` tetap berlaku di belakang provider yang dipilih. Model dari `[models]`, mode, `[subagent]`, `[review]`, dan `[compaction]` yang disebut di config tetap milik provider utama; peran tanpa model sendiri ikut pindah. Pilihanmu dicatat di log sesi, jadi `--resume` melanjutkan di provider dan model yang sama (`--model` menang, di provider utama).
+
+**Sumber daftar.** Tiap provider ditanya daftarnya (`GET …/models`) dengan key-nya sendiri ke `base_url`-nya sendiri (redirect ditolak), di-cache 24 jam per provider di `cache/provider-models.json`, ditunggu paling lama ±3 detik; bila gagal dipakai katalog `models.dev` provider itu, dan bila kosong hanya model config. Provider yang variabel key-nya belum diset tidak ditanya dan tidak bisa dipilih. Favorit disimpan di `model-favorites.json` di folder Karsa (`config.toml` tidak pernah diubah). Engine eksternal memakai perilaku `/model`-nya sendiri.
+
+`/model` menolak id yang tidak dikenal config, katalog model, maupun daftar provider (`/model <id> --force` untuk memaksa di provider sekarang, atau `/model @provider <id> --force`). Setiap model memakai batasnya sendiri: `max_tokens` dan `effort` dari `[llm]` hanya untuk model utama, dari `[[llm.fallback]]` untuk model cadangan itu; model lain tidak membawa keduanya. Server `openai-compat` yang menolak `reasoning_effort` membuatnya tidak dikirim lagi, dengan satu peringatan.
 
 <a id="id-retensi"></a>
 
@@ -854,7 +870,8 @@ Aturan di atas berlaku sama (folder tepercaya, pemakaian bersama, stop darurat, 
 | `mcp-cwd/` | Folder kosong tempat server MCP dijalankan bila folder kerja tidak dipercaya |
 | `commands/<nama>.md` | Perintah slash buatanmu |
 | `cache/models-dev.json` | Cache harga & jendela konteks dari `models.dev` (segar 24 jam) |
-| `cache/provider-models.json` | Daftar model dari provider untuk `/model` (segar 24 jam; tanpa key atau URL) |
+| `cache/provider-models.json` | Daftar model tiap provider untuk `/model` (segar 24 jam; tanpa key atau URL) |
+| `model-favorites.json` | Model favorit dari `/model` |
 | `checkpoints/<hash folder kerja>/` | Repo shadow-git untuk `/undo`, satu per folder kerja, satu ref per sesi; ref dihapus setelah 14 hari atau di luar 20 sesi terbaru, lalu objeknya dibersihkan (`git gc`) |
 | `skills/<name>/SKILL.md` | Skill milikmu |
 | `skills-pending/` | Perubahan skill dari review yang menunggu persetujuanmu |
@@ -1372,7 +1389,7 @@ On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-wi
 | `/diff [all]` | File changes since the last prompt, or since the session started |
 | `/undo [--preview] [force\|all]`, `/checkpoints` | Take back what the agent changed in the last prompt; list the checkpoints |
 | `/rewind [n] [chat\|files\|both]`, `/rewind redo` | Go back to the start of prompt n (conversation, files, or both) |
-| `/model`, `/mode [name]`, `/effort [level]` | Pick a model from a list; switch mode or effort without restarting |
+| `/model`, `/mode [name]`, `/effort [level]` | Pick, search or star a model of any provider; switch mode or effort without restarting |
 | `/compact [what to keep]` | Summarise the conversation now |
 | `/context` | What fills the context window, by category |
 | `/handoff [focus]` | A new session that starts from a brief of this one; the old one is untouched |
@@ -1561,14 +1578,30 @@ A session that takes checkpoints (web, Telegram and ACP included) has `/undo`, `
 
 `/model <id>`, `/mode minimal|standard|parallel` (or a [custom mode](#en-modes) name) and `/effort low|medium|high|xhigh|max|off` apply to the next request in chat, web, Telegram and ACP.
 
-**Choosing a model.** `/model` with no argument:
+**Choosing a model.** `/model` with no argument shows the models of every configured provider, in sections: **★ Favorites**, **Recently used** (last 30 days), then one section per provider: `[llm]` first (`primary`), then each distinct `[[llm.fallback]]` provider (`fallback`; distinct means a different `provider` + `base_url` + `api_key_env`). Inside an aggregator's section such as OpenRouter, models are grouped by vendor (`anthropic/`, `deepseek/`, …). The model in use is marked `current`, favorites ★; the context window and the price per million tokens are shown when known.
 
-- **In chat on a terminal:** opens a picker. Type to filter, ↑/↓ to move, Enter to switch, Esc to cancel. The model in use is marked `current`; the context window and the price per million tokens are shown when known. Typing `/model ` also offers completions in the dropdown.
-- **Without a terminal (pipes, web, Telegram, ACP, `karsa run -p /model`):** a numbered list of at most 30. `/model <n>` picks from that list, `/model <text>` picks the only match or lists all of them. `karsa run` ends after one prompt, so use `--model <id>` there.
+- **In chat on a terminal:** a picker. Type to search, ↑/↓ to move, Enter to switch, **Ctrl+F** to star or unstar, Esc to cancel. Typing `/model ` also offers completions in the dropdown.
+- **Without a terminal (pipes, web, Telegram, ACP, `karsa run -p /model`):** a numbered list with the same sections, at most 30. `/model <n>` picks from the last list.
 
-The list holds, in this order and without duplicates: the current model, the configured ones (`[models]`, fallbacks, modes, `[pricing]` and so on), those used in the last 30 days, then the provider's own list (`GET …/models`, as `karsa setup` asks for it). The provider's list is cached for 24 hours in `cache/provider-models.json` and waited for at most about 3 seconds; when it cannot be fetched, the `models.dev` entries of that provider are used, and when there are none, only the configured and recently used models. The API key only goes to the configured provider (redirects are refused). External engines keep their own `/model`.
+```
+/model                        # the list / picker
+/model sonet                  # fuzzy: finds claude-sonnet
+/model @anthropic opus        # @provider or @vendor narrows
+/model @deepseek flash
+/model 3                      # a number from the last list
+/model fav                    # star the model in use
+/model fav openai/gpt-5       # or another one (also a number, or @provider <id>)
+/model unfav openai/gpt-5
+/model favs                   # list the favorites
+```
 
-`/model` refuses an id that neither the config, the model catalog nor the provider's list knows (`/model <id> --force` switches anyway). Each model gets its own limits: `[llm]` `max_tokens` and `effort` belong to the main model, a `[[llm.fallback]]` entry's to that model; another model gets neither. An `openai-compat` server that refuses `reasoning_effort` is not sent it again, with one warning.
+**Search** matches the model id, its name without the vendor prefix, the vendor and the provider, ranked exact, prefix, substring, then letters in order (fuzzy). A single match is used at once; several are listed with numbers. A loose match of something typed like a whole id (with `-`, `/`, `.`) is never taken on its own: it counts as a typo, and the closest ones are only suggested.
+
+**Changing provider.** Picking a model in another provider's section moves the session there (`Switched to <model> on <provider>`) and keeps the conversation. Each API key only goes to its own provider, and a provider the config does not name cannot be picked. Signed thinking and other provider-specific data are not sent to another provider (they are kept, and sent again when you go back). A provider change is refused while a turn is running. The `[[llm.fallback]]` chain stays behind the provider you picked. Models the config names in `[models]`, modes, `[subagent]`, `[review]` and `[compaction]` remain the primary provider's; roles without a model of their own move with you. The choice is written to the session log, so `--resume` continues on the same provider and model (`--model` wins, on the primary).
+
+**Where the lists come from.** Each provider is asked for its own (`GET …/models`) with its own key at its own `base_url` (redirects are refused), cached per provider for 24 hours in `cache/provider-models.json` and waited for at most about 3 seconds; when that fails, the `models.dev` entries of that provider are used, and when there are none, the configured models. A provider whose key variable is not set is not asked and cannot be picked. Favorites are kept in `model-favorites.json` in the Karsa home (`config.toml` is never rewritten). External engines keep their own `/model`.
+
+`/model` refuses an id that neither the config, the model catalog nor a provider's list knows (`/model <id> --force` switches anyway on the current provider, or `/model @provider <id> --force`). Each model gets its own limits: `[llm]` `max_tokens` and `effort` belong to the main model, a `[[llm.fallback]]` entry's to that model; another model gets neither. An `openai-compat` server that refuses `reasoning_effort` is not sent it again, with one warning.
 
 <a id="en-retention"></a>
 
@@ -1749,7 +1782,8 @@ The rules above apply alike (trusted folders, shared use, emergency stop, what i
 | `mcp-cwd/` | Empty folder where MCP servers start when the working folder is not trusted |
 | `commands/<name>.md` | Your own slash commands |
 | `cache/models-dev.json` | Cached pricing & context windows from `models.dev` (24h fresh) |
-| `cache/provider-models.json` | The provider's model list for `/model` (24h fresh; no key, no URL) |
+| `cache/provider-models.json` | Each provider's model list for `/model` (24h fresh; no key, no URL) |
+| `model-favorites.json` | The models starred in `/model` |
 | `checkpoints/<worktree hash>/` | Shadow-git repo for `/undo`, one per working folder with one ref per session; refs go after 14 days or beyond the newest 20 sessions, and their objects are then freed (`git gc`) |
 | `skills/<name>/SKILL.md` | Your skills |
 | `skills-pending/` | Skill changes from a review, waiting for you |

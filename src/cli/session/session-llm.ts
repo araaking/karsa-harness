@@ -1,8 +1,9 @@
 // LLM wiring of a session: the primary client with its fallback chain, and per-role variants
 // (subagent, review, compaction) that may run on their own model/provider.
 
-import { createFallbackLlmClient, type FallbackEntry, type LlmClient } from "../../llm";
-import type { Config, FallbackPolicy } from "../../config";
+import { createHash } from "node:crypto";
+import { bindToProvider, createFallbackLlmClient, type FallbackEntry, type LlmClient } from "../../llm";
+import type { Config, FallbackPolicy, LlmFallbackConfig } from "../../config";
 import type { CliDeps } from "../deps";
 import { buildLlmClient } from "./llm";
 
@@ -53,6 +54,29 @@ export function buildVariantLlmConfig(
   return out;
 }
 
+/** The config a client of one `[[llm.fallback]]` entry is built from. */
+export function fallbackLlmConfig(primary: Config["llm"], fb: LlmFallbackConfig): Config["llm"] {
+  return buildVariantLlmConfig(primary, {
+    provider: fb.provider,
+    model: fb.model,
+    apiKeyEnv: fb.apiKeyEnv ?? primary.apiKeyEnv,
+    ...(fb.baseUrl !== undefined ? { baseUrl: fb.baseUrl } : {}),
+    ...(fb.maxTokens !== undefined ? { maxTokens: fb.maxTokens } : {}),
+    ...(fb.maxTokensParam !== undefined ? { maxTokensParam: fb.maxTokensParam } : {}),
+    ...(fb.effort !== undefined ? { effort: fb.effort } : {}),
+  });
+}
+
+/** Where a config sends its requests. */
+export function llmEndpoint(llm: Config["llm"]): string {
+  return (llm.baseUrl ?? (llm.provider === "anthropic" ? "https://api.anthropic.com" : "")).replace(/\/+$/, "");
+}
+
+/** Names a provider (adapter, base URL and key variable) without holding any of them: a URL may carry a credential. */
+export function providerId(llm: Config["llm"]): string {
+  return createHash("sha256").update(`${llm.provider} ${llmEndpoint(llm)} ${llm.apiKeyEnv}`).digest("hex").slice(0, 12);
+}
+
 /** The request carries the main model's max_tokens and effort: another model gets its own, or none. */
 function withOwnLimits(client: LlmClient, llm: Config["llm"]): LlmClient {
   return {
@@ -83,6 +107,8 @@ export interface LlmChainInputs {
   /** Optional extra redactor chained before built-in secret/value redaction on trace lines. */
   redact?: (text: string) => string;
   onWarning: (message: string) => void;
+  /** The history already holds blocks marked with their provider, whatever the config says now. */
+  marked?: boolean;
 }
 
 export interface LlmChain {
@@ -95,6 +121,11 @@ export interface LlmChain {
   wrapFallbacks: (client: LlmClient, policy?: FallbackPolicy) => LlmClient;
   /** Builds one more client (for a role with its own model/provider) through the same seam. */
   buildClient: (llm: Config["llm"], apiKey: string) => LlmClient;
+  /**
+   * For a client that is sent the session's history: with several providers it gets only what its own
+   * provider can read (`bindToProvider`). Else the client itself.
+   */
+  bind: (client: LlmClient, llm: Config["llm"]) => LlmClient;
 }
 
 /** The primary client plus configured fallbacks; a fallback whose key variable is unset is skipped with a warning. */
@@ -113,7 +144,12 @@ export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
   const buildClient =
     deps.createLlmClient ??
     ((llm: Config["llm"], key: string) => buildLlmClient(llm, key, undefined, extra));
-  const primary: LlmClient = buildClient(config.llm, apiKey);
+  // With more than one provider the history can cross from one to another.
+  const primaryId = providerId(config.llm);
+  const several = (config.llm.fallbacks ?? []).some((fb) => providerId(fallbackLlmConfig(config.llm, fb)) !== primaryId);
+  const bind: LlmChain["bind"] = (client, llm) =>
+    several || inputs.marked === true ? bindToProvider(client, providerId(llm), primaryId) : client;
+  const primary: LlmClient = bind(buildClient(config.llm, apiKey), config.llm);
   const fallbackEntries: FallbackEntry[] = [];
   if (config.llm.fallbacks !== undefined && config.llm.fallbacks.length > 0) {
     for (const fb of config.llm.fallbacks) {
@@ -123,16 +159,8 @@ export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
         onWarning(`fallback ${fb.provider}/${fb.model} skipped: environment variable ${keyEnv} is not set`);
         continue;
       }
-      const variant = buildVariantLlmConfig(config.llm, {
-        provider: fb.provider,
-        model: fb.model,
-        apiKeyEnv: keyEnv,
-        ...(fb.baseUrl !== undefined ? { baseUrl: fb.baseUrl } : {}),
-        ...(fb.maxTokens !== undefined ? { maxTokens: fb.maxTokens } : {}),
-        ...(fb.maxTokensParam !== undefined ? { maxTokensParam: fb.maxTokensParam } : {}),
-        ...(fb.effort !== undefined ? { effort: fb.effort } : {}),
-      });
-      const client = buildClient(variant, key);
+      const variant = fallbackLlmConfig(config.llm, fb);
+      const client = bind(buildClient(variant, key), variant);
       const sameModel = variant.provider === config.llm.provider && variant.model === config.llm.model;
       fallbackEntries.push({ client: sameModel ? client : withOwnLimits(client, variant), model: fb.model });
     }
@@ -140,5 +168,5 @@ export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
   const wrapFallbacks = (client: LlmClient, policy?: FallbackPolicy): LlmClient =>
     policy === "none" || fallbackEntries.length === 0 ? client : createFallbackLlmClient([{ client }, ...fallbackEntries]);
   const llm: LlmClient = fallbackEntries.length > 0 ? createFallbackLlmClient([{ client: primary }, ...fallbackEntries]) : primary;
-  return { llm, primary, fallbackEntries, wrapFallbacks, buildClient };
+  return { llm, primary, fallbackEntries, wrapFallbacks, buildClient, bind };
 }

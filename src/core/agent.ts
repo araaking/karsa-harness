@@ -109,6 +109,8 @@ export class Agent implements AgentLike {
   /** Stream-rule reminders not delivered yet (see `LoopEnv.streamReminders`). */
   private readonly streamReminders: string[] = [];
   private followUpQueue: { input: PromptInput; resolve: (r: PromptResult) => void; reject: (e: unknown) => void }[] = [];
+  /** A model switch waiting for the header of a log not written yet. */
+  private pendingSwitch: EntryDataMap["model/switch"] | undefined;
   /** What the last rewind replaced, until a new prompt or a compaction makes it stale. */
   private undoRewindState: { messages: Message[]; toSeq: number; contextPending: boolean } | undefined;
 
@@ -615,6 +617,9 @@ export class Agent implements AgentLike {
     this.started = true;
 
     await this.log.writeHeader();
+    const switched = this.pendingSwitch;
+    this.pendingSwitch = undefined;
+    if (switched) await this.append("model/switch", switched);
     await this.emit({ type: "agent_start" });
     const costBefore = this.tracker.knownCost;
     // A cap that cannot be checked refuses: the prompt must not run unmetered.
@@ -832,6 +837,15 @@ export class Agent implements AgentLike {
         this.internalError(err);
       }
     }
+  }
+
+  /**
+   * Records that the user switched model. Before the first prompt of a new log it waits for the
+   * header, so a session that is never used writes nothing.
+   */
+  async logModelSwitch(data: EntryDataMap["model/switch"]): Promise<void> {
+    if (this.log.hasHeader) await this.append("model/switch", data);
+    else this.pendingSwitch = data;
   }
 
   /** Appends a `memory/capture` entry (written by the wiring layer, never by core itself). */

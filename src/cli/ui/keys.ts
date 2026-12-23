@@ -24,6 +24,7 @@ export type KeyName =
   | "delete_word_right"
   | "ctrl_c"
   | "ctrl_d"
+  | "ctrl_f"
   | "ctrl_u"
   | "ctrl_v"
   | "ctrl_w";
@@ -43,6 +44,7 @@ const CONTROL_KEYS: Readonly<Record<string, KeyName>> = {
   "\x03": "ctrl_c",
   "\x04": "ctrl_d",
   "\x05": "end",
+  "\x06": "ctrl_f",
   "\b": "backspace",
   "\t": "tab",
   "\n": "newline",

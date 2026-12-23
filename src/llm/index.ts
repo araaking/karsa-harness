@@ -1,6 +1,7 @@
 export type * from "./types";
 export { createAnthropicClient, DEFAULT_MAX_TOKENS, type AnthropicOptions, type AnthropicEffort } from "./anthropic";
 export { createOpenAiCompatClient, type OpenAiCompatOptions } from "./openai-compat";
+export { bindToProvider } from "./origin";
 export { costOf, contextWindowOf, PRICES, CONTEXT_WINDOWS, type ModelPrice, type PriceTier, type PriceOverrides } from "./pricing";
 export { parseSse, SseParser, SSE_DONE, type SseEvent } from "./sse";
 export { listModelIds, LIST_MODELS_TIMEOUT_MS, type ModelsProvider } from "./models";

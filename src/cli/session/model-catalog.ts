@@ -1,5 +1,6 @@
-// The models `/model` can offer: the current one, the configured ones, recently used ones, and the
-// provider's own list (cached in the Karsa home), with the models.dev catalog as the fallback.
+// The models `/model` can offer, per configured provider: the current one, the configured ones and the
+// provider's own list (cached in the Karsa home), with the models.dev catalog as the fallback; plus
+// the models used recently, each with the provider it ran on.
 
 import type { Config } from "../../config";
 import { listModelIds, type RegistryProviders } from "../../llm";
@@ -7,10 +8,11 @@ import type { CliDeps, ListModelsQuery } from "../deps";
 import { readRegistryProviders } from "../store/models-cache";
 import { readProviderModels, writeProviderModels } from "../store/provider-models";
 import { readSpend } from "../store/spend";
-import { configuredModels } from "./model-switch";
+import { llmEndpoint } from "./session-llm";
+import { missingKey, type ProviderSlot } from "./session-providers";
 
 export const PROVIDER_MODELS_TTL_MS = 24 * 60 * 60 * 1000;
-/** How long `/model` waits for the provider's list. */
+/** How long `/model` waits for a provider's list. */
 const PICKER_FETCH_TIMEOUT_MS = 3000;
 const RECENT_MS = 30 * 24 * 60 * 60 * 1000;
 const RECENT_MAX = 8;
@@ -57,10 +59,7 @@ export async function fetchProviderModels(
 /** An id that can be typed and shown: a provider's answer is not trusted to be that. */
 const offerable = (id: string): boolean => id !== "" && id.length <= 200 && !/[\s\p{Cc}\p{Cf}]/u.test(id);
 
-const endpointOf = (config: Config): string =>
-  (config.llm.baseUrl ?? (config.llm.provider === "anthropic" ? "https://api.anthropic.com" : "")).replace(/\/+$/, "");
-
-/** What models.dev says the configured provider offers. */
+/** What models.dev says a provider offers. */
 function catalogModels(endpoint: string, providers: RegistryProviders): string[] {
   if (!URL.canParse(endpoint)) return [];
   const known = CATALOG_HOSTS[new URL(endpoint).hostname];
@@ -69,69 +68,126 @@ function catalogModels(endpoint: string, providers: RegistryProviders): string[]
   return Object.values(providers).find((p) => p.api !== undefined && bare(p.api) === bare(endpoint))?.models ?? [];
 }
 
-async function recentModels(home: string, now: number): Promise<string[]> {
+/** Where a list came from: the provider itself, or what stands in for it. */
+export type ModelSource = "provider" | "registry" | "configured";
+
+export interface ProviderModelList {
+  slot: ProviderSlot;
+  /** The current model (on its provider), the configured ones, then the listed ones. */
+  ids: string[];
+  /** What the provider (or models.dev for it) listed. */
+  listed: string[];
+  source: ModelSource;
+  /** The key variable that is not set, so the provider was not asked and cannot be used. */
+  missing?: string;
+}
+
+export interface ModelRef {
+  provider: string;
+  model: string;
+}
+
+export interface Catalog {
+  providers: ProviderModelList[];
+  recent: ModelRef[];
+}
+
+export interface ModelCatalog {
+  /** Every provider's models. May ask the providers. */
+  list(): Promise<Catalog>;
+  /** The same without asking anyone, for completion while typing. */
+  peek(): Catalog;
+}
+
+/** The last models used, newest first, each on the provider that offers it. */
+async function recentModels(home: string, now: number, lists: ProviderModelList[]): Promise<ModelRef[]> {
+  let used: { model: string; provider?: string }[];
   try {
-    const entries = (await readSpend(home, now - RECENT_MS)).filter((e) => e.kind === "prompt");
-    return [...new Set(entries.sort((a, b) => b.t - a.t).map((e) => e.model))].slice(0, RECENT_MAX);
+    used = (await readSpend(home, now - RECENT_MS)).filter((e) => e.kind === "prompt").sort((a, b) => b.t - a.t);
   } catch {
     return [];
   }
-}
-
-/** Where the list came from: the provider itself, or what stands in for it. */
-export type ModelSource = "provider" | "registry" | "configured";
-
-export interface ModelCatalog {
-  /** Every model on offer, the current one first. May ask the provider. */
-  list(): Promise<{ ids: string[]; source: ModelSource }>;
-  /** The same without asking anyone, for completion while typing. */
-  peek(): string[];
+  const names = (list: ProviderModelList, model: string) => list.listed.includes(model) || list.slot.configured.includes(model);
+  const out = new Map<string, ModelRef>();
+  for (const { model, provider } of used) {
+    const ran = lists.find((l) => l.slot.id === provider);
+    // A model used with another provider would fail on this one.
+    const target =
+      ran && (ran.listed.length === 0 || names(ran, model))
+        ? ran
+        : (lists.find((l) => names(l, model)) ?? (provider === undefined && lists[0]!.listed.length === 0 ? lists[0] : undefined));
+    if (!target) continue;
+    out.set(`${target.slot.id} ${model}`, { provider: target.slot.id, model });
+    if (out.size === RECENT_MAX) break;
+  }
+  return [...out.values()];
 }
 
 export function createModelCatalog(i: {
   config: Config;
+  slots: readonly ProviderSlot[];
   home: string;
   deps: Pick<CliDeps, "env" | "now" | "listModels">;
-  current: () => string;
+  current: () => ModelRef;
 }): ModelCatalog {
-  const { config, home, deps } = i;
-  const { provider, baseUrl, apiKeyEnv } = config.llm;
-  const endpoint = endpointOf(config);
-  const cacheKey = `${provider} ${endpoint}`;
-  let last: string[] | undefined;
+  const { slots, home, deps } = i;
+  let last: Catalog | undefined;
 
-  const merge = (...ids: string[][]): string[] => [...new Set([i.current(), ...ids.flat().filter(offerable)])];
+  const cached = (slot: ProviderSlot) => readProviderModels(home, slot.id);
 
-  const fromProvider = async (): Promise<{ ids: string[]; source: ModelSource }> => {
-    const cached = readProviderModels(home, cacheKey);
-    if (cached && deps.now() - cached.fetchedAt < PROVIDER_MODELS_TTL_MS) return { ids: cached.models, source: "provider" };
-    // The key only ever goes to the configured endpoint.
-    const apiKey = apiKeyEnv === "" ? "" : (deps.env[apiKeyEnv] ?? "");
+  const listOf = (slot: ProviderSlot, listed: string[], source: ModelSource): ProviderModelList => {
+    const current = i.current();
+    const missing = missingKey(slot, deps.env);
+    const own = current.provider === slot.id ? [current.model] : [];
+    return {
+      slot,
+      ids: [...new Set([...own, ...[...slot.configured, ...listed].filter(offerable)])],
+      listed,
+      source,
+      ...(missing !== undefined ? { missing } : {}),
+    };
+  };
+
+  const fetchList = async (slot: ProviderSlot): Promise<ProviderModelList> => {
+    if (missingKey(slot, deps.env) !== undefined) return listOf(slot, [], "configured");
+    const known = cached(slot);
+    if (known && deps.now() - known.fetchedAt < PROVIDER_MODELS_TTL_MS) return listOf(slot, known.models, "provider");
+    const { provider, baseUrl, apiKeyEnv } = slot.llm;
     try {
-      if (apiKeyEnv === "" || apiKey !== "") {
-        const query = { provider, ...(baseUrl !== undefined ? { baseUrl } : {}), apiKey };
-        const ids = (await fetchProviderModels(deps, query, PICKER_FETCH_TIMEOUT_MS)).filter(offerable).slice(0, PROVIDER_MAX);
-        if (ids.length > 0) {
-          writeProviderModels(home, cacheKey, { fetchedAt: deps.now(), models: ids });
-          return { ids, source: "provider" };
-        }
+      // A provider's key only ever goes to that provider's own endpoint.
+      const apiKey = apiKeyEnv === "" ? "" : (deps.env[apiKeyEnv] ?? "");
+      const query = { provider, ...(baseUrl !== undefined ? { baseUrl } : {}), apiKey };
+      const ids = (await fetchProviderModels(deps, query, PICKER_FETCH_TIMEOUT_MS)).filter(offerable).slice(0, PROVIDER_MAX);
+      if (ids.length > 0) {
+        writeProviderModels(home, slot.id, { fetchedAt: deps.now(), models: ids });
+        return listOf(slot, ids, "provider");
       }
     } catch {
       // The error may quote the request: it is neither shown nor logged.
     }
-    const ids = catalogModels(endpoint, readRegistryProviders(home)).filter(offerable);
-    return { ids, source: ids.length > 0 ? "registry" : "configured" };
+    const ids = catalogModels(llmEndpoint(slot.llm), readRegistryProviders(home)).filter(offerable);
+    return listOf(slot, ids, ids.length > 0 ? "registry" : "configured");
+  };
+
+  /** The primary's extra configured ids (`[pricing]`) that only another provider offers are that one's. */
+  const settle = (lists: ProviderModelList[]): ProviderModelList[] => {
+    const [primary, ...others] = lists as [ProviderModelList, ...ProviderModelList[]];
+    const current = i.current();
+    const elsewhere = new Set(others.flatMap((l) => l.listed));
+    const own = new Set([...primary.listed, i.config.llm.model, ...(current.provider === primary.slot.id ? [current.model] : [])]);
+    return [{ ...primary, ids: primary.ids.filter((id) => own.has(id) || !elsewhere.has(id)) }, ...others];
   };
 
   return {
     async list() {
-      const [listed, recent] = await Promise.all([fromProvider(), recentModels(home, deps.now())]);
-      // A model used with another provider would fail here.
-      const offered = new Set(listed.ids);
-      const used = offered.size === 0 ? recent : recent.filter((id) => offered.has(id));
-      last = merge(configuredModels(config), used, listed.ids);
-      return { ids: last, source: listed.source };
+      const providers = settle(await Promise.all(slots.map(fetchList)));
+      last = { providers, recent: await recentModels(home, deps.now(), providers) };
+      return last;
     },
-    peek: () => (last ? merge(last) : merge(configuredModels(config), readProviderModels(home, cacheKey)?.models ?? [])),
+    peek() {
+      if (!last) return { providers: settle(slots.map((s) => listOf(s, cached(s)?.models ?? [], "provider"))), recent: [] };
+      // The current model may have changed since.
+      return { ...last, providers: settle(last.providers.map((l) => listOf(l.slot, l.listed, l.source))) };
+    },
   };
 }

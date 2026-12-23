@@ -27,6 +27,9 @@ export interface SelectItem {
   value: string;
   label: string;
   hint?: string;
+  /** A heading above the first item of each run with the same one, and a sub-heading inside it. */
+  section?: string;
+  group?: string;
 }
 
 export interface InteractiveSelectOptions {
@@ -58,9 +61,15 @@ export interface InteractiveSelectOptions {
   detail?: string;
   /** Aborting closes the picker, restores the terminal and rejects as cancelled. */
   signal?: AbortSignal;
+  /** Replaces the list and the built-in filter: the items for what is typed, and where the cursor goes. */
+  view?: (query: string) => { items: readonly SelectItem[]; cursor: number };
+  /** Ctrl+F on the highlighted item (with `view`, which is then asked again). */
+  onCtrlF?: (value: string) => void;
 }
 
 const VIEWPORT = 10;
+/** A list with headings shows more, so that a section is seen with its neighbours. */
+const SECTIONED_VIEWPORT = 16;
 const SEARCH_THRESHOLD = 8;
 const CONFIRM_GRACE_MS = 250;
 /** After stray typing in a `confirm` picker, Enter counts again once the keys have been still this long. */
@@ -104,11 +113,12 @@ export function interactiveSelect(
   const rawIn = stdin as RawInStream;
   const ttyOut = stdout as TtyOutStream;
   const s = style(color);
-  const allowSearch = opts.search ?? items.length > SEARCH_THRESHOLD;
+  const { view } = opts;
+  const allowSearch = view !== undefined || (opts.search ?? items.length > SEARCH_THRESHOLD);
   const allowDigits = !allowSearch && items.length <= 9;
   const numbered = opts.numbered ?? allowDigits;
   const framed = opts.framed ?? true;
-  const showDefaultTag = opts.showDefaultTag ?? !opts.clearOnDone;
+  const showDefaultTag = view === undefined && (opts.showDefaultTag ?? !opts.clearOnDone);
   const accentColor = opts.accent === "amber" ? s.yellow : s.cyan;
   const safeDefault = defaultIndex >= 0 && defaultIndex < items.length ? defaultIndex : 0;
   const confirm = opts.confirm === "enter";
@@ -117,15 +127,16 @@ export function interactiveSelect(
   const subtitle = stripTerminalControlsMultiline(opts.subtitle ?? "");
   const body = stripTerminalControlsMultiline(opts.body ?? "");
   const detail = stripTerminalControlsMultiline(opts.detail ?? "");
-  const shown = items.map((item) => ({
+  const shown = (item: SelectItem) => ({
     label: stripTerminalControls(item.label),
     hint: stripTerminalControls(item.hint ?? ""),
-  }));
+  });
+  let viewed = view?.("");
 
   const syncStart = color ? "\x1b[?2026h" : "";
   const syncEnd = color ? "\x1b[?2026l" : "";
   let query = "";
-  let cursor = safeDefault;
+  let cursor = viewed?.cursor ?? safeDefault;
   let drawn = false;
   let detailTop = 0;
   let detailPage = 0;
@@ -135,14 +146,15 @@ export function interactiveSelect(
   let strayAt: number | undefined;
 
   const filtered = (): { item: SelectItem; origIdx: number }[] => {
+    if (viewed) return viewed.items.map((item, origIdx) => ({ item, origIdx }));
     const q = query.trim().toLowerCase();
     const all = items.map((item, origIdx) => ({ item, origIdx }));
     if (!allowSearch || q === "") return all;
     return all.filter(({ item }) => `${item.label} ${item.hint ?? ""} ${item.value}`.toLowerCase().includes(q));
   };
 
-  const optionRows = (origIdx: number, active: boolean, width: number): string[] => {
-    const { label, hint } = shown[origIdx]!;
+  const optionRows = (item: SelectItem, origIdx: number, active: boolean, width: number): string[] => {
+    const { label, hint } = shown(item);
     const numPrefix = numbered ? `${origIdx + 1}. ` : "";
     const defPlain = showDefaultTag && origIdx === safeDefault ? " [default]" : "";
     const plain = `${active ? "›" : " "} ${numPrefix}${label}${hint ? ` — ${hint}` : ""}${defPlain}`;
@@ -158,6 +170,18 @@ export function interactiveSelect(
     );
     const rows = parts.map((part, i) => `${i === 0 ? plain.slice(0, 2) : indent}${part}`);
     return active ? rows.map((row) => highlightRow(row, width, color, "blue")) : rows;
+  };
+
+  /** The headings above row `at`, given the row before it (none when the view starts there). */
+  const headings = (rows: readonly { item: SelectItem }[], at: number, width: number): string[] => {
+    const { section, group } = rows[at]!.item;
+    const before = rows[at - 1]?.item;
+    const out: string[] = [];
+    if (section !== undefined && section !== before?.section) out.push(s.bold(truncateVisible(stripTerminalControls(section), width)));
+    if (group !== undefined && (section !== before?.section || group !== before?.group)) {
+      out.push(s.dim(truncateVisible(` ${stripTerminalControls(group)}`, width)));
+    }
+    return out;
   };
 
   const footerText = (): string => {
@@ -188,7 +212,8 @@ export function interactiveSelect(
     const tail: string[] = ["", ...wrap(footerText(), width).map((l) => s.dim(l))];
     if (framed) tail.push(rule);
 
-    const options = rows.map((row, i) => optionRows(row.origIdx, i === cursor, width));
+    const options = rows.map((row, i) => [...headings(rows, i, width), ...optionRows(row.item, row.origIdx, i === cursor, width)]);
+    const sectioned = rows.some((row) => row.item.section !== undefined);
 
     if (detail !== "") {
       if (wrapped?.width !== width) wrapped = { width, rows: hardWrap(detail, Math.max(8, width - 2)) };
@@ -220,12 +245,19 @@ export function interactiveSelect(
       lines.push(s.dim("  (no matching options)"));
     } else {
       const heights = options.map((o) => o.length);
-      // One row for the closing newline, and two for the "more above / below" notes when cut.
+      // One row for the closing newline, and two for the "more above / below" notes when cut (two more
+      // for the headings repeated at the top of a cut list).
       const free = height - lines.length - tail.length - 1;
-      const room = heights.reduce((a, h) => a + h, 0) <= free ? free : Math.max(1, free - 2);
-      const [start, end] = visibleRange(heights, cursor, room, VIEWPORT);
+      const room = heights.reduce((a, h) => a + h, 0) <= free ? free : Math.max(1, free - (sectioned ? 4 : 2));
+      const [start, end] = visibleRange(heights, cursor, room, sectioned ? SECTIONED_VIEWPORT : VIEWPORT);
       if (start > 0) lines.push(s.dim(`  … ${start} more above`));
-      for (const option of options.slice(start, end)) lines.push(...option);
+      for (const [i, option] of options.slice(start, end).entries()) {
+        // The first row shown says where it is, though its headings scrolled off.
+        if (i === 0 && start > 0) {
+          const own = headings(rows, start, width).length;
+          lines.push(...headings(rows.slice(start), 0, width), ...option.slice(own));
+        } else lines.push(...option);
+      }
       if (end < rows.length) lines.push(s.dim(`  … ${rows.length - end} more below`));
     }
     lines.push(...tail);
@@ -262,9 +294,21 @@ export function interactiveSelect(
       stdout.write(`${syncStart}${clear}${tail}${disableMode(stdout, "hiddenCursor")}${syncEnd}`);
     };
 
-    const finish = (origIdx: number) => {
-      cleanup(opts.clearOnDone ? undefined : renderDone(stripTerminalControls(title), shown[origIdx]!.label, color));
-      resolve(items[origIdx]!.value);
+    const finish = (item: SelectItem) => {
+      cleanup(opts.clearOnDone ? undefined : renderDone(stripTerminalControls(title), shown(item).label, color));
+      resolve(item.value);
+    };
+
+    /** Ctrl+F: the list is asked again and the cursor stays on the same item. */
+    const toggle = () => {
+      const hit = filtered()[cursor]?.item;
+      if (!hit || !opts.onCtrlF || !view) return;
+      opts.onCtrlF(hit.value);
+      viewed = view(query);
+      const same = (strict: boolean) => viewed!.items.findIndex((i) => i.value === hit.value && (!strict || i.section === hit.section));
+      const at = same(true);
+      cursor = at >= 0 ? at : Math.max(0, same(false));
+      dirty = true;
     };
 
     const cancel = (reason: CancelReason) => {
@@ -283,6 +327,13 @@ export function interactiveSelect(
       dirty = true;
     };
 
+    /** After the filter changed: the cursor goes to the best match, or back to the top. */
+    const searched = () => {
+      viewed = view?.(query);
+      cursor = viewed?.cursor ?? 0;
+      dirty = true;
+    };
+
     const stray = () => {
       if (!confirm) return;
       strayAt = pickerClock.now();
@@ -298,14 +349,13 @@ export function interactiveSelect(
         dirty = true;
       } else if (allowDigits && ch >= "1" && ch <= String(items.length)) {
         if (!confirm) {
-          finish(Number(ch) - 1);
+          finish(items[Number(ch) - 1]!);
           return true;
         }
         move(Number(ch) - 1);
       } else if (allowSearch) {
         query += ch;
-        cursor = 0;
-        dirty = true;
+        searched();
       } else {
         stray();
       }
@@ -333,14 +383,16 @@ export function interactiveSelect(
           }
           const hit = filtered()[cursor];
           if (!hit) break;
-          finish(hit.origIdx);
+          finish(hit.item);
           return true;
         }
+        case "ctrl_f":
+          toggle();
+          break;
         case "backspace":
           if (allowSearch && query.length > 0) {
             query = query.slice(0, -1);
-            cursor = 0;
-            dirty = true;
+            searched();
           }
           break;
         case "text":
@@ -350,8 +402,7 @@ export function interactiveSelect(
           // A paste never chooses an option; in a searchable list it is filter text.
           if (allowSearch) {
             query += stripTerminalControls(key.text);
-            cursor = 0;
-            dirty = true;
+            searched();
           } else stray();
           break;
       }

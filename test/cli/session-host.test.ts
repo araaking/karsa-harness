@@ -276,7 +276,7 @@ max_tokens = 77
     expect(refused).toContain("Unknown model");
     expect(refused).toContain("--force");
     await s.prompt("one");
-    expect(await output(s, "/model smal-model --force")).toContain("switched");
+    expect(await output(s, "/model smal-model --force")).toContain("Switched to smal-model on localhost:1.");
     await s.prompt("two");
     expect(h.llm.requests.map(shape)).toEqual([
       ["fake-model", 1234, "high"],

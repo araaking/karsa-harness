@@ -922,3 +922,16 @@ Keputusan (supaya reviewer bisa membantahnya):
 - `--shim-only` / `-ShimOnly` tidak pernah mengambil alih `karsa` milik clone lain.
 - **Belum diverifikasi:** `install.ps1 -ShimOnly` di Windows (termasuk penulisan ulang `karsa.cmd` yang sedang berjalan), dan daftar model dari provider sungguhan.
 
+
+## Favorit, bagian per provider, dan pencarian di `/model` (permintaan owner, 2026-12-23)
+
+**Selesai, diuji di Linux dengan provider palsu dan server lokal.** Kode: `cli/session/session-providers.ts` (daftar provider dan perpindahan), `model-view.ts` (bagian), `model-search.ts` (pencarian), `model-catalog.ts`, `model-command.ts`, `cli/store/model-favorites.ts`, `llm/origin.ts`, entri log `model/switch` (`core`). Test: `test/cli/model-providers.test.ts`, `model-search.test.ts`, `model-picker.test.ts`, `test/llm/origin.test.ts`, `test/core/model-switch.test.ts`.
+
+Keputusan (supaya reviewer bisa membantahnya):
+
+- Provider = `provider` + `base_url` + `api_key_env`; id-nya hash, sehingga log, favorit, dan ledger tidak memuat URL atau nama key. Mengubah salah satunya di config membuat favorit dan pilihan lama provider itu tidak terpakai.
+- Blok khusus provider (thinking bertanda tangan, opaque, `providerData`) ditandai `origin` dan disaring saat dikirim, bukan dihapus dari riwayat: replay dan rewind tetap sama, dan kembali ke provider asal mengirimnya lagi. Blok tanpa tanda dianggap milik provider utama.
+- Model yang disebut config untuk peran (`[models]`, mode, `[subagent]`, `[review]`, `[compaction]`) tetap milik provider utama. Review/compaction/sub-agent tanpa model sendiri ikut provider sesi.
+- `/model` kini memulihkan pilihan saat `--resume` (dulu kembali ke model config). Pindah provider ditolak selagi turn berjalan.
+- "Satu-satunya yang cocok langsung dipakai" tidak berlaku untuk kecocokan fuzzy pada teks mirip id utuh: hanya disarankan.
+- **Belum diverifikasi:** provider sungguhan (termasuk replay riwayat lintas provider, mis. `reasoning_content` DeepSeek setelah giliran model lain), dan TTY sungguhan (Ctrl+F).

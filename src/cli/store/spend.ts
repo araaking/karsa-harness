@@ -16,6 +16,8 @@ export interface SpendEntry {
   surface: SpendSurface;
   session: string;
   model: string;
+  /** The configured provider a prompt ran on, where a session has several. */
+  provider?: string;
   usage: Usage;
   /** `null` when the price of any call is unknown. */
   cost: number | null;
@@ -98,6 +100,7 @@ export interface SpendMeter {
 /** `cost` is `undefined` when the price is unknown; `partial` is then the part that could be priced. */
 export interface SpentCall {
   model: string;
+  provider?: string;
   usage: Usage;
   cost: number | undefined;
   partial?: number;
@@ -110,6 +113,8 @@ export interface SpendMeterOptions {
   caps: SpendCaps;
   now: () => number;
   priced: (model: string) => boolean;
+  /** Which configured provider the followed agent is on, where there are several. */
+  provider?: () => string | undefined;
   onWarning: (message: string) => void;
 }
 
@@ -118,13 +123,14 @@ export function createSpendMeter(opts: SpendMeterOptions): SpendMeter {
   const unpriced = new Set<string>();
   let writeFailed = false;
 
-  const record: SpendMeter["record"] = async ({ model, usage, cost, partial }, kind) => {
+  const record: SpendMeter["record"] = async ({ model, provider, usage, cost, partial }, kind) => {
     try {
       await appendSpend(home, {
         t: opts.now(),
         surface: opts.surface,
         session: opts.sessionId,
         model,
+        ...(provider !== undefined ? { provider } : {}),
         usage,
         cost: cost ?? null,
         ...(partial !== undefined && partial > 0 ? { partial } : {}),
@@ -190,8 +196,15 @@ export function createSpendMeter(opts: SpendMeterOptions): SpendMeter {
         const cost = to.known - from.known;
         const unknown = to.unknown > from.unknown;
         if (!unknown && cost === 0 && Object.values(usage).every((n) => n === 0)) return;
+        const provider = opts.provider?.();
         await record(
-          { model: agent.model, usage, cost: unknown ? undefined : cost, ...(unknown ? { partial: cost } : {}) },
+          {
+            model: agent.model,
+            ...(provider !== undefined ? { provider } : {}),
+            usage,
+            cost: unknown ? undefined : cost,
+            ...(unknown ? { partial: cost } : {}),
+          },
           kind,
         );
       };

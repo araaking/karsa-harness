@@ -17,6 +17,8 @@ import type { EditBatches } from "./verify";
 export interface MainAgentInputs {
   llm: LlmClient;
   model: string;
+  /** The configured provider `model` runs on. */
+  providerId?: string | undefined;
   system: string;
   compactWith?: CompactWith | undefined;
   tools: Tool[];
@@ -57,7 +59,7 @@ const FLUSH_TIMEOUT_MS = 20_000;
 export function buildMainAgent(i: MainAgentInputs): Agent {
   const { config, resume } = i;
   // The limits of the model this session runs on, which `--model` may make another than the main one.
-  const limits = modelLimits(config, i.model);
+  const limits = modelLimits(config, i.model, i.providerId);
   return new Agent({
     llm: i.llm,
     model: i.model,

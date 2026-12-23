@@ -23,6 +23,7 @@ export {
   sessionDir,
   sessionLogPath,
   modelRegistryCachePath,
+  modelFavoritesPath,
   providerModelsCachePath,
   subagentsDir,
   tracesDir,

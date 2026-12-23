@@ -15,6 +15,8 @@ export interface SessionSpendInputs {
   /** The model in use until the agent exists. */
   model: string;
   agent: () => Agent | undefined;
+  /** The configured provider in use, where there are several. */
+  provider?: () => string | undefined;
   now: () => number;
   onWarning: (message: string) => void;
 }
@@ -25,6 +27,7 @@ export function createSessionSpend(i: SessionSpendInputs) {
     home: i.home, sessionId: i.sessionId, now: i.now, onWarning: i.onWarning,
     surface: i.surface,
     caps: { day: i.limits.maxCostUsdPerDay, month: i.limits.maxCostUsdPerMonth },
+    ...(i.provider ? { provider: i.provider } : {}),
     priced: (m) => costOf(m, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, overrides) !== undefined,
   });
   let overCap: CapCheck | undefined;

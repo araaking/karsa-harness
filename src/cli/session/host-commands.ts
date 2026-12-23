@@ -351,7 +351,7 @@ function registerKarsaCommands(i: HostCommandInputs, agent: Agent, models: Model
   registry.register(
     "model",
     async (args, context) => ({ handled: true, output: await models.run(args, context?.signal) }),
-    { description: "Pick or switch the active model", argumentHint: "[id|number|text] [--force]", builtin: true },
+    { description: "Pick, switch or star a model", argumentHint: "[id|number|text|fav|unfav|favs] [--force]", builtin: true },
   );
   registry.register(
     "mode",
@@ -427,8 +427,15 @@ export function registerHostCommands(i: HostCommandInputs): HostCommands {
   const { agent } = session;
   let models: ModelCommand | undefined;
   if (session.native) {
-    const catalog = createModelCatalog({ config: loaded.config, home: loaded.home, deps, current: () => agent.model });
-    models = createModelCommand({ session, config: loaded.config, catalog, ...(pickModel ? { pick: pickModel } : {}) });
+    const providers = session.providers!;
+    const catalog = createModelCatalog({
+      config: loaded.config, slots: providers.slots, home: loaded.home, deps,
+      current: () => ({ provider: providers.current().id, model: agent.model }),
+    });
+    models = createModelCommand({
+      session, providers, config: loaded.config, home: loaded.home, catalog,
+      ...(pickModel ? { pick: pickModel } : {}),
+    });
     registerKarsaCommands(i, session.native, models);
   }
   // /compact, /context and /model are the engine's own: not registered, so they go to it as typed.

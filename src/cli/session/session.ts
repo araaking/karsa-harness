@@ -22,7 +22,8 @@ import { buildGateSet } from "./session-gate";
 import { buildMainAgent, followAgentEvents } from "./session-agent";
 import { isKnownModel } from "./model-switch";
 import { buildLlmChain, buildVariantLlmConfig } from "./session-llm";
-import { buildReviewKit, resolveReviewLlm } from "./session-review";
+import { createProviderSwitch, restoredModel } from "./session-providers";
+import { buildReviewKit, createReviewFollow, resolveReviewLlm } from "./session-review";
 import { buildSubagentRunner } from "./session-subagent";
 import { describeToolCall, resolveFolderTrust } from "./session-toolset";
 import { buildStopGate } from "./session-stop-gate";
@@ -57,6 +58,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   const hiddenEnv = secretEnvNames(config);
   const apiKey = resolveApiKey(config, deps.env);
   const redactorRef: { redactor?: SecretRedactor | undefined } = {};
+  const agentRef: { agent?: Agent } = {};
   const chain = buildLlmChain({
     config,
     deps,
@@ -66,11 +68,17 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     sessionId,
     redact: (text) => redactorRef.redactor?.redact(text) ?? text,
     onWarning,
+    marked: resume?.replay.messages.some((m) => m.content.some((c) => "origin" in c)) === true,
   });
   for (const warning of [...cleartextWarnings(config), ...inheritedKeyWarnings(config)]) onWarning(warning);
-  const { llm, primary, buildClient, wrapFallbacks } = chain;
-  const modes = createSessionModes(config, opts);
-  const model = modes.startModel();
+  const { buildClient, wrapFallbacks } = chain;
+  const providers = createProviderSwitch({ config, env: deps.env, chain, running: () => agentRef.agent?.running === true });
+  const { llm, primary } = providers;
+  const restored = opts.model === undefined ? restoredModel(providers, config, deps.env, resume?.replay.modelSwitch, onWarning) : undefined;
+  const modes = createSessionModes(config, opts, providers, restored);
+  const { model, providerId } = modes.start();
+  providers.use(providerId, model);
+  let lastSwitch = resume?.replay.modelSwitch;
   const subagentCfg: SubagentConfig = config.subagent ?? { ...DEFAULT_SUBAGENT };
 
   const started: StartedServices = {};
@@ -107,7 +115,6 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     redactorRef.redactor = redactor;
 
     const lifecycle = { stopped: false };
-    const agentRef: { agent?: Agent } = {};
     const delegation = createSessionDelegation({
       config: subagentCfg, profiles: { home, cwd, trusted: trust.trusted }, agent: () => agentRef.agent, stopped: () => lifecycle.stopped, onWarning,
     });
@@ -150,7 +157,9 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const compactWith =
       config.compaction?.llmSummary === false
         ? undefined
-        : buildCompactionSummarizer(resolveCompactionLlm({ config, chain, apiKey, mainModel: () => agentRef.agent?.model ?? model }));
+        : buildCompactionSummarizer(
+            resolveCompactionLlm({ config, chain: { ...chain, llm, primary }, apiKey, mainModel: () => agentRef.agent?.model ?? model }),
+          );
     const hooks = buildToolHooks({
       config, cwd, deps, hiddenEnv, trust, clientDelegatedFs: opts.clientDelegatedFs === true,
       fileState: tools.fileState, parallel: modes.parallelTools, halted: shell.halted, confine: shell.confine, gate,
@@ -159,11 +168,15 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const spend = createSessionSpend({
       limits: config.limits, home, sessionId, surface: activeSurface, priceOverrides: overrides, model,
       agent: () => agentRef.agent, now: deps.now, onWarning,
+      ...(providers.slots.length > 1 ? { provider: () => providers.current().id } : {}),
     });
     delegation.wire(buildSubagentRunner({
       config, subagent: subagentCfg, home, sessionDir: dir, outputsDir, trusted: trust.trusted,
       sessionId, cwd, system, parent: () => agentRef.agent, defaultModel: model,
-      mainLlm: llm, primaryLlm: primary, wrapFallbacks,
+      // A child keeps the provider it was started on.
+      get mainLlm() { return providers.active().chain; },
+      get primaryLlm() { return providers.active().client; },
+      wrapFallbacks,
       clientForModel: (m) => buildClient(buildVariantLlmConfig(config.llm, { model: m }), apiKey),
       windowOf, childTools: () => toolset.childTools, memoryToolNames: new Set(memorySession.tools.map((t) => t.name)),
       ownFileTools: tools.ownFileTools, mode: modes.mode, gate: () => gate, unattendedGate: () => unattendedGate,
@@ -186,7 +199,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     });
     let activeProviders = providersFor(toolset.skills);
     const agent = buildMainAgent({
-      llm, model, system: modes.system(system), maxTurns: modes.maxTurns(), compactWith, tools: toolset.offered, sessionId, cwd, config, contextWindow,
+      llm, model, providerId, system: modes.system(system), maxTurns: modes.maxTurns(), compactWith, tools: toolset.offered, sessionId, cwd, config, contextWindow,
       mode: modes.mode(), explicitMode: opts.sessionMode !== undefined, gate: hooks.gate, checkpoints,
       afterToolCall: hooks.afterToolCall,
       memory: memorySession, providers: activeProviders, priceOverrides: overrides, now: deps.now, onWarning, resume,
@@ -215,8 +228,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       sessionId,
       system,
       review: resolveReviewLlm({
-        config, deps, mainLlm: llm, primaryLlm: primary, wrapFallbacks,
-        model, contextWindow, apiKey, buildClient, windowOf, onWarning,
+        config, deps, mainLlm: providers.active().chain, primaryLlm: providers.active().client, wrapFallbacks,
+        model, contextWindow, apiKey, buildClient, bind: chain.bind, windowOf, onWarning,
       }),
       readTool,
       skillTools: toolset.skills?.tools ?? [],
@@ -228,6 +241,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       spend: spend.meter,
     });
     reviewKitRef.kit = reviewKit;
+    const primaryModel = providers.current().primary ? model : config.llm.model;
+    const followReview = createReviewFollow({ kit: reviewKit, config, providers, model: () => agent.model, primaryModel, windowOf });
     const stop = createSessionStop({
       lifecycle, pool, shell, stopMcp: () => stopMcpServers(started), memory: memorySession, agent, checkpoints,
       flushSpend: spend.flush, capSpill, onWarning,
@@ -251,8 +266,10 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       get permissionMode() { return modes.permissionMode(); },
       setPermissionMode: modes.setPermissionMode,
       setMode(next: SessionModeName) {
+        modes.checkMode(next);
         modes.switchMode(next);
         modes.apply(agent, system, windowOf);
+        followReview();
         // A live switch is explicit: standard is sequential even if the config enabled parallel.
         agent.setParallelTools(next === "parallel");
         // Tool set recomputed purely for the new mode (skills rebuilt so `tools:` conditions follow).
@@ -268,7 +285,15 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       contextWindow,
       windowOf,
       knowsModel: (id) => isKnownModel(config, id, windowOf, overrides),
-      setModel: (id) => modes.useModel(agent, id, windowOf),
+      providers,
+      modelChoice: () => lastSwitch,
+      setModel(id, provider) {
+        const slot = provider === undefined ? providers.slotFor(id) : providers.check(provider);
+        modes.useModel(agent, { model: id, providerId: slot.id }, windowOf);
+        followReview();
+        lastSwitch = { model: id, provider: { id: slot.id, name: slot.name } };
+        void agent.logModelSwitch(lastSwitch);
+      },
       memory: memorySession,
       get tools() {
         return toolset.all;
