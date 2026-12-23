@@ -174,9 +174,14 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
   const sessionGrants = new Set<string>();
   // Set once an allowed call may have changed a `.git` config; switches the git allows off (see PolicyContext).
   let repoConfigTouched = false;
+  /** The emergency stop for this call, or for the tool it really runs (`mcp_call` names another one). */
+  const estopFor = (call: ToolCallInfo): string | undefined => {
+    const target = judge(call, options).call;
+    return options.checkEstop?.(call) ?? (target !== call ? options.checkEstop?.(target) : undefined);
+  };
   const allowed = (call: ToolCallInfo, source: "rule" | "user"): GateDecision => {
     // Asked again: a stop may have been engaged while the question was open (F2-09).
-    const stopped = options.checkEstop?.(call);
+    const stopped = estopFor(call);
     if (stopped !== undefined) return { decision: "deny", source: "rule", reason: stopped };
     if (!repoConfigTouched && touchesRepoConfig(call, options.cwd, platform)) repoConfigTouched = true;
     return { decision: "allow", source };
@@ -203,7 +208,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     // The tool that really runs (`mcp_call` names another one): the stop and the hooks see that one.
     const target = judge(call, options).call;
     // Emergency stop check runs before every allow (F2-09).
-    const estopReason = options.checkEstop?.(call) ?? (target !== call ? options.checkEstop?.(target) : undefined);
+    const estopReason = estopFor(call);
     if (estopReason !== undefined) {
       return { decision: "deny", source: "rule", reason: estopReason };
     }

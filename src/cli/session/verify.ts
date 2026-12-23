@@ -71,6 +71,8 @@ export async function runVerifyCommand(
     timeoutS?: number;
     platform?: string;
     signal?: AbortSignal;
+    /** Turns the argv into what is spawned (a network stop's sandbox launcher). */
+    wrap?: (argv: string[]) => string[];
   } = {},
 ): Promise<VerifyRun> {
   const platform = opts.platform ?? process.platform;
@@ -118,7 +120,8 @@ export async function runVerifyCommand(
     const decoders = [new TextDecoder("utf-8"), new TextDecoder("utf-8")];
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(shell, args, { cwd, env, windowsHide: true, detached: !win, stdio: ["ignore", "pipe", "pipe"] });
+      const [file, ...rest] = opts.wrap?.([shell, ...args]) ?? [shell, ...args];
+      child = spawn(file!, rest, { cwd, env, windowsHide: true, detached: !win, stdio: ["ignore", "pipe", "pipe"] });
     } catch (e) {
       const msg = errorMessage(e);
       resolve({ exitCode: null, output: msg, timedOut: false, spawnError: msg, durationMs: Date.now() - started });
@@ -184,6 +187,7 @@ export async function runVerifyArgv(
     envPassthrough?: readonly string[];
     timeoutS?: number;
     signal?: AbortSignal;
+    wrap?: (argv: string[]) => string[];
   } = {},
 ): Promise<VerifyRun> {
   if (argv.length === 0 || argv[0]!.trim() === "") {
@@ -209,7 +213,8 @@ export async function runVerifyArgv(
     const decoders = [new TextDecoder("utf-8"), new TextDecoder("utf-8")];
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(argv[0]!, argv.slice(1), {
+      const [file, ...rest] = opts.wrap?.([...argv]) ?? argv;
+      child = spawn(file!, rest, {
         cwd,
         env,
         shell: false,
@@ -319,7 +324,7 @@ export interface VerifyHooks {
   lastFailure: () => string | undefined;
 }
 
-const isEdit = (name: string): boolean => name === "write" || name === "edit" || name === "apply_patch";
+export const isEdit = (name: string): boolean => name === "write" || name === "edit" || name === "apply_patch";
 
 function editedTargets(call: ToolCallInfo, cwd: string): { abs: string; rel: string }[] {
   const rawPaths: string[] = [];

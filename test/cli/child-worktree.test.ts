@@ -10,6 +10,7 @@ import { parseConfig } from "../../src/config";
 import { stringifyConfig } from "../../src/config/write";
 import { wrapCommand } from "../../src/shared/sandbox";
 import { readSpend } from "../../src/cli/store/spend";
+import { makeFakeBwrap } from "../support/fake-bwrap";
 import { textReply, toolCallTurn, waitUntilAborted } from "../support/fake-llm";
 import { configToml, makeHarness, makeSandbox, waitFor, writeTestConfig, type Sandbox } from "./helpers";
 import { fakeTty } from "./tty";
@@ -142,6 +143,29 @@ describe("isolation = worktree", () => {
     const w = await createChildWorktree({ home: sb.home, sessionId: "s", childId: "c", repoCwd: join(sb.cwd, "pkg") });
     expect(readFileSync(join(w.cwd, "p.txt"), "utf8")).toBe("p\n");
     await w.cleanup();
+  });
+
+  test("from a sub-folder, the sandbox opens the whole worktree and the child still starts in the sub-folder", async () => {
+    mkdirSync(join(sb.cwd, "pkg"));
+    writeFileSync(join(sb.cwd, "pkg", "p.txt"), "p\n");
+    git("add", "-A");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "pkg");
+    await writeTestConfig(sb, { extra: `${ON}[sandbox]\nmode = "auto"\n` });
+    const fake = await makeFakeBwrap(sb.root);
+    const h = makeHarness(sb, {
+      env: { PATH: `${fake.bin}:${process.env.PATH}` },
+      turns: script([isolated()], (req) => [call("c1", "bash", { command: "pwd" })][turnsSoFar(req)] ?? textReply("child done")),
+    });
+    h.deps.cwd = join(sb.cwd, "pkg");
+    expect(await run(h)).toBe(0);
+
+    const argv = (await fake.calls()).trim().split(" ");
+    const bound = argv.flatMap((a, i) => (a === "--bind" && argv[i + 1]!.includes("/worktrees/") ? [argv[i + 1]!] : []));
+    // Writable before the masks, opened again after them: both the root of the worktree.
+    expect(bound).toHaveLength(2);
+    expect(bound[0]).toBe(bound[1]!);
+    expect(bound[0]).toMatch(/\/worktrees\/sess0001\/[^/]+$/);
+    expect(resultOf(h, "c1")).toContain(`${bound[0]}/pkg\n`);
   });
 
   test("the OS sandbox reopens the worktree inside the masked Karsa home", () => {

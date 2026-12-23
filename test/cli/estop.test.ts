@@ -5,9 +5,11 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { estopCommand } from "../../src/cli/commands/estop";
+import { clientBashTool } from "../../src/cli/frontends/acp/acp-client-tools";
+import { createSessionShell, type SessionShell } from "../../src/cli/session/session-shell";
 import { buildVerifyHooks } from "../../src/cli/session/session-verify";
 import { createEditBatches } from "../../src/cli/session/verify";
-import { readEstopState, writeEstopState, type EstopState } from "../../src/cli/store/estop-store";
+import { estopReasonFor, readEstopState, writeEstopState, type EstopState } from "../../src/cli/store/estop-store";
 import { estopPath } from "../../src/config";
 import type { ToolCallInfo, ToolResult } from "../../src/core";
 import { createGate, createMemoryRuleStore } from "../../src/permissions";
@@ -15,13 +17,15 @@ import { isPidAlive } from "../../src/shared/process-tree";
 import { createJobManager, createJobTool } from "../../src/tools";
 import { makeFakeBwrap } from "../support/fake-bwrap";
 import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
-import { makeHarness, makeSandbox, writeTestConfig, type Harness, type Sandbox } from "./helpers";
+import { fakeMemory, makeHarness, makeSandbox, waitFor, writeTestConfig, type Harness, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
+const shells: SessionShell[] = [];
 beforeEach(async () => {
   sb = await makeSandbox();
 });
 afterEach(async () => {
+  await Promise.all(shells.splice(0).map((s) => s.close()));
   await sb.cleanup();
 });
 
@@ -251,12 +255,169 @@ describe("--network", () => {
     expect(await announce(fake.bin)).toContain("cut off from the network");
   });
 
-  test("says honestly that it cannot where there is none", async () => {
+  // Changed on purpose: it used to run bash with the network and only warn. An emergency stop fails closed.
+  test("refuses bash where there is no sandbox to cut it off", async () => {
     const h = await session(sb.cwd);
-    expect(existsSync(join(sb.cwd, "net.txt"))).toBe(true);
-    expect(h.err.text()).toContain("NOT blocked");
-    expect(await announce(sb.cwd)).toContain("NOT blocked");
+    expect(existsSync(join(sb.cwd, "net.txt"))).toBe(false);
+    expect(results(h)[0]).toContain("no OS sandbox");
+    expect(results(h)[0]).toContain("karsa estop resume");
+    expect(await announce(sb.cwd)).toContain("bash is refused");
   });
+
+  const shell = (path: string, serverTools: string[] = []) => {
+    const made = createSessionShell({
+      config: { bash: { background: false, promoteOnTimeout: false } as never, sandbox: { mode: "off" } as never, memory: { provider: "none", settings: {} } },
+      cwd: sb.cwd, home: sb.home, deps: { env: { PATH: path } }, onWarning: () => {}, serverTools,
+    });
+    shells.push(made);
+    return made;
+  };
+  const named = (name: string, args: unknown = {}, action = name): ToolCallInfo => ({
+    id: "c1", name, args, describe: { action, resource: "", summary: name },
+  });
+
+  test("denies every MCP call, the memory server's tools and a skill import", async () => {
+    engage({ network: true });
+    const gate = shell(sb.cwd, ["memory_save"]);
+    const denied = [
+      named("mcp_call"), named("mcp__github__create_issue"), named("mcp_resource_list"), named("mcp_resource_read"),
+      named("memory_save"), named("skill_manage", { action: "import_url", url: "https://x.test/s.md" }, "skill_manage"),
+      named("web_fetch", {}, "web"),
+    ];
+    for (const call of denied) {
+      expect([call.name, gate.checkEstop(call)?.includes("karsa estop resume")]).toEqual([call.name, true]);
+    }
+    for (const call of [named("tool_search"), named("read"), named("skill_manage", { action: "patch" }, "skill_manage")]) {
+      expect([call.name, gate.checkEstop(call)]).toEqual([call.name, undefined]);
+    }
+  });
+
+  test("bash is denied only where no launcher can cut it off", async () => {
+    engage({ network: true });
+    const fake = await makeFakeBwrap(sb.root);
+    expect(shell(sb.cwd).checkEstop(bashCall("ls"))).toContain("no OS sandbox");
+    expect(shell(fake.bin).checkEstop(bashCall("ls"))).toBeUndefined();
+  });
+
+  test("an MCP tool is denied through a running session's gate", async () => {
+    const memory = fakeMemory();
+    await writeTestConfig(sb, { memory: memory.provider.name });
+    const h = makeHarness(sb, {
+      memory,
+      turns: [during(() => engage({ network: true }), tool("n1", "fake_note", { text: "x" })), textReply("done")],
+    });
+    await runCli(["run", "-p", "go", "--allow-all"], h.deps);
+    expect(results(h)[0]).toContain("Emergency stop (network)");
+    expect(memory.calls.noteArgs).toHaveLength(0);
+  });
+
+  // `[verify]` and `[[hooks]]` are programs too. The hook and rule commands are spelled out: the PATH may be empty.
+  const TOUCH = Bun.which("touch") ?? "touch";
+  const PROGRAMS = `[verify]
+command = "echo ran > verified"
+[[verify.rules]]
+glob = "*.txt"
+command = ["${TOUCH}", "rule-ran"]
+kind = "check"
+[[hooks]]
+event = "session_start"
+command = ["${TOUCH}", "start-ran"]
+[[hooks]]
+event = "post_tool"
+command = ["${TOUCH}", "post-ran"]
+[[hooks]]
+event = "stop"
+command = ["${TOUCH}", "stop-ran"]
+`;
+  const RAN = ["verified", "rule-ran", "start-ran", "post-ran", "stop-ran"];
+  const programs = async (path: string, extra = PROGRAMS) => {
+    await writeTestConfig(sb, { extra });
+    engage({ network: true });
+    const h = makeHarness(sb, {
+      env: { PATH: path },
+      turns: [tool("w1", "write", { path: "a.txt", content: "a" }), tool("w2", "write", { path: "b.txt", content: "b" }), textReply("done")],
+    });
+    expect(await runCli(["run", "-p", "go", "--allow-all"], h.deps)).toBe(0);
+    return h;
+  };
+
+  test("starts no verify command and no hook where no sandbox can cut them off, and says so once", async () => {
+    const h = await programs(sb.cwd);
+    expect(existsSync(join(sb.cwd, "b.txt"))).toBe(true);
+    expect(RAN.filter((f) => existsSync(join(sb.cwd, f)))).toEqual([]);
+    for (const what of ["[verify] skipped", "user hooks skipped"]) {
+      const lines = h.err.text().split("\n").filter((l) => l.includes(what));
+      expect([what, lines.length]).toEqual([what, 1]);
+      expect(lines[0]).toContain("no OS sandbox");
+      expect(lines[0]).toContain("karsa estop resume");
+    }
+  });
+
+  test("a pre_tool hook that may not start blocks the call it guards", async () => {
+    const h = await programs(sb.cwd, `[[hooks]]\nevent = "pre_tool"\nmatch = "write"\ncommand = ["${TOUCH}", "pre-ran"]\n`);
+    expect(existsSync(join(sb.cwd, "a.txt"))).toBe(false);
+    expect(existsSync(join(sb.cwd, "pre-ran"))).toBe(false);
+    expect(results(h)[0]).toContain("pre_tool hook");
+    expect(results(h)[0]).toContain("no OS sandbox");
+  });
+
+  test("runs them cut off from the network where a launcher is installed", async () => {
+    const fake = await makeFakeBwrap(sb.root);
+    const h = await programs(`${fake.bin}:${process.env.PATH}`);
+    expect(RAN.filter((f) => !existsSync(join(sb.cwd, f)))).toEqual([]);
+    const calls = (await fake.calls()).split("\n");
+    for (const command of ["echo ran > verified", ...RAN.slice(1).map((f) => `${TOUCH} ${f}`)]) {
+      expect([command, calls.some((c) => c.includes("--unshare-net") && c.endsWith(command))]).toEqual([command, true]);
+    }
+    expect(h.err.text()).not.toContain("skipped");
+  });
+
+  test("without a stop they start as they always did", async () => {
+    const fake = await makeFakeBwrap(sb.root);
+    await writeTestConfig(sb, { extra: PROGRAMS });
+    const h = makeHarness(sb, {
+      env: { PATH: `${fake.bin}:${process.env.PATH}` },
+      turns: [tool("w1", "write", { path: "a.txt", content: "a" }), textReply("done")],
+    });
+    await runCli(["run", "-p", "go", "--allow-all"], h.deps);
+    expect(RAN.filter((f) => !existsSync(join(sb.cwd, f)))).toEqual([]);
+    expect(await fake.calls()).toBe("");
+  });
+
+  test("an ACP client's terminal cannot be cut off, so it is not used", async () => {
+    let created = 0;
+    const term = { create: async () => (created++, "t1") } as never;
+    engage({ network: true });
+    const tool = clientBashTool(term, sb.cwd, { timeoutS: 5, maxTimeoutS: 5 }, () => estopReasonFor(sb.home, "bash", "bash"));
+    const r = await tool.execute("c1", { command: "curl https://x.test" }, signal);
+    expect(r.isError).toBe(true);
+    expect(JSON.stringify(r.content)).toContain("Emergency stop (network)");
+    expect(created).toBe(0);
+  });
+});
+
+describe("a network stop and the background jobs", () => {
+  test("a job that cannot reach the network keeps running; the others end", async () => {
+    const shell = createSessionShell({
+      config: { bash: { background: true, promoteOnTimeout: false } as never, sandbox: { mode: "off" } as never, memory: { provider: "none", settings: {} } },
+      cwd: sb.cwd, home: sb.home, deps: { env: { PATH: sb.cwd } }, onWarning: () => {},
+    });
+    shells.push(shell);
+    const jobs = shell.bash.jobManager!;
+    const start = (networkIsolated: boolean) => {
+      const started = jobs.start("sleep 30", { networkIsolated, liveGroups: shell.bash.liveGroups });
+      if (!started.ok) throw new Error(started.error);
+      return started.id;
+    };
+    const [isolated, open] = [start(true), start(false)];
+    engage({ network: true });
+    await waitFor(() => jobs.status(open)!.status !== "running", "the open job to end");
+    await Bun.sleep(700); // one more look of the watcher, and time for a killed group to be noticed
+    expect(jobs.status(isolated)!.status).toBe("running");
+    // A stop of everything still ends it.
+    engage();
+    await waitFor(() => jobs.status(isolated)!.status !== "running", "the isolated job to end");
+  }, 15_000);
 });
 
 describe("job in plan mode", () => {

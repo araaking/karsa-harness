@@ -116,7 +116,7 @@ export interface GateSetInputs {
   memoryTools: readonly Tool[];
   skillsEnabled: boolean;
   checkpoints: CheckpointController | undefined;
-  shell: Pick<SessionShell, "halted" | "checkEstop">;
+  shell: Pick<SessionShell, "halted" | "confine" | "checkEstop">;
   customMode: NonNullable<GateOptions["getCustomMode"]>;
   isPlanMode: () => boolean;
   getPermissionMode: () => PermissionMode;
@@ -128,7 +128,7 @@ export function buildGateSet(i: GateSetInputs) {
   // User lifecycle hooks (`[[hooks]]`, strictly user config only, F2-08).
   const hooksIn = (at: string) =>
     config.hooks && config.hooks.length > 0
-      ? createUserHooksRunner({ hooks: config.hooks, cwd: at, baseEnv: shellBaseEnv(deps.env, i.hiddenEnv), onWarning, halted: i.shell.halted })
+      ? createUserHooksRunner({ hooks: config.hooks, cwd: at, baseEnv: shellBaseEnv(deps.env, i.hiddenEnv), onWarning, halted: i.shell.halted, confine: i.shell.confine })
       : undefined;
   const userHooks = hooksIn(cwd);
   for (const warning of profileWarnings({ home, cwd, trusted: trust.trusted })) onWarning(warning);

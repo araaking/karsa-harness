@@ -433,3 +433,25 @@ describe("edit", () => {
     });
   });
 });
+
+// F1-11 AC3: a masked value must not be written back over the real one.
+describe("edit refuses a new redaction placeholder", () => {
+  test("in either form, whatever the case of the variable name; nothing is written", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "key = real\n");
+    const tool = createEditTool({ cwd: tmp.dir });
+    for (const marker of ["[REDACTED:API_KEY]", "[REDACTED:api_key]", "[REDACTED]"]) {
+      const r = await tool.execute("1", { path: "f.txt", oldText: "real", newText: marker });
+      expect([marker, r.isError]).toEqual([marker, true]);
+      expect(textOf(r)).toContain("placeholder");
+    }
+    expect(await read("f.txt")).toBe("key = real\n");
+  });
+
+  test("a placeholder the file already holds may stay", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "a = [REDACTED:API_KEY]\nb = 1\n");
+    const tool = createEditTool({ cwd: tmp.dir });
+    const r = await tool.execute("1", { path: "f.txt", oldText: "a = [REDACTED:API_KEY]\nb = 1", newText: "a = [REDACTED:API_KEY]\nb = 2" });
+    expect(r.isError).toBeUndefined();
+    expect(await read("f.txt")).toBe("a = [REDACTED:API_KEY]\nb = 2\n");
+  });
+});

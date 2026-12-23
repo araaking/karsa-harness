@@ -141,7 +141,7 @@ function isGuardedSkillCall(call: ToolCallInfo): boolean {
 type ToolSets = Pick<PolicyContext, "irreversibleTools" | "readOnlyTools" | "knownTools">;
 
 const MCP_CALL = "mcp_call";
-const isMcpTool = (name: string): boolean =>
+export const isMcpTool = (name: string): boolean =>
   name === MCP_CALL || name.startsWith("mcp__") || name.startsWith("mcp_resource_");
 
 /** `set` with `name` in it or not. */

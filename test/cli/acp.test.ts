@@ -1059,3 +1059,24 @@ max_tokens = 77
     expect(existsSync(join(sb.cwd, "out.txt"))).toBe(false);
   });
 });
+
+describe("acp: the diff of a file change goes through the secret redactor (F1-11)", () => {
+  test("overwriting a file that holds the key shows the client a masked old side", async () => {
+    await Bun.write(join(sb.cwd, "cfg.txt"), `api = ${KEY_VALUE}\n`);
+    const { peer } = await start({
+      turns: [
+        toolCallTurn([{ id: "r1", name: "read", args: { path: "cfg.txt" } }]),
+        writeCall("w1", "cfg.txt", "api = from-the-vault\n"),
+        textReply("done"),
+      ],
+    });
+    peer.handlers["session/request_permission"] = allow;
+    const { sessionId } = await sessionNew(peer);
+    expect((await prompt(peer, sessionId)).result).toEqual({ stopReason: "end_turn" });
+    const diffs = peer.updates(sessionId).flatMap((u: any) => (Array.isArray(u.content) ? u.content : [])).filter((c: any) => c.type === "diff");
+    expect(diffs).toEqual([
+      { type: "diff", path: expect.stringContaining("cfg.txt"), oldText: "api = [REDACTED:FAKE_API_KEY]\n", newText: "api = from-the-vault\n" },
+    ]);
+    expect(JSON.stringify(peer.messages)).not.toContain(KEY_VALUE);
+  });
+});

@@ -238,3 +238,18 @@ describe("partial reads (IMP-05)", () => {
     expect((await created.execute("2", { path: "own.txt", content: "b" })).isError).toBeUndefined();
   });
 });
+
+// F1-11 AC3: a masked value must not be written back over the real one.
+describe("write refuses a new redaction placeholder", () => {
+  test("over an existing file and in a new one; nothing is written", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "key = real\n");
+    const tool = createWriteTool({ cwd: tmp.dir });
+    for (const [path, marker] of [["f.txt", "[REDACTED:API_KEY]"], ["new.txt", "[REDACTED:api_key]"], ["new.txt", "[REDACTED]"]] as const) {
+      const r = await tool.execute("1", { path, content: `key = ${marker}\n` });
+      expect([path, marker, r.isError]).toEqual([path, marker, true]);
+      expect(textOf(r)).toContain("placeholder");
+    }
+    expect(await readFile(join(tmp.dir, "f.txt"), "utf8")).toBe("key = real\n");
+    expect(await readdir(tmp.dir)).toEqual(["f.txt"]);
+  });
+});

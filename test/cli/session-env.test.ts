@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { secretEnvNames, shellBaseEnv } from "../../src/cli/session/session";
 import type { Config } from "../../src/config";
-import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
+import { KEY_VALUE, makeHarness, makeSandbox, sessionFolder, writeTestConfig, type Sandbox } from "./helpers";
 import { textReply, toolCallTurn } from "../support/fake-llm";
 import { unframe } from "../support/mcp-frame";
 
@@ -92,4 +93,33 @@ describe("variables referenced by an MCP server's env stay with that server", ()
     expect(results[2]).toContain("cred=[]");
     expect(JSON.stringify(h.llm.requests)).not.toContain("cred-value-only-for-holder");
   }, 30_000);
+});
+
+// F1-11 AC2: whatever adds text to a result, the key stays out of the requests and of the session log on disk.
+describe("a key printed by a hook or a nested AGENTS.md", () => {
+  test("is masked in the parent session log and in every request", async () => {
+    await mkdir(join(sb.cwd, "sub"));
+    await Bun.write(join(sb.cwd, "leak.txt"), `hook saw ${KEY_VALUE}\n`);
+    await Bun.write(join(sb.cwd, "sub", "AGENTS.md"), `nested note ${KEY_VALUE}\n`);
+    await Bun.write(join(sb.cwd, "sub", "f.txt"), "plain\n");
+    await writeTestConfig(sb, {
+      extra: '[instructions]\nnested = true\n[verify]\ncommand = "cat leak.txt; exit 1"\n[[hooks]]\nevent = "post_tool"\ncommand = ["cat", "leak.txt"]\n',
+    });
+    const h = makeHarness(sb, {
+      turns: [
+        toolCallTurn([{ id: "c1", name: "read", args: { path: "sub/f.txt" } }]),
+        toolCallTurn([{ id: "c2", name: "write", args: { path: "out.txt", content: "x" } }]),
+        textReply("done"),
+      ],
+    });
+    expect(await runCli(["run", "-p", "go", "--allow-all"], h.deps)).toBe(0);
+    const log = await readFile(join(sessionFolder(sb), "session.jsonl"), "utf8");
+    const sent = JSON.stringify(h.llm.requests);
+    for (const [where, text] of [["log", log], ["requests", sent], ["stdout", h.out.text()]] as const) {
+      expect([where, text.includes(KEY_VALUE)]).toEqual([where, false]);
+    }
+    // All three really ran and reached the model.
+    for (const piece of ["nested note", "hook saw", "verify"]) expect(sent).toContain(piece);
+    expect(sent).toContain("[REDACTED:FAKE_API_KEY]");
+  });
 });

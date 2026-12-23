@@ -16,15 +16,52 @@ function redactContent(env: LoopEnv, toolName: string, content: Content[]): Cont
   return content.map((c) => (c.type === "text" ? { ...c, text: mask(c.text) } : c));
 }
 
+/** The `details.diff`/`diffs` an edit or write attaches for front ends is file text: masked like the preview. */
+function redactDiffs(redact: (text: string) => string, details: unknown): unknown {
+  if (!isPlainObject(details) || (details.diff === undefined && details.diffs === undefined)) return details;
+  const one = (diff: unknown): unknown =>
+    isPlainObject(diff)
+      ? {
+          ...diff,
+          ...(typeof diff.oldText === "string" ? { oldText: redact(diff.oldText) } : {}),
+          ...(typeof diff.newText === "string" ? { newText: redact(diff.newText) } : {}),
+        }
+      : diff;
+  return {
+    ...details,
+    ...(details.diff !== undefined ? { diff: one(details.diff) } : {}),
+    ...(Array.isArray(details.diffs) ? { diffs: details.diffs.map(one) } : {}),
+  };
+}
+
 function redactResult(env: LoopEnv, toolName: string, result: ToolResult): ToolResult {
-  if (!env.redactor) return result;
-  return { ...result, content: redactContent(env, toolName, result.content) };
+  const redactor = env.redactor;
+  if (!redactor) return result;
+  const out = { ...result, content: redactContent(env, toolName, result.content) };
+  return result.details === undefined ? out : { ...out, details: redactDiffs(redactor.redact, result.details) };
+}
+
+/**
+ * Masks what was added to a result after the tool's own output was masked: hook output (verify, `post_tool`,
+ * nested instructions), an error text, Karsa's own notes. The blocks in `masked` were done already and stay
+ * as they are, so the file text of a `read` result is still exact for the next `edit`.
+ */
+function redactAdded(env: LoopEnv, masked: readonly Content[], result: ToolResult): ToolResult {
+  const redactor = env.redactor;
+  if (!redactor) return result;
+  const done = new Set(masked);
+  const content = result.content.map((c) =>
+    c.type === "text" && !done.has(c) ? { ...c, text: redactor.redact(c.text) } : c,
+  );
+  return { ...result, content };
 }
 
 function redactPartial(env: LoopEnv, toolName: string, partial: unknown): unknown {
   const redactor = env.redactor;
   if (!redactor || toolName === "read") return partial;
   if (typeof partial === "string") return redactor.redact(partial);
+  // bash streams `{ output }`. A value split between two chunks is only caught in the final result.
+  if (isPlainObject(partial) && typeof partial.output === "string") return { ...partial, output: redactor.redact(partial.output) };
   if (isPlainObject(partial) && Array.isArray(partial.content)) {
     return {
       ...partial,
@@ -120,7 +157,7 @@ async function emitResultMessage(env: LoopEnv, message: ToolMessage): Promise<vo
 
 function failedResult(env: LoopEnv, call: ToolCallContent, err: unknown): ToolResult {
   env.internalError(err);
-  return textResult(`Tool ${call.name} failed: ${errorMessage(err)}`, true);
+  return redactAdded(env, [], textResult(`Tool ${call.name} failed: ${errorMessage(err)}`, true));
 }
 
 /**
@@ -257,20 +294,21 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
   } else {
     decision = { decision: "allow", source: "default" };
   }
+  // A reason may quote a `pre_tool` hook's output: masked before it is logged or sent.
+  const reason = decision.reason === undefined ? undefined : (env.redactor?.redact(decision.reason) ?? decision.reason);
   await env.log("permission/decision", {
     toolCallId: call.id,
     name: call.name,
     decision: decision.decision,
     source: decision.source,
-    ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+    ...(reason !== undefined ? { reason } : {}),
   });
   if (decision.decision === "deny") {
     if (decision.source === "user") env.userDeclinedInPrompt = true;
-    const hasUserNote =
-      typeof decision.reason === "string" && decision.reason.startsWith("the user rejected this call:");
+    const hasUserNote = typeof reason === "string" && reason.startsWith("the user rejected this call:");
     const text = hasUserNote
-      ? `Permission denied: ${decision.reason}`
-      : `Permission denied: ${decision.reason ?? "no reason given"}. Do not retry the same call; choose a different approach or ask the user.`;
+      ? `Permission denied: ${reason}`
+      : `Permission denied: ${reason ?? "no reason given"}. Do not retry the same call; choose a different approach or ask the user.`;
     return { ready: false, result: textResult(text, true) };
   }
   if (env.signal.aborted) return { ready: false, result: interrupted() };
@@ -358,12 +396,21 @@ async function applyAfterToolCall(env: LoopEnv, call: ToolCallContent, result: T
   }
 }
 
+/**
+ * Runs an approved call: the tool, the hooks after it, Karsa's notes. Everything the result ends up with is
+ * masked here, before it is shown, stored or logged.
+ */
+async function runPrepared(env: LoopEnv, call: ToolCallContent, prepared: Extract<PreparedCall, { ready: true }>): Promise<ToolResult> {
+  const executed = await executePrepared(env, prepared.call, prepared.tool);
+  const hooked = await applyAfterToolCall(env, prepared.call, executed);
+  return redactAdded(env, executed.content, applyLoopGuard(env, call, annotateResult(prepared, hooked)));
+}
+
 /** Validates, gates and runs one tool call (the sequential path). Never throws. */
 export async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise<ToolResult> {
   const prepared = await prepareCall(env, call);
   if (!prepared.ready) return applyLoopGuard(env, call, prepared.result);
-  const executed = await executePrepared(env, prepared.call, prepared.tool);
-  return applyLoopGuard(env, call, annotateResult(prepared, await applyAfterToolCall(env, prepared.call, executed)));
+  return runPrepared(env, call, prepared);
 }
 
 const EXCLUSIVE_ALWAYS = new Set(["ask_user", "todo"]);
@@ -472,8 +519,7 @@ export async function processCallsParallel(
       batch.map(async ({ index, call, prepared }) => {
         let result: ToolResult;
         try {
-          const executed = await executePrepared(env, prepared.call, prepared.tool);
-          result = applyLoopGuard(env, call, annotateResult(prepared, await applyAfterToolCall(env, prepared.call, executed)));
+          result = await runPrepared(env, call, prepared);
         } catch (err) {
           result = failedResult(env, call, err);
         }

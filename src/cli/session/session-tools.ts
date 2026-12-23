@@ -6,7 +6,7 @@ import { createFileStateStore, type FileStateStore, type Message, type SecretRed
 import type { McpTools } from "../../mcp";
 import { createApplyPatchTool, createAskUserTool, createTools, createWebFetchTool, createWebSearchTool } from "../../tools";
 import type { CliDeps } from "../deps";
-import { childOwnTools } from "./child-tools";
+import { childOwnTools, type ChildFolders } from "./child-tools";
 import { imageByteLimitForConfig } from "./llm";
 import { mergeSessionMcp } from "./mcp-config";
 import { shellBaseEnv } from "./session-env";
@@ -36,7 +36,7 @@ export interface SessionBaseTools {
   webTools: Tool[];
   patchTools: Tool[];
   /** The tools one other agent has of its own (a sub-agent, in a worktree if asked; the reviewer). */
-  ownFileTools: (worktree?: string) => Tool[];
+  ownFileTools: (worktree?: ChildFolders) => Tool[];
 }
 
 export function buildBaseTools(i: BaseToolsInputs): SessionBaseTools {
@@ -91,7 +91,7 @@ export function buildBaseTools(i: BaseToolsInputs): SessionBaseTools {
   const patchTools: Tool[] = patchModels.includes(i.model) || patchModels.includes("*")
     ? [createApplyPatchTool({ cwd, fileState, diffPreviewLines })]
     : [];
-  const ownFileTools = (worktree?: string): Tool[] =>
+  const ownFileTools = (worktree?: ChildFolders): Tool[] =>
     childOwnTools({ base: toolOptions, patch: patchTools.length > 0, overrides: overridesFor }, worktree);
   return { fileState, base, webTools, patchTools, ownFileTools };
 }

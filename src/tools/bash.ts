@@ -167,10 +167,12 @@ export function createBashTool(options: BashToolOptions): Tool {
   const defaultTimeout = options.timeoutS ?? 120;
   const maxTimeout = Math.max(options.maxTimeoutS ?? 600, defaultTimeout);
   let shell: string | undefined;
-  let warnedNetwork = false;
 
-  /** How a shell argv is spawned right now: inside the sandbox, with the network cut by a network stop. */
-  const confinement = (): { wrap: (argv: string[]) => string[]; networkIsolated: boolean } => {
+  /**
+   * How a shell argv is spawned right now: inside the sandbox, with the network cut by a network stop.
+   * A network stop that nothing can apply refuses the command instead (an emergency stop fails closed).
+   */
+  const confinement = (): { wrap: (argv: string[]) => string[]; networkIsolated: boolean } | { refused: string } => {
     const cut = options.estop?.().network === true;
     const box = options.sandbox && "kind" in options.sandbox ? options.sandbox : undefined;
     if (box) {
@@ -179,9 +181,11 @@ export function createBashTool(options: BashToolOptions): Tool {
     }
     const only = cut ? options.netIsolation : undefined;
     if (only) return { wrap: (argv) => isolateNetwork(only, argv), networkIsolated: true };
-    if (cut && !warnedNetwork) {
-      warnedNetwork = true;
-      options.onWarning?.("Emergency stop (network) is on, but no OS sandbox is available: the network access of bash commands is NOT blocked.");
+    if (cut) {
+      return {
+        refused:
+          "Emergency stop (network) is active and there is no OS sandbox (bubblewrap / sandbox-exec) to cut bash off from the network, so bash is refused. Run `karsa estop resume` in your own terminal to clear it.",
+      };
     }
     return { wrap: (argv) => argv, networkIsolated: false };
   };
@@ -242,13 +246,15 @@ export function createBashTool(options: BashToolOptions): Tool {
           return errorResult("Background bash jobs are disabled. Enable `[bash] background = true` in config.");
         }
         if (signal?.aborted) return errorResult("[interrupted]");
+        const how = confinement();
+        if ("refused" in how) return errorResult(how.refused);
         const started = options.jobManager.start(command, {
           cwd: options.cwd,
           baseEnv,
           ...(options.envPassthrough ? { envPassthrough: options.envPassthrough } : {}),
           shellPath: shell,
           liveGroups: groups,
-          ...confinement(),
+          ...how,
         });
         if (!started.ok) return errorResult(started.error);
         return {
@@ -310,6 +316,8 @@ export function createBashTool(options: BashToolOptions): Tool {
       if (signal?.aborted) {
         return finalize(sampler, undefined, { exitCode: null, durationS: 0, timedOut: false, interrupted: true });
       }
+      const confined = confinement();
+      if ("refused" in confined) return errorResult(confined.refused);
 
       const env = filterEnv(baseEnv, options.envPassthrough);
       // Windows: the command travels in an environment variable. Passing it as an argument
@@ -331,7 +339,6 @@ export function createBashTool(options: BashToolOptions): Tool {
         fileDead = true;
         resumeStreams();
       });
-      const confined = confinement();
 
       return new Promise<ToolResult>((resolve) => {
         const started = Date.now();

@@ -143,6 +143,8 @@ export function clientBashTool(
   term: ClientTerminal,
   cwd: string,
   bashCfg: { timeoutS: number; maxTimeoutS: number },
+  /** The emergency stop: the client's terminal cannot be cut off from the network, so a network stop counts too. */
+  stopped?: () => string | undefined,
 ): Tool {
   const schema = Type.Object({
     command: Type.String({ minLength: 1, description: "Shell command to run in the client's terminal." }),
@@ -160,6 +162,8 @@ export function clientBashTool(
       const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, unknown>;
       const command = typeof p.command === "string" ? p.command : "";
       if (command === "") return errResult("bash needs a command.");
+      const stop = stopped?.();
+      if (stop !== undefined) return errResult(stop);
       const requested = typeof p.timeout_s === "number" && p.timeout_s >= 1 ? Math.floor(p.timeout_s) : bashCfg.timeoutS;
       const timeoutMs = Math.min(requested, bashCfg.maxTimeoutS) * 1000;
       const started = Date.now();

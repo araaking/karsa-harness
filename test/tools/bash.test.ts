@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { createLiveGroups, liveBashGroups } from "../../src/shared/live-groups";
 import { isPidAlive } from "../../src/shared/process-tree";
 import { createBashTool, filterEnv, MAX_OUTPUT_FILE_BYTES, type BashDetails } from "../../src/tools/bash";
-import { createTools } from "../../src/tools";
+import { createJobManager, createTools } from "../../src/tools";
+import { makeFakeBwrap } from "../support/fake-bwrap";
 import { byName, makeTmp, textOf } from "./helpers";
 
 let tmp: Awaited<ReturnType<typeof makeTmp>>;
@@ -426,5 +427,34 @@ describe("bash environment, wider secret filter", () => {
       command: 'echo "[$DB_PASSWORD$PASSWD$GOOGLE_CREDENTIALS$AUTH_HEADER$COOKIE_JAR$DATABASE_URL$SSL_PRIVATE] $GIT_AUTHOR_NAME $KARSA_PLAIN"',
     });
     expect(textOf(r).split("\n")[0]).toBe("[] Ann ok");
+  });
+});
+
+// F2-09: while a network stop is on, bash runs only if something can cut it off from the network.
+describe("bash under a network stop", () => {
+  const estop = () => ({ network: true });
+
+  test("with no sandbox to cut it, nothing is started (foreground and background)", async () => {
+    const jobs = createJobManager({ cwd: tmp.dir });
+    const tool = bash({ estop, jobManager: jobs, background: true });
+    for (const params of [{ command: "echo net > net.txt" }, { command: "echo net > net.txt", background: true }]) {
+      const r = await tool.execute("c1", params);
+      expect(r.isError).toBe(true);
+      expect(textOf(r)).toContain("Emergency stop (network)");
+      expect(textOf(r)).toContain("bubblewrap");
+      expect(textOf(r)).toContain("karsa estop resume");
+    }
+    expect(jobs.list()).toHaveLength(0);
+    await jobs.closeAll();
+    expect(existsSync(join(tmp.dir, "net.txt"))).toBe(false);
+  });
+
+  test("with a launcher, it runs cut off from the network", async () => {
+    const fake = await makeFakeBwrap(tmp.dir);
+    const r = await bash({ estop, netIsolation: "bwrap", baseEnv: { PATH: `${fake.bin}:${process.env.PATH}` } }).execute("c1", {
+      command: "echo ran",
+    });
+    expect(r.isError).toBeUndefined();
+    expect(await fake.calls()).toContain("--unshare-net");
   });
 });

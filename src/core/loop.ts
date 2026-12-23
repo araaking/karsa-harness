@@ -185,7 +185,8 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
         if (nudge !== undefined && nudge.trim() !== "") {
           env.stopNudges = (env.stopNudges ?? 0) + 1;
           env.toolCallsSinceNudge = 0;
-          await injectUserText(nudge);
+          // It quotes check and hook output, which never went through a tool result.
+          await injectUserText(env.redactor?.redact(nudge) ?? nudge);
           continue;
         }
       }

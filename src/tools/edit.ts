@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { Type } from "@sinclair/typebox";
 import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe";
 import { hashContent, type FileStateStore } from "../core/file-state";
+import { countRedactedPlaceholders } from "../core/secret-redact";
 import type { Tool, ToolDescription, ToolPreview, ToolResult } from "../core/types";
 import { matchEdit, replacementFor, toLF, type Tier } from "./edit-match";
 import { buildUnifiedDiff } from "./unified-diff";
@@ -56,10 +57,6 @@ const ANCHOR_HELP =
 export function lineAnchor(lineNum: number, lineText: string): string {
   const hash = createHash("sha1").update(lineText.replace(/^\uFEFF/, "").replace(/\r$/, "")).digest("hex").slice(0, 4);
   return `${lineNum}#${hash}`;
-}
-
-function countRedactedMarkers(text: string): number {
-  return (text.match(/\[REDACTED(?::[A-Z0-9_.-]+)?\]/g) ?? []).length;
 }
 
 interface EditPair {
@@ -161,7 +158,7 @@ function spliceRanges(abs: string, content: string, ranges: Range[]): Planned {
   for (const r of [...sorted].reverse()) {
     updated = updated.slice(0, r.start) + r.diffNew + updated.slice(r.end);
   }
-  if (countRedactedMarkers(updated) > countRedactedMarkers(content)) {
+  if (countRedactedPlaceholders(updated) > countRedactedPlaceholders(content)) {
     return refused(`Refused to write a new [REDACTED:...] placeholder into ${abs}; provide the real content instead.`);
   }
   return { ok: true, updated, sorted };

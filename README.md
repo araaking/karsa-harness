@@ -293,6 +293,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[[verify.rules]] glob` / `command` / `kind` / `timeout_s` | — | Cek (`"check"`) atau formatter (`"format"`) per glob, `command` berupa array tanpa shell; `{file}` diganti path |
 | `[search] backend` | `"builtin"` | `"auto"` = `grep` memakai ripgrep bila terpasang |
 | `[sessions] history_tool` | `false` | `true` = model mendapat tool `history` (cari sesi lama proyek ini) |
+| `[security] redact` | `"values"` | Samarkan nilai key: `"values"`, `"values+patterns"` (juga bentuk key yang dikenal), atau `"off"`; lihat “Redaksi rahasia” |
 | `[security] injection_scan` | `"off"` | `"warn"` = beri peringatan bila konten tak dipercaya mirip injeksi prompt |
 | `[debug] trace` | `false` | Catat jejak request ke `<home>/traces/` (juga `KARSA_TRACE=1`) |
 | `[bash] shell` | auto (Git Bash di Windows) | Path shell, atau nama saja (`zsh`) yang dicari di PATH |
@@ -387,19 +388,19 @@ network = false            # true = perintah di sandbox boleh memakai jaringan
 extra_writable = []        # folder tambahan yang boleh ditulis
 ```
 
-Memakai bubblewrap (Linux) atau `sandbox-exec` (macOS): root hanya-baca, folder kerja dapat ditulis, `~/.ssh`, `~/.aws`, `~/.gnupg`, dan home Karsa disembunyikan. `auto` tanpa launcher memberi satu peringatan lalu menjalankan bash **tanpa sandbox**; `require` menolak bash. `karsa doctor` melaporkan keadaannya. Yang dibungkus hanya tool bash (depan dan latar belakang), bukan verify, hooks, atau server MCP. Argumen bwrap sudah diuji, tetapi isolasi nyata belum dijalankan di mesin pengembangan; di Windows tidak ada sandbox.
+Memakai bubblewrap (Linux) atau `sandbox-exec` (macOS): root hanya-baca, folder kerja dapat ditulis, `~/.ssh`, `~/.aws`, `~/.gnupg`, home Karsa, dan home memori (`INGATAN_HOME` dari `[memory.ingatan] env` atau environment, serta `~/.ingatan`) disembunyikan. `auto` tanpa launcher memberi satu peringatan lalu menjalankan bash **tanpa sandbox**; `require` menolak bash. `karsa doctor` melaporkan keadaannya. Yang dibungkus hanya tool bash (depan dan latar belakang), bukan verify, hooks, atau server MCP. Argumen bwrap sudah diuji. Test isolasi nyata ada, tetapi dilewati di mesin tanpa bubblewrap (termasuk mesin pengembangan), jadi belum pernah dijalankan; di Windows tidak ada sandbox.
 
 **Stop darurat:**
 
 ```
 karsa estop                      # hentikan semua tool call, di sesi yang berjalan juga
-karsa estop --network            # blokir tool web dan jaringan bash
+karsa estop --network            # blokir tool web, MCP, memori, dan jaringan bash
 karsa estop --tool write         # bekukan satu tool
 karsa estop status
 karsa estop resume               # hanya dari terminalmu sendiri
 ```
 
-Sesi yang berjalan menolak call berikutnya dan mematikan perintah latar belakangnya; saat semua dihentikan, verify dan hooks tidak dijalankan. `--network` memutus jaringan bash **hanya bila** bubblewrap/`sandbox-exec` terpasang (walau `[sandbox]` mati); bila tidak, `karsa estop` mengatakannya terus terang dan `curl` tetap jalan. Model tidak bisa mencabut stop: perintah bash yang mencoba ditolak apa pun aturannya, dan `resume` menolak tanpa TTY atau di bawah shell yang dibuka Karsa. Batasan: tanpa sandbox, program yang sengaja dibuat untuk itu masih bisa menghapus file status (`estop.json`); hanya sandbox yang benar-benar menutupnya.
+Sesi yang berjalan menolak call berikutnya dan mematikan perintah latar belakangnya; saat semua dihentikan, verify dan hooks tidak dijalankan. `--network` menolak tool web, semua panggilan tool MCP (termasuk resource dan tool server memori, sebab server bisa memakai jaringan), dan `skill_manage import_url`. Jaringan bash, perintah verify, dan hooks diputus bila bubblewrap/`sandbox-exec` terpasang (walau `[sandbox]` mati). Bila tidak, **bash ditolak, verify dan hooks tidak dijalankan** (dengan satu baris pemberitahuan), dan call yang dijaga hook `pre_tool` ikut ditolak, sampai `karsa estop resume`. Terminal milik klien ACP juga ditolak karena tidak bisa diputus. Yang tidak diputus: proses server MCP itu sendiri, recall/capture memori otomatis, dan `[notify] command`. Model tidak bisa mencabut stop: perintah bash yang mencoba ditolak apa pun aturannya, dan `resume` menolak tanpa TTY atau di bawah shell yang dibuka Karsa. Batasan: tanpa sandbox, program yang sengaja dibuat untuk itu masih bisa menghapus file status (`estop.json`); hanya sandbox yang benar-benar menutupnya.
 
 <a id="id-env-var"></a>
 
@@ -420,6 +421,8 @@ Sesi yang berjalan menolak call berikutnya dan mematikan perintah latar belakang
 Shell yang dijalankan model tidak pernah menerima API key: env yang namanya tampak rahasia (`*KEY*`, `*SECRET*`, `*TOKEN*`, dst.) dibuang, dan variabel `api_key_env` selalu dibuang apa pun namanya.
 
 Variabel yang dirujuk `env:NAMA` di `env` atau `headers` sebuah server `[mcp]` di config user juga disembunyikan dari shell dan dari server MCP lain (`env_passthrough` tidak mengembalikannya); hanya server yang memintanya yang menerimanya. Jadi tulis nilai yang bukan rahasia secara langsung. Variabel sistem seperti `PATH` dan `HOME` tidak disembunyikan.
+
+**Redaksi rahasia** (`[security] redact`, bawaan `"values"`). Nilai variabel key yang dikonfigurasi (`api_key_env` LLM, fallback, review, dan web, token Telegram, rujukan `env:` di `[mcp]`) diganti `[REDACTED:<NAMA>]`, termasuk bentuk URL-encode dan JSON-escape-nya: di hasil tool (sukses maupun error), update live, teks yang ditambahkan verify, hook, atau `AGENTS.md` bersarang, pesan stop-gate, log sesi, dan request ke model. `"values+patterns"` juga menyamarkan bentuk key yang dikenal (kecuali isi file dari `read`, supaya `edit` tetap cocok). `edit`, `write`, dan `apply_patch` menolak menulis placeholder `[REDACTED…]` yang belum ada di file. Batasan: nilai di bawah 8 karakter diabaikan; nilai yang diubah dulu (base64, dipotong, dieja) lolos; ini bukan pengganti sandbox.
 
 <a id="id-mulai-cepat"></a>
 
@@ -1110,6 +1113,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[[verify.rules]] glob` / `command` / `kind` / `timeout_s` | — | A check (`"check"`) or formatter (`"format"`) per glob; `command` is an array run without a shell, `{file}` is the path |
 | `[search] backend` | `"builtin"` | `"auto"` makes `grep` use ripgrep when it is installed |
 | `[sessions] history_tool` | `false` | `true` gives the model the `history` tool (search this project's earlier sessions) |
+| `[security] redact` | `"values"` | Mask key values: `"values"`, `"values+patterns"` (known key shapes too) or `"off"`; see “Secret redaction” |
 | `[security] injection_scan` | `"off"` | `"warn"` adds a warning when untrusted content looks like a prompt injection |
 | `[debug] trace` | `false` | Write request traces to `<home>/traces/` (also `KARSA_TRACE=1`) |
 | `[bash] shell` | auto (Git Bash on Windows) | Shell path, or a bare name (`zsh`) looked up on PATH |
@@ -1204,19 +1208,19 @@ network = false            # true = sandboxed commands may use the network
 extra_writable = []        # more folders that may be written
 ```
 
-Uses bubblewrap (Linux) or `sandbox-exec` (macOS): read-only root, writable working folder, `~/.ssh`, `~/.aws`, `~/.gnupg` and the Karsa home hidden. `auto` without a launcher warns once and runs bash **unsandboxed**; `require` refuses bash. `karsa doctor` reports the state. Only the bash tool (foreground and background) is wrapped, not verify commands, hooks or MCP servers. The bwrap arguments are tested, but real isolation has not been run on the development machine; Windows has no sandbox.
+Uses bubblewrap (Linux) or `sandbox-exec` (macOS): read-only root, writable working folder; `~/.ssh`, `~/.aws`, `~/.gnupg`, the Karsa home and the memory home (`INGATAN_HOME` from `[memory.ingatan] env` or the environment, and `~/.ingatan`) hidden. `auto` without a launcher warns once and runs bash **unsandboxed**; `require` refuses bash. `karsa doctor` reports the state. Only the bash tool (foreground and background) is wrapped, not verify commands, hooks or MCP servers. The bwrap arguments are tested. Tests of the real isolation exist but are skipped where bubblewrap is not installed (the development machine included), so they have never run; Windows has no sandbox.
 
 **Emergency stop:**
 
 ```
 karsa estop                      # halt every tool call, in running sessions too
-karsa estop --network            # block the web tools and bash network use
+karsa estop --network            # block web, MCP and memory tools, and bash network use
 karsa estop --tool write         # freeze one tool
 karsa estop status
 karsa estop resume               # only from your own terminal
 ```
 
-A running session refuses the next call and kills its background commands; while everything is stopped, verify commands and hooks are not started. `--network` cuts bash off from the network **only where** bubblewrap/`sandbox-exec` is installed (even with `[sandbox]` off); elsewhere `karsa estop` says so plainly and `curl` still works. The model cannot lift a stop: bash commands that try are denied whatever the rules say, and `resume` refuses without a TTY or under a shell Karsa started. Limit: without a sandbox, a program written for the purpose can still delete the state file (`estop.json`); only the sandbox truly closes that.
+A running session refuses the next call and kills its background commands; while everything is stopped, verify commands and hooks are not started. `--network` denies the web tools, every MCP tool call (resources and the memory server's tools included, since a server can use the network) and `skill_manage import_url`. bash, verify commands and hooks are cut off from the network where bubblewrap/`sandbox-exec` is installed (even with `[sandbox]` off). Elsewhere **bash is refused, verify commands and hooks are not started** (with a one-line notice), and a call guarded by a `pre_tool` hook is denied, until `karsa estop resume`. An ACP client's terminal is refused too, as it cannot be cut off. Not cut off: the MCP server processes themselves, automatic memory recall/capture, and `[notify] command`. The model cannot lift a stop: bash commands that try are denied whatever the rules say, and `resume` refuses without a TTY or under a shell Karsa started. Limit: without a sandbox, a program written for the purpose can still delete the state file (`estop.json`); only the sandbox truly closes that.
 
 <a id="en-env-vars"></a>
 
@@ -1237,6 +1241,8 @@ A running session refuses the next call and kills its background commands; while
 The shell the model runs never receives your API key: variables whose name looks secret (`*KEY*`, `*SECRET*`, `*TOKEN*`, …) are stripped, and the `api_key_env` variable is always stripped whatever its name.
 
 A variable referenced as `env:NAME` in the `env` or `headers` of an `[mcp]` server in your user config is hidden from the shell and from other MCP servers too (`env_passthrough` does not bring it back); only the server that asks for it receives it. So write a value that is not a secret literally. System variables such as `PATH` and `HOME` are not hidden.
+
+**Secret redaction** (`[security] redact`, default `"values"`). The values of the configured key variables (`api_key_env` of the LLM, fallbacks, review and web search, the Telegram token, `env:` references in `[mcp]`) become `[REDACTED:<NAME>]`, their URL-encoded and JSON-escaped forms too: in tool results (success or error), live updates, text appended by verify, hooks or a nested `AGENTS.md`, the stop gate's message, the session log and the requests to the model. `"values+patterns"` also masks known key shapes (not the file text of `read`, so that `edit` still matches). `edit`, `write` and `apply_patch` refuse to write a `[REDACTED…]` placeholder the file did not already hold. Limits: values under 8 characters are ignored; a value that was transformed first (base64, cut up, spelled out) gets through; this is no substitute for a sandbox.
 
 <a id="en-quick-start"></a>
 

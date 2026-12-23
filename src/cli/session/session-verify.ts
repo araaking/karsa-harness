@@ -5,7 +5,7 @@ import type { Config } from "../../config";
 import type { FileStateStore, Hooks } from "../../core";
 import { AGENT_SHELL_ENV } from "../../shared/env-name";
 import type { CliDeps } from "../deps";
-import { createVerifyHooks, type EditBatches, type VerifyHooks } from "./verify";
+import { createVerifyHooks, isEdit, runVerifyArgv, runVerifyCommand, type EditBatches, type VerifyHooks } from "./verify";
 import { shellBaseEnv } from "./session-env";
 import type { FolderTrust } from "./session-toolset";
 
@@ -22,6 +22,8 @@ export interface BuildVerifyHookOptions {
   onWarning: (message: string) => void;
   /** The reason no program may be started now (emergency stop). */
   halted?: () => string | undefined;
+  /** The argv a program is started as while it may (a network stop cuts it off). */
+  confine?: (argv: string[]) => string[];
 }
 
 export function buildVerifyHooks(opts: BuildVerifyHookOptions): Partial<VerifyHooks> {
@@ -56,13 +58,33 @@ export function buildVerifyHooks(opts: BuildVerifyHookOptions): Partial<VerifyHo
     batches: opts.batches,
     parallel: opts.parallel,
     onWarning,
+    ...(opts.confine
+      ? {
+          run: (command, cwd, o) => runVerifyCommand(command, cwd, { ...o, wrap: opts.confine! }),
+          runArgv: (argv, cwd, o) => runVerifyArgv(argv, cwd, { ...o, wrap: opts.confine! }),
+        }
+      : {}),
   });
-  const stopped = (): boolean => opts.halted?.() !== undefined;
+  // Said once per stop, at the first edit that would have been verified.
+  let told = false;
+  const stopped = (): string | undefined => {
+    const why = opts.halted?.();
+    if (why === undefined) told = false;
+    return why;
+  };
   return {
     ...hooks,
-    afterToolCall: async (call, result, signal) => (stopped() ? result : hooks.afterToolCall(call, result, signal)),
+    async afterToolCall(call, result, signal) {
+      const why = stopped();
+      if (why === undefined) return hooks.afterToolCall(call, result, signal);
+      if (!told && isEdit(call.name) && !result.isError) {
+        told = true;
+        onWarning(`[verify] skipped: ${why}`);
+      }
+      return result;
+    },
     ...(hooks.beforeEdit
-      ? { beforeEdit: async (call, signal) => (stopped() ? undefined : hooks.beforeEdit!(call, signal)) }
+      ? { beforeEdit: async (call, signal) => (stopped() === undefined ? hooks.beforeEdit!(call, signal) : undefined) }
       : {}),
   };
 }

@@ -28,6 +28,26 @@ entries are keyed by commit until the first release.
   (20) MCP tools on, the model gets `tool_search` and `mcp_call` instead of every schema.
 - **Telegram photos and documents** (F2-16; `[telegram] accept_media`, default `false`, `max_file_mb` 20)
   are saved under `<home>/telegram-inbox/<chat>/` and named in the prompt.
+### Security — secret redaction and emergency stop (F1-11, F2-09)
+
+- **Secret redaction** (`[security] redact = "values" | "values+patterns" | "off"`, default `"values"`): the
+  values of the configured key variables never reach the model, the session log or a front end, and `edit`,
+  `write` and `apply_patch` refuse a new `[REDACTED…]` placeholder.
+- **Text added after a tool result was not redacted**: `[verify]` and `post_tool` output, nested `AGENTS.md`,
+  a `pre_tool` denial, the stop gate's message and bash's live updates. All are masked now, before they are
+  logged or sent. A new placeholder also went through with a lowercase variable name, or into a new file made
+  by `apply_patch`.
+- **`karsa estop --network` fails closed** (behaviour change): it denies MCP tool calls (the memory server's
+  tools included) and `skill_manage import_url`, and where no OS sandbox can cut bash off from the network,
+  bash is refused (it used to run with a warning). An ACP client's terminal is refused too.
+- A tool frozen while a permission question was open still ran through `mcp_call`. A network stop killed
+  background jobs that were already cut off from the network.
+- The OS sandbox hides the memory home too. A worktree child started from a repository sub-folder can write
+  in its whole worktree.
+- The diff an `edit` or `write` sends to an ACP client (and the terminal's diff view) was not redacted; it
+  now goes through the session's redactor.
+- A network stop covers `[verify]` commands and user hooks too: cut off from the network where a sandbox
+  launcher is installed, otherwise not started (one notice; a call guarded by a `pre_tool` hook is denied).
 
 ### Added — web tools, off by default (F2-10, K13)
 
@@ -81,7 +101,7 @@ entries are keyed by commit until the first release.
   the development machine).
 - **Emergency stop** (`karsa estop`). Running sessions kill their background commands; a full stop also
   keeps verify commands and hooks from starting. `--network` cuts bash off from the network where a sandbox
-  launcher is installed and says so when it cannot. The model cannot lift a stop: such commands are denied
+  launcher is installed and refuses bash where none is. The model cannot lift a stop: such commands are denied
   whatever the rules say, and `resume` needs a terminal outside any shell Karsa started.
 ### Added — sub-agents, agent profiles and custom modes (F1-10, F2-04, F2-05, F2-07)
 

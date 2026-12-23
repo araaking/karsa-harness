@@ -7,6 +7,7 @@ import { dirname } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe";
 import { hashContent, type FileStateStore } from "../core/file-state";
+import { countRedactedPlaceholders } from "../core/secret-redact";
 import type { Tool, ToolDescription, ToolPreview, ToolResult } from "../core/types";
 import { errnoCode, errorMessage } from "../shared/errors";
 import { matchEdit, replacementFor } from "./edit-match";
@@ -97,10 +98,9 @@ async function prepareOverlay(
       } catch (e) {
         if (errnoCode(e) !== "ENOENT") return { ok: false, error: `Cannot inspect ${abs}: ${errorMessage(e)}` };
       }
-      if (originalText !== undefined && /\[REDACTED(?::[A-Z0-9_.-]+)?\]/g.test(item.content)) {
-        const oldN = (originalText.match(/\[REDACTED(?::[A-Z0-9_.-]+)?\]/g) ?? []).length;
-        const newN = (item.content.match(/\[REDACTED(?::[A-Z0-9_.-]+)?\]/g) ?? []).length;
-        if (newN > oldN) return { ok: false, error: `Refused to write new [REDACTED:...] placeholder into ${abs}.` };
+      // A new file has no placeholder of its own, so any in it is new.
+      if (countRedactedPlaceholders(item.content) > countRedactedPlaceholders(originalText ?? "")) {
+        return { ok: false, error: `Refused to write new [REDACTED:...] placeholder into ${abs}.` };
       }
       ops.push({ abs, op, existed, ...(originalBytes ? { originalBytes } : {}), ...(originalText !== undefined ? { originalText } : {}), nextText: item.content, partlyRead: false });
       continue;
@@ -158,9 +158,9 @@ async function prepareOverlay(
       updated = updated.slice(0, r.start) + r.rep + updated.slice(r.end);
     }
     const finalText = (decoded.bom ? "\uFEFF" : "") + updated;
-    const oldN = (content.match(/\[REDACTED(?::[A-Z0-9_.-]+)?\]/g) ?? []).length;
-    const newN = (updated.match(/\[REDACTED(?::[A-Z0-9_.-]+)?\]/g) ?? []).length;
-    if (newN > oldN) return { ok: false, error: `Refused to write new [REDACTED:...] placeholder into ${abs}.` };
+    if (countRedactedPlaceholders(updated) > countRedactedPlaceholders(content)) {
+      return { ok: false, error: `Refused to write new [REDACTED:...] placeholder into ${abs}.` };
+    }
     ops.push({
       abs,
       op,

@@ -23,6 +23,7 @@ export interface ToolHooksInputs {
   /** Whether tools run concurrently now (a live mode switch changes it). */
   parallel: () => boolean;
   halted: () => string | undefined;
+  confine?: ((argv: string[]) => string[]) | undefined;
   gate: Gate;
   postTool?: Hooks["afterToolCall"] | undefined;
   onWarning: (message: string) => void;
@@ -34,6 +35,7 @@ export function buildToolHooks(i: ToolHooksInputs) {
   const verify = buildVerifyHooks({
     config, cwd, deps: i.deps, hiddenEnv: i.hiddenEnv, trust, clientDelegatedFs: i.clientDelegatedFs,
     fileState: i.fileState, batches, parallel: i.parallel, onWarning, halted: i.halted,
+    ...(i.confine ? { confine: i.confine } : {}),
   });
   const gate: Gate = verify.beforeEdit
     ? async (call, signal) => {

@@ -135,6 +135,16 @@ describe("mcp_call is judged as the tool it runs", () => {
     expect(seen).toEqual([[HARMLESS, { dir: "." }]]);
   });
 
+  test("a stop of the target engaged while the question is open still counts", async () => {
+    let stopped = false;
+    const g = gate({
+      ask: async () => ((stopped = true), { outcome: "selected", optionId: "allow_once" }),
+      extra: { checkEstop: (call) => (stopped && call.name === OTHER ? "frozen" : undefined) },
+    });
+    expect(await g(viaMcpCall(OTHER), signal)).toMatchObject({ decision: "deny", reason: "frozen" });
+    expect((await g(viaMcpCall(HARMLESS), signal)).decision).toBe("allow");
+  });
+
   test("a custom mode without the mcp group refuses mcp_call and the resource tools (F2-07)", async () => {
     const g = gate({ allowAll: true, extra: { getCustomMode: () => ({ groups: ["read"] }) } });
     expect((await g(viaMcpCall(HARMLESS), signal)).decision).toBe("deny");

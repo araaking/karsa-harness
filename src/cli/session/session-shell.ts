@@ -5,15 +5,18 @@ import { homedir as osHomedir } from "node:os";
 import { join } from "node:path";
 import { estopPath, type Config } from "../../config";
 import type { ToolCallInfo } from "../../core";
+import { memoryDataDirs } from "../../memory";
 import { reachesEstopState } from "../../permissions";
 import { createLiveGroups, liveBashGroups, type LiveGroups } from "../../shared/live-groups";
-import { detectSandbox, sandboxInstallHint, type SandboxKind, type SandboxPolicy } from "../../shared/sandbox";
+import { detectSandbox, isolateNetwork, sandboxInstallHint, type SandboxKind, type SandboxPolicy } from "../../shared/sandbox";
 import { createJobManager, type JobManager } from "../../tools";
 import type { CliDeps } from "../deps";
 import { estopReasonFor, readEstopState } from "../store/estop-store";
 
 const WATCH_MS = 500;
 const KILLED_NOTE = "[stopped by the emergency stop]";
+const NO_WAY_OFFLINE =
+  "Emergency stop (network) is active and there is no OS sandbox to cut programs off from the network. Run `karsa estop resume` in your own terminal to clear it.";
 
 export interface SessionShell {
   /** Options of the bash tool. */
@@ -28,17 +31,24 @@ export interface SessionShell {
   };
   /** The gate's emergency-stop check. */
   checkEstop(call: ToolCallInfo): string | undefined;
-  /** Set while ALL is stopped: Karsa then starts no program of its own (verify commands, hooks). */
+  /**
+   * Why Karsa may start no program of its own (verify commands, hooks) now: everything is stopped, or the
+   * network is and nothing here could cut the program off.
+   */
   halted(): string | undefined;
+  /** The argv such a program is started as: cut off from the network while a network stop is on. */
+  confine(argv: readonly string[]): string[];
   close(): Promise<void>;
 }
 
 export interface SessionShellOptions {
-  config: Pick<Config, "bash" | "sandbox">;
+  config: Pick<Config, "bash" | "sandbox" | "memory">;
   cwd: string;
   home: string;
   deps: Pick<CliDeps, "env" | "platform" | "homedir">;
   onWarning: (message: string) => void;
+  /** Tools answered by a server whose names do not say so (the memory server's): a network stop denies them. */
+  serverTools?: readonly string[];
 }
 
 export function createSessionShell(opts: SessionShellOptions): SessionShell {
@@ -61,7 +71,10 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
         kind: launcher,
         policy: {
           writable: [cwd, ...(config.sandbox?.extraWritable ?? [])],
-          masked: [join(userHome, ".ssh"), join(userHome, ".aws"), join(userHome, ".gnupg"), home],
+          masked: [
+            join(userHome, ".ssh"), join(userHome, ".aws"), join(userHome, ".gnupg"), home,
+            ...memoryDataDirs({ settings: config.memory.settings, env: deps.env, userHome, cwd }),
+          ],
           network: config.sandbox?.network === true,
         },
       };
@@ -72,6 +85,9 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
     }
   }
   const sandboxCutsNetwork = sandbox !== undefined && "kind" in sandbox && !sandbox.policy.network;
+
+  // What a network stop judges a call with: whether bash can be cut off here, and whose tools reach a server.
+  const facts = { bashCut: launcher !== undefined, serverTools: new Set(opts.serverTools ?? []) };
 
   let networkStopped = readEstopState(home).network;
   let ending = false;
@@ -87,8 +103,10 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
     try {
       onWarning("Emergency stop: ending the background commands of this session.");
       // Jobs first, as trees: once their shells are gone, a child that left the group cannot be found.
-      await jobs?.killAll(KILLED_NOTE, everything ? undefined : (job) => job.networkIsolated);
-      groups.killAll();
+      const keep = everything ? undefined : (job: { networkIsolated: boolean }) => job.networkIsolated;
+      await jobs?.killAll(KILLED_NOTE, keep);
+      // The jobs that were spared keep their process groups.
+      groups.killAll(keep ? new Set(jobs?.groupsOf(keep)) : undefined);
     } finally {
       ending = false;
     }
@@ -103,11 +121,11 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
       ...(config.bash.background ? { background: true } : {}),
       ...(config.bash.promoteOnTimeout ? { promoteOnTimeout: true } : {}),
       ...(sandbox ? { sandbox } : {}),
-      estop: () => ({ halted: estopReasonFor(home, "bash"), network: readEstopState(home).network }),
+      estop: () => ({ halted: estopReasonFor(home, "bash", "bash", facts), network: readEstopState(home).network }),
       ...(launcher ? { netIsolation: launcher } : {}),
     },
     checkEstop(call) {
-      const reason = estopReasonFor(home, call.name, call.describe?.action);
+      const reason = estopReasonFor(home, call.name, call.describe?.action, { ...facts, args: call.args });
       if (reason !== undefined) return reason;
       const state = readEstopState(home);
       if (!state.network && state.tools.length === 0) return undefined;
@@ -116,7 +134,12 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
         ? "Emergency stop is active, and only you may lift it: run `karsa estop resume` in your own terminal."
         : undefined;
     },
-    halted: () => (readEstopState(home).all ? estopReasonFor(home, "bash") : undefined),
+    halted() {
+      const state = readEstopState(home);
+      if (state.all) return estopReasonFor(home, "bash");
+      return state.network && !launcher ? NO_WAY_OFFLINE : undefined;
+    },
+    confine: (argv) => (launcher && readEstopState(home).network ? isolateNetwork(launcher, argv) : [...argv]),
     async close() {
       clearInterval(timer);
       await jobs?.closeAll().catch(() => {});

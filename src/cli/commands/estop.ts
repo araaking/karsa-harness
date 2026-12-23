@@ -20,8 +20,10 @@ Halts running and future Karsa tool calls. Running sessions end their background
 \`resume\` works only in your own terminal, never from a shell Karsa started.
 
 Options:
-      --network       Block outbound network/web tools only, and cut bash off from the network
-                      where an OS sandbox (bwrap / sandbox-exec) is installed
+      --network       Stop what reaches the network: web tools, MCP and memory-server tool calls,
+                      and skill imports from a URL. bash, verify commands and hooks are cut off
+                      from the network where an OS sandbox (bwrap / sandbox-exec) is installed,
+                      and not started where not
       --tool <name>   Freeze a specific tool (repeatable)
       --reason <text> Note explaining why stop was engaged
   -h, --help          Show this help
@@ -51,12 +53,13 @@ function ancestorsInAgentShell(): boolean {
   return false;
 }
 
-/** What `--network` does to bash on this machine, said as it is. */
+/** What `--network` does to the programs Karsa starts on this machine, said as it is. */
 function bashNetworkNote(deps: CliDeps): string {
   const launcher = detectSandbox((deps.platform ?? process.platform) as NodeJS.Platform, deps.env.PATH ?? "");
-  return launcher
-    ? `bash commands of running and new sessions are cut off from the network (${launcher}); verify commands, hooks and MCP servers are not.`
-    : "network use by bash commands is NOT blocked on this machine: no OS sandbox (bubblewrap / sandbox-exec) is installed. Run `karsa estop` to stop everything.";
+  const bash = launcher
+    ? `bash commands, verify commands and hooks of running and new sessions are cut off from the network (${launcher}; an ACP client's terminal is refused)`
+    : "bash is refused, and verify commands and hooks are not started: no OS sandbox (bubblewrap / sandbox-exec) is installed to cut them off from the network";
+  return `${bash}. The MCP server processes themselves are not cut off; run \`karsa estop\` to stop everything.`;
 }
 
 export async function estopCommand(
@@ -91,7 +94,7 @@ export async function estopCommand(
     deps.stdout.write(
       `Emergency stop is ACTIVE: all=${st.all}, network=${st.network}, tools=[${st.tools.join(", ")}]${st.reason ? ` (${st.reason})` : ""}\n`,
     );
-    if (st.network && !st.all) deps.stdout.write(`Network: web tools are blocked; ${bashNetworkNote(deps)}\n`);
+    if (st.network && !st.all) deps.stdout.write(`Network: web tools and MCP tool calls are blocked; ${bashNetworkNote(deps)}\n`);
     return 0;
   }
 
@@ -124,6 +127,6 @@ export async function estopCommand(
       ? "Emergency stop engaged (ALL tool calls halted). Running sessions end their background commands and start no verify command or hook.\n"
       : `Emergency stop updated: network=${next.network}, tools=[${next.tools.join(", ")}].\n`,
   );
-  if (values.network && !next.all) deps.stdout.write(`Network: web tools are blocked; ${bashNetworkNote(deps)}\n`);
+  if (values.network && !next.all) deps.stdout.write(`Network: web tools and MCP tool calls are blocked; ${bashNetworkNote(deps)}\n`);
   return 0;
 }

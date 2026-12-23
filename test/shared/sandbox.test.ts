@@ -1,11 +1,11 @@
 // F2-09 AC1: the sandbox argv, and what `auto` / `require` do without a sandbox. bubblewrap is not
 // needed: nothing here claims that a command was isolated.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
-import { detectSandbox, isolateNetwork, wrapCommand } from "../../src/shared/sandbox";
+import { detectSandbox, isolateNetwork, wrapCommand, type SandboxPolicy } from "../../src/shared/sandbox";
 import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "../cli/helpers";
 import { makeFakeBwrap } from "../support/fake-bwrap";
 import { textReply, toolCallTurn } from "../support/fake-llm";
@@ -107,6 +107,51 @@ describe("[sandbox] mode in a session", () => {
     expect(await fake.calls()).toContain("echo two > two.txt");
   });
 
+  describe("the memory home is hidden like the Karsa home", () => {
+    const folder = async (...parts: string[]) => {
+      const dir = join(sb.root, ...parts);
+      await mkdir(dir, { recursive: true });
+      return realpathSync(dir);
+    };
+    /** The folders a session's bash masks, with `INGATAN_HOME` as given in the environment. */
+    const masks = async (home: string | undefined, extra = "") => {
+      const fake = await makeFakeBwrap(sb.root);
+      await writeTestConfig(sb, { extra: `${extra}[sandbox]\nmode = "auto"\n` });
+      const h = makeHarness(sb, { turns: turns(), env: { PATH: `${fake.bin}:${process.env.PATH}`, INGATAN_HOME: home } });
+      expect(await runCli(["run", "-p", "go", "--allow-all"], h.deps)).toBe(0);
+      return (await fake.calls()).trim().split("\n").at(-1)!;
+    };
+
+    test("the one the environment names, and the default one", async () => {
+      const named = await folder("mem-env");
+      const fallback = await folder("no-real-home", ".ingatan");
+      const argv = await masks(named);
+      expect(argv).toContain(`--tmpfs ${named}`);
+      expect(argv).toContain(`--tmpfs ${fallback}`);
+      expect(argv).toContain(`--tmpfs ${realpathSync(sb.home)}`);
+    });
+
+    test("the default one alone when nothing names another", async () => {
+      const fallback = await folder("no-real-home", ".ingatan");
+      expect(await masks(undefined)).toContain(`--tmpfs ${fallback}`);
+    });
+
+    test("the one [memory.ingatan] env sets, which wins over the environment", async () => {
+      const configured = await folder("mem-config");
+      const ignored = await folder("mem-env");
+      const argv = await masks(ignored, `[memory.ingatan]\nenv = { INGATAN_HOME = "${configured}" }\n`);
+      expect(argv).toContain(`--tmpfs ${configured}`);
+      expect(argv).not.toContain(`--tmpfs ${ignored}`);
+    });
+
+    test("a ~ or relative value is read as the memory server reads it", async () => {
+      const tilde = await folder("no-real-home", "mem-tilde");
+      expect(await masks("~/mem-tilde")).toContain(`--tmpfs ${tilde}`);
+      const relative = await folder("proj-mem");
+      expect(await masks(join("..", "proj-mem"))).toContain(`--tmpfs ${relative}`);
+    });
+  });
+
   test("doctor reports the sandbox state", async () => {
     const fake = await makeFakeBwrap(sb.root);
     const doctor = async (mode: string, path: string) => {
@@ -119,5 +164,56 @@ describe("[sandbox] mode in a session", () => {
     expect(await doctor("require", sb.cwd)).toMatch(/^\[FAIL\] sandbox: .*refused/);
     expect(await doctor("auto", fake.bin)).toMatch(/^\[pass\] sandbox: .*bwrap/);
     expect(await doctor("off", fake.bin)).toBe("");
+  });
+});
+
+// F2-09 AC2: the real thing, on machines that have bubblewrap. Everything above only checks the argv.
+describe.skipIf(Bun.which("bwrap") === null)("real bwrap isolation", () => {
+  const spawn = async (argv: string[]) => {
+    const child = Bun.spawn(argv, { cwd: sb.cwd, stdout: "pipe", stderr: "pipe" });
+    const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    return { code: await child.exited, out, err };
+  };
+  const boxed = (script: string, policy: Partial<SandboxPolicy> = {}) =>
+    spawn(wrapCommand("bwrap", ["bash", "-c", script], { writable: [sb.cwd], masked: [], network: false, ...policy }));
+
+  test("only the writable folders can be changed", async () => {
+    const outside = join(sb.root, "outside.txt");
+    await writeFile(outside, "host\n");
+    const r = await boxed(`echo in > in.txt; echo changed > '${outside}'; echo new > '${outside}.new'; true`);
+    expect([r.code, r.err.includes("bwrap:")]).toEqual([0, false]);
+    expect(await readFile(join(sb.cwd, "in.txt"), "utf8")).toBe("in\n");
+    expect(await readFile(outside, "utf8")).toBe("host\n");
+    expect(existsSync(`${outside}.new`)).toBe(false);
+  });
+
+  test("masked folders and files show nothing; a reopened folder inside one works", async () => {
+    const hidden = join(sb.root, "hidden");
+    const file = join(sb.root, "hidden-file");
+    const reopened = join(hidden, "worktree");
+    await mkdir(reopened, { recursive: true });
+    await writeFile(join(hidden, "key"), "s3cret-in-folder");
+    await writeFile(file, "s3cret-in-file");
+    await writeFile(join(reopened, "w.txt"), "visible");
+    const r = await boxed(`cat '${hidden}/key' '${file}' '${reopened}/w.txt' 2>/dev/null; echo more >> '${reopened}/w.txt'`, {
+      masked: [hidden, file],
+      writable: [sb.cwd, reopened],
+      reopen: [reopened],
+    });
+    expect(r.out).toBe("visible");
+    expect(await readFile(join(reopened, "w.txt"), "utf8")).toBe("visiblemore\n");
+  });
+
+  test("network = false and a network stop cut the network", async () => {
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+    try {
+      const connect = `exec 3<>/dev/tcp/127.0.0.1/${server.port}`;
+      expect((await boxed(connect, { network: true })).code).toBe(0);
+      expect((await boxed(connect)).code).not.toBe(0);
+      expect((await spawn(isolateNetwork("bwrap", ["bash", "-c", connect]))).code).not.toBe(0);
+      expect((await spawn(isolateNetwork("bwrap", ["bash", "-c", "true"]))).code).toBe(0);
+    } finally {
+      server.stop(true);
+    }
   });
 });

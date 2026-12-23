@@ -8,6 +8,7 @@ import { modeNames } from "../../../config";
 import { conversationItems, filterSecretEnv, type FileStateStore, type Tool } from "../../../core";
 import { connectMcpServers, sanitizePart, type McpServerInput } from "../../../mcp";
 import { clientBashTool, clientReadTool, clientWriteTool } from "./acp-client-tools";
+import { estopReasonFor } from "../../store/estop-store";
 import { findSessionFolder, findStoredSessionDirAnywhere, listStoredSessions, readStoredConversation, readStoredTitle, saveStoredTitle } from "../../store/session-list";
 import { deleteCheckpoints } from "../../store/checkpoints";
 import { configuredModels } from "../../session/model-switch";
@@ -106,7 +107,9 @@ export function createHost(ctx: HostContext): SessionHost {
     const toolOverrides = (fileState: FileStateStore): Tool[] => [
       ...(params.clientFs?.canRead ? [clientReadTool(params.clientFs, params.cwd, fileState)] : []),
       ...(params.clientFs?.canWrite ? [clientWriteTool(params.clientFs, params.cwd, fileState)] : []),
-      ...(params.clientTerminal ? [clientBashTool(params.clientTerminal, params.cwd, loaded.config.bash)] : []),
+      ...(params.clientTerminal
+        ? [clientBashTool(params.clientTerminal, params.cwd, loaded.config.bash, () => estopReasonFor(home, "bash", "bash"))]
+        : []),
     ];
     const host: KarsaSessionHost = await createSessionHost({
       deps,

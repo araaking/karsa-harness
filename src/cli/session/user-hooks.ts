@@ -47,9 +47,10 @@ function runOne(
   baseEnv: Record<string, string | undefined>,
   payload: Record<string, unknown>,
   signal?: AbortSignal,
+  confine?: (argv: string[]) => string[],
 ): Promise<HookRunOutcome> {
   return new Promise((resolve) => {
-    const [cmd, ...args] = hook.command;
+    const [cmd, ...args] = confine && hook.command.length > 0 ? confine([...hook.command]) : hook.command;
     if (!cmd) return resolve({ status: "ok", exitCode: 0, output: "" });
     const failed = (output: string): HookRunOutcome => ({ status: "failed", exitCode: null, output });
     if (signal?.aborted) return resolve(failed("cancelled"));
@@ -137,12 +138,25 @@ export function createUserHooksRunner(opts: {
   onWarning: (msg: string) => void;
   /** The reason no program may be started now (emergency stop). */
   halted?: () => string | undefined;
+  /** The argv a hook is started as while it may (a network stop cuts it off). */
+  confine?: (argv: string[]) => string[];
 }) {
   const byEvent = (event: HookEventName) => opts.hooks.filter((h) => h.event === event);
   const warnFailed = (hook: UserHookConfig, res: HookRunOutcome) =>
     opts.onWarning(`${hook.event} hook "${hook.command[0]}" failed: ${res.output}`);
   const run = (hook: UserHookConfig, payload: Record<string, unknown>, signal?: AbortSignal) =>
-    runOne(hook, opts.cwd, opts.baseEnv, payload, signal);
+    runOne(hook, opts.cwd, opts.baseEnv, payload, signal, opts.confine);
+  // Said once per stop, when a hook would have run.
+  let told = false;
+  const halted = (): string | undefined => {
+    const why = opts.halted?.();
+    if (why === undefined) told = false;
+    else if (!told) {
+      told = true;
+      opts.onWarning(`user hooks skipped: ${why}`);
+    }
+    return why;
+  };
 
   return {
     /** Returns a denial reason when a `pre_tool` hook blocks the call (exit 0 never grants allow). */
@@ -150,8 +164,8 @@ export function createUserHooksRunner(opts: {
       for (const hook of byEvent("pre_tool")) {
         if (!matchesHook(hook, call.name)) continue;
         // A check that may not run cannot have passed.
-        const halted = opts.halted?.();
-        if (halted !== undefined) return halted;
+        const why = halted();
+        if (why !== undefined) return `Blocked: the user pre_tool hook (${hook.command[0]}) was not started. ${why}`;
         const res = await run(hook, { tool: call.name, args: call.args }, signal);
         if (signal.aborted) return "the request was cancelled";
         if (res.status === "denied") return `Blocked by user pre_tool hook (${hook.command[0]}): ${res.output}`;
@@ -166,7 +180,7 @@ export function createUserHooksRunner(opts: {
       const notes: string[] = [];
       let isError = result.isError === true;
       for (const hook of byEvent("post_tool")) {
-        if (!matchesHook(hook, call.name) || opts.halted?.() !== undefined) continue;
+        if (!matchesHook(hook, call.name) || halted() !== undefined) continue;
         const res = await run(hook, { tool: call.name, isError: result.isError === true }, signal);
         if (res.status === "ok") {
           if (res.output) notes.push(`[hook: ${res.output.slice(0, 1000)}]`);
@@ -186,7 +200,7 @@ export function createUserHooksRunner(opts: {
     },
     async stop(info: { nudges: number; toolCallsSinceNudge: number }): Promise<string | undefined> {
       for (const hook of byEvent("stop")) {
-        if (opts.halted?.() !== undefined) return undefined;
+        if (halted() !== undefined) return undefined;
         const res = await run(hook, info);
         if (res.status === "ok") continue;
         if (hook.rewake && (res.exitCode !== null || hook.failClosed)) {
@@ -198,10 +212,7 @@ export function createUserHooksRunner(opts: {
     },
     async sessionStart(): Promise<void> {
       for (const hook of byEvent("session_start")) {
-        if (opts.halted?.() !== undefined) {
-          opts.onWarning(`session_start hook "${hook.command[0]}" was not started: emergency stop is active.`);
-          continue;
-        }
+        if (halted() !== undefined) continue;
         const res = await run(hook, {});
         if (res.status !== "ok") warnFailed(hook, res);
       }

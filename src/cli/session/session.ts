@@ -94,7 +94,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const { windowOf, overrides, contextWindow } = modelInfo;
 
     // Process groups, background jobs, OS sandbox and emergency stop.
-    shell = createSessionShell({ config, cwd, home, deps, onWarning });
+    shell = createSessionShell({ config, cwd, home, deps, onWarning, serverTools: memorySession.tools.map((t) => t.name) });
     const tools = buildBaseTools({
       config, cwd, outputsDir, env: deps.env, hiddenEnv, shellBash: shell.bash,
       resumeMessages: resume?.replay.messages, model, toolOverrides: opts.toolOverrides, onWarning,
@@ -150,7 +150,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         : buildCompactionSummarizer(resolveCompactionLlm({ config, chain, apiKey, mainModel: () => agentRef.agent?.model ?? model }));
     const hooks = buildToolHooks({
       config, cwd, deps, hiddenEnv, trust, clientDelegatedFs: opts.clientDelegatedFs === true,
-      fileState: tools.fileState, parallel: modes.parallelTools, halted: shell.halted, gate,
+      fileState: tools.fileState, parallel: modes.parallelTools, halted: shell.halted, confine: shell.confine, gate,
       postTool: userHooks?.postTool, onWarning,
     });
     const spend = createSessionSpend({

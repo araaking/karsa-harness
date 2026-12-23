@@ -4,8 +4,11 @@
 export interface LiveGroups {
   add(pid: number): void;
   remove(pid: number): void;
-  /** SIGKILLs every registered group and forgets them. Safe to call from a `process.on("exit")` handler. */
-  killAll(): void;
+  /**
+   * SIGKILLs every registered group and forgets them, except the ones led by a pid in `spare`, which stay
+   * registered. Safe to call from a `process.on("exit")` handler.
+   */
+  killAll(spare?: ReadonlySet<number>): void;
   readonly size: number;
 }
 
@@ -42,16 +45,17 @@ export function createLiveGroups(options: { killOnExit?: boolean; parent?: LiveG
       groups.delete(pid);
       options.parent?.remove(pid);
     },
-    killAll() {
-      for (const pid of groups) {
+    killAll(spare) {
+      for (const pid of [...groups]) {
+        if (spare?.has(pid)) continue;
         try {
           process.kill(-pid, "SIGKILL");
         } catch {
           // already gone
         }
+        groups.delete(pid);
         options.parent?.remove(pid);
       }
-      groups.clear();
     },
     get size() {
       return groups.size;

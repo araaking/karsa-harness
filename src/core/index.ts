@@ -131,6 +131,6 @@ export {
   type StreamRuleSpec,
 } from "./repetition";
 export { createStopGateChain, type StopGateChainOptions, type StopGateCheck, type StopGateInfo } from "./stop-gate";
-export { createSecretRedactor, type SecretRedactor } from "./secret-redact";
+export { countRedactedPlaceholders, createSecretRedactor, type SecretRedactor } from "./secret-redact";
 export { contextReport, type ContextReport, type ContextReportRow } from "./context-report";
 export { partitionToolBatches } from "./loop-tools";

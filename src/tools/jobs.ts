@@ -83,6 +83,8 @@ export interface JobManager {
   kill(id: string): Promise<boolean>;
   /** Ends every job (or those `keep` does not spare), noting `note` in the output of the running ones. */
   killAll(note?: string, keep?: (job: { networkIsolated: boolean }) => boolean): Promise<void>;
+  /** The process groups of the jobs `match` picks: what a kill of the session's other groups must spare. */
+  groupsOf(match: (job: { networkIsolated: boolean }) => boolean): number[];
   /** `killAll`, and no job starts afterwards. */
   closeAll(): Promise<void>;
   readonly runningCount: number;
@@ -341,6 +343,7 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
       return true;
     },
     killAll,
+    groupsOf: (match) => [...jobs.values()].flatMap((j) => (j.pid !== undefined && match(j) ? [j.pid] : [])),
     async closeAll() {
       closed = true;
       await killAll();

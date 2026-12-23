@@ -75,13 +75,19 @@ function foregroundOnly(tool: Tool): Tool {
   };
 }
 
+/** A child's git worktree: its root, and the folder in it that corresponds to the session's folder. */
+export interface ChildFolders {
+  path: string;
+  cwd: string;
+}
+
 /**
  * The tools bound to a folder and to what one agent has read: file tools, bash, search and the todo
  * list, shared with nobody. With `worktree` they all work there instead of in the session's folder.
  */
-export function childOwnTools(inputs: ChildToolsInputs, worktree?: string): Tool[] {
+export function childOwnTools(inputs: ChildToolsInputs, worktree?: ChildFolders): Tool[] {
   const { base } = inputs;
-  const cwd = worktree ?? base.cwd;
+  const cwd = worktree?.cwd ?? base.cwd;
   const fileState = createFileStateStore();
   const { jobManager: _jobs, promoteOnTimeout: _promote, sandbox, ...bash } = base.bash ?? {};
   const confined =
@@ -90,9 +96,10 @@ export function childOwnTools(inputs: ChildToolsInputs, worktree?: string): Tool
           kind: sandbox.kind,
           policy: {
             ...sandbox.policy,
-            writable: [worktree, ...sandbox.policy.writable.filter((dir) => dir !== base.cwd)],
+            // The whole worktree, not only the folder the child starts in: `..` of it is the same checkout.
+            writable: [worktree.path, ...sandbox.policy.writable.filter((dir) => dir !== base.cwd)],
             // The worktree lives in Karsa's home, which the sandbox hides.
-            reopen: [worktree],
+            reopen: [worktree.path],
           },
         }
       : sandbox;

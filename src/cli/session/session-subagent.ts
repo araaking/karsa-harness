@@ -25,7 +25,7 @@ import { composeAfterToolCall } from "./after-tool";
 import { loadAgentProfiles, resolveTierModel, type AgentProfile } from "./agent-profiles";
 import { isolationGate, restrictedGate, type ChildGate } from "./child-gate";
 import { wrapChildResult } from "./child-result";
-import { childToolset } from "./child-tools";
+import { childToolset, type ChildFolders } from "./child-tools";
 import { createChildWatchdog } from "./child-watchdog";
 import { errorMessage } from "../deps";
 import { filterToolsForMode } from "./session-toolset";
@@ -65,7 +65,7 @@ export interface SubagentRunnerInputs {
    * One child's own tools: its record of what it has read and its todo list are shared with nobody.
    * With `worktree`, every folder-bound tool works there.
    */
-  ownFileTools: (worktree?: string) => Tool[];
+  ownFileTools: (worktree?: ChildFolders) => Tool[];
   mode: () => SessionModeName;
   gate: () => ChildGate | undefined;
   /** Unattended permission gate for background children so they never hang waiting on a prompt. */
@@ -199,7 +199,7 @@ export function buildSubagentRunner(inputs: SubagentRunnerInputs): RunSubagent {
     const childCwd = worktree?.cwd ?? inputs.cwd;
 
     // Isolated toolset (F1-10): strips delegation, ask_user, skill_manage, memory writes, and deny_tools.
-    const own = new Map(inputs.ownFileTools(worktree?.cwd).map((t) => [t.name, t]));
+    const own = new Map(inputs.ownFileTools(worktree).map((t) => [t.name, t]));
     // In a worktree, a tool that was not rebuilt for it may only read: it would write to the session folder.
     const replaced = inputs.childTools().flatMap((t) => own.get(t.name) ?? (worktree && t.readOnly !== true ? [] : t));
     const isolated = childToolset(replaced, callOpts.kind ?? "general", cfg.denyTools ?? [], inputs.memoryToolNames);

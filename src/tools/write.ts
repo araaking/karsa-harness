@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe";
 import { hashContent, type FileStateStore } from "../core/file-state";
+import { countRedactedPlaceholders } from "../core/secret-redact";
 import type { Tool, ToolDescription, ToolPreview, ToolResult } from "../core/types";
 import { buildPatchDiff } from "./unified-diff";
 import { errnoCode, errorMessage } from "../shared/errors";
@@ -105,8 +106,7 @@ export function createWriteTool(options: { cwd: string; fileState?: FileStateSto
         } catch (e) {
           if (errnoCode(e) !== "ENOENT") return errorResult(`Cannot write ${abs}: ${errorMessage(e)}`);
         }
-        const countRedacted = (s: string) => (s.match(/\[REDACTED(?::[A-Z0-9_.-]+)?\]/g) ?? []).length;
-        if (countRedacted(v.value.content) > countRedacted(previousText ?? "")) {
+        if (countRedactedPlaceholders(v.value.content) > countRedactedPlaceholders(previousText ?? "")) {
           return errorResult(`Refused to write a new [REDACTED:...] placeholder into ${abs}; provide the real content instead.`);
         }
         try {

@@ -17,6 +17,11 @@ export interface SecretRedactor {
 
 const MIN_SECRET_LENGTH = 8;
 
+/** How many placeholders (`[REDACTED]`, `[REDACTED:NAME]`) `text` holds. A file write must not add one. */
+export function countRedactedPlaceholders(text: string): number {
+  return text.match(/\[REDACTED(?::[A-Za-z0-9_.-]+)?\]/g)?.length ?? 0;
+}
+
 function escapeVariants(value: string): string[] {
   const out = new Set<string>([value]);
   try {
@@ -61,10 +66,8 @@ export function createSecretRedactor(opts: { patterns?: boolean } = {}): SecretR
     return out;
   };
 
-  const hasNewPlaceholder = (original: string, next: string): boolean => {
-    const countOf = (s: string): number => (s.match(/\[REDACTED(?::[A-Z0-9_.-]+)?\]/g) ?? []).length;
-    return countOf(next) > countOf(original);
-  };
+  const hasNewPlaceholder = (original: string, next: string): boolean =>
+    countRedactedPlaceholders(next) > countRedactedPlaceholders(original);
 
   return {
     register,

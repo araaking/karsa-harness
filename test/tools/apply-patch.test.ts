@@ -106,3 +106,23 @@ describe("apply_patch describes every target", () => {
     expect(cut.diff).toContain(`+++ b/${at("y")}`);
   });
 });
+
+// F1-11 AC3: a masked value must not be written back over the real one.
+describe("apply_patch refuses a new redaction placeholder", () => {
+  const cases: [string, Record<string, unknown>][] = [
+    ["update", update("f", "real", "[REDACTED:API_KEY]")],
+    ["update, lowercase name", update("f", "real", "[REDACTED:api_key]")],
+    ["overwrite", { path: "f", content: "key = [REDACTED:API_KEY]\n" }],
+    ["new file", { path: "new", content: "key = [REDACTED]\n" }],
+  ];
+  for (const [name, op] of cases) {
+    test(name, async () => {
+      await put("f", "key = real\n");
+      const r = await createApplyPatchTool({ cwd: tmp.dir }).execute("p", { files: [op] });
+      expect(r.isError).toBe(true);
+      expect(textOf(r)).toContain("placeholder");
+      expect(await get("f")).toBe("key = real\n");
+      expect(await exists("new")).toBe(false);
+    });
+  }
+});
