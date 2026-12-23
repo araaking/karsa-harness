@@ -273,7 +273,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[llm] context_window` | tabel bawaan (Anthropic dikenal) | Token; mengaktifkan guard ~85% jendela |
 | `[llm] max_tokens` | tak diset | Batas output per panggilan model |
 | `[llm] max_tokens_param` | `"max_tokens"` | `"max_tokens"` atau `"max_completion_tokens"` |
-| `[llm] effort` | tak diset | Anthropic saja: `low`…`max` |
+| `[llm] effort` | tak diset | `low`…`max`: Anthropic apa adanya; openai-compat sebagai `reasoning_effort` (`xhigh`/`max` dikirim `high`). Bisa diganti dengan `/effort` |
 | `[llm] auto_cache` | `true` | Anthropic saja: prompt caching otomatis |
 | `[llm] eager_input_streaming` | `true` | Anthropic saja: streaming input tool besar |
 | `[llm] anthropic_version` | `"2026-10-21"` | Header `anthropic-version` |
@@ -300,6 +300,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[bash] env_passthrough` | `[]` | Env yang dipertahankan walau tampak rahasia (yang disaring: nama berisi KEY, SECRET, TOKEN, PASSWORD, PASSWD, CREDENTIAL, COOKIE, DATABASE_URL, PRIVATE, atau kata AUTH) |
 | `[bash] condense` | `true` | Padatkan output berulang (baris sama, progress bar) sebelum dikirim ke model |
 | `[instructions] files` / `max_chars` | `["AGENTS.md", "CLAUDE.md"]` / `40000` | Nama berkas instruksi proyek menurut prioritas / batas ukurannya |
+| `[instructions] user` / `nested` | `true` / `false` | Muat `<home>/AGENTS.md` milikmu / tempelkan `AGENTS.md` subfolder saat berkas di bawahnya disentuh (lihat Instruksi dan rules proyek) |
 | `[memory] provider` | `"ingatan"` | `"ingatan"`, `"mcp"`, atau `"none"` |
 | `[memory.ingatan] command` / `env` | `"ingatan"` / — | Executable & env ekstra program ingatan |
 | `[memory.ingatan] auto_recall` / `recall_budget_tokens` / `directive_capture` | `true` / `1200` / `true` | Ingatan yang relevan ikut di setiap prompt / batas tokennya / simpan "ingat: …" dari promptmu |
@@ -311,11 +312,13 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[permissions] diff_preview` / `diff_preview_lines` | `true` / `200` | Diff di pertanyaan izin `edit`/`write`/`apply_patch` / jatah barisnya (minimum 10) |
 | `[edit] anchors` / `patch_models` | `false` / `[]` | Edit berjangkar `baris#hash` / model yang mendapat `apply_patch` (`"*"` = semua) |
 | `[mcp] enabled` | `true` | `false` mematikan semua server MCP dari config |
+| `[mcp] deferred` / `deferred_threshold` | `"off"` / `20` | `"auto"` = bila tool MCP sebanyak ambang atau lebih, model mendapat `tool_search` + `mcp_call` sebagai gantinya |
 | `[mcp.servers.<nama>] command`/`args`/`env` | — | Server stdio; nilai env `env:NAMA` dibaca dari environment variable `NAMA` |
 | `[mcp.servers.<nama>] url`/`transport`/`headers` | — / `"http"` / — | Server jarak jauh (`http` atau `sse`); nilai header juga boleh `env:NAMA` |
 | `[mcp.servers.<nama>] enabled` / `timeout_s` | `true` / `60` | Nyala/mati per server / batas waktu satu permintaan |
 | `[mcp.servers.<nama>] cwd` | menurut trust | Folder awal server stdio: `"project"` (folder kerja) atau `"home"` (`<home>/mcp-cwd`, folder kosong). Tanpa key ini: folder kerja bila dipercaya, selain itu `<home>/mcp-cwd` |
 | `[sessions] durability` | `"turn"` | Kapan log sesi di-fsync: `"turn"` (prompt, akhir turn, kompaksi, penutupan), `"entry"` (setiap entri), `"close"` (hanya saat ditutup) |
+| `[checkpoints] surfaces` / `max_untracked_mb` | `["chat"]` / `2` | Front end yang mengambil checkpoint (`/undo`, `/rewind`) / batas file untracked yang disimpan (MB, `0` = tanpa batas) |
 | `[pricing."<model-id>"]` | tabel bawaan kecil | `input`, `output` (USD/juta token, wajib), `cache_read`, `cache_write` |
 | `[skills] enabled` | `true` | `false` = tanpa indeks & tool skills |
 | `[review] enabled` | `true` | Review latar belakang & kurator |
@@ -341,6 +344,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[subagent] btw` | `false` | Eksperimental: daftarkan perintah `/btw` |
 | `[models] fast` / `strong` | tak diset | Model untuk `model: fast` / `strong` di profil agent |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Pengaturan bot Telegram |
+| `[telegram] pairing` / `accept_media` / `max_file_mb` | `false` / `false` / `20` | Pairing chat baru / terima foto dan dokumen / batas ukurannya (maks. 20). Lihat [Telegram: pairing dan media](#id-telegram) |
 | `[web] enabled` / `max_chars` | `false` / `20000` | Tool `web_fetch` / batas teks per halaman atau hasil cari (min. 500). Lihat [Akses web](#id-web) |
 | `[web] search` / `search_url` / `api_key_env` | `"off"` / — / — | `"searxng"` atau `"brave"` menambah `web_search` / alamat SearXNG / **nama** env var berisi key Brave |
 
@@ -549,6 +553,10 @@ search_url = "http://localhost:8888"  # untuk searxng
 
 Di folder terpercaya, Karsa membaca `AGENTS.md` terdekat (atau `CLAUDE.md`; lihat `[instructions] files`), dari folder saat ini naik sampai git root (bukan sampai `$HOME` yang dikelola git). Baris `@docs/aturan.md` yang berdiri sendiri mengimpor berkas Markdown lain dari proyek yang sama. Berkas yang melebihi `max_chars` tetap memuat bagian-bagian utuh (aturan, test, keamanan, git, dan perintah didahulukan) dan mencantumkan bagian yang tidak dimuat.
 
+**Instruksi milikmu sendiri.** `<home>/AGENTS.md` (`~/.karsa/AGENTS.md`, atau di `$KARSA_HOME`), bila ada, dimuat sebelum instruksi proyek di setiap folder, juga yang tidak dipercaya. Ia mendapat paling banyak setengah `max_chars` (sisanya dipotong); instruksi proyek memakai sisa jatah. Matikan dengan `[instructions] user = false`. Menulis ke berkas itu selalu bertanya izin.
+
+**`AGENTS.md` di subfolder (opsional).** Dengan `[instructions] nested = true`, saat `read`, `write`, atau `edit` menyentuh sebuah berkas, berkas instruksi di folder-folder antara berkas itu dan root proyek (per folder: nama pertama dari `files` yang ada) ditempelkan sekali ke hasil tool. Hanya di folder terpercaya; satu hasil tool mendapat paling banyak `max_chars` (yang tidak muat menyusul di hasil berikutnya); ditempelkan lagi sesudah kompaksi; berlaku juga untuk sub-agent (bukan anak worktree). Batasnya: `apply_patch`, `bash`, dan `grep` tidak memicunya, dan baris `@berkas.md` di dalamnya tidak diimpor.
+
 Rules per path ada di `.agents/rules/*.md`. Rules tidak memakan token sampai model menyentuh berkas yang cocok; saat itu rule ditempelkan sekali ke hasil tool tersebut:
 
 ```markdown
@@ -600,6 +608,8 @@ Di folder yang **tidak** dipercaya, server stdio (juga server dari klien ACP dan
 
 **Server yang mati.** Koneksi yang putus dipasang ulang saat dibutuhkan, paling banyak 5 kali per server per sesi (yang pertama langsung, berikutnya menunggu 0,5 dtk, 1 dtk, 2 dtk, 4 dtk). Panggilan yang belum sempat terkirim dijalankan sekali di proses baru. Panggilan yang terputus di tengah jalan hanya diulang bila tool-nya read-only (`readOnlyHint` dari server di configmu); selain itu model diberi tahu bahwa panggilan itu tidak diulang. Server memori `provider = "mcp"` mengikuti aturan yang sama.
 
+**Banyak tool MCP (opsional).** Dengan `[mcp] deferred = "auto"`, bila jumlah tool MCP mencapai `deferred_threshold` (default 20), model tidak menerima semua skemanya, melainkan `tool_search` (cari menurut kata kunci; hasilnya nama, deskripsi, dan parameter) dan `mcp_call` (jalankan dengan nama persis). Izin, aturan, dan jawaban “selalu” tetap per tool tujuan. Tool resources tidak ikut ditunda. Default `"off"`: semua tool ditawarkan langsung.
+
 **Resources dan prompts.** Bila ada server yang mendukung resources, muncul tool `mcp_resource_list` dan `mcp_resource_read` (satu pasang untuk semua server, termasuk yang dari klien ACP); hasil dan pesan errornya dibingkai sebagai data tak dipercaya dan dipotong seperti hasil tool lain. Prompt server menjadi perintah `/<server>:<prompt>` (karakter selain huruf, angka, `_`, dan `-` menjadi `_`) di chat, web, Telegram, dan ACP. Argumen ditulis `/docs:review topic=auth style=pendek`, atau berurutan `/docs:review auth pendek` (yang terakhir mengambil sisanya); prompt dengan satu argumen mengambil seluruh teks. Perintah itu hanya **menampilkan** isinya. `/docs:review --send` mengirim persis teks yang tadi tampil, masih di dalam bingkai tak dipercaya.
 
 #### Review latar belakang
@@ -639,7 +649,8 @@ Sesi yang mengambil checkpoint (termasuk web, Telegram, dan ACP) punya `/undo`, 
 - Berkas yang sudah ada sebelum turn tetapi tidak disimpan (terlalu besar, di-gitignore, repo git di dalam proyek) **tidak pernah dihapus**.
 - Bila Karsa ditutup paksa atau crash sebelum snapshot akhir, `/undo` menolak (perubahan agent tidak bisa dibedakan dari milikmu) dan menyarankan `/undo all`.
 - Edit yang kamu lakukan **selama** turn berjalan tidak bisa dibedakan dari perubahan lewat `bash` oleh agent.
-- `/rewind` menampilkan titik yang sama (nomor sama) dengan `/checkpoints`. `/rewind 2` kembali ke awal prompt ke-2 dari yang terbaru: percakapan dan semua perubahan agent sejak saat itu (`chat`, `files`, atau `both`; `--preview`, `force`). `/rewind redo` mengembalikan percakapan satu langkah, sampai ada prompt baru. Keduanya dicatat di log sesi, jadi resume memberi riwayat yang sama, dan biaya panggilan yang di-rewind tetap dihitung.
+- `/rewind` menampilkan titik yang sama (nomor sama) dengan `/checkpoints`. `/rewind 2` kembali ke awal prompt ke-2 dari yang terbaru: percakapan dan semua perubahan agent sejak saat itu (`chat`, `files`, atau `both`; `--preview`, `force`). Rewind percakapan dicatat di log sesi, jadi resume memberi riwayat yang sama, dan biaya panggilan yang di-rewind tetap dihitung.
+- `/rewind redo` membatalkan rewind **terakhir**: percakapan dan berkas yang diubahnya kembali seperti sebelum rewind. Satu langkah, hanya di sesi yang sedang berjalan, sampai ada prompt baru. Aturannya sama dengan `/undo`: berkas yang berubah lagi sejak rewind adalah konflik, disebut dan dibiarkan; berkas yang tidak pernah disimpan tidak bisa dikembalikan. Setelah `/compact`, hanya berkasnya yang bisa dikembalikan.
 
 <a id="id-model"></a>
 
@@ -1067,7 +1078,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[llm] context_window` | built-in table (known Anthropic models) | Tokens; enables the ~85% window guard |
 | `[llm] max_tokens` | unset | Output limit per model call |
 | `[llm] max_tokens_param` | `"max_tokens"` | `"max_tokens"` or `"max_completion_tokens"` |
-| `[llm] effort` | unset | Anthropic only: `low`…`max` |
+| `[llm] effort` | unset | `low`…`max`: as is for Anthropic; sent as `reasoning_effort` to openai-compat (`xhigh`/`max` as `high`). Change it with `/effort` |
 | `[llm] auto_cache` | `true` | Anthropic only: automatic prompt caching |
 | `[llm] eager_input_streaming` | `true` | Anthropic only: stream large tool inputs |
 | `[llm] anthropic_version` | `"2026-10-21"` | `anthropic-version` header value |
@@ -1094,6 +1105,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[bash] env_passthrough` | `[]` | Env vars kept even though they look secret (filtered: names containing KEY, SECRET, TOKEN, PASSWORD, PASSWD, CREDENTIAL, COOKIE, DATABASE_URL, PRIVATE, or the word AUTH) |
 | `[bash] condense` | `true` | Condense repetitive output (equal lines, progress bars) before it goes to the model |
 | `[instructions] files` / `max_chars` | `["AGENTS.md", "CLAUDE.md"]` / `40000` | Project instruction file names in order of preference / size budget |
+| `[instructions] user` / `nested` | `true` / `false` | Load your own `<home>/AGENTS.md` / attach a subfolder's `AGENTS.md` when a file below it is touched (see Project instructions and rules) |
 | `[memory] provider` | `"ingatan"` | `"ingatan"`, `"mcp"`, or `"none"` |
 | `[memory.ingatan] command` / `env` | `"ingatan"` / — | Ingatan executable & extra env |
 | `[memory.ingatan] auto_recall` / `recall_budget_tokens` / `directive_capture` | `true` / `1200` / `true` | Add relevant memories to each prompt / their token budget / save "remember: …" from your prompt |
@@ -1105,11 +1117,13 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[permissions] diff_preview` / `diff_preview_lines` | `true` / `200` | Diff in the `edit`/`write`/`apply_patch` permission question / its line budget (minimum 10) |
 | `[edit] anchors` / `patch_models` | `false` / `[]` | Anchored `line#hash` edits / models that get `apply_patch` (`"*"` = all) |
 | `[mcp] enabled` | `true` | `false` turns every configured MCP server off |
+| `[mcp] deferred` / `deferred_threshold` | `"off"` / `20` | `"auto"` = with that many MCP tools or more, the model gets `tool_search` + `mcp_call` instead |
 | `[mcp.servers.<name>] command`/`args`/`env` | — | Stdio server; an env value `env:NAME` is read from the environment variable `NAME` |
 | `[mcp.servers.<name>] url`/`transport`/`headers` | — / `"http"` / — | Remote server (`http` or `sse`); header values may be `env:NAME` too |
 | `[mcp.servers.<name>] enabled` / `timeout_s` | `true` / `60` | On/off per server / limit for one request |
 | `[mcp.servers.<name>] cwd` | by trust | Where a stdio server starts: `"project"` (the working folder) or `"home"` (`<home>/mcp-cwd`, an empty folder). Without it: the working folder when trusted, else `<home>/mcp-cwd` |
 | `[sessions] durability` | `"turn"` | When the session log is fsynced: `"turn"` (prompts, turn ends, compactions, close), `"entry"` (every entry), `"close"` (only on close) |
+| `[checkpoints] surfaces` / `max_untracked_mb` | `["chat"]` / `2` | Front ends that take checkpoints (`/undo`, `/rewind`) / largest untracked file stored (MB, `0` = no limit) |
 | `[pricing."<model-id>"]` | small built-in table | `input`, `output` (USD per million tokens, required), `cache_read`, `cache_write` |
 | `[skills] enabled` | `true` | `false` removes the index and skill tools |
 | `[review] enabled` | `true` | Background review & curator |
@@ -1135,6 +1149,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[subagent] btw` | `false` | Experimental: register the `/btw` command |
 | `[models] fast` / `strong` | unset | Models for `model: fast` / `strong` in agent profiles |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Telegram bot settings |
+| `[telegram] pairing` / `accept_media` / `max_file_mb` | `false` / `false` / `20` | Pairing of new chats / accept photos and documents / their size limit (at most 20). See [Telegram pairing and media](#en-telegram) |
 | `[web] enabled` / `max_chars` | `false` / `20000` | The `web_fetch` tool / text limit per page or search result (min. 500). See [Web access](#en-web) |
 | `[web] search` / `search_url` / `api_key_env` | `"off"` / — / — | `"searxng"` or `"brave"` adds `web_search` / the SearXNG address / the **name** of the env var holding the Brave key |
 
@@ -1343,6 +1358,10 @@ search_url = "http://localhost:8888"  # for searxng
 
 In a trusted folder Karsa reads the nearest `AGENTS.md` (or `CLAUDE.md`; see `[instructions] files`), from the current folder up to the git root (but not up to a `$HOME` kept in git). A line `@docs/rules.md` on its own imports another Markdown file of the same project. A file over `max_chars` keeps whole sections (rules, tests, security, git and commands first) and lists the sections left out.
 
+**Your own instructions.** `<home>/AGENTS.md` (`~/.karsa/AGENTS.md`, or in `$KARSA_HOME`), when it exists, is loaded before the project's in every folder, untrusted ones too. It gets at most half of `max_chars` (the rest is cut); the project's instructions use what is left. Turn it off with `[instructions] user = false`. Writing to it always asks.
+
+**`AGENTS.md` in subfolders (optional).** With `[instructions] nested = true`, when `read`, `write` or `edit` touches a file, the instruction files of the folders between that file and the project root (per folder: the first name of `files` that exists) are attached once to the tool result. Trusted folders only; one tool result gets at most `max_chars` of them (what does not fit comes with a later one); they are attached again after a compaction, and sub-agents get them too (not worktree children). Limits: `apply_patch`, `bash` and `grep` do not trigger them, and `@file.md` lines inside them are not imported.
+
 Path rules live in `.agents/rules/*.md`. They cost nothing until the model touches a matching file; then the rule is added once to that tool result:
 
 ```markdown
@@ -1394,6 +1413,8 @@ In a folder that is **not** trusted, stdio servers (those an ACP client hands ov
 
 **A server that dies.** A lost connection is restarted when it is next needed, at most 5 times per server in a session (the first at once, then after 0.5 s, 1 s, 2 s and 4 s). A call that was never sent runs once on the new process. A call cut off under way is repeated only when its tool is read-only (`readOnlyHint` from a server in your config); otherwise the model is told it was not repeated. The `provider = "mcp"` memory server follows the same rules.
 
+**Many MCP tools (optional).** With `[mcp] deferred = "auto"`, once there are `deferred_threshold` MCP tools (default 20) the model is not given all their schemas but `tool_search` (keyword search; returns names, descriptions and parameters) and `mcp_call` (run one by its exact name). Permissions, rules and saved “always” answers stay per target tool. The resource tools are not deferred. Default `"off"`: every tool is offered directly.
+
 **Resources and prompts.** When a server supports resources, the tools `mcp_resource_list` and `mcp_resource_read` appear (one pair over all servers, those of an ACP client included); their results and errors are framed as untrusted data and cut like any tool result. A server prompt becomes the command `/<server>:<prompt>` (characters other than letters, digits, `_` and `-` become `_`) in chat, web, Telegram and ACP. Write the arguments as `/docs:review topic=auth style=short`, or in order, `/docs:review auth short` (the last one takes the rest); a prompt with one argument takes the whole text. The command only **shows** the text. `/docs:review --send` sends exactly what was shown, still inside its untrusted frame.
 
 #### Background review
@@ -1433,7 +1454,8 @@ A session that takes checkpoints (web, Telegram and ACP included) has `/undo`, `
 - A file that existed before the turn but was not stored (too large, gitignored, a git repository inside the project) is **never deleted**.
 - If Karsa was killed or crashed before the end snapshot, `/undo` refuses (the agent's changes cannot be told apart from yours) and points at `/undo all`.
 - What you edit **while** a turn runs cannot be told apart from what the agent changes through `bash`.
-- `/rewind` lists the same points, with the same numbers, as `/checkpoints`. `/rewind 2` goes back to the start of the second newest prompt: the conversation and everything the agent changed since (`chat`, `files` or `both`; `--preview`, `force`). `/rewind redo` brings the conversation back, one step, until there is a new prompt. Both are written to the session log, so a resume gives the same history, and the rewound calls' cost still counts.
+- `/rewind` lists the same points, with the same numbers, as `/checkpoints`. `/rewind 2` goes back to the start of the second newest prompt: the conversation and everything the agent changed since (`chat`, `files` or `both`; `--preview`, `force`). A conversation rewind is written to the session log, so a resume gives the same history, and the rewound calls' cost still counts.
+- `/rewind redo` takes back the **last** rewind: the conversation and the files it changed are as before it. One step, in the running session only, until there is a new prompt. The rule is that of `/undo`: a file changed again since the rewind is a conflict, named and left alone; a file that was never stored cannot be brought back. After `/compact` only the files can be redone.
 
 <a id="en-model"></a>
 

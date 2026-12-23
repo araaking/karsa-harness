@@ -10,16 +10,31 @@ import {
   isRefusedCheckpointCwd,
   lastPromptNumber,
   listCheckpoints as listCheckpointRefs,
+  redoRestore,
   repoIdle,
   restoreCheckpointPlanned,
   takeCheckpoint,
   undoTarget,
+  type RedoResult,
+  type RestoreRecord,
   type UndoMode,
 } from "../store/checkpoints";
 import { pruneCheckpoints } from "../store/checkpoint-retention";
 import { errorMessage, type Env } from "../deps";
 
-export type { UndoMode };
+export type { RedoResult, UndoMode };
+
+/** The last `/rewind`, as far as `/rewind redo` can take it back. */
+export interface RewindRecord {
+  /** The conversation was rewound. */
+  chat: boolean;
+  /** The files it changed, when it changed any. */
+  files?: RestoreRecord | undefined;
+  /** What the model is still to be told about them. */
+  note?: string | undefined;
+}
+
+export type RedoneRewind = Omit<RewindRecord, "files"> & { files?: RedoResult };
 
 export interface UndoOptions {
   /** Safe (default): skip conflicts; force: overwrite conflicts; all: legacy full-tree restore. */
@@ -52,6 +67,8 @@ export interface UndoResult {
   keptFiles: string[];
   /** Present when the worktree's git HEAD moved since the checkpoint was taken. */
   headMoved?: { from: string; to: string };
+  /** Present when files were changed: what `/rewind redo` needs to put them back. */
+  record?: RestoreRecord;
 }
 
 export interface CheckpointController {
@@ -63,6 +80,10 @@ export interface CheckpointController {
   wrapGate(gate: NonNullable<Hooks["beforeToolCall"]>, readOnlyToolNames: ReadonlySet<string>): NonNullable<Hooks["beforeToolCall"]>;
   list(): Promise<{ ref: string; label: string; time: number }[]>;
   undo(opts?: UndoOptions): Promise<UndoResult>;
+  /** Remembers a `/rewind` until the next prompt; one that changed nothing is not one. */
+  noteRewind(record: RewindRecord): void;
+  /** Takes the last rewind's files back, once; the caller redoes the conversation. `undefined`: nothing to redo. */
+  redoRewind(): Promise<RedoneRewind | undefined>;
   /** For closing: waits for every snapshot taken or queued, but not long (a huge folder). */
   settle(): Promise<void>;
 }
@@ -141,6 +162,7 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
   /** A start snapshot was queued and its turn has no end snapshot yet. */
   let turnOpen = false;
   let pending: Promise<void> = Promise.resolve();
+  let rewound: RewindRecord | undefined;
   /** Snapshots run one after the other. A failure warns once and never stops the session. */
   const enqueue = (work: () => Promise<void>): void => {
     const previous = pending;
@@ -162,6 +184,8 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
     onPromptStart: async () => {
       const atSeq = inputs.getLogSeq?.();
       turnOpen = true;
+      // A new turn builds on what the rewind left: redoing it would pull that away.
+      rewound = undefined;
       enqueue(async () => {
         promptCount ??= await lastPromptNumber(store);
         promptCount++;
@@ -196,6 +220,17 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
       await pending;
       if (store.disabled !== undefined) return [];
       return (await listCheckpointRefs(store)).map(({ ref, label, time }) => ({ ref, label, time }));
+    },
+    noteRewind(record) {
+      if (record.chat || record.files) rewound = record;
+    },
+    async redoRewind() {
+      await pending;
+      if (!rewound) return undefined;
+      const { files, ...rest } = rewound;
+      const redone = files ? { ...rest, files: await redoRestore(store, files) } : rest;
+      rewound = undefined;
+      return redone;
     },
     async undo(opts: UndoOptions = {}) {
       await pending;
@@ -234,13 +269,27 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
         conflicts: r.conflicts,
         keptFiles: r.keptFiles,
         ...(r.headMoved !== undefined ? { headMoved: r.headMoved } : {}),
+        ...(r.record !== undefined ? { record: r.record } : {}),
       };
     },
   };
 }
 
+/** What a session offers of its checkpoints, also when it takes none. */
+export function checkpointCalls(controller: CheckpointController | undefined, disabledByEnv: boolean) {
+  return {
+    listCheckpoints: async () => (controller ? controller.list() : []),
+    undo: async (opts?: UndoOptions) => {
+      if (!controller) throw checkpointsOffError(disabledByEnv);
+      return controller.undo(opts);
+    },
+    noteRewind: (record: RewindRecord) => controller?.noteRewind(record),
+    redoRewind: async () => controller?.redoRewind(),
+  };
+}
+
 /** The error `undo()` throws when checkpoints are off, with the reason. */
-export function checkpointsOffError(disabledByEnv: boolean): Error {
+function checkpointsOffError(disabledByEnv: boolean): Error {
   return new Error(
     disabledByEnv
       ? "workspace checkpoints are disabled (KARSA_NO_CHECKPOINTS=1)"

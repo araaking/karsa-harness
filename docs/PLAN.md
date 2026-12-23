@@ -885,3 +885,10 @@ Keputusan yang diambil saat merevisi (supaya reviewer bisa membantahnya):
 - **`max_total_tokens` menghitung semua token**, termasuk baca/tulis cache; biaya diatur `max_cost_usd`.
 - **Reminder stream rule pada jawaban terakhir** disimpan di memori dan ikut prompt berikutnya (tidak menambah turn). Pada `karsa run` sekali jalan reminder itu tidak sampai ke model.
 
+
+## Revisi akhir: instruksi, redo berkas, fallback, dokumen (2026-12-23)
+
+- **F1-15:** AC1–3 sekarang punya test (`test/prompt/project-instructions.test.ts`, `test/cli/instructions.test.ts`), diuji dengan model palsu di Linux. Default: `[instructions] user = true`, `nested = false`. Diperbaiki: `max_chars` di bawah 2.000, symlink berkas user ke berkas rahasia, dua berkas per folder tanpa batas total, dan sub-agent yang tidak mendapat berkas nested.
+- **F2-03 AC4:** `/rewind redo` mengembalikan berkas juga (`test/cli/rewind-redo.test.ts`). Desain: redo ditulis sebagai commit `redo of <commit>` di repo shadow; perencana `/undo` mengabaikan pasangan rewind+redo. Keadaan redo hanya di memori (hilang saat resume), mati oleh prompt baru.
+- **F1-20 AC2:** `src/llm/fallback.ts` 156–163 tercakup. `docs/LIVE-CHECKLIST.md` diperbarui; diisi owner (K14: Linux wajib, Windows/macOS sebelum rilis).
+- **Belum:** laporan eval F2-13 (AC5). `karsa eval` memakai tool bawaan tanpa `anchors`/`apply_patch`, jadi perbandingannya harus lewat `karsa run` (langkah di checklist).

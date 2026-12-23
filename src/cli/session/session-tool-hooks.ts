@@ -3,7 +3,7 @@
 
 import type { Config } from "../../config";
 import { compileStreamRules, type FileStateStore, type Hooks } from "../../core";
-import { createNestedInstructionsHook, createPathRules } from "../../prompt";
+import { createNestedInstructionsHook, createPathRules, type PathRules } from "../../prompt";
 import type { CliDeps } from "../deps";
 import { composeAfterToolCall } from "./after-tool";
 import type { FolderTrust } from "./session-toolset";
@@ -15,7 +15,7 @@ type Gate = NonNullable<Hooks["beforeToolCall"]>;
 export interface ToolHooksInputs {
   config: Config;
   cwd: string;
-  deps: Pick<CliDeps, "env" | "platform">;
+  deps: Pick<CliDeps, "env" | "platform" | "homedir">;
   hiddenEnv: string[];
   trust: FolderTrust;
   clientDelegatedFs: boolean;
@@ -44,10 +44,15 @@ export function buildToolHooks(i: ToolHooksInputs) {
         return decision;
       }
     : i.gate;
-  const pathRules = createPathRules({ root: trust.root, cwd, trusted: trust.trusted, onWarning });
-  const nestedInstr = config.instructions.nested
-    ? createNestedInstructionsHook({ root: trust.root, cwd, trusted: trust.trusted, files: config.instructions.files, maxChars: config.instructions.maxChars })
+  const rules = createPathRules({ root: trust.root, cwd, trusted: trust.trusted, onWarning });
+  const nested = config.instructions.nested
+    ? createNestedInstructionsHook({
+        root: trust.root, cwd, trusted: trust.trusted, homedir: i.deps.homedir,
+        files: config.instructions.files, maxChars: config.instructions.maxChars,
+      })
     : undefined;
+  // One object for both, so sub-agents (which fork it) and compaction resets cover nested files too.
+  const pathRules = nested ? withNestedInstructions(rules, nested, onWarning) : rules;
   return {
     batches,
     verify,
@@ -58,13 +63,28 @@ export function buildToolHooks(i: ToolHooksInputs) {
       onWarning,
       verify.afterToolCall,
       pathRules.afterToolCall,
-      nestedInstr?.afterToolCall as typeof pathRules.afterToolCall | undefined,
       i.postTool,
     ),
     /** Instructions injected once into messages that are now gone are injected again. */
     reset(): void {
       pathRules.reset();
-      nestedInstr?.reset();
     },
+  };
+}
+
+/** The path rules plus the nested instruction files of what is touched, forked and reset together. */
+function withNestedInstructions(
+  rules: PathRules,
+  nested: ReturnType<typeof createNestedInstructionsHook>,
+  onWarning: (message: string) => void,
+): PathRules {
+  return {
+    afterToolCall: composeAfterToolCall(onWarning, rules.afterToolCall, nested.afterToolCall as PathRules["afterToolCall"]),
+    streamRules: () => rules.streamRules(),
+    reset(): void {
+      rules.reset();
+      nested.reset();
+    },
+    fork: () => withNestedInstructions(rules.fork(), nested.fork(), onWarning),
   };
 }

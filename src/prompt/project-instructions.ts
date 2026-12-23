@@ -225,11 +225,16 @@ export function createProjectInstructionsProvider({
   return {
     async blocks() {
       const blocks: string[] = [];
-      if (userFile !== undefined && isFile(userFile) && !isSecretPath(userFile)) {
+      // What the user's file takes of `max_chars`: at most half of it.
+      let userChars = 0;
+      // It may be a link into a dotfiles folder, but not one to a secret file.
+      const userReal = userFile !== undefined && isFile(userFile) ? realExistingSync(userFile) : undefined;
+      if (userFile !== undefined && userReal !== undefined && !isSecretPath(userFile) && !isSecretPath(userReal)) {
         try {
           let userText = readFileSync(userFile, "utf8");
           if (userText.trim() !== "") {
             const cap = Math.floor(maxChars / 2);
+            userChars = Math.min(userText.length, cap);
             if (userText.length > cap) userText = `${userText.slice(0, cap)}\n[truncated]`;
             blocks.push(`<project_instructions path="${userFile}" scope="user">\n${userText}\n</project_instructions>`);
           }
@@ -248,8 +253,7 @@ export function createProjectInstructionsProvider({
         return blocks;
       }
       let text = parts.map((p) => p.lines.join("\n")).join("\n");
-      const used = blocks.reduce((s, b) => s + b.length, 0);
-      const remaining = Math.max(2000, maxChars - used);
+      const remaining = maxChars - userChars;
       if (text.length > remaining) text = fit(sections(parts), root, remaining);
       blocks.push(`<project_instructions path="${path}">\n${text}\n</project_instructions>`);
       return blocks;
@@ -260,6 +264,7 @@ export function createProjectInstructionsProvider({
 /**
  * Lazy nested `AGENTS.md` hook (F1-15): attaches subfolder instruction files once when a file
  * beneath them is touched. Trusted folders only; resets after compaction and forks per sub-agent.
+ * One result gets at most `maxChars` of them; what does not fit comes with a later one.
  */
 export function createNestedInstructionsHook({
   root,
@@ -267,17 +272,20 @@ export function createNestedInstructionsHook({
   trusted,
   files = INSTRUCTION_FILES,
   maxChars = MAX_INSTRUCTIONS_CHARS,
+  homedir,
 }: {
   root: string;
   cwd?: string;
   trusted: boolean;
   files?: readonly string[];
   maxChars?: number;
+  homedir?: string | undefined;
 }) {
   const realRoot = realExistingSync(root) ?? root;
-  const rootInstr = findProjectInstructions(cwd, files);
+  // Already in the session context: the project's instruction file and what it imports.
+  const inContext = projectInstructionFiles(cwd, files, homedir);
   const create = () => {
-    const shown = new Set<string>(rootInstr ? [realExistingSync(rootInstr) ?? rootInstr] : []);
+    const shown = new Set<string>(inContext);
     return {
       async afterToolCall(
         call: { id: string; name: string; args: unknown },
@@ -289,18 +297,24 @@ export function createNestedInstructionsHook({
         const real = realExistingSync(resolve(cwd, targetRaw));
         if (!real || !isInsideRoot(realRoot, real)) return result;
         const added: string[] = [];
+        let room = maxChars;
         let dir = dirname(real);
         while (isInsideRoot(realRoot, dir) && dir !== realRoot) {
-          for (const name of files) {
-            const candidate = join(dir, name);
-            const cReal = readable(realRoot, candidate);
-            if (!cReal || shown.has(cReal)) continue;
-            shown.add(cReal);
+          // As at the root, the first name of the list that exists is the folder's file.
+          const name = files.find((n) => readable(realRoot, join(dir, n)) !== undefined);
+          const candidate = name === undefined ? undefined : join(dir, name);
+          const cReal = candidate === undefined ? undefined : readable(realRoot, candidate);
+          if (candidate !== undefined && cReal !== undefined && !shown.has(cReal)) {
             try {
               let body = readFileSync(cReal, "utf8");
-              if (body.length > maxChars) body = `${body.slice(0, maxChars)}\n[truncated]`;
-              const safe = body.replace(/<(?=\s*\/\s*project_instructions)/gi, "&lt;");
-              added.push(`\n<project_instructions path="${candidate}">\n${safe}\n</project_instructions>`);
+              const size = Math.min(body.length, maxChars);
+              if (size <= room) {
+                room -= size;
+                shown.add(cReal);
+                if (body.length > maxChars) body = `${body.slice(0, maxChars)}\n[truncated]`;
+                const safe = body.replace(/<(?=\s*\/\s*project_instructions)/gi, "&lt;");
+                added.push(`\n<project_instructions path="${candidate}">\n${safe}\n</project_instructions>`);
+              }
             } catch {
               // skip unreadable nested file
             }

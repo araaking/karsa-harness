@@ -8,7 +8,7 @@ import type { MemorySession } from "../../memory";
 import type { Skills } from "../../skills";
 import type { CliDeps } from "../deps";
 import type { ReviewKit } from "./review";
-import type { UndoOptions, UndoResult } from "./session-checkpoints";
+import type { RedoneRewind, RewindRecord, UndoOptions, UndoResult } from "./session-checkpoints";
 import type { PlanUpdate } from "./session-subagent";
 import type { SpendSurface } from "../store/spend";
 import type { FolderTrust } from "./session-toolset";
@@ -135,4 +135,8 @@ export interface Session {
   listCheckpoints: () => Promise<{ ref: string; label: string; time?: number }[]>;
   /** Restores the workspace to before the last prompt; throws with a clear message when impossible. */
   undo: (opts?: UndoOptions) => Promise<UndoResult>;
+  /** Remembers the last `/rewind` until the next prompt. */
+  noteRewind: (record: RewindRecord) => void;
+  /** Takes the last rewind's files back, once. `undefined`: nothing to redo. */
+  redoRewind: () => Promise<RedoneRewind | undefined>;
 }

@@ -121,6 +121,40 @@ async function rewindPoints(session: Session): Promise<{ ref: string; label: str
 const pointLine = (c: { ref: string; label: string }, n: number): string =>
   `${n + 1}. ${c.ref.slice(0, 8)}  ${stripTerminalControls(c.label)}`;
 
+/** `/rewind redo`: the last rewind's files and conversation, as far as each can still go back. */
+async function redoLastRewind(session: Session): Promise<string> {
+  const { agent } = session;
+  let last: Awaited<ReturnType<Session["redoRewind"]>>;
+  try {
+    last = await session.redoRewind();
+  } catch (e) {
+    return `Redo failed: ${stripTerminalControls(errorMessage(e))}`;
+  }
+  if (!last) return "Nothing to redo.";
+  const lines = ["Rewind undone."];
+  if (last.chat) {
+    if (await agent.redoRewind()) {
+      session.historyRewritten();
+      lines[0] = "Rewind undone (conversation restored).";
+    } else {
+      lines.push("The conversation can no longer be redone (it was compacted since the rewind).");
+    }
+  }
+  // The model was never told of the revert, and now has nothing to be told.
+  if (last.note !== undefined) agent.unsteer(last.note);
+  const files = last.files;
+  const say = (title: string, list: readonly string[], after = "") => {
+    if (list.length > 0) lines.push(`  ${title} (${list.length}): ${formatFileList(list)}${after}`);
+  };
+  if (files) {
+    say("Restored", files.restoredFiles);
+    say("Removed", files.removedFiles);
+    say("Skipped, conflict with a change made since the rewind", files.conflicts);
+    say("Not brought back, they were never stored (too large or ignored)", files.lostFiles);
+  }
+  return lines.join("\n");
+}
+
 const REWIND_USAGE = "Usage: /rewind <index> [chat|files|both] [--preview] [force] | /rewind redo";
 
 /** `/rewind`: the conversation, the files, or both, back to the start of a prompt. */
@@ -130,9 +164,7 @@ async function rewind(i: HostCommandInputs, args: string): Promise<string> {
   const tokens = args.trim().split(/\s+/).filter((t) => t !== "");
   if (tokens.length === 1 && tokens[0]!.toLowerCase() === "redo") {
     if (agent.running) return "Cannot redo while a turn is running.";
-    if (!(await agent.redoRewind())) return "Nothing to redo.";
-    session.historyRewritten();
-    return "Rewind undone (conversation restored).";
+    return redoLastRewind(session);
   }
   const cps = await rewindPoints(session);
   if (tokens.length === 0) {
@@ -184,6 +216,7 @@ async function rewind(i: HostCommandInputs, args: string): Promise<string> {
   }
 
   const outLines: string[] = [];
+  let chatRewound = false;
   let fileResult: UndoResult | undefined;
   if (mode !== "chat") {
     try {
@@ -201,12 +234,15 @@ async function rewind(i: HostCommandInputs, args: string): Promise<string> {
       const prefix = stored.entries.filter((e) => e.seq <= targetSeq);
       await agent.rewindTo(targetSeq, replayEntries(stored.replay.header, prefix).messages);
       session.historyRewritten();
+      chatRewound = true;
       outLines.push(`Conversation rewound to checkpoint "${label}" (${short}, seq ${targetSeq}). Use /rewind redo to undo.`);
     }
   }
-  if (fileResult && !preview) {
-    const note = formatRevertedNote(fileResult);
+  if (!preview) {
+    const note = fileResult && formatRevertedNote(fileResult);
     if (note !== undefined) agent.steer(note);
+    if (fileResult?.record && !chatRewound) outLines.push("Use /rewind redo to put the files back.");
+    session.noteRewind({ chat: chatRewound, files: fileResult?.record, note });
   }
   return outLines.join("\n");
 }

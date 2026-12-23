@@ -557,6 +557,12 @@ export class Agent {
     this.steeringQueue.push(text);
   }
 
+  /** Takes back a steering text that has not entered the history yet. */
+  unsteer(text: string): void {
+    const at = this.steeringQueue.lastIndexOf(text);
+    if (at >= 0) this.steeringQueue.splice(at, 1);
+  }
+
   /** How many steering texts are waiting to enter the history. */
   get pendingSteering(): number {
     return this.steeringQueue.length;

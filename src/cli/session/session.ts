@@ -13,7 +13,7 @@ import { createSessionShell, type SessionShell } from "./session-shell";
 import { makeMemoryProvider } from "./config-loader";
 import { CliError, errorMessage } from "../deps";
 import type { ReviewKit } from "./review";
-import { checkpointsOffError, createSessionCheckpoints } from "./session-checkpoints";
+import { checkpointCalls, createSessionCheckpoints } from "./session-checkpoints";
 import { buildCompactionSummarizer, resolveCompactionLlm } from "./session-compaction";
 import { buildSessionSystem, createContextProviderSet } from "./session-context";
 import { createCompactionFlush } from "./session-flush";
@@ -279,11 +279,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       flushSpend: spend.flush,
       describe: (name, args) => describeToolCall(toolset.all, name, args),
       stop,
-      listCheckpoints: async () => (checkpoints ? checkpoints.list() : []),
-      undo: async (opts) => {
-        if (!checkpoints) throw checkpointsOffError(checkpointsOff);
-        return checkpoints.undo(opts);
-      },
+      ...checkpointCalls(checkpoints, checkpointsOff),
     };
   } catch (e) {
     // Do not leave a started memory session (and its child process) behind.

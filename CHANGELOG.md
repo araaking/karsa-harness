@@ -7,6 +7,28 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Fixed & Added — last revision round (F1-13, F1-15, F1-20, F2-01, F2-02, F2-03, F2-14, F2-16)
+
+- **User-global and nested instructions** (F1-15). `<home>/AGENTS.md` is loaded before the project's, in
+  untrusted folders too (`[instructions] user`, default `true`). `[instructions] nested` (default `false`)
+  attaches a subfolder's `AGENTS.md` once when `read`, `write` or `edit` touches a file below it (trusted
+  folders only, again after a compaction).
+- Fixed in it: `max_chars` under 2,000 was ignored; a user file linking to a secret file was sent to the
+  model; nested mode attached both `AGENTS.md` and `CLAUDE.md` of a folder, with no total limit, and never
+  reached sub-agents.
+- **`/rewind redo` restores the files too** (F2-03), not only the conversation. It never overwrites a file
+  changed since the rewind, and a redone rewind can be rewound or undone again.
+- **`/mode` and `/effort`** (F1-13) switch the session mode (`minimal`, `standard`, `parallel`) and the
+  reasoning effort (`low` … `max`, `off`) from the next request, in chat, web, Telegram and ACP.
+- **`karsa eval <dir> --replay | --live`** (F2-01): runs cases (`*.json`: prompt, fixture, recording,
+  `allow`, checks) in temporary copies of their fixtures and reports pass or fail, also as JSONL.
+- **`[checkpoints] surfaces`** (F2-02; default `["chat"]`) chooses which front ends take workspace
+  checkpoints (`run`, `web`, `telegram`, `acp`); `max_untracked_mb` (2) limits what is stored.
+- **Deferred MCP tools** (F2-14; `[mcp] deferred = "auto"`, default `"off"`): from `deferred_threshold`
+  (20) MCP tools on, the model gets `tool_search` and `mcp_call` instead of every schema.
+- **Telegram photos and documents** (F2-16; `[telegram] accept_media`, default `false`, `max_file_mb` 20)
+  are saved under `<home>/telegram-inbox/<chat>/` and named in the prompt.
+
 ### Added — web tools, off by default (F2-10, K13)
 
 - **`[web] enabled = true` offers `web_fetch`** (a public `http(s)` page as text); `search = "searxng"` or
