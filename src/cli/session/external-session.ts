@@ -3,35 +3,28 @@
 // keeps its own model, tools, settings and history.
 
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
-import { basename, join } from "node:path";
 import pkg from "../../../package.json";
-import { DEFAULT_ENGINE, mcpNeutralDir, sessionDir, sessionLogPath, sessionOutputsDir, type Config } from "../../config";
+import { mcpNeutralDir, sessionDir, sessionLogPath, sessionOutputsDir, type Config } from "../../config";
 import { createFileSink, SessionLog, type Tool } from "../../core";
 import { startMemory, type MemorySession } from "../../memory";
 import type { McpTools } from "../../mcp";
-import { writePrivateFile } from "../../shared/atomic-file";
 import { CliError, errorMessage } from "../deps";
-import { PERMISSION_TOOL_FULL, startBridge, type Bridge } from "../engine/bridge-server";
-import { createClaudeCliDriver } from "../engine/claude-cli";
-import { engineChildEnv } from "../engine/engine-env";
+import { startBridge, type Bridge } from "../engine/bridge-server";
 import { ExternalAgent } from "../engine/external-agent";
 import { claimEngineNotice } from "../store/engine-notice-store";
 import { estopReasonFor, readEstopState } from "../store/estop-store";
 import { makeMemoryProvider } from "./config-loader";
 import { describeClaudeTool } from "./engine-display";
 import { claudePermissionPrompt, createEnginePermission } from "./engine-permission";
-import { assertSharedUseAllowed, ENGINE_LABELS, ENGINE_NOTICE_VERSION, engineNotice, type ExternalEngineKind } from "./engine-select";
+import { assertSharedUseAllowed, ENGINE_NOTICE_VERSION, engineLabel, engineNotice, type ExternalEngineKind } from "./engine-select";
+import { createExternalDriver, engineSettings } from "./external-driver";
 import { imageByteLimitForConfig } from "./llm";
 import { connectConfiguredMcpServers } from "./mcp-config";
 import { checkpointCalls, createSessionCheckpoints } from "./session-checkpoints";
-import { createSessionRedactor, secretEnvNames, shellBaseEnv } from "./session-env";
+import { createSessionRedactor, secretEnvNames } from "./session-env";
 import { applySessionRetention, createSpillCap } from "./session-housekeeping";
 import { describeToolCall, resolveFolderTrust } from "./session-toolset";
 import type { Session, SessionOptions } from "./session-types";
-
-/** A permission question may wait for the user; Claude must not give up on Karsa's server meanwhile. */
-const MCP_TIMEOUT_MS = 86_400_000;
 
 /** What of Karsa's settings does not reach the engine, said once per session. */
 function warnIgnored(opts: SessionOptions, config: Config, label: string): void {
@@ -42,32 +35,30 @@ function warnIgnored(opts: SessionOptions, config: Config, label: string): void 
     opts.sessionMode !== undefined && "--mode",
     opts.systemPrompt !== undefined && "the client's system prompt",
   ].filter((f) => f !== false);
-  if (flags.length > 0) opts.onWarning(`${label}: ${flags.join(", ")} ignored; Claude's own settings decide what may run.`);
+  if (flags.length > 0) opts.onWarning(`${label}: ${flags.join(", ")} ignored; the engine's own settings decide what may run.`);
   const { maxCostUsd, maxCostUsdPerDay, maxCostUsdPerMonth } = config.limits;
   if ([maxCostUsd, maxCostUsdPerDay, maxCostUsdPerMonth].some((v) => v !== undefined)) {
-    opts.onWarning(`${label}: the spend limits in [limits] are not enforced; costs shown are Claude's own estimates and are not in \`karsa stats\`.`);
+    opts.onWarning(`${label}: the spend limits in [limits] are not enforced; costs shown are the engine's own estimates and are not in \`karsa stats\`.`);
   }
   if (config.verify !== undefined || (config.hooks?.length ?? 0) > 0 || (config.sandbox?.mode ?? "off") !== "off") {
-    opts.onWarning(`${label}: [verify], [[hooks]] and [sandbox] do not apply to Claude's tools.`);
+    opts.onWarning(`${label}: [verify], [[hooks]] and [sandbox] do not apply to the engine's tools.`);
   }
 }
 
 export async function openExternalSession(opts: SessionOptions, kind: ExternalEngineKind): Promise<Session> {
   const { deps, loaded, onWarning } = opts;
   const { config, home } = loaded;
-  const label = ENGINE_LABELS[kind];
-  if (kind === "acp") throw new CliError(`${label} is not available yet in this version. Use --engine claude-cli or --engine karsa.`);
+  const label = engineLabel(config, kind);
   const cwd = opts.cwd ?? deps.cwd;
   assertSharedUseAllowed(config, kind, opts.shared);
-  // `claude -p` runs a project's hooks and connects its MCP servers without asking.
+  // The CLI and the adapter run a project's hooks and connect its MCP servers without asking.
   const trust = resolveFolderTrust({ cwd, home, deps, onWarning: () => {} });
   if (!trust.trusted) {
     throw new CliError(
-      `${label} only runs in a folder you trust: the CLI would run the project's .claude settings hooks and connect its ` +
+      `${label} only runs in a folder you trust: the engine would run the project's .claude settings hooks and connect its ` +
         `.mcp.json servers without asking. Run \`karsa trust ${trust.quotedRoot}\` first.`,
     );
   }
-  const settings = (config.engine ?? DEFAULT_ENGINE).claudeCli;
   const resume = opts.resume;
   const sessionId = resume ? resume.replay.header.id : (deps.newSessionId ?? (() => randomUUID().slice(0, 8)))();
   const dir = resume ? resume.dir : sessionDir(home, cwd, sessionId, deps.now());
@@ -85,15 +76,14 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
   }
   if (firstTime) onWarning(engineNotice(kind));
 
-  const rebind = resume?.entries.findLast((e) => e.type === "engine/rebind")?.data as { externalId?: unknown } | undefined;
-  const externalId = typeof rebind?.externalId === "string" ? rebind.externalId : (resume?.replay.header.engine?.externalId ?? randomUUID());
+  const settings = engineSettings(opts, config, kind, randomUUID);
+  const { externalId, model } = settings;
 
   const sink = createFileSink(sessionLogPath(dir), { durability: config.sessions?.durability });
-  const started: { memory?: MemorySession; mcp?: McpTools; extra?: McpTools; bridge?: Bridge } = {};
-  const mcpConfigPath = join(dir, "engine-mcp.json");
+  const started: { memory?: MemorySession; mcp?: McpTools; extra?: McpTools; bridge?: Bridge; remove?: () => Promise<void> } = {};
   const release = async (): Promise<void> => {
     await started.bridge?.close();
-    await rm(mcpConfigPath, { force: true }).catch(() => {});
+    await started.remove?.();
     await Promise.all([started.mcp?.stop().catch(() => {}), started.extra?.stop().catch(() => {})]);
   };
   try {
@@ -141,7 +131,8 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
     const bridge = await startBridge({
       tools,
       version: pkg.version,
-      permission: claudePermissionPrompt(agentOf, permission),
+      // The CLI asks through this tool; an ACP agent asks over ACP itself.
+      ...(kind === "claude-cli" ? { permission: claudePermissionPrompt(agentOf, permission) } : {}),
       turnSignal: () => agentRef.agent?.turnSignal,
       blocked: (tool, args) => {
         let action: string | undefined;
@@ -160,39 +151,16 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
       // As in Karsa's own engine: a memory tool that can be undone needs no question.
       if (memory.tools.includes(tool) && !tool.irreversible) allowed.add(name);
     }
-    await writePrivateFile(
-      mcpConfigPath,
-      `${JSON.stringify({ mcpServers: { karsa: { type: "http", url: bridge.url, headers: bridge.headers, timeout: MCP_TIMEOUT_MS } } })}\n`,
-    );
-
-    const model = opts.model ?? settings.model;
-    const env = engineChildEnv({
-      base: shellBaseEnv(deps.env, hiddenEnv),
-      raw: deps.env,
-      passthrough: settings.envPassthrough,
-      useApiKey: settings.useApiKey,
-    });
-    const driver = createClaudeCliDriver({
-      command: settings.command,
-      cwd,
-      env,
-      externalId,
-      // Only a conversation Claude answered in is known to exist there.
-      resume: resume !== undefined && resume.entries.some((e) => e.type === "assistant/message"),
-      redact,
-      model,
-      maxTurns: opts.maxTurns,
-      mcpConfigPath,
-      permissionTool: PERMISSION_TOOL_FULL,
-      requireApiAuth: opts.shared !== undefined ? `This session is shared (${opts.shared}).` : undefined,
-    });
+    const built = await createExternalDriver({ opts, config, kind, settings, cwd, dir, bridge, permission, redact });
+    started.remove = built.remove;
+    const { driver } = built;
     const log = new SessionLog({
       sink,
       header: {
         id: sessionId,
         cwd,
         model: model ?? "claude",
-        engine: { kind, agent: basename(settings.command), externalId },
+        engine: { kind, agent: built.agent, externalId },
       },
       now: deps.now,
       onError: (e) => onWarning(`internal error: ${errorMessage(e)}`),
@@ -272,7 +240,7 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
       planMode: false,
       setPlanMode: unavailable("plan mode"),
       permissionMode: "ask",
-      // Claude's own settings decide.
+      // The engine's own settings decide.
       setPermissionMode: () => {},
       config,
       get contextWindow() {
@@ -280,7 +248,8 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
       },
       windowOf: () => undefined,
       knowsModel: () => true,
-      setModel: unavailable("switching the model here; type /model <name> to Claude"),
+      setModel: unavailable("switching the model here; type /model <name>"),
+      ...(driver.setModel ? { setEngineModel: (name: string) => agent.setModel(name) } : {}),
       memory,
       tools,
       skills: undefined,
@@ -288,7 +257,7 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
       costOf: () => undefined,
       overSpendCap: async () => undefined,
       recordSpend: async () => {},
-      // Claude names Karsa's tools `mcp__karsa__<name>`: their own summary; the others are Claude's.
+      // Claude names Karsa's tools `mcp__karsa__<name>`: their own summary; the others are the engine's.
       describe: (name, args) => {
         const own = bridge.tools.get(name);
         return (own && describeToolCall([own], own.name, args)) || describeClaudeTool(name, args).summary;

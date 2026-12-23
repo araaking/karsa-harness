@@ -10,6 +10,7 @@ import { isRecord } from "../../shared/is-record";
 import { revealInvisible } from "../../shared/terminal-text";
 import { errorMessage } from "../deps";
 import { PERMISSION_TOOL_FULL } from "../engine/bridge-server";
+import { redactValue } from "../engine/engine-redact";
 import type { EnginePermissionCall, EnginePermissionHandler } from "../engine/engine-types";
 import type { ExternalAgent } from "../engine/external-agent";
 import { estopReasonFor, readEstopState } from "../store/estop-store";
@@ -36,6 +37,17 @@ const ALIASES: Readonly<Record<string, string>> = {
   TodoWrite: "todo",
 };
 
+/** ACP tool kinds -> the Claude tool whose rules apply when the agent does not name its tool that way. */
+const BY_KIND: Readonly<Record<string, string>> = {
+  execute: "Bash",
+  edit: "Edit",
+  delete: "Write",
+  move: "Write",
+  read: "Read",
+  search: "Grep",
+  fetch: "WebFetch",
+};
+
 /** How long a permission request may be ahead of the stream that announces its call. */
 const CALL_WAIT_MS = 10_000;
 const MAX_DETAIL = 64 * 1024;
@@ -58,7 +70,9 @@ export interface EnginePermissionInputs {
 
 function bashCommand(toolName: string, input: unknown): string | undefined {
   if (ALIASES[toolName] !== "bash") return undefined;
-  return isRecord(input) && typeof input.command === "string" ? input.command : "";
+  const command = isRecord(input) ? input.command : undefined;
+  if (Array.isArray(command)) return command.join(" ");
+  return typeof command === "string" ? command : undefined;
 }
 
 /** What will run or change, when the summary does not show all of it. */
@@ -66,6 +80,7 @@ function detailOf(toolName: string, input: unknown): string {
   const args = isRecord(input) ? input : {};
   const command = bashCommand(toolName, input);
   if (command !== undefined) return command;
+  if (ALIASES[toolName] === "bash") return "";
   const path = typeof args.file_path === "string" ? args.file_path : "";
   if (toolName === "Write" && typeof args.content === "string") return `${path}\n${args.content}`;
   if (toolName === "Edit" && typeof args.old_string === "string" && typeof args.new_string === "string") {
@@ -77,12 +92,20 @@ function detailOf(toolName: string, input: unknown): string {
 export function createEnginePermission(i: EnginePermissionInputs): EnginePermissionHandler {
   const stateFile = estopPath(i.home);
 
+  /** The Claude tool name whose rules apply to this call. */
+  function policyName({ toolName, kind }: EnginePermissionCall): string {
+    if (Object.hasOwn(ALIASES, toolName) || i.karsaTools.has(toolName) || toolName.startsWith("mcp__")) return toolName;
+    return (kind !== undefined ? BY_KIND[kind] : undefined) ?? toolName;
+  }
+
   function stopReason(call: EnginePermissionCall): string | undefined {
+    const name = policyName(call);
     const karsa = i.karsaTools.get(call.toolName)?.name;
-    const alias = ALIASES[call.toolName] ?? karsa ?? call.toolName;
+    const alias = ALIASES[name] ?? karsa ?? call.toolName;
     const reason = estopReasonFor(i.home, call.toolName) ?? estopReasonFor(i.home, alias);
     if (reason !== undefined) return reason;
-    const command = bashCommand(call.toolName, call.input);
+    // An agent that does not hand over the command usually puts it in the call's title.
+    const command = bashCommand(name, call.input) ?? (ALIASES[name] === "bash" ? (call.summary ?? "") : undefined);
     if (command !== undefined) {
       // Refused whatever the state: the same rules as Karsa's own bash tool.
       if (clearsEstop(command)) return "only the user may lift an emergency stop, with `karsa estop resume` in their own terminal";
@@ -93,8 +116,15 @@ export function createEnginePermission(i: EnginePermissionInputs): EnginePermiss
     }
     const state = readEstopState(i.home);
     if (!state.network && state.tools.length === 0) return undefined;
-    const description = describeClaudeTool(call.toolName, call.input);
-    const target: ToolCallInfo = { id: call.toolCallId, name: alias, args: call.input, describe: description };
+    const description = describeClaudeTool(name, command !== undefined ? { command } : call.input);
+    const writes = alias === "edit" || alias === "write";
+    const target: ToolCallInfo = {
+      id: call.toolCallId,
+      name: alias,
+      args: call.input,
+      describe: description,
+      ...(writes && call.paths?.length ? { resources: call.paths.map((p) => ({ action: "write", resource: p, summary: p })) } : {}),
+    };
     const where = { cwd: i.cwd, home: i.home, stateFile, platform: (i.platform ?? process.platform) as NodeJS.Platform };
     return reachesEstopState(target, where)
       ? "Emergency stop is active, and only you may lift it: run `karsa estop resume` in your own terminal."
@@ -102,8 +132,8 @@ export function createEnginePermission(i: EnginePermissionInputs): EnginePermiss
   }
 
   function request(call: EnginePermissionCall): PermissionRequest {
-    const summary = i.redact(describeClaudeTool(call.toolName, call.input).summary);
-    const full = i.redact(detailOf(call.toolName, call.input));
+    const summary = i.redact(call.summary ?? describeClaudeTool(call.toolName, call.input).summary);
+    const full = i.redact(call.summary !== undefined ? (call.detail ?? call.summary) : detailOf(call.toolName, call.input));
     const detail = full.length > MAX_DETAIL ? `${full.slice(0, MAX_DETAIL)}\n[... ${full.length - MAX_DETAIL} more characters]` : full;
     const options = call.options ?? [
       { id: "allow_once", name: "Allow once", kind: "allow_once" as const },
@@ -166,7 +196,8 @@ export function createEnginePermission(i: EnginePermissionInputs): EnginePermiss
     });
     if (i.observer) {
       try {
-        const info = { id: call.toolCallId, name: call.toolName, args: call.input, describe: describeClaudeTool(call.toolName, call.input) };
+        const args = redactValue(i.redact, call.input);
+        const info = { id: call.toolCallId, name: call.toolName, args, describe: describeClaudeTool(call.toolName, args) };
         await i.observer(info, { ...gate, ...(reason !== undefined ? { reason } : {}) });
       } catch (e) {
         i.onWarning(`permission observer failed: ${errorMessage(e)}`);

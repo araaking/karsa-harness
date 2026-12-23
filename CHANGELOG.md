@@ -17,8 +17,23 @@ entries are keyed by commit until the first release.
   `use_api_key = true`; a one-time notice, repeated by `doctor`.
 - Session logs gain `engine` in the header and `engine/rebind` and `engine/result` entries; `karsa sessions`
   marks external sessions. Such sessions cannot be branched.
-- "Claude (ACP)" (`kind = "acp"`) is not available yet.
 - Not yet run against the real `claude`: all tests use a stand-in (live check pending).
+
+### Added — external engine "Claude (ACP)" (owner request)
+
+- `[engine] kind = "acp"` / `--engine acp` (off by default): Karsa drives an ACP agent, by default
+  `npx -y @agentclientprotocol/claude-agent-acp@0.119.2` (not a dependency), configured in `[engine.acp]`
+  (`name`, `command`, `args`, `use_api_key`, `env_passthrough`; `name` may not be "Claude Code"). No system prompt,
+  `_meta`, login request, file system or terminal; Karsa's MCP server is passed when the agent takes HTTP MCP.
+  Permissions are allow once or reject: the agent's "always allow" is offered only when it has no one-time
+  approval, with a notice that later calls of that kind bypass Karsa.
+  Resume, else load, else a new session with a notice; `/model` uses the agent's model option. Same trust,
+  shared-use and one-time-notice rules as "Claude (via Claude CLI)".
+- Both external engines: assistant text, tool arguments, results and diffs are masked by the session redactor, also
+  across split stream chunks; tool diffs now reach the front ends, and the terminal shows diffs of any tool that
+  reports them.
+- `karsa schedule` always runs on Karsa's own engine and says so when `[engine] kind` asks for another.
+- Not yet run against the real adapter: all tests use a stand-in agent (live check pending).
 
 ### Fixed & Added — last revision round (F1-13, F1-15, F1-20, F2-01, F2-02, F2-03, F2-14, F2-16)
 

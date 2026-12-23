@@ -109,4 +109,26 @@ describe("claude stream translator", () => {
     const window = run([{ type: "result", subtype: "success", modelUsage: { a: { contextWindow: 100 }, b: { contextWindow: 200 } } }]);
     expect(window[0]).toMatchObject({ type: "engine_info", contextWindow: 200 });
   });
+
+  test("a successful Edit, Write or MultiEdit carries its change as diffs; a failed one does not", () => {
+    const call = (id: string, name: string, input: unknown, isError = false) => [
+      assistant(`m${id}`, { type: "tool_use", id, name, input }),
+      user([{ type: "tool_result", tool_use_id: id, content: "ok", ...(isError ? { is_error: true } : {}) }]),
+    ];
+    const items = run([
+      ...call("t1", "Edit", { file_path: "a", old_string: "x", new_string: "y" }),
+      ...call("t2", "Write", { file_path: "b", content: "new" }),
+      ...call("t3", "MultiEdit", { file_path: "c", edits: [{ old_string: "1", new_string: "2" }, { old_string: "3", new_string: "4" }] }),
+      ...call("t4", "Edit", { file_path: "a", old_string: "x", new_string: "y" }, true),
+      ...call("t5", "Bash", { command: "ls" }),
+    ]);
+    const details = items.flatMap((i) => (i.type === "tool_execution_end" ? [i.result.details] : []));
+    expect(details).toEqual([
+      { diffs: [{ path: "a", oldText: "x", newText: "y" }] },
+      { diffs: [{ path: "b", newText: "new" }] },
+      { diffs: [{ path: "c", oldText: "1", newText: "2" }, { path: "c", oldText: "3", newText: "4" }] },
+      undefined,
+      undefined,
+    ]);
+  });
 });

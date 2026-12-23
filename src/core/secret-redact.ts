@@ -12,10 +12,17 @@ export interface SecretRedactor {
   redactValuesOnly(text: string): string;
   /** Whether the text contains a newly introduced `[REDACTED:` marker not present in `original`. */
   hasNewPlaceholder(original: string, next: string): boolean;
+  /**
+   * For streamed text, already redacted: how many characters at its end may be the start of a secret that
+   * is not complete yet (with patterns on, the whole unfinished line). Show the rest.
+   */
+  heldBack(text: string): number;
   readonly count: number;
 }
 
 const MIN_SECRET_LENGTH = 8;
+/** A longer line is shown although a pattern might still match it. */
+const MAX_HELD_LINE = 8192;
 
 /** How many placeholders (`[REDACTED]`, `[REDACTED:NAME]`) `text` holds. A file write must not add one. */
 export function countRedactedPlaceholders(text: string): number {
@@ -69,11 +76,25 @@ export function createSecretRedactor(opts: { patterns?: boolean } = {}): SecretR
   const hasNewPlaceholder = (original: string, next: string): boolean =>
     countRedactedPlaceholders(next) > countRedactedPlaceholders(original);
 
+  const heldBack = (text: string): number => {
+    const line = opts.patterns ? text.length - text.lastIndexOf("\n") - 1 : 0;
+    let held = line > MAX_HELD_LINE ? 0 : line;
+    for (const variants of entries.values()) {
+      for (const variant of variants) {
+        for (let n = Math.min(variant.length - 1, text.length); n > held; n--) {
+          if (text.endsWith(variant.slice(0, n))) held = n;
+        }
+      }
+    }
+    return held;
+  };
+
   return {
     register,
     redact,
     redactValuesOnly,
     hasNewPlaceholder,
+    heldBack,
     get count() {
       return entries.size;
     },

@@ -1,16 +1,24 @@
 // An external agent's `session/request_permission` <-> Karsa's permission question. Nothing but the
 // pick of an offered option is ever an approval; every failure answers `cancelled`.
 
-import type { AskPermission, PermissionOutcome, PermissionRequest } from "../core";
+import type { PermissionOutcome, PermissionRequest } from "../core";
 import { errorMessage } from "../shared/errors";
 import { isRecord } from "../shared/is-record";
 import { revealInvisible, stripTerminalControlsMultiline } from "../shared/terminal-text";
 import { mergeToolCall, readContent } from "./client-updates";
 import type { AcpPermissionDecision, AcpToolCall } from "./types";
 
+/** What the question is about, for a caller that decides more than the request shows. */
+export interface AcpAskContext {
+  /** Everything known about the call. */
+  call: AcpToolCall;
+  /** The id of the agent's one-time rejection, if it offers one: the answer to a refusal by rule. */
+  rejectOnce?: string;
+}
+
 export interface AcpPermissionHooks {
-  /** Shows the question (core's `AskPermission`); questions come one at a time. */
-  ask: AskPermission;
+  /** Shows the question (core's `AskPermission` fits); questions come one at a time. */
+  ask(request: PermissionRequest, signal: AbortSignal, context: AcpAskContext): Promise<PermissionOutcome>;
   /** The emergency stop: a returned reason denies the call without asking. A throw denies too. */
   estop?(call: AcpToolCall): string | undefined;
   onDecision?(decision: AcpPermissionDecision): void;
@@ -150,7 +158,9 @@ export function createPermissionResponder(hooks: AcpPermissionHooks): Permission
       ...(detail !== undefined ? { detail } : {}),
       options: options.map((o) => ({ id: o.id, name: oneLine(o.name), kind: o.kind === "reject_always" ? "reject_once" : o.kind })),
     };
-    const task = queue.then(() => (signal.aborted ? CANCELLED : hooks.ask(request, signal)));
+    const once = options.find((o) => o.kind === "reject_once");
+    const context: AcpAskContext = { call, ...(once ? { rejectOnce: once.id } : {}) };
+    const task = queue.then(() => (signal.aborted ? CANCELLED : hooks.ask(request, signal, context)));
     queue = unlessAborted(task, signal);
     const outcome = await unlessAborted(task, signal);
     if (signal.aborted || outcome.outcome !== "selected") return cancel();

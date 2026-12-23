@@ -23,7 +23,8 @@ import type { AgentEvent, Content, PermissionRequest, StopReason } from "../../c
  * - `compaction` when the engine compacted its own history.
  * - `engine_session` when the engine's conversation id is (or became) another one: a different id than
  *   the current one is logged as `engine/rebind`.
- * - `engine_info`: the model in use, the context window. `engine_notice`: a warning for the user.
+ * - `engine_info`: the model in use, the context window, how full it is. `engine_notice`: a warning for
+ *   the user.
  */
 export type EngineEvent =
   | Extract<
@@ -40,7 +41,7 @@ export type EngineEvent =
       }
     >
   | { type: "engine_session"; externalId: string; reason: string }
-  | { type: "engine_info"; model?: string; contextWindow?: number }
+  | { type: "engine_info"; model?: string; contextWindow?: number; contextUsed?: number }
   | { type: "engine_notice"; message: string };
 
 /** `partialResult` of a `tool_execution_update` on the call that runs a sub-agent. */
@@ -104,6 +105,13 @@ export interface EnginePermissionCall {
   input: unknown;
   /** The engine's own answers (ACP); without them: allow once, or reject. */
   options?: PermissionRequest["options"];
+  /** ACP's tool kind: whose rules apply when the agent does not name its tool as Claude does. */
+  kind?: string;
+  /** The files the call says it works on (ACP locations and diffs). */
+  paths?: readonly string[];
+  /** The engine's own description of what will run; else it is made from `input`. */
+  summary?: string;
+  detail?: string;
 }
 
 export type EnginePermissionAnswer =

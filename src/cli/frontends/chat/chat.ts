@@ -31,7 +31,7 @@ import { createNotices, EXIT_REVIEW_NOTICE } from "../../ui/notices";
 import type { createRenderer } from "../../ui/render";
 import type { LoadedConfig } from "../../session/session";
 import { createSessionHost, type SessionHost } from "../../session/session-host";
-import { ENGINE_LABELS, engineKindFor, parseEngineFlag } from "../../session/engine-select";
+import { engineKindFor, engineLabel, parseEngineFlag } from "../../session/engine-select";
 import { branchStoredSession, loadSessionForChat, parseBranchAt, type StoredSession } from "../../store/session-store";
 
 export { CHAT_COMMAND_NAMES, CHAT_COMMANDS_HELP, CHAT_HELP } from "./chat-help";
@@ -106,8 +106,8 @@ async function runChatSession(
     ui,
     loaded,
     cwd,
-    model: kind === "karsa" ? (values.model ?? loaded.config.llm.model) : ENGINE_LABELS[kind],
-    ...(kind === "karsa" ? {} : { engine: ENGINE_LABELS[kind] }),
+    model: kind === "karsa" ? (values.model ?? loaded.config.llm.model) : engineLabel(loaded.config, kind),
+    ...(kind === "karsa" ? {} : { engine: engineLabel(loaded.config, kind) }),
     starting: {
       permissionMode: values["allow-all"] ? "auto" : (permissionMode ?? loaded.config.permissions.defaultMode ?? "ask"),
       chosen: false,

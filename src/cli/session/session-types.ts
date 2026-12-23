@@ -125,6 +125,8 @@ export interface Session {
   knowsModel: (modelId: string) => boolean;
   /** Switches the model, with that model's context window, max_tokens and effort. */
   setModel: (modelId: string) => void;
+  /** For an external engine whose model Karsa switches (ACP); else `/model` is the engine's own command. */
+  setEngineModel?: ((model: string) => Promise<void>) | undefined;
   memory: MemorySession;
   tools: Tool[];
   /** Skills, or `undefined` when `[skills] enabled = false`. */

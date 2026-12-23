@@ -43,7 +43,10 @@ import {
   type ScheduleJobConfig,
   type ToolGroup,
   type EngineConfig,
+  type AcpEngineConfig,
+  type ClaudeCliConfig,
   ENGINE_KINDS,
+  DEFAULT_ACP_ENGINE,
   DEFAULT_CLAUDE_CLI,
   DEFAULT_SKILLS,
   DEFAULT_MODE,
@@ -591,9 +594,12 @@ export function parseSchedule(root: Table): ScheduleConfig | undefined {
 export function parseEngine(root: Table): EngineConfig | undefined {
   if (root.engine === undefined) return undefined;
   const t = section(root, "engine");
-  rejectUnknown(t, "engine", ["kind", "claude_cli"]);
-  const kind = optEnum(t, "engine", "kind", ENGINE_KINDS) ?? "karsa";
-  const c = t.claude_cli ?? {};
+  rejectUnknown(t, "engine", ["kind", "claude_cli", "acp"]);
+  return { kind: optEnum(t, "engine", "kind", ENGINE_KINDS) ?? "karsa", claudeCli: parseClaudeCli(t), acp: parseAcpEngine(t) };
+}
+
+function parseClaudeCli(engine: Table): ClaudeCliConfig {
+  const c = engine.claude_cli ?? {};
   if (!isTable(c)) fail("engine.claude_cli", "must be a table.");
   const prefix = "engine.claude_cli";
   rejectUnknown(c, prefix, ["command", "model", "use_api_key", "env_passthrough"]);
@@ -601,12 +607,29 @@ export function parseEngine(root: Table): EngineConfig | undefined {
   if (command.trim() === "") fail(`${prefix}.command`, "must not be empty.");
   const model = optString(c, prefix, "model");
   return {
-    kind,
-    claudeCli: {
-      command,
-      ...(model !== undefined && model.trim() !== "" ? { model } : {}),
-      useApiKey: optBool(c, prefix, "use_api_key") ?? DEFAULT_CLAUDE_CLI.useApiKey,
-      envPassthrough: optStrings(c, prefix, "env_passthrough") ?? [],
-    },
+    command,
+    ...(model !== undefined && model.trim() !== "" ? { model } : {}),
+    useApiKey: optBool(c, prefix, "use_api_key") ?? DEFAULT_CLAUDE_CLI.useApiKey,
+    envPassthrough: optStrings(c, prefix, "env_passthrough") ?? [],
+  };
+}
+
+function parseAcpEngine(engine: Table): AcpEngineConfig {
+  const c = engine.acp ?? {};
+  if (!isTable(c)) fail("engine.acp", "must be a table.");
+  const prefix = "engine.acp";
+  rejectUnknown(c, prefix, ["name", "command", "args", "use_api_key", "env_passthrough"]);
+  const name = optString(c, prefix, "name") ?? DEFAULT_ACP_ENGINE.name;
+  if (name.trim() === "") fail(`${prefix}.name`, "must not be empty.");
+  // Another product's name is not Karsa's to put on its own front ends.
+  if (/claude\s*code/i.test(name)) fail(`${prefix}.name`, 'must not be "Claude Code".');
+  const command = optString(c, prefix, "command") ?? DEFAULT_ACP_ENGINE.command;
+  if (command.trim() === "") fail(`${prefix}.command`, "must not be empty.");
+  return {
+    name,
+    command,
+    args: optStrings(c, prefix, "args") ?? [...DEFAULT_ACP_ENGINE.args],
+    useApiKey: optBool(c, prefix, "use_api_key") ?? DEFAULT_ACP_ENGINE.useApiKey,
+    envPassthrough: optStrings(c, prefix, "env_passthrough") ?? [],
   };
 }

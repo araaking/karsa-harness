@@ -13,6 +13,7 @@ export {
 } from "./client";
 export {
   createPermissionResponder,
+  type AcpAskContext,
   type AcpPermissionHooks,
   type AcpPermissionResponse,
   type PermissionResponder,

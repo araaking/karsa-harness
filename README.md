@@ -717,7 +717,7 @@ prompt = "ringkas issue baru"
 # active_hours = "9-17"        # menggantikan nilai [schedule] untuk job ini
 ```
 
-`karsa schedule tick` (dipanggil cron atau systemd timer, mis. tiap 5 menit) menjalankan yang jatuh tempo secara unattended lewat `karsa run`; `karsa schedule` menampilkan status. Heartbeat dan setiap job berjalan paling banyak sekali per interval, tick ganda tidak mengulang, `HEARTBEAT.md` kosong tidak memanggil model, dan estop serta batas harian berlaku.
+`karsa schedule tick` (dipanggil cron atau systemd timer, mis. tiap 5 menit) menjalankan yang jatuh tempo secara unattended lewat `karsa run` (selalu engine Karsa); `karsa schedule` menampilkan status. Heartbeat dan setiap job berjalan paling banyak sekali per interval, tick ganda tidak mengulang, `HEARTBEAT.md` kosong tidak memanggil model, dan estop serta batas harian berlaku.
 
 #### ACP (`karsa acp`)
 
@@ -780,7 +780,7 @@ Ada dua engine eksternal:
 | `--engine` | Label | Status |
 |---|---|---|
 | `claude-cli` | Claude (via Claude CLI) | tersedia |
-| `acp` | Claude (ACP) | direncanakan, **belum tersedia** di versi ini (memilihnya menampilkan pesan itu) |
+| `acp` | Claude (ACP) | tersedia; belum pernah diuji dengan adapter asli |
 
 **Login.** Jalankan `claude auth login` sendiri. Karsa tidak pernah membaca atau menyimpan kredensial Claude, tidak membaca `~/.claude`, dan hanya melihat exit code serta `authMethod` dari `claude auth status`.
 
@@ -804,6 +804,33 @@ env_passthrough = []      # variabel mirip rahasia yang boleh dilihat Claude (to
 - **Pemakaian bersama ditolak** kecuali `use_api_key = true`: bot Telegram dengan lebih dari satu pengguna (atau grup atau pairing), dan `karsa serve` di alamat non-loopback. Dengan `use_api_key` pun, di sana harus ada autentikasi API (bukan login langganan).
 - **Tidak tersedia:** `--mode`, `--permission`, `--allow`, `--allow-all`, plan mode, `/perm`, `/effort`, `/skills`, `/agent`, `/btw`, `/handoff`, sisi percakapan dari `/rewind`, branch, review latar belakang, panduan memori dan auto-recall (tool memorinya ada; akhir turn tetap direkam), `[verify]`, `[[hooks]]`, `[sandbox]`, dan pagu biaya (biaya adalah estimasi Claude sendiri, ditandai "est.", tidak masuk `karsa stats`).
 - **Sesi:** sesi tetap memakai engine awalnya (`--resume` dengan `--engine` lain ditolak; `karsa sessions` menandainya `[claude-cli]`). Log Karsa mencatat percakapannya (hasil tool dipotong di 32 KiB); riwayat lengkapnya disimpan Claude. Bila Claude sudah tidak punya percakapannya, Karsa memulai yang baru dan memberi tahu.
+- **Rahasia:** teks jawaban, argumen tool, hasil tool, dan diff dari engine eksternal disensor dengan redactor sesi (`[security] redact`) sebelum ditampilkan atau dicatat, juga bila rahasianya terpotong di dua potongan stream.
+- **Jadwal:** `karsa schedule` selalu memakai engine Karsa sendiri (dengan satu baris pemberitahuan), supaya job tanpa pengawas tidak memakai login langganan.
+
+**Engine `acp` ("Claude (ACP)").** `[engine] kind = "acp"` (atau `--engine acp`). Karsa menjadi klien [Agent Client Protocol](https://agentclientprotocol.com) dari sebuah agen di proses terpisah, bawaannya adapter Claude lewat `npx` (versi dipatok; tidak menjadi dependensi Karsa, `npx` mengunduhnya saat pertama dipakai):
+
+```toml
+[engine]
+kind = "acp"
+[engine.acp]
+name = "Claude (ACP)"     # label yang ditampilkan
+command = "npx"           # command dan args berpasangan: ganti keduanya
+args = ["-y", "@agentclientprotocol/claude-agent-acp@0.119.2"]
+use_api_key = false       # true: ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN diteruskan ke agen
+env_passthrough = []
+```
+
+> Claude (ACP) runs your own Claude agent with your own login. Karsa never reads or stores your Claude credentials. Subscription usage limits assume ordinary individual use, and Anthropic may limit or suspend accounts. Third-party products need Anthropic's approval to offer subscription access. For anything shared, use an API key (`[engine.acp] use_api_key = true`).
+
+Aturan di atas berlaku sama (folder tepercaya, pemakaian bersama, stop darurat, fitur yang tidak tersedia), dengan perbedaan berikut:
+
+- Karsa tidak pernah mengirim system prompt, `_meta`, atau permintaan login (`authenticate`), dan tidak menawarkan sistem berkas atau terminal. Status login dibaca dari `auth/status` bila agen menyediakannya; bila belum login, jalankan `claude auth login`.
+- Server MCP Karsa hanya diberikan bila agen mendukung MCP HTTP; kalau tidak, Karsa memberi tahu sekali dan tool memori serta `[mcp]` tidak tersedia bagi agen.
+- Izin: hanya sekali atau tolak, seperti di `claude-cli`. Pilihan "selalu izinkan" milik agen tidak ditawarkan, supaya setiap panggilan tetap lewat Karsa dan stop darurat. Hanya bila agen tidak punya persetujuan sekali pakai, "izinkan" dari kamu diteruskan sebagai "selalu izinkan" miliknya dan Karsa memberi tahu bahwa panggilan sejenis berikutnya tidak lewat Karsa lagi. Catatan yang diketik saat menolak hanya dicatat, tidak dikirim ke agen.
+- `/model` memakai opsi model agen bila ada; `/perintah` lain diteruskan ke agen.
+- Resume memakai `session/resume`, kalau tidak ada `session/load` (riwayat yang diputar ulang tidak ditampilkan lagi), kalau tidak ada keduanya sesi baru dengan pemberitahuan.
+- Membatalkan turn mengirim `session/cancel` lalu mengakhiri seluruh pohon proses agen (agen yang tidak bisa resume/load dibiarkan hidup bila ia menjawab cancel); `npx` yang mengunduh pertama kali bisa butuh waktu (batas 3 menit).
+- Biaya hanya tampil bila agen melaporkannya (dalam USD).
 
 #### Berkas di disk
 
@@ -859,7 +886,7 @@ Jujur dari status terakhir di `docs/PLAN.md`, bukan janji tanggal:
 
 - **Belum terverifikasi sungguhan:** klien ACP nyata (Zed/troupe) termasuk bentuk persis field `modes`/`models`/`configOptions`; adapter Anthropic, review, sub-agent, thinking, dan gambar lawan model nyata; server MCP resmi (npx/uv) dan MCP HTTP/SSE sungguhan; `karsa serve`/`telegram` lawan browser/Telegram sungguhan; jalur `uv tool install` ingatan.
 - **Belum teruji untuk versi ini:** Windows (termasuk `install.ps1`), macOS. Installer dan `karsa update` baru diuji di Linux dengan remote lokal.
-- **Engine `claude-cli`** baru diuji dengan `claude` tiruan di Linux; belum pernah dijalankan melawan `claude` asli.
+- **Engine `claude-cli` dan `acp`** baru diuji dengan `claude` dan agen ACP tiruan di Linux; belum pernah dijalankan melawan `claude` atau adapter asli.
 - **Belum dibangun:** foto di bot Telegram, registry skill untuk menelusuri/memasang banyak skill (import URL baru satu berkas `SKILL.md`), session tree di dalam satu berkas log (branching saat ini membuat berkas sesi baru).
 
 <a id="id-faq"></a>
@@ -1572,7 +1599,7 @@ prompt = "summarise the new issues"
 # active_hours = "9-17"        # overrides the [schedule] value for this job
 ```
 
-`karsa schedule tick` (run it from cron or a systemd timer, e.g. every 5 minutes) runs what is due, unattended, through `karsa run`; `karsa schedule` shows the status. The heartbeat and each job run at most once per interval, a repeated tick does nothing, an empty `HEARTBEAT.md` calls no model, and the emergency stop and daily cap hold.
+`karsa schedule tick` (run it from cron or a systemd timer, e.g. every 5 minutes) runs what is due, unattended, through `karsa run` (always Karsa's own engine); `karsa schedule` shows the status. The heartbeat and each job run at most once per interval, a repeated tick does nothing, an empty `HEARTBEAT.md` calls no model, and the emergency stop and daily cap hold.
 
 #### ACP (`karsa acp`)
 
@@ -1635,7 +1662,7 @@ There are two external engines:
 | `--engine` | Label | Status |
 |---|---|---|
 | `claude-cli` | Claude (via Claude CLI) | available |
-| `acp` | Claude (ACP) | planned, **not available yet** in this version (choosing it says so) |
+| `acp` | Claude (ACP) | available; never run against the real adapter |
 
 **Login.** Run `claude auth login` yourself. Karsa never reads or stores your Claude credentials, never reads `~/.claude`, and looks only at the exit code and `authMethod` of `claude auth status`.
 
@@ -1659,6 +1686,33 @@ env_passthrough = []      # secret-looking variables Claude may see (never the O
 - **Shared use is refused** unless `use_api_key = true`: a Telegram bot with more than one user (or a group, or pairing), and `karsa serve` on a non-loopback address. Even with `use_api_key` those need API authentication there, never the subscription login.
 - **Not available:** `--mode`, `--permission`, `--allow`, `--allow-all`, plan mode, `/perm`, `/effort`, `/skills`, `/agent`, `/btw`, `/handoff`, the conversation side of `/rewind`, branching, the background review, memory guidance and auto-recall (the memory tools work; turn ends are still captured), `[verify]`, `[[hooks]]`, `[sandbox]`, and spend limits (cost is Claude's own estimate, marked "est.", not in `karsa stats`).
 - **Sessions:** a session keeps the engine it started with (`--resume` with another `--engine` is refused; `karsa sessions` marks it `[claude-cli]`). Karsa's log mirrors the conversation (tool results cut at 32 KiB); the full history is Claude's. If Claude no longer has the conversation, Karsa starts a new one and says so.
+- **Secrets:** an external engine's answer text, tool arguments, tool results and diffs are masked by the session's redactor (`[security] redact`) before they are shown or logged, also when a secret is split across two stream chunks.
+- **Schedule:** `karsa schedule` always uses Karsa's own engine (with a one-line notice), so unattended jobs never run on a subscription login.
+
+**The `acp` engine ("Claude (ACP)").** `[engine] kind = "acp"` (or `--engine acp`). Karsa is the [Agent Client Protocol](https://agentclientprotocol.com) client of an agent in its own process, by default the Claude adapter started with `npx` (version pinned; not a dependency of Karsa, `npx` downloads it on first use):
+
+```toml
+[engine]
+kind = "acp"
+[engine.acp]
+name = "Claude (ACP)"     # the label shown
+command = "npx"           # command and args belong together: change both
+args = ["-y", "@agentclientprotocol/claude-agent-acp@0.119.2"]
+use_api_key = false       # true: ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN are handed to the agent
+env_passthrough = []
+```
+
+> Claude (ACP) runs your own Claude agent with your own login. Karsa never reads or stores your Claude credentials. Subscription usage limits assume ordinary individual use, and Anthropic may limit or suspend accounts. Third-party products need Anthropic's approval to offer subscription access. For anything shared, use an API key (`[engine.acp] use_api_key = true`).
+
+The rules above apply alike (trusted folders, shared use, emergency stop, what is not available), with these differences:
+
+- Karsa never sends a system prompt, `_meta` or a login request (`authenticate`), and offers no file system or terminal. The login state comes from `auth/status` when the agent offers it; when not logged in, run `claude auth login`.
+- Karsa's MCP server is passed only when the agent supports HTTP MCP; else Karsa says so once, and the memory and `[mcp]` tools are not available to the agent.
+- Permissions: allow once or reject, as with `claude-cli`. The agent's "always allow" is not offered, so that every call keeps passing Karsa and the emergency stop. Only when the agent has no one-time approval is your "allow" sent as its "always allow", and Karsa says that later calls of that kind will bypass it. A note typed with a rejection is only logged, not sent to the agent.
+- `/model` uses the agent's model option when it has one; other `/commands` go to the agent.
+- Resume uses `session/resume`, else `session/load` (the replayed history is not shown again), else a new session with a notice.
+- Cancelling a turn sends `session/cancel` and then ends the agent's whole process tree (an agent that can neither resume nor load is kept when it answers the cancel); a first `npx` download can take a while (3 minute limit).
+- Cost is shown only when the agent reports it (in USD).
 
 #### Files on disk
 
@@ -1714,7 +1768,7 @@ Honest state from the latest `docs/PLAN.md` status, not date promises:
 
 - **Not yet verified for real:** a real ACP client (Zed/troupe) including the exact shape of `modes`/`models`/`configOptions`; the Anthropic adapter, review, sub-agents, thinking, and images against real models; official MCP servers (npx/uv) and real MCP HTTP/SSE; `karsa serve`/`telegram` against a real browser/Telegram; the real `uv tool install` ingatan path.
 - **Not yet tested for this version:** Windows (including `install.ps1`), macOS. The installer and `karsa update` were tested only on Linux with a local remote.
-- **The `claude-cli` engine** has been tested only against a stand-in `claude` on Linux; it has not been run against the real one.
+- **The `claude-cli` and `acp` engines** have been tested only against a stand-in `claude` and a stand-in ACP agent on Linux; they have not been run against the real `claude` or adapter.
 - **Not yet built:** photos in the Telegram bot, a skill registry to browse/install many skills (URL import fetches a single `SKILL.md`), and a session tree inside one log file (branching currently creates a new session file).
 
 <a id="en-faq"></a>

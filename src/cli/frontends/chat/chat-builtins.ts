@@ -22,7 +22,8 @@ export function registerChatBuiltins(scope: ChatScope): void {
     "help",
     noArgs("help", () => {
       if (!session.native) {
-        const note = `Other /commands go to ${session.engine.label} as typed, for example /compact, /context and /model.`;
+        const examples = session.setEngineModel ? "/compact and /context" : "/compact, /context and /model";
+        const note = `Other /commands go to ${session.engine.label} as typed, for example ${examples}.`;
         return { handled: true, output: stripTerminalControlsMultiline(`Commands:\n${formatRegistryHelp(host.commands.list())}\n${note}`) };
       }
       const extra = host.commands.list().filter((c) => !CHAT_COMMAND_NAMES.has(c.name));

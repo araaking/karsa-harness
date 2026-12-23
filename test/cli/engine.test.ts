@@ -388,11 +388,6 @@ describe("claude-cli engine: refusals and the notice", () => {
     expect(doctor.out.text()).not.toContain("owner@example.invalid");
   }, 30_000);
 
-  test('kind = "acp" says it is not available yet', async () => {
-    const h = fx.harness();
-    await expect(openHost(h, { session: { engine: "acp" } })).rejects.toThrow(/not available yet/);
-  });
-
   test("resuming with another --engine is refused; without one the log decides", async () => {
     const h = fx.harness();
     const first = await openHost(h);

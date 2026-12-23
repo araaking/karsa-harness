@@ -444,7 +444,8 @@ export function createRenderer(opts: RenderOptions): Renderer {
           const room = columns() - 1 - visibleLength(`  ✓ ${name} ${duration}`);
           const tail = summary && room > 0 ? ` ${dim(truncateVisible(summary, room))}` : "";
           opts.info.write(`${prefix}  ${green("✓")} ${bold(name)}${tail}${dim(duration)}\n`);
-          if (event.toolName === "edit" || event.toolName === "write") renderDiffs(event.result.details);
+          // Any tool that says what it changed: Karsa's edit, or an external engine's own tools.
+          renderDiffs(event.result.details);
         } else {
           const text = (event.toolName === "bash" ? bashFailure(event.result) : undefined) ?? firstLine(textOfResult(event.result.content));
           const denied = /^Permission denied:\s*/.exec(text);

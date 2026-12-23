@@ -270,6 +270,25 @@ function modelCommand(session: Session, config: LoadedConfig["config"], args: st
   return `Model switched to ${stripTerminalControls(target)}.${note}`;
 }
 
+/** `/model` for an engine Karsa switches the model of: the engine says which ones it offers. */
+function registerEngineModel(registry: CommandRegistry, session: Session, setModel: (model: string) => Promise<void>): void {
+  registry.register(
+    "model",
+    async (args) => {
+      const target = args.trim();
+      const say = (text: string) => ({ handled: true, output: stripTerminalControls(text) });
+      if (target === "") return say(`Current model: ${session.agent.model}`);
+      try {
+        await setModel(target);
+        return say(`Model set to ${target}.`);
+      } catch (e) {
+        return say(errorMessage(e));
+      }
+    },
+    { description: "Show or switch the engine's model", argumentHint: "[model]", builtin: true },
+  );
+}
+
 /** `/btw`: one side question that leaves the history alone. */
 function registerBtw(registry: CommandRegistry, session: Session, agent: Agent): void {
   registry.register(
@@ -419,8 +438,9 @@ export function registerHostCommands(i: HostCommandInputs): void {
   const { registry, session } = i;
   const { agent } = session;
   if (session.native) registerKarsaCommands(i, session.native);
-  // /compact, /context and /model are Claude's own: not registered, so they go to it as typed.
+  // /compact, /context and /model are the engine's own: not registered, so they go to it as typed.
   else registerUnavailable(registry, session.engine.label, ["plan", "mode", "effort", "btw", "agent"]);
+  if (session.setEngineModel) registerEngineModel(registry, session, session.setEngineModel);
   registry.register(
     "memory",
     async (args) => {

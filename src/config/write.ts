@@ -13,6 +13,7 @@ import {
   DEFAULT_REVIEW,
   DEFAULT_INSTRUCTIONS,
   DEFAULT_NOTIFY,
+  DEFAULT_ACP_ENGINE,
   DEFAULT_CLAUDE_CLI,
 } from "./schema";
 import type { Table } from "./toml";
@@ -299,13 +300,23 @@ export function toToml(config: Config): Table {
     };
   }
   if (config.engine !== undefined) {
-    const { kind, claudeCli: c } = config.engine;
+    const { kind, claudeCli: c, acp: a } = config.engine;
     const cli: Table = {};
     if (c.command !== DEFAULT_CLAUDE_CLI.command) cli.command = c.command;
     if (c.model !== undefined) cli.model = c.model;
     if (c.useApiKey !== DEFAULT_CLAUDE_CLI.useApiKey) cli.use_api_key = c.useApiKey;
     if (c.envPassthrough.length > 0) cli.env_passthrough = c.envPassthrough;
-    out.engine = { ...(kind !== "karsa" ? { kind } : {}), ...(Object.keys(cli).length > 0 ? { claude_cli: cli } : {}) };
+    const acp: Table = {};
+    if (a.name !== DEFAULT_ACP_ENGINE.name) acp.name = a.name;
+    if (a.command !== DEFAULT_ACP_ENGINE.command) acp.command = a.command;
+    if (JSON.stringify(a.args) !== JSON.stringify(DEFAULT_ACP_ENGINE.args)) acp.args = a.args;
+    if (a.useApiKey !== DEFAULT_ACP_ENGINE.useApiKey) acp.use_api_key = a.useApiKey;
+    if (a.envPassthrough.length > 0) acp.env_passthrough = a.envPassthrough;
+    out.engine = {
+      ...(kind !== "karsa" ? { kind } : {}),
+      ...(Object.keys(cli).length > 0 ? { claude_cli: cli } : {}),
+      ...(Object.keys(acp).length > 0 ? { acp } : {}),
+    };
   }
   return out;
 }

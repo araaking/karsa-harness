@@ -1,5 +1,6 @@
 // `karsa schedule`: one-shot cron/heartbeat tick runner (F2-16 / E6.7).
-// Always runs unattended, respects emergency stop, lockfile, and `max_runs_per_day`.
+// Always runs unattended, respects emergency stop, lockfile, and `max_runs_per_day`. Always on Karsa's
+// own engine: a job nobody watches must not spend a subscription login through an external one.
 
 import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -13,7 +14,8 @@ import { runCommand } from "./run";
 
 export const SCHEDULE_HELP = `Usage: karsa schedule [tick|status]
 
-Evaluates due \`[[schedule.jobs]]\` entries and \`<home>/HEARTBEAT.md\`, running them unattended.
+Evaluates due \`[[schedule.jobs]]\` entries and \`<home>/HEARTBEAT.md\`, running them unattended with
+Karsa's own engine (\`[engine] kind\` does not apply).
 `;
 
 export async function scheduleCommand(args: string[], deps: CliDeps): Promise<number> {
@@ -62,6 +64,10 @@ export async function scheduleCommand(args: string[], deps: CliDeps): Promise<nu
     // An empty task file calls no model.
     if (text !== "" && isScheduleDue(beat, nowMs, state.lastRun.heartbeat)) due.push({ id: beat.id, prompt: text });
     let failed = false;
+    const engine = loaded.config.engine?.kind ?? "karsa";
+    if (engine !== "karsa" && due.length > 0) {
+      deps.stderr.write(`note: karsa schedule always uses Karsa's own engine; [engine] kind = "${engine}" is ignored for scheduled jobs.\n`);
+    }
     for (const item of due) {
       if (state.runsToday >= cfg.maxRunsPerDay) {
         deps.stderr.write(`Daily schedule cap reached (${cfg.maxRunsPerDay}); stopping.\n`);
@@ -73,7 +79,7 @@ export async function scheduleCommand(args: string[], deps: CliDeps): Promise<nu
       writeScheduleState(loaded.home, state);
       try {
         // `--prompt=` form: a task that starts with "-" (a markdown list) is not read as an option.
-        if ((await runCommand([`--prompt=${item.prompt}`], deps)) !== 0) failed = true;
+        if ((await runCommand(["--engine=karsa", `--prompt=${item.prompt}`], deps)) !== 0) failed = true;
       } catch (e) {
         failed = true;
         deps.stderr.write(`schedule job "${item.id}" failed: ${errorMessage(e)}\n`);

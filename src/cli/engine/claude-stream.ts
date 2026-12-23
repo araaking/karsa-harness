@@ -94,6 +94,17 @@ function resultContent(raw: unknown): Content[] {
   return out;
 }
 
+/** What Claude's file tools change, from their input, for front ends that show diffs. */
+function fileDiffs(name: string, input: unknown): { path: string; oldText?: string; newText: string }[] {
+  if (!isRecord(input) || typeof input.file_path !== "string") return [];
+  const path = input.file_path;
+  const change = (e: Record<string, unknown>) =>
+    typeof e.old_string === "string" && typeof e.new_string === "string" ? [{ path, oldText: e.old_string, newText: e.new_string }] : [];
+  if (name === "Edit") return change(input);
+  if (name === "MultiEdit") return records(input.edits).flatMap(change);
+  return name === "Write" && typeof input.content === "string" ? [{ path, newText: input.content }] : [];
+}
+
 function parseArgs(json: string): unknown {
   if (json.trim() === "") return {};
   try {
@@ -139,8 +150,8 @@ export function createClaudeTranslator(): ClaudeTranslator {
   let model: string | undefined;
   /** Tool calls seen so far, to name their results. */
   const names = new Map<string, string>();
-  /** Calls already announced with `tool_execution_start`. */
-  const announced = new Set<string>();
+  /** Calls already announced with `tool_execution_start`, with their input. */
+  const announced = new Map<string, unknown>();
 
   const partial = (): AssistantMessage => ({ role: "assistant", content: content(open?.blocks ?? []) });
   const update = (delta: StreamEvent): EngineEvent => ({ type: "message_update", message: partial(), delta });
@@ -153,7 +164,7 @@ export function createClaudeTranslator(): ClaudeTranslator {
 
   function announce(id: string, name: string, args: unknown, out: TranslatorItem[]): void {
     if (announced.has(id)) return;
-    announced.add(id);
+    announced.set(id, args);
     out.push({ type: "tool_execution_start", toolCallId: id, toolName: name, args });
   }
 
@@ -317,7 +328,8 @@ export function createClaudeTranslator(): ClaudeTranslator {
       const id = str(r.tool_use_id);
       const name = names.get(id);
       if (name === undefined) continue;
-      const result: ToolResult = { content: resultContent(r.content), isError: r.is_error === true };
+      const diffs = r.is_error === true ? [] : fileDiffs(name, announced.get(id));
+      const result: ToolResult = { content: resultContent(r.content), isError: r.is_error === true, ...(diffs.length > 0 ? { details: { diffs } } : {}) };
       out.push({ type: "tool_execution_end", toolCallId: id, toolName: name, result, isError: r.is_error === true });
     }
   }

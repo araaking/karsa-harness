@@ -44,6 +44,8 @@ export type FakeStep =
   | { stop: string }
   /** Waits for `session/cancel`. */
   | { waitForCancel: true }
+  /** Never answers the prompt, whatever the client sends (an agent that ignores `session/cancel`). */
+  | { hang: true }
   /** The agent dies. */
   | { exit: number };
 
@@ -139,6 +141,7 @@ export function runFakeAcpAgent(script: FakeAcpScript, io: FakeAgentIo): FakeAge
         io.exit?.(step.exit);
         await new Promise<never>(() => {});
       } else if ("waitForCancel" in step) await new Promise<void>((resolve) => cancelWaiters.push(resolve));
+      else if ("hang" in step) await new Promise<never>(() => {});
       else if ("request" in step) await ask(step.request.method, { sessionId, ...step.request.params });
       else {
         const { permission } = step;

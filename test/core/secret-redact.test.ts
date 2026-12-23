@@ -78,3 +78,20 @@ describe("linear time", () => {
     expect(timed(() => r.hasNewPlaceholder("", text))).toBeLessThan(1000);
   });
 });
+
+describe("streamed text: what may not be shown yet", () => {
+  test("the longest start of a registered value at the end; nothing for ordinary text", () => {
+    const r = redactorOf({ API_KEY: KEY });
+    expect(r.heldBack("hello world")).toBe(0);
+    expect(r.heldBack(`the key is ${KEY.slice(0, 7)}`)).toBe(7);
+    expect(r.heldBack(`${KEY.slice(0, KEY.length - 1)}`)).toBe(KEY.length - 1);
+    // A complete value is masked by `redact`, not held.
+    expect(r.heldBack(r.redact(`x ${KEY}`))).toBe(0);
+  });
+
+  test("with patterns on, a whole unfinished line is held", () => {
+    const r = redactorOf({}, true);
+    expect(r.heldBack("done\npassword = hun")).toBe("password = hun".length);
+    expect(r.heldBack("done\n")).toBe(0);
+  });
+});

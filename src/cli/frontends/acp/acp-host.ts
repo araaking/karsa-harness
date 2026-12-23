@@ -187,7 +187,7 @@ export function createHost(ctx: HostContext): SessionHost {
       get title() {
         return currentTitle;
       },
-      availableCommands: external ? [...commands, ...CLAUDE_COMMANDS] : commands,
+      availableCommands: external ? [...commands, ...CLAUDE_COMMANDS.filter((c) => !commands.some((own) => own.name === c.name))] : commands,
       setTitle: async (title) => {
         currentTitle = title;
         await saveStoredTitle(session.dir, title).catch((e) => sessionWarn(`could not save session title: ${errorMessage(e)}`));

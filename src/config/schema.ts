@@ -391,14 +391,35 @@ export interface ClaudeCliConfig {
   envPassthrough: string[];
 }
 
+export interface AcpEngineConfig {
+  /** The label of the engine shown to the user. */
+  name: string;
+  /** The program that speaks ACP on stdin/stdout, and its arguments. */
+  command: string;
+  args: string[];
+  /** Hand ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN to the agent instead of its own login. */
+  useApiKey: boolean;
+  envPassthrough: string[];
+}
+
 export interface EngineConfig {
   kind: EngineKind;
   claudeCli: ClaudeCliConfig;
+  acp: AcpEngineConfig;
 }
 
 export const DEFAULT_CLAUDE_CLI: ClaudeCliConfig = { command: "claude", useApiKey: false, envPassthrough: [] };
 
-export const DEFAULT_ENGINE: EngineConfig = { kind: "karsa", claudeCli: DEFAULT_CLAUDE_CLI };
+/** The Claude adapter, pinned to the version Karsa was written against; `npx` fetches it on first use. */
+export const DEFAULT_ACP_ENGINE: AcpEngineConfig = {
+  name: "Claude (ACP)",
+  command: "npx",
+  args: ["-y", "@agentclientprotocol/claude-agent-acp@0.119.2"],
+  useApiKey: false,
+  envPassthrough: [],
+};
+
+export const DEFAULT_ENGINE: EngineConfig = { kind: "karsa", claudeCli: DEFAULT_CLAUDE_CLI, acp: DEFAULT_ACP_ENGINE };
 
 export interface InstructionsConfig {
   /** File names of project instructions, in order of preference. */

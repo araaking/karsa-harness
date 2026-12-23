@@ -51,7 +51,7 @@ Commands in the chat: /new, /sessions, /resume <id>, /compact [what to keep], /p
 Permission questions arrive as messages: reply with a number, or y/a/s/n.
 
 --engine picks who does the work of new sessions. With more than one allowed user, a group or pairing, an
-external engine needs an API key ([engine.claude_cli] use_api_key = true).
+external engine needs an API key (use_api_key = true in [engine.claude_cli] or [engine.acp]).
 
 Ctrl+C stops the bot.
 `;

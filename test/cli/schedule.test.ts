@@ -100,6 +100,22 @@ describe("karsa schedule tick", () => {
   });
 });
 
+describe("karsa schedule with an external engine configured", () => {
+  test.each(["claude-cli", "acp"])("[engine] kind = \"%s\": the job runs on Karsa's own engine, and it is said", async (kind) => {
+    // A command that does not exist: were the engine used, the job would fail instead of calling the model.
+    await config(`[engine]\nkind = "${kind}"\n[engine.claude_cli]\ncommand = "/nonexistent/claude"\n[engine.acp]\ncommand = "/nonexistent/agent"\n[schedule]\nenabled = true\nheartbeat_every = "30m"\n`);
+    await writeFile(join(sb.home, "HEARTBEAT.md"), "beat\n");
+    const r = await tick(at(10));
+    expect(r.prompts).toEqual(["beat"]);
+    expect(r.code).toBe(0);
+    const notes = r.h.err.text().split("\n").filter((l) => l.includes("Karsa's own engine"));
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain(kind);
+    // Nothing due: nothing to say.
+    expect((await tick(at(10, 1))).h.err.text()).not.toContain("Karsa's own engine");
+  });
+});
+
 describe("Telegram pairing (off unless [telegram] pairing = true)", () => {
   class Api implements TelegramApiLike {
     sent: string[] = [];

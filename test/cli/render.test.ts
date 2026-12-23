@@ -195,6 +195,25 @@ describe("renderer", () => {
   });
 });
 
+describe("diffs of a finished tool call", () => {
+  const diffs = { diffs: [{ path: "a.ts", oldText: "const a = 1;", newText: "const a = 2;" }] };
+  const shown = (toolName: string, details?: unknown): string => {
+    const { r, info } = setup({ pretty: true });
+    r.listener(toolEnd({ toolName, result: { content: [], ...(details !== undefined ? { details } : {}) } }));
+    return info.text();
+  };
+
+  test.each(["edit", "write", "Edit", "Write", "MultiEdit", "apply_change"])("%s: a result with details.diffs shows them", (name) => {
+    expect(shown(name, diffs)).toContain("- const a = 1;");
+    expect(shown(name, diffs)).toContain("+ const a = 2;");
+  });
+
+  test("nothing is added for a result without diffs, or with the unified-diff string of write", () => {
+    expect(shown("Edit")).not.toContain("│");
+    expect(shown("write", { diff: "--- a\n+++ b", truncated: false })).not.toContain("│");
+  });
+});
+
 describe("foreign text is cleaned before it is written", () => {
   const evil = "\x1b]52;c;ZXZpbA==\x07\x1b]0;owned\x07\x1b[1A\x1b[2Kx\x9b2J";
   const run = (extra: Parameters<typeof setup>[0]) => {
