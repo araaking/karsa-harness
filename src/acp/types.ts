@@ -178,3 +178,77 @@ export interface AcpServer {
   /** What the client said it supports in `initialize` (`undefined` before that). */
   readonly clientCapabilities: Record<string, unknown> | undefined;
 }
+
+// ---- The client side: Karsa drives an external ACP agent (client.ts) ----
+
+/** What the agent said it can do in `initialize`. An absent capability is `false`. */
+export interface AcpAgentCapabilities {
+  loadSession: boolean;
+  resumeSession: boolean;
+  closeSession: boolean;
+  authStatus: boolean;
+  mcpHttp: boolean;
+  mcpSse: boolean;
+  promptImage: boolean;
+}
+
+export interface AcpAgentInfo {
+  protocolVersion: number;
+  name?: string;
+  title?: string;
+  version?: string;
+  capabilities: AcpAgentCapabilities;
+  authMethods: { id: string; name: string }[];
+}
+
+/** The answer of `auth/status`. A state Karsa does not know is `unknown`. */
+export interface AcpAuthStatus {
+  state: "authenticated" | "unauthenticated" | "not_required" | "unknown";
+  accounts: { label: string; active?: boolean }[];
+}
+
+/** A `select` config option of an external agent (the only kind it may send to Karsa). */
+export interface AcpConfigOption {
+  id: string;
+  name: string;
+  /** `model`, `mode`, `thought_level`, … A UX hint only. */
+  category?: string;
+  currentValue: string;
+  /** Grouped options are listed flat. */
+  options: { value: string; name: string }[];
+}
+
+/** The last `usage_update`: tokens in context, the window's size and the session's cumulative cost. */
+export interface AcpContextUsage {
+  used: number;
+  size: number;
+  cost?: { amount: number; currency: string };
+}
+
+export interface AcpDiff {
+  path: string;
+  oldText?: string;
+  newText: string;
+}
+
+/** What is known about one tool call of an external agent. Its text is untrusted. */
+export interface AcpToolCall {
+  toolCallId: string;
+  /** The agent's tool name, else the ACP kind. */
+  name: string;
+  kind: string;
+  title: string;
+  rawInput?: unknown;
+  locations?: { path: string }[];
+  diffs?: AcpDiff[];
+}
+
+/** A permission answer, in the shape of the session log's `permission/decision` entry. */
+export interface AcpPermissionDecision {
+  toolCallId: string;
+  name: string;
+  decision: "allow" | "deny";
+  /** `rule`: the emergency stop; `user`: the answer of the injected ask. */
+  source: "rule" | "user";
+  reason?: string;
+}

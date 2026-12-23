@@ -59,11 +59,20 @@ export interface ConnectionOptions {
   onDiagnostic?(message: string): void;
 }
 
+export interface RequestOptions {
+  signal?: AbortSignal;
+  /**
+   * Runs as soon as the response (or the connection's end) settles the request, synchronously, before
+   * any later line is handled: for state that must change at exactly that point of the stream.
+   */
+  onResponse?(result: unknown, error?: unknown): void;
+}
+
 export interface Connection {
   /** Reads lines until the input ends. In-flight handlers may still be running when this resolves. */
   run(): Promise<void>;
   /** Sends a request to the peer. Rejects with an `RpcError` for an error response or an abort, and when the connection closes. */
-  request(method: string, params: unknown, opts?: { signal?: AbortSignal }): Promise<unknown>;
+  request(method: string, params: unknown, opts?: RequestOptions): Promise<unknown>;
   notify(method: string, params: unknown): Promise<void>;
   /** Resolves when every in-flight incoming request has been answered (and its response written). */
   idle(): Promise<void>;
@@ -285,9 +294,16 @@ export function createConnection(options: ConnectionOptions): Connection {
           if (signal && onAbort) signal.removeEventListener("abort", onAbort);
           fn();
         };
+        const answered = (result: unknown, error?: unknown): void => {
+          try {
+            opts?.onResponse?.(result, error);
+          } catch (err) {
+            diag(`handling the response to ${method} failed: ${errorMessage(err)}`);
+          }
+        };
         pending.set(id, {
-          resolve: (v) => settle(() => resolve(v)),
-          reject: (e) => settle(() => reject(e)),
+          resolve: (v) => settle(() => (answered(v), resolve(v))),
+          reject: (e) => settle(() => (answered(undefined, e), reject(e))),
         });
         if (signal) {
           onAbort = () => {

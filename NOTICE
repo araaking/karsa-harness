@@ -4,5 +4,5 @@ Copyright 2026 araaking
 Licensed under the Apache License, Version 2.0. See LICENSE.
 
 test/acp/fixtures/acp-v1-schema.json is a trimmed copy of schema/v1/schema.json from the Agent Client
-Protocol (https://github.com/zed-industries/agent-client-protocol, commit b35f6f4), Apache-2.0.
+Protocol (https://github.com/zed-industries/agent-client-protocol, commit 5ae7a2a), Apache-2.0.
 It is used as test data only.

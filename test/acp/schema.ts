@@ -1,8 +1,9 @@
-// Checks what the agent sends against the ACP v1 JSON schema (fixtures/acp-v1-schema.json). Only the
-// keywords that schema uses are implemented; there is no validator package.
+// Checks what Karsa sends, as an ACP agent and as an ACP client, against the ACP v1 JSON schema
+// (fixtures/acp-v1-schema.json). Only the keywords that schema uses are implemented; there is no
+// validator package.
 
 import schema from "./fixtures/acp-v1-schema.json";
-import type { AcpPeer } from "./helpers";
+import type { AcpPeer, Msg } from "./helpers";
 
 type Node = Record<string, any>;
 const defs = schema.$defs as unknown as Record<string, Node>;
@@ -128,6 +129,49 @@ export function schemaProblems(peer: AcpPeer): string[] {
     const definition = RESULTS[method];
     if (definition) out.push(...validate(definition, msg.result));
     else if (definition === undefined) out.push(`a result for the unknown method ${method}`);
+  }
+  return out;
+}
+
+/** Requests and notifications Karsa sends as a client, by method. */
+const CLIENT_OUTGOING: Record<string, string> = {
+  initialize: "InitializeRequest",
+  "session/new": "NewSessionRequest",
+  "session/load": "LoadSessionRequest",
+  "session/resume": "ResumeSessionRequest",
+  "session/close": "CloseSessionRequest",
+  "session/prompt": "PromptRequest",
+  "session/cancel": "CancelNotification",
+  "session/set_config_option": "SetSessionConfigOptionRequest",
+  "auth/status": "AuthStatusRequest",
+  "$/cancel_request": "CancelRequestNotification",
+};
+
+/** Karsa's answers to the agent's requests, by method. */
+const CLIENT_RESULTS: Record<string, string> = {
+  "session/request_permission": "RequestPermissionResponse",
+};
+
+/**
+ * Every schema problem in what Karsa wrote as a client. `agentMethods` maps the id of each request the
+ * agent sent to its method. Error responses are only checked against the JSON-RPC error shape.
+ */
+export function clientSchemaProblems(written: readonly Msg[], agentMethods: ReadonlyMap<number | string, string>): string[] {
+  const out: string[] = [];
+  for (const msg of written) {
+    if (msg.jsonrpc !== "2.0") out.push(`not JSON-RPC 2.0: ${JSON.stringify(msg)}`);
+    if (msg.method !== undefined) {
+      const definition = CLIENT_OUTGOING[msg.method];
+      out.push(...(definition ? validate(definition, msg.params) : [`unknown outgoing method ${msg.method}`]));
+      continue;
+    }
+    if (msg.error !== undefined) {
+      out.push(...validate("Error", msg.error));
+      continue;
+    }
+    const method = agentMethods.get(msg.id!);
+    const definition = method === undefined ? undefined : CLIENT_RESULTS[method];
+    out.push(...(definition ? validate(definition, msg.result) : [`a result for ${method ?? "an unknown request"}`]));
   }
   return out;
 }
