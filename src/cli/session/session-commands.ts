@@ -43,7 +43,12 @@ export interface ListedCommand {
   builtin: boolean;
 }
 
-export type CommandHandler = (args: string) => CommandResult | Promise<CommandResult>;
+export interface CommandContext {
+  /** Aborted when the user gives up on the command (Ctrl+C). */
+  signal?: AbortSignal;
+}
+
+export type CommandHandler = (args: string, context?: CommandContext) => CommandResult | Promise<CommandResult>;
 
 export interface CommandRegistry {
   register(name: string, handler: CommandHandler, meta?: CommandMeta): boolean;
@@ -51,7 +56,7 @@ export interface CommandRegistry {
   runsMidTurn(name: string): boolean;
   names(): string[];
   list(): ListedCommand[];
-  run(name: string, args: string): Promise<CommandResult>;
+  run(name: string, args: string, context?: CommandContext): Promise<CommandResult>;
 }
 
 export function createCommandRegistry(): CommandRegistry {
@@ -78,19 +83,19 @@ export function createCommandRegistry(): CommandRegistry {
     runsMidTurn: (name) => handlers.get(key(name))?.midTurn === true,
     names: () => [...handlers.keys()].sort(),
     list: () => [...handlers.values()].map((v) => v.meta).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
-    async run(name, args) {
+    async run(name, args, context) {
       const entry = handlers.get(key(name));
       if (!entry) return { handled: false };
-      return entry.handler(args);
+      return entry.handler(args, context);
     },
   };
 }
 
 /** The one slash pipeline: parse the line, look the command up, run it. */
-export async function dispatchLine(registry: CommandRegistry, text: string): Promise<Dispatched> {
+export async function dispatchLine(registry: CommandRegistry, text: string, context?: CommandContext): Promise<Dispatched> {
   const slash = parseSlashInput(text);
   if (slash === undefined) return { kind: "unknown" };
-  const result = await registry.run(slash.name, slash.args);
+  const result = await registry.run(slash.name, slash.args, context);
   if (!result.handled) return { kind: "unknown", slash };
   if (result.exit) return { kind: "exit", output: result.output ?? "" };
   if (result.prompt !== undefined) return { kind: "prompt", text: result.prompt };

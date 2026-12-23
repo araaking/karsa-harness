@@ -32,6 +32,8 @@ export interface SubagentCallOptions {
 export interface SubagentToolOptions {
   pool?: ChildPool;
   allowBackground?: boolean;
+  /** `[subagent] worktree = true`: offer `isolation: "worktree"`. */
+  allowIsolation?: boolean;
 }
 
 export type RunSubagent = (prompt: string, signal?: AbortSignal, opts?: SubagentCallOptions) => Promise<SubagentOutcome>;
@@ -79,6 +81,10 @@ const schema = Type.Object({
   agent: Type.Optional(
     Type.String({ description: "Optional markdown agent profile name." }),
   ),
+});
+
+const isolationSchema = Type.Object({
+  ...schema.properties,
   isolation: Type.Optional(
     Type.Literal("worktree", { description: "Run writer child inside an isolated git worktree (returns diff, never auto-merges)." }),
   ),
@@ -154,7 +160,7 @@ export function createSubagentTool(run: RunSubagent, toolOpts: SubagentToolOptio
       "Delegate one self-contained task (`prompt`) or a batch/DAG of up to 8 tasks (`tasks`) to sub-agents with their own conversations, isolated tools, and bounded model calls. " +
       "Set `background: true` (when enabled in config) to launch asynchronously and manage via `subagent_status`. " +
       "Each sub-agent sees only the prompt you give it, so include everything it needs.",
-    parameters: schema,
+    parameters: toolOpts.allowIsolation ? isolationSchema : schema,
     describe(params): ToolDescription {
       const p = (typeof params === "object" && params !== null ? params : {}) as {
         prompt?: unknown;
@@ -182,6 +188,14 @@ export function createSubagentTool(run: RunSubagent, toolOpts: SubagentToolOptio
       const background = p.background === true;
       const hasResume = typeof p.resume === "string" && p.resume.trim() !== "";
       const hasIsolation = p.isolation === "worktree";
+
+      // Never run in the session folder when the model believes it is isolated.
+      if (p.isolation !== undefined && !(hasIsolation && toolOpts.allowIsolation)) {
+        return {
+          content: [{ type: "text", text: "Worktree isolation is not available. Enable `[subagent] worktree = true` in config." }],
+          isError: true,
+        };
+      }
 
       if (background && !toolOpts.allowBackground) {
         return {

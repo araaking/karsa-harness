@@ -186,6 +186,8 @@ export interface SubagentConfig {
   stallToolS?: number;
   /** Hard wall-clock timeout per child in seconds (0 = disabled). Default 0. */
   timeoutS?: number;
+  /** Offer `isolation: "worktree"` (writer children in a git worktree; F2-18, deferred). Default false. */
+  worktree?: boolean;
 }
 
 export interface TelegramConfig {

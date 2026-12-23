@@ -9,7 +9,7 @@ import { registerMarkdownCommands } from "./commands";
 import { errorMessage, type CliDeps } from "../deps";
 import { registerHostCommands } from "./host-commands";
 import { startReviewer } from "./review";
-import { createCommandRegistry, dispatchLine, dispatchMidTurn, type CommandRegistry, type CommandResult, type Dispatched } from "./session-commands";
+import { createCommandRegistry, dispatchLine, dispatchMidTurn, type CommandContext, type CommandRegistry, type CommandResult, type Dispatched } from "./session-commands";
 import { openSession, secretEnvNames, shellBaseEnv, type LoadedConfig, type Session, type SessionOptions } from "./session";
 
 export type { CommandResult, Dispatched } from "./session-commands";
@@ -64,7 +64,7 @@ export interface SessionHost {
   followUp(text: string): Promise<PromptResult>;
   runCommand(name: string, args: string): Promise<CommandResult>;
   /** Parses a typed line and runs the command it names (every front-end's slash pipeline). */
-  dispatchLine(text: string): Promise<Dispatched>;
+  dispatchLine(text: string, context?: CommandContext): Promise<Dispatched>;
   /** `dispatchLine` for a line typed while a turn runs; `unknown` is text to steer with. */
   dispatchMidTurn(text: string): Promise<Dispatched>;
   /** abort -> exit review (bounded) -> dispose reviewer -> session.stop(). Safe to call twice. */
@@ -202,7 +202,7 @@ export async function createSessionHost(opts: SessionHostOptions): Promise<Sessi
     },
     followUp: (text) => agent.followUp(text),
     runCommand: (name, args) => commands.run(name, args),
-    dispatchLine: (text) => dispatchLine(commands, text),
+    dispatchLine: (text, context) => dispatchLine(commands, text, context),
     dispatchMidTurn: (text) => dispatchMidTurn(commands, text),
     close(options = {}) {
       closed ??= (async () => {

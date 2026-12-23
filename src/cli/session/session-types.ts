@@ -119,6 +119,8 @@ export interface Session {
   recordSpend: (model: string, usage: Parameters<typeof costOf>[1], cost: number | undefined) => Promise<void>;
   /** One-line summary of a tool call, from the tool's own `describe`. */
   describe: (toolName: string, args: unknown) => string | undefined;
+  /** Writes to the ledger what was spent outside a prompt (`/btw`). */
+  flushSpend: () => Promise<void>;
   /** Stops the memory and MCP sessions, then closes the session log. Safe to call more than once; never throws. */
   stop: () => Promise<void>;
   /** Workspace checkpoints taken at each prompt start (shadow git), newest first. */

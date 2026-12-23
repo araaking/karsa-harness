@@ -321,6 +321,12 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[ui] show_thinking` | `false` | Tampilkan thinking model |
 | `[notify] bell` / `command` / `min_seconds` | `false` / — / `20` | Beri tahu saat prompt yang lama selesai atau saat ada pertanyaan (`chat`, `run`): bel terminal dan/atau perintah shell, yang menerima `KARSA_NOTIFY_EVENT`, `KARSA_NOTIFY_MESSAGE`, dan `KARSA_NOTIFY_CWD` |
 | `[subagent] enabled` / `model` / `max_turns` | `true` / model utama / `10` | Delegasi sub-agent |
+| `[subagent] deny_tools` / `max_result_chars` | `[]` / `24000` | Tool tambahan yang ditolak untuk anak; batas ukuran hasil anak (`0` = tanpa batas) |
+| `[subagent] persist` / `max_resumes` | `true` / `3` | Simpan transcript anak; berapa kali boleh dilanjutkan |
+| `[subagent] max_running` / `max_queued` / `background` / `max_wakes` | `3` / `8` / `false` / `5` | Anak batch dan latar belakang |
+| `[subagent] stall_idle_s` / `stall_tool_s` / `timeout_s` | `450` / `1200` / `0` | Watchdog anak (detik; `0` = mati) |
+| `[subagent] worktree` | `false` | Eksperimental: tawarkan `isolation: "worktree"` |
+| `[models] fast` / `strong` | tak diset | Model untuk `model: fast` / `strong` di profil agent |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Pengaturan bot Telegram |
 | `[web] enabled` / `max_chars` | `false` / `20000` | Tool `web_fetch` / batas teks per halaman atau hasil cari (min. 500). Lihat [Akses web](#id-web) |
 | `[web] search` / `search_url` / `api_key_env` | `"off"` / — / — | `"searxng"` atau `"brave"` menambah `web_search` / alamat SearXNG / **nama** env var berisi key Brave |
@@ -594,6 +600,15 @@ Skema ACP v1: `mode`, `model`, dan `thinking` dikirim sebagai config option `sel
 
 - `minimal`: hanya tool read-only. `standard`: semua tool, berurutan. `parallel`: semua tool, panggilan yang disetujui berjalan bersamaan (izin tetap satu-satu).
 - Tool `subagent` mendelegasikan satu tugas mandiri ke agen anak segar (satu tingkat, gate yang sama, berbagi satu pagu biaya dengan induk). Kemajuan dilaporkan sebagai `plan_update` di ACP. Tiap agen mencatat sendiri berkas yang sudah dibacanya (induk, tiap sub-agent, review): bacaan satu agen tidak berlaku untuk yang lain, dan sesudah satu agen mengubah berkas, agen lain harus membacanya lagi sebelum mengubahnya.
+- Anak tidak pernah mendapat `subagent`, `ask_user`, `skill_manage`, tool memory yang menulis, `job`, atau nama di `[subagent] deny_tools`, dan tidak bisa memulai job latar belakang. `kind: "explore"` hanya memberi tool read-only. Anak memakai redaksi secret, batas (`max_turns`, `max_wall_s`, `max_total_tokens`, pagu biaya, `repetition_guard`), stream rule proyek, dan hook `post_tool` yang sama dengan induk. Batas waktu dan token berlaku per anak; pemakaiannya juga masuk hitungan induk.
+- Hasil anak dibingkai sebagai data tak tepercaya. Di atas `[subagent] max_result_chars` hasilnya dipotong (awal dan akhir) dan teks penuhnya disimpan di folder `outputs/` sesi.
+- Transcript disimpan di `<folder sesi>/subagents/<id>.jsonl`; `resume: "<id>"` (dari footer hasil) melanjutkannya. `karsa trajectory export` menyertakannya, dan menghapus sesi ikut menghapusnya.
+- `tasks: [{id, prompt, after?}]` menjalankan sampai 8 anak; yang punya `after` menunggu. Pertanyaan izin tetap satu per satu. `[subagent] background = true` membuka `background: true` dan tool `subagent_status` (list, wait, steer, stop). Anak latar tidak pernah bertanya (yang butuh izin ditolak), dan selesainya membangunkan induk paling banyak `max_wakes` kali per sesi. Membatalkan induk (Ctrl+C) menghentikan semua anak.
+- Anak yang diam `stall_idle_s`, tertahan di satu tool `stall_tool_s`, atau melewati `timeout_s` dihentikan; waktu menunggu jawaban izin tidak dihitung.
+- Profil agent: `~/.karsa/agents/*.md` (dan `.agents/agents/*.md` hanya di folder tepercaya) dengan frontmatter `name`, `description`, `groups` (`read`, `edit`, `command`, `mcp`), `edit_globs`, `model` (`fast`/`strong`, atau id untuk profil user), `max_turns`; dipakai lewat `agent: "<name>"`, didaftar oleh `/agent`. Profil hanya mempersempit: ia beririsan dengan `[modes]` sesi dan izin induk. `edit_globs` membatasi bash ke perintah read-only dan MCP ke tool read-only. Daftar kosong berarti tidak ada. Grup atau key yang tak dikenal membuat profil tidak dipakai (diberi tahu saat sesi mulai). Profil proyek tidak bisa menaikkan `max_turns`.
+- `[modes.<name>]` di config memakai field `groups` / `edit_globs` yang sama; saat ini hanya `minimal`, `standard`, dan `parallel` yang bisa dipilih.
+- **Worktree (eksperimental, bawaan mati).** `[subagent] worktree = true` menambah `isolation: "worktree"`: anak bekerja di `~/.karsa/worktrees/<sesi>/<id>` dari commit `HEAD` (perubahan yang belum di-commit tidak terlihat), hasilnya diff (termasuk isi berkas baru) yang tidak pernah di-merge, lalu worktree dihapus; bila diff gagal diambil, worktree dibiarkan. Batasan: hanya untuk satu `prompt` di latar depan; berkas yang di-ignore git hanya disebut namanya; tool yang menulis di luar worktree (mis. MCP) tidak diberikan; `[verify]` dan path rules tidak jalan. Tool berkas tidak bisa menulis di luar worktree, tetapi bash hanya diperiksa dari teks perintahnya — untuk batas yang sungguhan nyalakan `[sandbox]`.
+- `/btw <pertanyaan>`: satu pertanyaan sampingan tentang percakapan ini. Riwayat dan log tidak berubah, tidak ada tool yang dijalankan, biayanya masuk buku biaya dan tunduk pada pagu, Ctrl+C membatalkannya. Tidak tersedia saat turn berjalan.
 
 #### Kompaksi konteks
 
@@ -626,6 +641,9 @@ Web UI: daftar sesi, chat SSE streaming, izin dan `ask_user` sebagai tombol. API
 | `sessions/<proyek>/<timestamp>_<id>/session.jsonl` | Log sesi (header `version: 1`) |
 | `sessions/.../<id>/outputs/` | Output shell dan MCP lengkap yang dipotong untuk model |
 | `sessions/.../<id>/reviews/<n>.jsonl` | Log setiap review |
+| `sessions/.../<id>/subagents/<id>.jsonl` | Transcript setiap sub-agent |
+| `agents/<nama>.md` | Profil agent milikmu |
+| `worktrees/<sesi>/<id>/` | Worktree sub-agent (bila `[subagent] worktree = true`), dihapus sesudah diff diambil |
 | `projects/<proyek>/permissions.json` | Jawaban “selalu” per proyek |
 | `spend/<YYYY-MM>.jsonl` | Buku biaya: token dan biaya per prompt, tanpa isi prompt dan tanpa path |
 
@@ -660,7 +678,7 @@ Jujur dari status terakhir di `docs/PLAN.md`, bukan janji tanggal:
 
 - **Belum terverifikasi sungguhan:** klien ACP nyata (Zed/troupe) termasuk bentuk persis field `modes`/`models`/`configOptions`; adapter Anthropic, review, sub-agent, thinking, dan gambar lawan model nyata; server MCP resmi (npx/uv) dan MCP HTTP/SSE sungguhan; `karsa serve`/`telegram` lawan browser/Telegram sungguhan; jalur `uv tool install` ingatan.
 - **Belum teruji untuk versi ini:** Windows (termasuk `install.ps1`), macOS. Installer dan `karsa update` baru diuji di Linux dengan remote lokal.
-- **Belum dibangun:** sub-agent paralel/latar belakang, foto di bot Telegram, registry skill untuk menelusuri/memasang banyak skill (import URL baru satu berkas `SKILL.md`), session tree di dalam satu berkas log (branching saat ini membuat berkas sesi baru).
+- **Belum dibangun:** foto di bot Telegram, registry skill untuk menelusuri/memasang banyak skill (import URL baru satu berkas `SKILL.md`), session tree di dalam satu berkas log (branching saat ini membuat berkas sesi baru).
 
 <a id="id-faq"></a>
 
@@ -976,6 +994,12 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[ui] show_thinking` | `false` | Show model thinking |
 | `[notify] bell` / `command` / `min_seconds` | `false` / — / `20` | Tell you when a long prompt ends or a question waits (`chat`, `run`): terminal bell and/or a shell command, which gets `KARSA_NOTIFY_EVENT`, `KARSA_NOTIFY_MESSAGE` and `KARSA_NOTIFY_CWD` |
 | `[subagent] enabled` / `model` / `max_turns` | `true` / main model / `10` | Sub-agent delegation |
+| `[subagent] deny_tools` / `max_result_chars` | `[]` / `24000` | More tools denied to children; size cap of a child's result (`0` = none) |
+| `[subagent] persist` / `max_resumes` | `true` / `3` | Keep child transcripts; how often one may be resumed |
+| `[subagent] max_running` / `max_queued` / `background` / `max_wakes` | `3` / `8` / `false` / `5` | Batch and background children |
+| `[subagent] stall_idle_s` / `stall_tool_s` / `timeout_s` | `450` / `1200` / `0` | Child watchdog (seconds; `0` = off) |
+| `[subagent] worktree` | `false` | Experimental: offer `isolation: "worktree"` |
+| `[models] fast` / `strong` | unset | Models for `model: fast` / `strong` in agent profiles |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Telegram bot settings |
 | `[web] enabled` / `max_chars` | `false` / `20000` | The `web_fetch` tool / text limit per page or search result (min. 500). See [Web access](#en-web) |
 | `[web] search` / `search_url` / `api_key_env` | `"off"` / — / — | `"searxng"` or `"brave"` adds `web_search` / the SearXNG address / the **name** of the env var holding the Brave key |
@@ -1249,6 +1273,15 @@ ACP v1 schema: `mode`, `model` and `thinking` are sent as `select` config option
 
 - `minimal`: read-only tools only. `standard`: all tools, sequentially. `parallel`: all tools, approved calls run concurrently (questions stay one-by-one).
 - The `subagent` tool delegates one self-contained task to a fresh child agent (one level deep, same gate, one cost budget shared with the parent). Progress appears as ACP `plan_update`s. Every agent keeps its own record of the files it has read (the parent, each sub-agent, a review): one agent's read does not count for another, and after one changes a file the others must read it again before changing it.
+- A child never gets `subagent`, `ask_user`, `skill_manage`, a memory-writing tool, `job`, or a name in `[subagent] deny_tools`, and it cannot start background jobs. `kind: "explore"` gives read-only tools only. A child has the parent's secret redaction, limits (`max_turns`, `max_wall_s`, `max_total_tokens`, cost caps, `repetition_guard`), project stream rules and `post_tool` hooks. Time and token limits apply to each child; what it uses also counts against the parent.
+- A child's result is framed as untrusted data. Above `[subagent] max_result_chars` it is cut (head and tail) and the full text is kept in the session's `outputs/` folder.
+- Transcripts are kept in `<session folder>/subagents/<id>.jsonl`; `resume: "<id>"` (from the result footer) continues one. `karsa trajectory export` includes them, and removing a session removes them.
+- `tasks: [{id, prompt, after?}]` runs up to 8 children; one with `after` waits. Permission questions stay one at a time. `[subagent] background = true` opens `background: true` and the `subagent_status` tool (list, wait, steer, stop). A background child never asks (what needs approval is denied), and finishing wakes the parent at most `max_wakes` times per session. Cancelling the parent (Ctrl+C) stops every child.
+- A child that is silent for `stall_idle_s`, stuck in one tool for `stall_tool_s`, or past `timeout_s` is stopped; time spent waiting for a permission answer does not count.
+- Agent profiles: `~/.karsa/agents/*.md` (and `.agents/agents/*.md` in trusted folders only) with frontmatter `name`, `description`, `groups` (`read`, `edit`, `command`, `mcp`), `edit_globs`, `model` (`fast`/`strong`, or an id in a user profile), `max_turns`; used with `agent: "<name>"`, listed by `/agent`. A profile only narrows: it intersects with the session's `[modes]` restriction and the parent's permissions. `edit_globs` limits bash to read-only commands and MCP to read-only tools. An empty list means none. An unknown group or key makes the profile unusable (said at session start). A project profile cannot raise `max_turns`.
+- `[modes.<name>]` in the config takes the same `groups` / `edit_globs` fields; today only `minimal`, `standard` and `parallel` can be selected.
+- **Worktree (experimental, off by default).** `[subagent] worktree = true` adds `isolation: "worktree"`: the child works in `~/.karsa/worktrees/<session>/<id>` from the `HEAD` commit (uncommitted changes are not visible), returns a diff (new files' contents included) that is never merged, and the worktree is then removed; if the diff cannot be taken, the worktree is kept. Limits: single foreground `prompt` only; files git ignores are only named; tools that could write outside the worktree (e.g. MCP) are withheld; `[verify]` and path rules do not run. File tools cannot write outside the worktree, but bash is checked by its text only — turn `[sandbox]` on for a real boundary.
+- `/btw <question>`: one side question about the current conversation. History and log stay unchanged, no tool is run, its cost goes to the spend ledger and obeys the caps, Ctrl+C cancels it. Not available while a turn runs.
 
 #### Context compaction
 
@@ -1281,6 +1314,9 @@ Web UI: session list, SSE-streamed chat, permission and `ask_user` buttons. The 
 | `sessions/<project>/<timestamp>_<id>/session.jsonl` | Session log (header `version: 1`) |
 | `sessions/.../<id>/outputs/` | Full shell and MCP output that was cut for the model |
 | `sessions/.../<id>/reviews/<n>.jsonl` | Per-review logs |
+| `sessions/.../<id>/subagents/<id>.jsonl` | Per-sub-agent transcripts |
+| `agents/<name>.md` | Your agent profiles |
+| `worktrees/<session>/<id>/` | Sub-agent worktrees (with `[subagent] worktree = true`), removed once the diff is taken |
 | `projects/<project>/permissions.json` | Saved “always” answers per project |
 | `spend/<YYYY-MM>.jsonl` | Spend ledger: tokens and cost per prompt, without prompt text or paths |
 
@@ -1315,7 +1351,7 @@ Honest state from the latest `docs/PLAN.md` status, not date promises:
 
 - **Not yet verified for real:** a real ACP client (Zed/troupe) including the exact shape of `modes`/`models`/`configOptions`; the Anthropic adapter, review, sub-agents, thinking, and images against real models; official MCP servers (npx/uv) and real MCP HTTP/SSE; `karsa serve`/`telegram` against a real browser/Telegram; the real `uv tool install` ingatan path.
 - **Not yet tested for this version:** Windows (including `install.ps1`), macOS. The installer and `karsa update` were tested only on Linux with a local remote.
-- **Not yet built:** parallel/background sub-agents, photos in the Telegram bot, a skill registry to browse/install many skills (URL import fetches a single `SKILL.md`), and a session tree inside one log file (branching currently creates a new session file).
+- **Not yet built:** photos in the Telegram bot, a skill registry to browse/install many skills (URL import fetches a single `SKILL.md`), and a session tree inside one log file (branching currently creates a new session file).
 
 <a id="en-faq"></a>
 

@@ -3,7 +3,7 @@ export { inspectRepoConfig } from "./git-inspect";
 export { decide, evaluate, explain, type DecidingStep, type Decision, type Explanation, type PolicyContext, type Verdict } from "./policy";
 export { PERMISSION_MODES, type PermissionMode } from "../config";
 export { createFileRuleStore, createMemoryRuleStore, type RuleStore, type SavedRule } from "./store";
-export { resolveConfigRules, type Rule } from "./rules";
+export { isInsideCwd, resolveConfigRules, type Rule } from "./rules";
 export { isProtectedTarget } from "./protected";
 export { hardDeny, isCompound, extractPrefix, isReadOnlyCommand } from "./bash-analysis";
 export {

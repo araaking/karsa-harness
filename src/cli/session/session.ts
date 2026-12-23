@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   cleartextWarnings, inheritedKeyWarnings, DEFAULT_MODE, DEFAULT_SUBAGENT, mcpNeutralDir, permissionsPath,
   sessionDir, sessionLogPath, sessionOutputsDir, userInstructionsPath, type PermissionMode, type SessionModeName,
-  type SubagentConfig, type ToolGroup,
+  type SubagentConfig,
 } from "../../config";
 import {
   compileStreamRules, createFileSink, createFileStateStore, createSecretRedactor, createStopGateChain,
@@ -16,13 +16,15 @@ import { costOf } from "../../llm";
 import { startMemory, type MemorySession } from "../../memory";
 import { createNestedInstructionsHook, createPathRules } from "../../prompt";
 import {
-  createApplyPatchTool, createAskUserTool, createFileTools,
+  createApplyPatchTool, createAskUserTool,
   createTools, createWebFetchTool, createWebSearchTool, todoEntriesFromMessages,
 } from "../../tools";
 import type { McpTools } from "../../mcp";
 import { pruneSpillOutputs } from "../store/session-retention";
 import { createCacheMissWatcher } from "../store/trace";
 import { composeAfterToolCall } from "./after-tool";
+import { profileWarnings } from "./agent-profiles";
+import { childOwnTools } from "./child-tools";
 import { createChildPool, createSubagentStatusTool, type ChildPool, type PoolRunResult } from "./child-pool";
 import { createUserHooksRunner } from "./user-hooks";
 import { createSessionShell, type SessionShell } from "./session-shell";
@@ -141,7 +143,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const fileState = createFileStateStore(); // empty again after a resume
     const editAnchors = config.edit?.anchors === true;
     const diffPreviewLines = config.permissions.diffPreviewLines ?? 200;
-    const created = createTools({
+    const toolOptions: Parameters<typeof createTools>[0] = {
       cwd,
       outputsDir,
       bash: {
@@ -160,7 +162,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       searchBackend: config.search?.backend ?? "builtin",
       diffPreviewLines,
       editAnchors,
-    });
+    };
+    const created = createTools(toolOptions);
     const delegated = overridesFor(fileState);
     const base = created.map((t) => delegated.get(t.name) ?? t);
     // Optional `web_fetch` / `web_search` tools (F2-10).
@@ -185,15 +188,9 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const patchTools: Tool[] = patchModels.includes(model) || patchModels.includes("*")
       ? [createApplyPatchTool({ cwd, fileState, diffPreviewLines })]
       : [];
-    const ownFileTools = (): Tool[] => {
-      const own = createFileStateStore();
-      const replaced = overridesFor(own);
-      const files = createFileTools({ cwd, outputsDir, fileState: own, maxImageBytes: imageByteLimitForConfig(config), diffPreviewLines, editAnchors }).map(
-        (t) => replaced.get(t.name) ?? t,
-      );
-      if (patchTools.length > 0) files.push(createApplyPatchTool({ cwd, fileState: own, diffPreviewLines }));
-      return files;
-    };
+    // The tools one other agent has of its own (a sub-agent, in a worktree if asked; the reviewer).
+    const ownFileTools = (worktree?: string): Tool[] =>
+      childOwnTools({ base: toolOptions, patch: patchTools.length > 0, overrides: overridesFor }, worktree);
 
     // Secret redactor (F1-11): values registered from configured secret env vars.
     const redactMode = config.security?.redact ?? "values";
@@ -250,7 +247,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
             runSubagentImpl
               ? runSubagentImpl(prompt, signal, callOpts)
               : Promise.reject(new Error("the subagent runner is not wired yet")),
-          { ...(pool ? { pool } : {}), allowBackground: subagentCfg.background === true },
+          { ...(pool ? { pool } : {}), allowBackground: subagentCfg.background === true, allowIsolation: subagentCfg.worktree === true },
         )
       : undefined;
     const subagentStatusTools: Tool[] = pool && subagentCfg.background === true ? [createSubagentStatusTool(pool)] : [];
@@ -307,9 +304,13 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         : undefined;
 
     // User lifecycle hooks (`[[hooks]]`, strictly user config only, F2-08).
-    const userHooks = config.hooks && config.hooks.length > 0
-      ? createUserHooksRunner({ hooks: config.hooks, cwd, baseEnv: shellBaseEnv(deps.env, hiddenEnv), onWarning, halted: shell.halted })
-      : undefined;
+    const halted = shell.halted;
+    const hooksIn = (at: string) =>
+      config.hooks && config.hooks.length > 0
+        ? createUserHooksRunner({ hooks: config.hooks, cwd: at, baseEnv: shellBaseEnv(deps.env, hiddenEnv), onWarning, halted })
+        : undefined;
+    const userHooks = hooksIn(cwd);
+    for (const warning of profileWarnings({ home, cwd, trusted: trust.trusted, modes: config.modes })) onWarning(warning);
 
     const getCustomMode = () => {
       const cm = config.modes?.[currentMode];
@@ -341,16 +342,12 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       mode: "unattended",
       getCustomMode,
     });
-    const gateForProfile = (
-      restriction: { groups?: ToolGroup[]; editGlobs?: string[] },
-      background: boolean,
-    ) =>
-      buildSessionGate({
-        ...sharedGateBase,
-        mode: background ? "unattended" : opts.mode,
-        ...(background ? {} : { ask: opts.ask, gateObserver: opts.gateObserver, checkpoints }),
-        getCustomMode: () => restriction,
-      });
+    // A worktree child's gate and hooks: the session's, judged against the worktree (no checkpoints).
+    const worktreeHooks = (at: string) => {
+      const hooks = hooksIn(at);
+      const atWorktree = { ...sharedGateBase, cwd: at, mode: opts.mode, ask: opts.ask, gateObserver: opts.gateObserver, getCustomMode };
+      return { gate: buildSessionGate({ ...atWorktree, ...(hooks ? { preToolHook: hooks.preTool } : {}) }), postTool: hooks?.postTool };
+    };
     const providersFor = createContextProviderSet({
       cwd, additionalCwds: opts.additionalCwds, shellPath: config.bash.shell, env: deps.env, now: deps.now,
       platform: deps.platform, projectTrusted: trust.trusted, instructions: config.instructions,
@@ -408,7 +405,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       mainLlm: llm, primaryLlm: primary, wrapFallbacks,
       clientForModel: (m) => buildClient(buildVariantLlmConfig(config.llm, { model: m }), apiKey),
       windowOf, childTools: () => toolset.childTools, memoryToolNames, ownFileTools, mode: () => currentMode,
-      gate: () => gate, unattendedGate: () => unattendedGate, gateForProfile,
+      gate: () => gate, unattendedGate: () => unattendedGate, worktreeHooks,
+      postTool: userHooks?.postTool, redactor, streamRules, maxWallS: opts.maxWallS, platform: deps.platform, homedir: deps.homedir,
       overSpendCap: (childrenCost) => overCap?.((ledger?.pending() ?? 0) + childrenCost),
       verifyHook, pathRules, batches, compactWith, priceOverrides: overrides, now: deps.now, onPlan: opts.onPlan, onWarning,
     });
@@ -525,6 +523,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         cacheMiss.reset();
       }
       if (event.type === "agent_end") void checkpoints?.onTurnEnd();
+      // Cancelling the parent cancels its sub-agents, background ones included.
+      if (event.type === "agent_end" && event.stopReason === "cancelled") pool?.stop(undefined, { silent: true });
     });
 
     const readTool = ownFileTools().find((t) => t.name === "read");
@@ -594,6 +594,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       ...(mcpSession.prompts ? { mcpPrompts: mcpSession.prompts } : {}),
       overSpendCap: async () => (await spend.load(agent.model))?.(ledger?.pending() ?? 0),
       recordSpend: (m, usage, cost) => spend.record({ model: m, usage, cost }, "prompt"),
+      flushSpend: async () => ledger?.flush(),
       describe: (name, args) => describeToolCall(toolset.all, name, args),
       async stop() {
         if (stopped) return;

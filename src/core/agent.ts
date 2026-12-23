@@ -9,7 +9,7 @@ import {
 } from "./compaction";
 import type { AgentEvent, AgentListener } from "./events";
 import type { ContextProvider, Hooks } from "./hooks";
-import { ABORTED, createAbortedPromise, estimateToolSpecsTokens, runLoop, type LoopEnv, type LoopOutcome } from "./loop";
+import { ABORTED, createAbortedPromise, estimateToolSpecsTokens, minifyToolParameters, runLoop, type LoopEnv, type LoopOutcome } from "./loop";
 import { createLoopGuard, DEFAULT_EXEMPT_TOOLS, DEFAULT_PROGRESS_TOOLS, type LoopGuard } from "./loop-guard";
 import type { CompiledStreamRule } from "./repetition";
 import type { SecretRedactor } from "./secret-redact";
@@ -86,6 +86,8 @@ export class Agent {
   private readonly log: SessionLog;
   private readonly now: () => number;
   private controller: AbortController | undefined;
+  /** Side questions (`askAside`) in flight. */
+  private readonly asides = new Set<AbortController>();
   private started = false;
   /** Session-scoped context providers still have to run (a cancel can cut them short). */
   private sessionContextPending = true;
@@ -186,9 +188,10 @@ export class Agent {
     };
   }
 
-  /** Aborts the in-flight model stream and tool through one signal. No-op when idle. */
+  /** Aborts the in-flight model stream and tool through one signal, and any side question. No-op when idle. */
   abort(): void {
     this.controller?.abort();
+    for (const aside of this.asides) aside.abort();
   }
 
   /** The model the next call will use (see `setModel`). */
@@ -266,41 +269,92 @@ export class Agent {
   }
 
   /**
-   * One-shot side question (`/btw`, F2-18): sends the current history plus `question` with no tools,
-   * leaves history and session log untouched, and accounts for usage/cost in the tracker.
+   * One-shot side question (`/btw`, F2-18): sends the current history plus `question`, leaves history
+   * and session log untouched, and accounts for usage/cost in the tracker. No tool is run; `signal`
+   * and `abort()` end it. Refused at the same cost caps as a prompt.
    */
   async askAside(question: string, signal?: AbortSignal): Promise<{ text: string; usage?: Usage; cost?: number }> {
-    const ctl = signal ? undefined : new AbortController();
-    const useSignal = signal ?? ctl!.signal;
+    const refused = await this.asideRefusal();
+    if (refused !== undefined) throw new Error(refused);
+    const ctl = new AbortController();
+    const onAbort = () => ctl.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) ctl.abort();
+    this.asides.add(ctl);
+    const aborted = createAbortedPromise(ctl.signal);
+    // Providers want the tools defined when the history holds tool calls; none of them is run here.
+    const usedTools = this.history.some((m) => m.role === "tool");
     const reqMessages: Message[] = [
       ...this.history,
-      { role: "user", content: [{ type: "text", text: `[Side question — answer briefly without modifying files]: ${question}` }] },
+      { role: "user", content: [{ type: "text", text: `[Side question — answer briefly without calling tools or modifying files]: ${question}` }] },
     ];
     let text = "";
     let usage: Usage | undefined;
     let cost: number | undefined;
-    for await (const ev of this.opts.llm.stream(
-      {
-        model: this.currentModel,
-        system: this.opts.system,
-        messages: reqMessages,
-        tools: [],
-        ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
-        ...(this.currentEffort !== undefined ? { effort: this.currentEffort } : {}),
-      },
-      useSignal,
-    )) {
-      if (ev.type === "text_delta") text += ev.text;
-      else if (ev.type === "error") throw new Error(ev.error);
-      else if (ev.type === "done") {
-        usage = ev.usage;
-        if (!ev.usageMissing) {
-          cost = this.opts.costOf?.(ev.model ?? this.currentModel, ev.usage);
-          this.tracker.addExternal(ev.usage, cost);
+    let reported: Usage | undefined;
+    const account = (spent: Usage, model: string): void => {
+      cost = this.opts.costOf?.(model, spent);
+      this.tracker.addExternal(spent, cost);
+    };
+    try {
+      const events = this.opts.llm
+        .stream(
+          {
+            model: this.currentModel,
+            system: this.opts.system,
+            messages: reqMessages,
+            tools: usedTools
+              ? this.currentTools.map((t) => ({
+                  name: t.name,
+                  description: t.description,
+                  parameters: minifyToolParameters(t.parameters) as Record<string, unknown>,
+                }))
+              : [],
+            onUsage: (u: Usage) => {
+              reported = { ...u };
+            },
+            ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
+            ...(this.currentEffort !== undefined ? { effort: this.currentEffort } : {}),
+          },
+          ctl.signal,
+        )
+        [Symbol.asyncIterator]();
+      for (;;) {
+        const next = await Promise.race([events.next(), aborted]);
+        if (next === ABORTED || ctl.signal.aborted) throw new DOMException("The side question was cancelled.", "AbortError");
+        if (next.done) break;
+        const ev = next.value;
+        if (ev.type === "text_delta") text += ev.text;
+        else if (ev.type === "error") throw new Error(ev.error);
+        else if (ev.type === "done") {
+          usage = ev.usage;
+          if (!ev.usageMissing) account(ev.usage, ev.model ?? this.currentModel);
         }
       }
+    } catch (err) {
+      // A cancelled call was still billed for what the provider reported.
+      if (usage === undefined && reported !== undefined) account(reported, this.currentModel);
+      if (ctl.signal.aborted) throw new DOMException("The side question was cancelled.", "AbortError");
+      throw err;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      this.asides.delete(ctl);
     }
     return { text, ...(usage ? { usage } : {}), ...(cost !== undefined ? { cost } : {}) };
+  }
+
+  private async asideRefusal(): Promise<string | undefined> {
+    const max = this.opts.limits?.maxCostUsd;
+    const spent = this.tracker.cost;
+    if (max !== undefined && spent !== undefined && spent >= max) {
+      return `Refused: the session's cost cap (limits.max_cost_usd = ${max}) is reached.`;
+    }
+    try {
+      const check = await this.opts.hooks?.spendCheck?.();
+      return check?.(0);
+    } catch (err) {
+      return `Refused: the spend cap could not be checked (${errorMessage(err)}).`;
+    }
   }
 
   /**
@@ -420,6 +474,7 @@ export class Agent {
   close(): Promise<void> {
     this.closing ??= (async () => {
       this.controller?.abort();
+      for (const aside of this.asides) aside.abort();
       await this.activeRun?.catch(() => {});
       await this.log.close();
     })();

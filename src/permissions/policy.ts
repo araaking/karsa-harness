@@ -408,10 +408,20 @@ export function decide(original: ToolCallInfo, context: PolicyContext): Decision
         return { step: "plan-mode", verdict: deny(`not allowed in the current mode/profile (group "${groupOf}" is disabled)`) };
       }
     }
-    if (cm.editGlobs && cm.editGlobs.length > 0 && WRITE_ACTIONS.has(action)) {
+    // `edit_globs` (an empty list included) would mean nothing if a shell or an MCP tool could write anywhere.
+    if (cm.editGlobs) {
+      if (action === "bash" && !isReadOnlyCommand(resource)) {
+        return { step: "plan-mode", verdict: deny("only read-only shell commands run while edit_globs limits editing") };
+      }
+      if ((call.name.startsWith("mcp__") || call.name === "mcp_call") && !ctx.readOnlyTools?.has(call.name)) {
+        return { step: "plan-mode", verdict: deny("only read-only MCP tools run while edit_globs limits editing") };
+      }
+    }
+    if (cm.editGlobs && WRITE_ACTIONS.has(action)) {
       const real = resolveRealTarget(resource, ctx.cwd, ctx.platform);
+      const base = resolveRealTarget(ctx.cwd, ctx.cwd, ctx.platform) ?? ctx.cwd;
       const api = ctx.platform === "win32" ? path.win32 : path.posix;
-      const rel = real ? api.relative(ctx.cwd, real).replace(/\\/g, "/") : "";
+      const rel = real ? api.relative(base, real).replace(/\\/g, "/") : "";
       const matchers = cm.editGlobs.map(compileGlob);
       if (!real || rel.startsWith("..") || !matchers.some((m) => m(rel))) {
         return { step: "plan-mode", verdict: deny(`edit outside allowed edit_globs for the current mode/profile (${resource})`) };

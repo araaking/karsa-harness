@@ -216,21 +216,26 @@ export function registerHostCommands(i: HostCommandInputs): void {
     noArgs("agent", async () => {
       const profiles = loadAgentProfiles({ home: loaded.home, cwd: i.cwd, trusted: session.trust.trusted });
       if (profiles.size === 0) return { handled: true, output: "No agent profiles found (add Markdown files under ~/.karsa/agents/ or .agents/agents/)." };
-      const lines = [...profiles.values()].map((p) => `- ${p.name} (${p.source}): ${p.description}`);
+      const lines = [...profiles.values()].map(
+        (p) => `- ${p.name} (${p.source}): ${p.error === undefined ? p.description : `not usable — ${p.error}`}`,
+      );
       return { handled: true, output: lines.join("\n") };
     }),
     { description: "List available Markdown agent profiles", builtin: true },
   );
   registry.register(
     "btw",
-    async (question) => {
+    async (question, context) => {
       const q = question.trim();
       if (q === "") return { handled: true, output: "Usage: /btw <question>" };
       try {
-        const res = await agent.askAside(q);
+        const res = await agent.askAside(q, context?.signal);
         return { handled: true, output: res.text.trim() || "(no answer)" };
       } catch (e) {
+        if (e instanceof Error && e.name === "AbortError") return { handled: true, output: "Side question cancelled." };
         return { handled: true, output: `Side question failed: ${stripTerminalControls(errorMessage(e))}` };
+      } finally {
+        await session.flushSpend();
       }
     },
     { description: "Ask a quick side question without polluting conversation history", argumentHint: "<question>", builtin: true },

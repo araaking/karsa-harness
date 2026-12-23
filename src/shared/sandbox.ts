@@ -13,6 +13,8 @@ export interface SandboxPolicy {
   masked: readonly string[];
   /** When false, disables network namespace access (bwrap `--unshare-net` / Seatbelt deny network). */
   network: boolean;
+  /** Writable folders that lie inside a masked one, opened again after the masks (a child's git worktree). */
+  reopen?: readonly string[];
 }
 
 function findExecutable(name: string, pathEnv: string): string | undefined {
@@ -51,6 +53,10 @@ function buildSeatbeltProfile(policy: SandboxPolicy): string {
   }
   for (const dir of policy.masked) {
     lines.push(`(deny file-read* file-write* (subpath "${escapeSeatbeltPath(dir)}"))`);
+  }
+  // In Seatbelt the last matching rule wins.
+  for (const dir of policy.reopen ?? []) {
+    lines.push(`(allow file-read* file-write* (subpath "${escapeSeatbeltPath(dir)}"))`);
   }
   if (!policy.network) {
     lines.push("(deny network*)");
@@ -111,6 +117,7 @@ export function wrapCommand(
       if (at.isDirectory) out.push("--tmpfs", at.path);
       else out.push("--ro-bind", "/dev/null", at.path);
     }
+    for (const dir of policy.reopen ?? []) out.push("--bind", dir, dir);
     out.push("--", ...argv);
     return out;
   }

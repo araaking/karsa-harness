@@ -319,7 +319,8 @@ api_key_env = "FB_KEY"
       onWarning: () => {},
     });
     const out1 = await run1("do it");
-    expect(out1.text).toBe("child-fb");
+    // A child's answer reaches the parent framed as untrusted data (F1-12).
+    expect(out1.text).toMatch(/^<karsa-untrusted-\w+ source="subagent:\w+">\n.*\nchild-fb\n<\/karsa-untrusted-/);
 
     const cfgNone = parseConfig(configToml({ llmExtra: fbToml, extra: `[subagent]\nfallback = "none"\n` }), { defaultMemoryProvider: "none" });
     const c2 = buildLlmChain({ config: cfgNone, deps: { env: { FAKE_API_KEY: "k", FB_KEY: "fbk" }, createLlmClient: makeClient as never }, apiKey: "k", onWarning: () => {} });

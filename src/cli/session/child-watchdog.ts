@@ -23,13 +23,16 @@ export function createChildWatchdog(opts: WatchdogOptions): ChildWatchdog {
   const startedAt = now();
   let lastActivityAt = startedAt;
   let inTool = false;
-  let inAsk = false;
+  /** Open questions (they queue up), and the time they have taken: none of it counts against the child. */
+  let asks = 0;
+  let askingSince = 0;
+  let askedMs = 0;
   let fired = false;
 
   const check = () => {
-    if (fired || inAsk) return;
+    if (fired || asks > 0) return;
     const t = now();
-    if (hardMs > 0 && t - startedAt >= hardMs) {
+    if (hardMs > 0 && t - startedAt - askedMs >= hardMs) {
       fired = true;
       opts.onStall(`child exceeded hard timeout of ${opts.timeoutS}s`);
       return;
@@ -45,7 +48,9 @@ export function createChildWatchdog(opts: WatchdogOptions): ChildWatchdog {
     }
   };
 
-  const timer = setInterval(check, opts.tickMs ?? 5_000);
+  // Often enough for the smallest threshold, never more than every 10 ms.
+  const smallest = Math.min(...[idleMs, toolMs, hardMs].filter((ms) => ms > 0), 20_000);
+  const timer = setInterval(check, opts.tickMs ?? Math.max(10, Math.min(5_000, smallest / 4)));
   (timer as unknown as { unref?: () => void }).unref?.();
 
   return {
@@ -53,8 +58,11 @@ export function createChildWatchdog(opts: WatchdogOptions): ChildWatchdog {
       lastActivityAt = now();
       if (kind === "tool_start") inTool = true;
       else if (kind === "tool_end") inTool = false;
-      else if (kind === "ask_start") inAsk = true;
-      else if (kind === "ask_end") inAsk = false;
+      else if (kind === "ask_start") {
+        if (asks++ === 0) askingSince = lastActivityAt;
+      } else if (kind === "ask_end" && asks > 0) {
+        if (--asks === 0) askedMs += lastActivityAt - askingSince;
+      }
     },
     dispose() {
       fired = true;

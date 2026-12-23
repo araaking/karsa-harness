@@ -1,27 +1,42 @@
 // Markdown agent profiles and custom modes (F2-07 / E4.4 + E6.5).
 // Loads `<home>/agents/*.md` and (only when trusted) `<project>/.agents/agents/*.md`.
+// A profile only narrows, and it fails closed: anything unclear makes it unusable (`error`).
 
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { projectAgentsDir, TOOL_GROUPS, userAgentsDir, type ModelsConfig, type ToolGroup } from "../../config";
+import {
+  MODES,
+  projectAgentsDir,
+  TOOL_GROUPS,
+  userAgentsDir,
+  type Config,
+  type ModelsConfig,
+  type ToolGroup,
+} from "../../config";
 import { parseFrontmatter } from "../../shared/frontmatter";
 
 export interface AgentProfile {
   name: string;
   description: string;
+  /** Allowed tool groups; `[]` allows none. Absent: not restricted by the profile. */
   groups?: ToolGroup[];
+  /** Where editing is allowed; `[]` allows nowhere. Absent: not restricted by the profile. */
   editGlobs?: string[];
   model?: string;
   maxTurns?: number;
   prompt: string;
   source: "user" | "project";
+  /** Why the profile cannot be used (a config error). Set instead of running it half-restricted. */
+  error?: string;
 }
 
+const KEYS: readonly string[] = ["name", "description", "groups", "edit_globs", "model", "max_turns"];
+
+/** `undefined` only when the key is absent: a key with nothing in it is an empty list. */
 function parseList(raw: string | undefined): string[] | undefined {
-  if (!raw) return undefined;
+  if (raw === undefined) return undefined;
   const cleaned = raw.trim().replace(/^\[|\]$/g, "");
-  const items = cleaned.split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
-  return items.length > 0 ? items : undefined;
+  return cleaned.split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
 }
 
 function loadDir(dir: string, source: "user" | "project"): AgentProfile[] {
@@ -39,8 +54,16 @@ function loadDir(dir: string, source: "user" | "project"): AgentProfile[] {
       if (!front) continue;
       const name = front.meta.name?.trim() || file.replace(/\.md$/i, "");
       const description = front.meta.description?.trim() || name;
-      const rawGroups = parseList(front.meta.groups);
-      const groups = rawGroups?.filter((g): g is ToolGroup => (TOOL_GROUPS as readonly string[]).includes(g));
+      const listed = parseList(front.meta.groups);
+      const unknownKey = Object.keys(front.meta).find((k) => !KEYS.includes(k));
+      const unknownGroup = listed?.find((g) => !(TOOL_GROUPS as readonly string[]).includes(g));
+      const error =
+        unknownKey !== undefined
+          ? `unknown key "${unknownKey}" (one of: ${KEYS.join(", ")})`
+          : unknownGroup !== undefined
+            ? `unknown group "${unknownGroup}" (one of: ${TOOL_GROUPS.join(", ")})`
+            : undefined;
+      const groups = listed as ToolGroup[] | undefined;
       const editGlobs = parseList(front.meta.edit_globs);
       // Security rule (F2-07): a profile with `edit_globs` must NOT carry arbitrary `command` group.
       const safeGroups = editGlobs && groups ? groups.filter((g) => g !== "command") : groups;
@@ -57,15 +80,16 @@ function loadDir(dir: string, source: "user" | "project"): AgentProfile[] {
       out.push({
         name,
         description,
-        ...(safeGroups && safeGroups.length > 0 ? { groups: safeGroups } : {}),
+        ...(safeGroups ? { groups: safeGroups } : {}),
         ...(editGlobs ? { editGlobs } : {}),
         ...(model ? { model } : {}),
         ...(maxTurns ? { maxTurns } : {}),
         prompt: front.body.trim(),
         source,
+        ...(error !== undefined ? { error: `${join(dir, file)}: ${error}` } : {}),
       });
     } catch {
-      // skip malformed profile file
+      // skip unreadable profile file
     }
   }
   return out;
@@ -78,6 +102,22 @@ export function loadAgentProfiles(opts: { home: string; cwd: string; trusted: bo
     for (const p of loadDir(projectAgentsDir(opts.cwd), "project")) map.set(p.name, p);
   }
   return map;
+}
+
+/** What to tell the user at session start: broken profiles, and `[modes]` tables nothing can select. */
+export function profileWarnings(opts: {
+  home: string;
+  cwd: string;
+  trusted: boolean;
+  modes: Config["modes"];
+}): string[] {
+  const broken = [...loadAgentProfiles(opts).values()].flatMap((p) =>
+    p.error === undefined ? [] : [`agent profile "${p.name}" is not usable: ${p.error}`],
+  );
+  const unused = Object.keys(opts.modes ?? {})
+    .filter((name) => !(MODES as readonly string[]).includes(name))
+    .map((name) => `[modes.${name}] is never applied: only ${MODES.join(", ")} can be selected.`);
+  return [...broken, ...unused];
 }
 
 /** Resolves `fast` / `strong` model tiers against `[models]`, falling back to explicit id or default. */

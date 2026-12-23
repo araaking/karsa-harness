@@ -58,6 +58,15 @@ entries are keyed by commit until the first release.
   keeps verify commands and hooks from starting. `--network` cuts bash off from the network where a sandbox
   launcher is installed and says so when it cannot. The model cannot lift a stop: such commands are denied
   whatever the rules say, and `resume` needs a terminal outside any shell Karsa started.
+### Security — sub-agents, agent profiles and the worktree child (revision of F1-10, F2-04, F2-05, F2-07, F2-18)
+
+- A sub-agent now has the session's secret redactor: its requests, its `subagents/*.jsonl` transcript, the spill file of a long result and a worktree diff are masked like the parent's. It also gets the parent's wall-clock and token limits, repetition guard, project stream rules and `post_tool` hooks, and a stop reason is now said in its result.
+- A sub-agent can no longer start background jobs (it has no `job` tool); its bash has no `background` and no promote-on-timeout.
+- Agent profiles fail closed: `edit_globs` limits bash to read-only commands (and MCP to read-only tools), an empty `groups` or `edit_globs` list allows nothing, an unknown group or key makes the profile unusable, a profile intersects with the session's `[modes]` restriction instead of replacing it, and a project profile cannot raise `max_turns`. `[modes.<name>] edit_globs` follows the same rules.
+- `isolation: "worktree"` is deferred (owner decision K15): off unless `[subagent] worktree = true`, and not in the tool schema otherwise. When on, file tools, bash (and `[sandbox]`), gate, hooks and read-before-edit records work in the worktree; writes outside it are refused; the diff includes new files' contents and commits; the worktree is removed only after the diff was taken.
+- The stall watchdog does not count time spent on a permission question, and notices short thresholds. Cancelling the parent stops background children too, and a cancel before a child's first model call no longer lets it run.
+- `/btw` can be cancelled (Ctrl+C, or the front end's stop), obeys the cost caps, is written to the spend ledger at once, and works after tool use.
+- `karsa trajectory export` includes sub-agent transcripts.
 
 ### Fixed — Telegram replies, commands and timeouts (F0-08: BUG-52, BUG-58, IMP-06)
 

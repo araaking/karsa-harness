@@ -52,7 +52,7 @@ async function dispatch(scope: ChatScope, line: string): Promise<Dispatched> {
   const command = new AbortController();
   scope.command = command;
   try {
-    const done = scope.host.dispatchLine(line);
+    const done = scope.host.dispatchLine(line, { signal: command.signal });
     if (!ABANDONABLE.has(name)) return await done;
     done.catch(() => {}); // still handled when it fails after being abandoned
     const cancelled = new Promise<Dispatched>((resolve) =>
