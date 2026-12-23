@@ -4,6 +4,7 @@
 import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isSecretPath, realExistingSync } from "../core";
+import type { StreamRuleSpec } from "../core/repetition";
 import type { Hooks } from "../core/hooks";
 import { errnoCode, errorMessage } from "../shared/errors";
 import { parseFrontmatter } from "../shared/frontmatter";
@@ -31,6 +32,8 @@ export interface PathRulesOptions {
 
 export interface PathRules {
   afterToolCall: NonNullable<Hooks["afterToolCall"]>;
+  /** Stream rules declared via `stream:` frontmatter (trusted folders only, F2-15). */
+  streamRules(): StreamRuleSpec[];
   /** Forgets what was shown: call when a compaction dropped older messages. */
   reset(): void;
   /** The same rules with nothing shown yet, for an agent with its own history (a subagent). */
@@ -40,6 +43,7 @@ export interface PathRules {
 interface PathRule {
   matchers: Matcher[];
   block: string;
+  stream?: StreamRuleSpec;
 }
 
 /** `a, b`, a block list (already joined with commas) or `[a, b]`; commas inside `{}` belong to the glob. */
@@ -105,16 +109,28 @@ function loadRule(root: string, name: string, onWarning: (message: string) => vo
   }
   const front = parseFrontmatter(text);
   const globs = globList(front?.meta.paths ?? "");
-  if (!front || globs.length === 0) return refuse("it has no `paths:` in its frontmatter");
+  const streamPattern = front?.meta.stream?.trim();
+  if (!front || (globs.length === 0 && !streamPattern)) return refuse("it has no `paths:` or `stream:` in its frontmatter");
   const description = front.meta.description?.slice(0, MAX_HEADER_CHARS);
+  const body = front.body.trim();
   const inner = [
-    `Project instructions of this trusted folder, for files matching ${globs.join(", ").slice(0, MAX_HEADER_CHARS)}.`,
+    `Project instructions of this trusted folder, for files matching ${(globs.join(", ") || "stream").slice(0, MAX_HEADER_CHARS)}.`,
     ...(description ? [description] : []),
-    `${front.body.trim()}${note}`,
+    `${body}${note}`,
   ].join("\n");
   // The text comes from the repository: it must not be able to close its own tag.
   const safe = inner.replace(/<(?=\s*\/\s*project_rule)/gi, "&lt;");
-  return { matchers: globs.map(compileGlob), block: `<project_rule path="${shown}">\n${safe}\n</project_rule>` };
+  const scopeRaw = front.meta.scope?.trim();
+  const scope: "args" | "text" = scopeRaw === "text" ? "text" : "args";
+  const interrupt = front.meta.interrupt?.trim() === "true";
+  const stream: StreamRuleSpec | undefined = streamPattern
+    ? { id: shown, pattern: streamPattern, scope, interrupt, message: `[project rule ${shown}]: ${body.slice(0, 600)}` }
+    : undefined;
+  return {
+    matchers: globs.map(compileGlob),
+    block: `<project_rule path="${shown}">\n${safe}\n</project_rule>`,
+    ...(stream ? { stream } : {}),
+  };
 }
 
 function loadRules(root: string, onWarning: (message: string) => void): PathRule[] {
@@ -177,6 +193,10 @@ export function createPathRules({ root, cwd = root, trusted, onWarning }: PathRu
         }
         if (added.length === 0) return result;
         return { ...result, content: [...result.content, ...added.map((text) => ({ type: "text" as const, text: `\n${text}` }))] };
+      },
+      streamRules: () => {
+        if (!trusted) return [];
+        return load().rules.flatMap((r) => (r.stream ? [r.stream] : []));
       },
       reset: () => shown.clear(),
       fork: create,

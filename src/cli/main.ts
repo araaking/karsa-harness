@@ -1,4 +1,6 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null
+// Those flags matter: Bun reads `bunfig.toml` (its `preload` runs code) and `.env` of the current folder
+// before this file does. Every launcher must pass them (the shims of scripts/install.* do).
 import { runCli } from "./cli";
 import { realDeps } from "./deps";
 import { errorMessage } from "../shared/errors";
@@ -13,6 +15,14 @@ if (process.argv[2] === "acp") {
   console.debug = toStderr;
   // A client that went away must not crash us with EPIPE; the end of its input is what stops us.
   process.stdout.on("error", () => {});
+}
+
+// An old shim, or `bun run` by hand. Too late to stop what Bun already loaded, but not too late to say.
+if (!process.execArgv.includes("--no-env-file") || !process.execArgv.some((a) => a.startsWith("--config="))) {
+  process.stderr.write(
+    "warning: karsa was started without --no-env-file and --config, so Bun loads the .env and bunfig.toml " +
+      "of the current folder. Run scripts/install.sh (Windows: scripts\\install.ps1) again.\n",
+  );
 }
 
 // Last resort for a bug nobody caught: give the terminal back, say one line, fail.

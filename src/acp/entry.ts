@@ -6,6 +6,9 @@ import type { TurnTranslator } from "./updates";
 export interface Slot {
   id?: string;
   translator?: TurnTranslator;
+  /** Sends a warning on; unset while the session is still opening, when they are kept instead. */
+  warn?(message: string): void;
+  warnings?: string[];
 }
 
 export interface Entry {
@@ -13,6 +16,8 @@ export interface Entry {
   cwd: string;
   additionalDirectories?: string[];
   session: HostSession;
+  /** The model in use when the session opened; it stays an option after a switch away from it. */
+  openedModel?: string;
   translator: TurnTranslator;
   unsubscribe(): void;
   running: boolean;

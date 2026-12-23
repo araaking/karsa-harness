@@ -1,10 +1,9 @@
-// Line input over a stream (node:readline) and the SetupIO built on it.
+// Line input over a stream (node:readline) and the prompt IO built on it.
 
 import { createInterface } from "node:readline";
-import type { SetupIO } from "../../memory";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import type { InStream, OutStream } from "../deps";
-import { interactiveSecret, interactiveSelect, isRawTty, renderDone, style, type SelectItem } from "./prompt-ui";
+import { interactiveSecret, interactiveSelect, isRawTty, PromptCancelledError, renderDone, style, type SelectItem } from "./prompt-ui";
 
 export interface LineReader {
   /**
@@ -111,9 +110,20 @@ export function createLineReader(stdin: InStream, stdout: OutStream, opts: LineR
   };
 }
 
-/** Prompts for setup. The reader is created on first use, so `--yes` runs never touch stdin. */
-export interface Prompter extends SetupIO {
-  /** Free text; an empty answer gives `def`; end of input gives `def` too. */
+/** Minimal structural prompt IO (keeps `cli/ui` decoupled from the `memory` module). */
+export interface PromptIO {
+  info(msg: string): void;
+  confirm(question: string, defaultYes: boolean): Promise<boolean>;
+  input(question: string, def?: string): Promise<string>;
+}
+
+/**
+ * Prompts for setup. The reader is created on first use, so `--yes` runs never touch stdin.
+ * A cancel (Ctrl+C, the abort of `PrompterOptions.cancel`, or end of input on a terminal) rejects the
+ * prompt with `PromptCancelledError`.
+ */
+export interface Prompter extends PromptIO {
+  /** Free text; an empty answer gives `def`; end of piped input gives `def` too. */
   input(question: string, def?: string): Promise<string>;
   /** True when interactive raw-mode prompts (arrows, masked secret input) are active. */
   readonly interactive: boolean;
@@ -134,12 +144,15 @@ export interface PrompterOptions {
   color?: boolean;
   /** Enable raw-mode arrow-key pickers. Default: both streams are TTYs and `stdin.setRawMode` exists. */
   interactive?: boolean;
+  /** Aborted by Ctrl+C at a line prompt; abort it from outside (a signal) to cancel the waiting prompt. */
+  cancel?: AbortController;
 }
 
 export function createPrompter(stdin: InStream, stdout: OutStream, opts: PrompterOptions = {}): Prompter {
   const color = opts.color ?? stdout.isTTY === true;
   const interactive = opts.interactive ?? isRawTty(stdin, stdout);
   const s = style(color);
+  const cancel = opts.cancel ?? new AbortController();
   let reader: LineReader | undefined;
   const releaseReader = (): void => {
     if (reader) {
@@ -147,16 +160,24 @@ export function createPrompter(stdin: InStream, stdout: OutStream, opts: Prompte
       reader = undefined;
     }
   };
-  const read = (prompt: string): Promise<string | undefined> => {
-    reader ??= createLineReader(stdin, stdout);
-    return reader.readLine(prompt);
+  const read = async (prompt: string): Promise<string | undefined> => {
+    if (!reader) {
+      reader = createLineReader(stdin, stdout);
+      // With this listener readline no longer ends on Ctrl+C by itself, and in raw mode no signal is sent.
+      reader.onInterrupt(() => cancel.abort());
+    }
+    const answer = await reader.readLine(prompt, cancel.signal);
+    if (cancel.signal.aborted) throw new PromptCancelledError();
+    // On a terminal, end of input is Ctrl+D or a hangup: it must not count as "take the default".
+    if (answer === undefined && stdin.isTTY === true) throw new PromptCancelledError("closed");
+    return answer;
   };
   const say = (msg: string) => void stdout.write(`${msg}\n`);
 
   const askSelect = async (question: string, items: readonly SelectItem[], defValue: string): Promise<string> => {
     releaseReader();
     const defIdx = Math.max(0, items.findIndex((item) => item.value === defValue));
-    return interactiveSelect(stdin, stdout, question, items, defIdx, color);
+    return interactiveSelect(stdin, stdout, question, items, defIdx, color, { signal: cancel.signal });
   };
 
   const askNumbered = async (
@@ -201,7 +222,7 @@ export function createPrompter(stdin: InStream, stdout: OutStream, opts: Prompte
     async secret(question) {
       if (interactive) {
         releaseReader();
-        return interactiveSecret(stdin, stdout, question, color);
+        return interactiveSecret(stdin, stdout, question, color, cancel.signal);
       }
       const answer = await read(`${question} `);
       if (answer === undefined) {

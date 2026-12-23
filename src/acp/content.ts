@@ -3,6 +3,7 @@
 // binary resources are refused.
 
 import { MAX_IMAGE_BYTES_ANTHROPIC, sniffImage, type Content } from "../core";
+import { isRecord } from "../shared/is-record";
 import { invalidParams } from "./jsonrpc";
 
 export interface PromptContentOptions {
@@ -13,16 +14,12 @@ export interface PromptContentOptions {
   maxImageBytes?: number;
 }
 
-function isObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 function escapeAttribute(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function blockToPart(block: unknown, i: number, opts: PromptContentOptions): Content {
-  if (!isObject(block) || typeof block.type !== "string") {
+  if (!isRecord(block) || typeof block.type !== "string") {
     throw invalidParams(`prompt[${i}] must be a content block with a type.`);
   }
   switch (block.type) {
@@ -37,7 +34,7 @@ function blockToPart(block: unknown, i: number, opts: PromptContentOptions): Con
     }
     case "resource": {
       const r = block.resource;
-      if (!isObject(r) || typeof r.uri !== "string") throw invalidParams(`prompt[${i}].resource needs a uri.`);
+      if (!isRecord(r) || typeof r.uri !== "string") throw invalidParams(`prompt[${i}].resource needs a uri.`);
       if (typeof r.text !== "string") {
         throw invalidParams(`prompt[${i}]: binary resources are not supported (only embedded text resources).`);
       }

@@ -18,12 +18,14 @@ export interface Access {
 export function createAccessControl(opts: {
   allowedChatIds: readonly number[];
   allowedUserIds: readonly number[];
+  extraAllowedChatIds?: () => readonly number[];
   now: () => number;
 }): (sender: Sender, isText: boolean) => Access {
   const told = new Map<string, number>();
 
   function refusal(sender: Sender): string | undefined {
-    if (!opts.allowedChatIds.includes(sender.chatId)) {
+    const paired = opts.extraAllowedChatIds?.() ?? [];
+    if (!opts.allowedChatIds.includes(sender.chatId) && !paired.includes(sender.chatId)) {
       return `Not authorized. Your chat id is ${sender.chatId}. Add it to [telegram] allowed_chat_ids in ~/.karsa/config.toml to use this bot.`;
     }
     // In a group every member shares the chat id, so the sender must be listed too.

@@ -55,6 +55,8 @@ export interface EntryDataMap {
     via?: "llm" | "deterministic";
     /** Set when oversized tool results in the kept tail were cut to this many chars (replay repeats the cut). */
     tailTrimChars?: number;
+    /** Session context attached again in front of the summary (replay repeats it). Absent in older logs. */
+    context?: string[];
     usage?: Usage;
     cost?: number;
   };
@@ -68,11 +70,17 @@ export interface EntryDataMap {
    * back empty. `estimated` means the provider did not report (all of) it, so it was counted in chars/4.
    */
   "usage/record": { reason: "failed" | "cancelled" | "empty"; usage: Usage; cost?: number; estimated?: boolean };
+  /** Records a workspace checkpoint ref linked to the log sequence number (F2-03 `/rewind`). */
+  "checkpoint/taken": { ref: string; atSeq: number };
+  /** Append-only conversation rewind marker (F2-03 `/rewind`). */
+  "conversation/rewind": { toSeq: number };
+  /** `/rewind redo`: what the last rewind (to `toSeq`) dropped is back. */
+  "conversation/redo": { toSeq: number };
 }
 
 /** Outcome of one background review run. */
 export interface ReviewRunData {
-  kind: "memory" | "skill" | "combined" | "curate";
+  kind: "memory" | "skill" | "combined" | "curate" | "flush";
   reason: StopReason;
   /** Names of every tool the review called, in order. */
   toolCalls: string[];
@@ -313,7 +321,16 @@ export type FileSink = Required<SessionSink>;
  * same path), guarded against a second writer process, and repaired (torn tail truncated) on first
  * open. `close()` releases the handle and the lock. The path is always supplied by the caller.
  */
-export function createFileSink(path: string): FileSink {
+/**
+ * Durability mode for `createFileSink`:
+ * - `"turn"` (default): fsync after `user/message`, `turn/end`, `compaction/run` and on close.
+ * - `"entry"`: fsync after every single appended entry.
+ * - `"close"`: fsync only on close.
+ */
+export type LogDurability = "turn" | "entry" | "close";
+
+export function createFileSink(path: string, opts: { durability?: LogDurability } = {}): FileSink {
+  const durability = opts.durability ?? "turn";
   const key = resolve(path);
   let handle: number | undefined;
   let lock = "";
@@ -359,7 +376,7 @@ export function createFileSink(path: string): FileSink {
           needsNewline = false;
         }
         await writeAll(fd, line);
-        if (SYNC_AFTER.has(entry.type)) await syncLog(fd);
+        if (durability === "entry" || (durability === "turn" && SYNC_AFTER.has(entry.type))) await syncLog(fd);
       });
     },
     ensureWritable() {
@@ -418,6 +435,11 @@ export class SessionLog {
       createdAt: this.opts.now(),
       ...this.opts.header,
     });
+  }
+
+  /** Highest `seq` assigned so far. */
+  get lastSeq(): number {
+    return this.seq;
   }
 
   async append<K extends EntryType>(type: K, data: EntryDataMap[K]): Promise<void> {

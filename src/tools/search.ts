@@ -1,7 +1,9 @@
 // Read-only search over the working directory: grep (content), glob (paths), ls (one folder).
 // Implemented in-process (no ripgrep/fd dependency): the walk skips .git/node_modules, secret files,
 // and .gitignore rules (including ancestors up to the git/project root), binary and oversized files
-// are skipped, glob matching is linear-time (no ReDoS), and output is byte-capped.
+// are skipped, glob matching is linear-time (no ReDoS), a regex never runs on the main thread (it runs
+// in a process that abort or a time budget kills), and output is byte-capped. With `[search] backend =
+// "auto"` ripgrep does the matching over the same files.
 
 import { existsSync } from "node:fs";
 import { open, readFile, readdir, stat } from "node:fs/promises";
@@ -11,7 +13,10 @@ import { isSecretPath } from "../core/paths";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { byteLength, sliceBytesStart, splitLines } from "./truncate";
 import { errnoCode, errorMessage } from "../shared/errors";
+import { gitignorePatterns } from "../shared/gitignore";
 import { compileGlob, type Matcher } from "../shared/glob";
+import { startRegexSearch, type LineHit, type RegexSearch, type RegexStop } from "./grep-regex";
+import { createRgMatcher, type RgMatcher } from "./grep-rg";
 import { errorResult, looksBinary, resolvePath, textResult, validate } from "./util";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".karsa", ".hg", ".svn", "dist", "build", "target", ".next"]);
@@ -22,8 +27,8 @@ const MAX_WALK_FILES = 10_000;
 const MAX_MATCHES = 100;
 const MAX_MATCH_BYTES = 16 * 1024;
 const MAX_HIT_LINE_BYTES = 512;
-const MAX_REGEX_LINE_CHARS = 32 * 1024;
 const MAX_REGEX_PATTERN_CHARS = 2000;
+const REGEX_BUDGET_MS = 10_000;
 const MAX_GLOB_RESULTS = 200;
 const MAX_LS_LINES = 200;
 
@@ -47,17 +52,13 @@ async function readIgnoreFile(dirAbs: string): Promise<IgnoreRule[]> {
   } catch {
     return [];
   }
-  const rules: IgnoreRule[] = [];
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (line === "" || line.startsWith("#") || line.startsWith("!")) continue;
-    const dirOnly = line.endsWith("/");
-    const anchored = line.startsWith("/");
-    const pattern = line.replace(/^\/+/, "").replace(/\/+$/, "");
-    if (pattern === "") continue;
-    rules.push({ dirAbs, match: compileGlob(pattern), hasSlash: pattern.includes("/"), dirOnly, anchored });
-  }
-  return rules;
+  return gitignorePatterns(text).map(({ pattern, dirOnly, anchored }) => ({
+    dirAbs,
+    match: compileGlob(pattern),
+    hasSlash: pattern.includes("/"),
+    dirOnly,
+    anchored,
+  }));
 }
 
 function findWalkRoot(start: string, cwd: string): string {
@@ -188,15 +189,51 @@ async function readText(abs: string): Promise<Buffer | undefined> {
 
 // --- grep -------------------------------------------------------------------
 
+const STOPPED: Record<RegexStop, string> = {
+  cancelled: "cancelled",
+  budget: "the search ran out of time; simplify the regular expression (no nested repeats like (a+)+) or narrow path/include",
+  failed: "the regular expression process failed",
+};
+
 const grepSchema = Type.Object({
   pattern: Type.String({ minLength: 1, description: "Text (or regex, with regex:true) to search for." }),
   regex: Type.Optional(Type.Boolean({ description: "Treat pattern as a regular expression. Default false (literal)." })),
   caseSensitive: Type.Optional(Type.Boolean({ description: "Default true." })),
   path: Type.Optional(Type.String({ description: "File or folder to search. Default: working directory." })),
   include: Type.Optional(Type.String({ description: "Glob filter for file paths, e.g. \"*.ts\" or \"src/**\"." })),
+  context: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "Context lines before and after each match (0..5)." })),
+  output: Type.Optional(Type.Union([Type.Literal("content"), Type.Literal("files"), Type.Literal("count")], { description: "Output mode: content (default), files, or count." })),
+  multiline: Type.Optional(Type.Boolean({ description: "Match regex across newlines. Default false." })),
 });
 
-export function createGrepTool(options: { cwd: string }): Tool {
+/** A long line is shown around its match, not only from its start. */
+function windowAroundMatch(line: string, column: number): string {
+  if (byteLength(line) <= MAX_HIT_LINE_BYTES) return line;
+  if (byteLength(line.slice(0, column)) <= MAX_HIT_LINE_BYTES / 2) return `${sliceBytesStart(line, MAX_HIT_LINE_BYTES)}…`;
+  const start = column - 120;
+  const shown = sliceBytesStart(line.slice(start), MAX_HIT_LINE_BYTES);
+  return `…${shown}${start + shown.length < line.length ? "…" : ""}`;
+}
+
+/** Plain-text search: linear, so it runs right here. */
+function literalHits(lines: readonly string[], needle: string, caseSensitive: boolean): LineHit[] {
+  const wanted = caseSensitive ? needle : needle.toLowerCase();
+  const hits: LineHit[] = [];
+  lines.forEach((line, i) => {
+    const at = (caseSensitive ? line : line.toLowerCase()).indexOf(wanted);
+    if (at >= 0) hits.push({ line: i, column: () => at });
+  });
+  return hits;
+}
+
+export function createGrepTool(options: {
+  cwd: string;
+  /** Time a search may spend matching (a regex, or ripgrep). */
+  regexBudgetMs?: number;
+  backend?: "builtin" | "auto";
+  /** The ripgrep program of the `auto` backend. Default: `rg` on PATH. */
+  rgPath?: string;
+}): Tool {
   return {
     name: "grep",
     readOnly: true,
@@ -216,24 +253,17 @@ export function createGrepTool(options: { cwd: string }): Tool {
       const st = await statOrError(base);
       if (!st.ok) return st.result;
 
-      let match: (line: string) => boolean;
+      let regex: RegExp | undefined;
       const caseSensitive = v.value.caseSensitive ?? true;
       if (v.value.regex === true) {
         if (v.value.pattern.length > MAX_REGEX_PATTERN_CHARS) {
           return errorResult(`Regular expression is too long (max ${MAX_REGEX_PATTERN_CHARS} characters).`);
         }
-        let re: RegExp;
         try {
-          re = new RegExp(v.value.pattern, caseSensitive ? "" : "i");
+          regex = new RegExp(v.value.pattern, caseSensitive ? "" : "i"); // only checked here, never run here
         } catch (e) {
           return errorResult(`Invalid regular expression "${v.value.pattern}": ${errorMessage(e)}`);
         }
-        match = (line) => re.test(line.length > MAX_REGEX_LINE_CHARS ? line.slice(0, MAX_REGEX_LINE_CHARS) : line);
-      } else if (caseSensitive) {
-        match = (line) => line.includes(v.value.pattern);
-      } else {
-        const needle = v.value.pattern.toLowerCase();
-        match = (line) => line.toLowerCase().includes(needle);
       }
       const includeGlob = v.value.include !== undefined ? compileGlob(v.value.include) : undefined;
       const included = (rel: string, abs: string): boolean =>
@@ -256,39 +286,136 @@ export function createGrepTool(options: { cwd: string }): Tool {
         files = included(rel, base) ? [{ abs: base, rel }] : [];
       }
 
+      const context = Math.min(5, Math.max(0, v.value.context ?? 0));
+      const outputMode = v.value.output ?? "content";
+      const multiline = v.value.multiline === true;
+
+      const budgetMs = options.regexBudgetMs ?? REGEX_BUDGET_MS;
+      let rg: RgMatcher | undefined =
+        options.backend === "auto" && !multiline
+          ? createRgMatcher({
+              command: options.rgPath ?? "rg",
+              cwd: options.cwd,
+              pattern: v.value.pattern,
+              isRegex: regex !== undefined,
+              caseSensitive,
+              budgetMs,
+              ...(signal ? { signal } : {}),
+            })
+          : undefined;
+      let rgUsed = false;
+      let rgHits = new Map<string, LineHit[]>();
+      let rgDone = 0; // files[0..rgDone) have been matched by ripgrep
+
       const lines: string[] = [];
       let bytes = 0;
       let truncated = false;
-      outer: for (const f of files) {
-        if (signal?.aborted) break;
-        let buf: Buffer | undefined;
-        try {
-          buf = await readText(f.abs);
-        } catch (e) {
-          if (!st.isDir) return errorResult(`Cannot read ${base}: ${errorMessage(e)}`);
-          continue;
-        }
-        if (buf === undefined) {
-          if (!st.isDir) return errorResult(`${base} looks like a binary file; grep only searches text.`);
-          continue;
-        }
-        const showPath = st.isDir ? f.rel : f.abs;
-        const textLines = splitLines(buf.toString("utf8"));
-        for (let i = 0; i < textLines.length; i++) {
-          const rawLine = textLines[i]!;
-          const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-          if (!match(line)) continue;
-          const displayLine =
-            byteLength(line) > MAX_HIT_LINE_BYTES ? `${sliceBytesStart(line, MAX_HIT_LINE_BYTES)}…` : line;
-          const hit = `${showPath}:${i + 1}: ${displayLine}`;
-          const cost = byteLength(hit) + 1;
-          if (bytes + cost > MAX_MATCH_BYTES || lines.length >= MAX_MATCHES) {
-            truncated = true;
-            break outer;
+      let stopped: RegexStop | undefined;
+      let search: RegexSearch | undefined;
+      try {
+        outer: for (let index = 0; index < files.length; index++) {
+          const f = files[index]!;
+          if (signal?.aborted) {
+            stopped = "cancelled";
+            break;
           }
-          lines.push(hit);
-          bytes += cost;
+          if (rg && index >= rgDone) {
+            const count = rg.chunk(files, index);
+            const result = await rg.search(files.slice(index, index + count).map((file) => file.abs));
+            if (result === "unavailable") rg = undefined;
+            else if (typeof result === "string") {
+              stopped = result;
+              break;
+            } else {
+              rgHits = result;
+              rgDone = index + count;
+              rgUsed = true;
+            }
+          }
+          // A single named file is opened even without a hit: a binary one is reported as such.
+          if (rg && st.isDir && !rgHits.has(f.abs)) continue;
+          let buf: Buffer | undefined;
+          try {
+            buf = await readText(f.abs);
+          } catch (e) {
+            if (!st.isDir) return errorResult(`Cannot read ${base}: ${errorMessage(e)}`);
+            continue;
+          }
+          if (buf === undefined) {
+            if (!st.isDir) return errorResult(`${base} looks like a binary file; grep only searches text.`);
+            continue;
+          }
+          const showPath = st.isDir ? f.rel : f.abs;
+          const textLines = splitLines(buf.toString("utf8")).map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+          let found: LineHit[] | RegexStop;
+          if (rg) found = rgHits.get(f.abs) ?? [];
+          else if (regex) {
+            search ??= startRegexSearch(regex.source, multiline ? `${regex.flags}m` : regex.flags, budgetMs, signal);
+            found = await search.match(textLines, multiline);
+          } else found = literalHits(textLines, v.value.pattern, caseSensitive);
+          if (typeof found === "string") {
+            stopped = found;
+            break;
+          }
+          found = found.filter((hit) => hit.line < textLines.length);
+          if (found.length === 0) continue;
+          if (outputMode === "files") {
+            const cost = byteLength(showPath) + 1;
+            if (bytes + cost > MAX_MATCH_BYTES || lines.length >= MAX_MATCHES) {
+              truncated = true;
+              break outer;
+            }
+            lines.push(showPath);
+            bytes += cost;
+            continue;
+          }
+          if (outputMode === "count") {
+            const hit = `${showPath}:${found.length}`;
+            const cost = byteLength(hit) + 1;
+            if (bytes + cost > MAX_MATCH_BYTES || lines.length >= MAX_MATCHES) {
+              truncated = true;
+              break outer;
+            }
+            lines.push(hit);
+            bytes += cost;
+            continue;
+          }
+          const matched = new Map(found.map((hit) => [hit.line, hit]));
+          let next = 0; // the first line not shown yet
+          for (const { line: i } of found) {
+            const lo = Math.max(next, i - context);
+            const hi = Math.min(textLines.length - 1, i + context);
+            for (let ln = lo; ln <= hi; ln++) {
+              next = ln + 1;
+              const line = textLines[ln]!;
+              // A line of this window that matches too is shown as a match.
+              const hitHere = matched.get(ln);
+              const displayLine = hitHere
+                ? windowAroundMatch(line, hitHere.column())
+                : byteLength(line) > MAX_HIT_LINE_BYTES
+                  ? `${sliceBytesStart(line, MAX_HIT_LINE_BYTES)}…`
+                  : line;
+              const sepChar = hitHere ? ":" : "-";
+              const hit = `${showPath}${sepChar}${ln + 1}${sepChar} ${displayLine}`;
+              const cost = byteLength(hit) + 1;
+              if (bytes + cost > MAX_MATCH_BYTES || lines.length >= MAX_MATCHES) {
+                truncated = true;
+                break outer;
+              }
+              lines.push(hit);
+              bytes += cost;
+            }
+          }
         }
+      } finally {
+        search?.close();
+      }
+      const backend = rgUsed && rg ? { backend: "rg" } : {};
+      if (stopped !== undefined) {
+        const found = lines.length === 0 ? `Nothing found yet in ${base}.` : lines.join("\n");
+        const text = `${found}\n[search stopped, results are partial: ${STOPPED[stopped]}]`;
+        if (stopped === "failed" && lines.length === 0) return errorResult(text);
+        return textResult(text, { path: base, matches: lines.length, truncated: true });
       }
       if (lines.length === 0 && !truncated) {
         const note = walkTruncated ? ` (search stopped after ${MAX_WALK_FILES} files; narrow path)` : "";
@@ -296,6 +423,7 @@ export function createGrepTool(options: { cwd: string }): Tool {
           path: base,
           matches: 0,
           ...(walkTruncated ? { truncated: true } : {}),
+          ...backend,
         });
       }
       let text = lines.join("\n");
@@ -304,7 +432,7 @@ export function createGrepTool(options: { cwd: string }): Tool {
       } else if (walkTruncated) {
         text += `\n[search stopped after ${MAX_WALK_FILES} files; narrow path]`;
       }
-      return textResult(text, { path: base, matches: lines.length, truncated: truncated || walkTruncated });
+      return textResult(text, { path: base, matches: lines.length, truncated: truncated || walkTruncated, ...backend });
     },
   };
 }

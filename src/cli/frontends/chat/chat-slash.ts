@@ -3,37 +3,7 @@
 import { PERMISSION_MODES, type PermissionMode } from "../../../config";
 import type { SlashMenuItem } from "../../ui/chat-input";
 
-export function splitCommandArgs(raw: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let quote: '"' | "'" | undefined;
-  let inTok = false;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (quote) {
-      if (ch === quote) quote = undefined;
-      else cur += ch;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      inTok = true;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (inTok) {
-        out.push(cur);
-        cur = "";
-        inTok = false;
-      }
-      continue;
-    }
-    cur += ch;
-    inTok = true;
-  }
-  if (inTok) out.push(cur);
-  return out;
-}
+export { splitCommandArgs } from "../../session/commands";
 
 const SLASH_SUBCOMMANDS: Readonly<Record<string, readonly string[]>> = {
   skills: ["list", "add", "view", "remove"],

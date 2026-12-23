@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { replaySession } from "../../src/core";
 import { createFileSink, type SessionEntry } from "../../src/core/session-log";
+import { readStoredSession } from "../../src/cli/store/session-store";
 import { makeTmp } from "../tools/helpers";
 
 let tmp: Awaited<ReturnType<typeof makeTmp>>;
@@ -24,6 +26,31 @@ async function linesOf(path: string): Promise<unknown[]> {
     .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l) as unknown);
 }
+
+describe("reading a stored log in pieces (F2-19 f)", () => {
+  test("gives what reading it whole gives, across chunk boundaries, with multibyte text and a torn tail", async () => {
+    // Lines longer than one read chunk (1 MiB), with 3-byte characters that straddle a boundary.
+    const big = "日本語 ".repeat(150_000);
+    const lines = [
+      JSON.stringify(header),
+      JSON.stringify({ type: "user/message", seq: 1, time: 1, data: { text: big } }),
+      "",
+      "not json",
+      JSON.stringify({ type: "user/message", seq: 2, time: 2, data: { text: `${big}end` } }),
+      '{"type":"user/mess',
+    ];
+    const path = join(tmp.dir, "session.jsonl");
+    await writeFile(path, lines.join("\r\n"), "utf8");
+    const stored = await readStoredSession(tmp.dir, path);
+    const whole = replaySession(await readFile(path, "utf8"), { tolerant: true });
+    if (!whole.ok) throw new Error(whole.error);
+    expect(stored.replay).toEqual(whole.replay);
+    expect(stored.entries).toEqual(whole.log.entries);
+    expect(stored.tornTail).toBe(true);
+    expect(stored.skippedLines).toEqual([4]);
+    await expect(readStoredSession(tmp.dir, path, { strict: true })).rejects.toThrow("Line 4 of the session log is not a valid entry.");
+  });
+});
 
 describe("createFileSink durability", () => {
   test("a torn last line is truncated on open, then appends continue cleanly", async () => {

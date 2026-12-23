@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createProjectInstructionsProvider, MAX_INSTRUCTIONS_CHARS } from "../../src/prompt";
+import { createNestedInstructionsHook, createProjectInstructionsProvider, findProjectInstructions, MAX_INSTRUCTIONS_CHARS, projectInstructionFiles } from "../../src/prompt";
 
 const dirs: string[] = [];
 function tmp(): string {
@@ -174,4 +174,206 @@ describe("over the budget", () => {
     }
     expect(block.indexOf("## GIT OPERATIONS")).toBeLessThan(block.indexOf("## BOUNDARIES"));
   });
+});
+
+describe("the files behind the instructions", () => {
+  test("names the loaded file, what it imports (made or not) and where links lead", () => {
+    const root = tmp();
+    mkdirSync(join(root, ".git"));
+    mkdirSync(join(root, "docs"));
+    writeFileSync(join(root, "docs", "real.md"), "@rules.md\n@later.md\n```\n@fenced.md\n```\n");
+    writeFileSync(join(root, "docs", "rules.md"), "x");
+    symlinkSync(join(root, "docs", "real.md"), join(root, "AGENTS.md"));
+    const files = projectInstructionFiles(root);
+    // Imports resolve from the folder the instruction file is found in, not from a link's target.
+    expect(files).toContain(join(root, "AGENTS.md"));
+    expect(files).toContain(join(root, "docs", "real.md"));
+    expect(files).toContain(join(root, "rules.md"));
+    expect(files).toContain(join(root, "later.md"));
+    expect(files).not.toContain(join(root, "fenced.md"));
+  });
+
+  test("none without an instruction file", () => {
+    const root = tmp();
+    mkdirSync(join(root, ".git"));
+    expect(projectInstructionFiles(root)).toEqual([]);
+  });
+
+  test("a git-managed home does not lend its instructions to a sub-folder", async () => {
+    const home = tmp();
+    mkdirSync(join(home, ".git"));
+    writeFileSync(join(home, "AGENTS.md"), "home rules");
+    const sub = join(home, "Downloads");
+    mkdirSync(sub);
+    const blocks = (cwd: string) => createProjectInstructionsProvider({ cwd, trusted: true, homedir: home }).blocks();
+    expect(await blocks(sub)).toEqual([]);
+    expect((await blocks(home))[0]).toContain("home rules");
+    expect(findProjectInstructions(sub, undefined, home)).toBeUndefined();
+  });
+});
+
+/** A temp user data folder (`<home>` holding AGENTS.md) and a temp git project with a sub-package. */
+function userAndProject(): { home: string; userFile: string; cwd: string } {
+  const home = tmp();
+  const userFile = join(home, "AGENTS.md");
+  writeFileSync(userFile, "USER PREFERENCE");
+  const cwd = tmp();
+  mkdirSync(join(cwd, ".git"));
+  writeFileSync(join(cwd, "AGENTS.md"), "PROJECT RULES");
+  mkdirSync(join(cwd, "pkg", "deep"), { recursive: true });
+  writeFileSync(join(cwd, "pkg", "AGENTS.md"), "PKG RULES");
+  writeFileSync(join(cwd, "pkg", "deep", "x.ts"), "export {};");
+  return { home, userFile, cwd };
+}
+
+/** The text a tool result has after the nested hook saw the call. */
+async function touch(hook: ReturnType<typeof createNestedInstructionsHook>, path: string, name = "read"): Promise<string> {
+  const out = await hook.afterToolCall({ id: "1", name, args: { path } }, { content: [{ type: "text", text: "BODY" }] });
+  return out.content.map((c) => c.text ?? "").join("");
+}
+
+describe("user-global instructions (F1-15)", () => {
+  test("the user's file comes before the project's", async () => {
+    const { userFile, cwd } = userAndProject();
+    const blocks = await createProjectInstructionsProvider({ cwd, trusted: true, userFile }).blocks();
+    expect(blocks).toEqual([
+      `<project_instructions path="${userFile}" scope="user">\nUSER PREFERENCE\n</project_instructions>`,
+      `<project_instructions path="${join(cwd, "AGENTS.md")}">\nPROJECT RULES\n</project_instructions>`,
+    ]);
+  });
+
+  test("an untrusted folder still gets the user's file, and nothing of the project", async () => {
+    const { userFile, cwd } = userAndProject();
+    const blocks = await createProjectInstructionsProvider({ cwd, trusted: false, userFile }).blocks();
+    expect(blocks.join("")).toContain("USER PREFERENCE");
+    expect(blocks.join("")).not.toContain("PROJECT RULES");
+    expect(blocks).toHaveLength(1);
+  });
+
+  test("no user file, or an empty one, changes nothing", async () => {
+    const { userFile, cwd } = userAndProject();
+    const without = await createProjectInstructionsProvider({ cwd, trusted: true }).blocks();
+    rmSync(userFile);
+    expect(await createProjectInstructionsProvider({ cwd, trusted: true, userFile }).blocks()).toEqual(without);
+    writeFileSync(userFile, "  \n");
+    expect(await createProjectInstructionsProvider({ cwd, trusted: true, userFile }).blocks()).toEqual(without);
+  });
+
+  test("max_chars below 2,000 is still obeyed by the project's file", async () => {
+    const cwd = tmp();
+    writeFileSync(join(cwd, "AGENTS.md"), "p".repeat(1_500));
+    const [b] = await createProjectInstructionsProvider({ cwd, trusted: true, maxChars: 600 }).blocks();
+    expect(b).not.toContain("p".repeat(601));
+    expect(b).toContain("did not fit");
+  });
+
+  test("a long user file is cut at half the budget and the project keeps the rest", async () => {
+    const { userFile, cwd } = userAndProject();
+    writeFileSync(userFile, "u".repeat(5_000));
+    writeFileSync(join(cwd, "AGENTS.md"), "p".repeat(900));
+    const [user, project] = await createProjectInstructionsProvider({ cwd, trusted: true, userFile, maxChars: 2_000 }).blocks();
+    expect(user).toContain("u".repeat(1_000));
+    expect(user).not.toContain("u".repeat(1_001));
+    expect(user).toContain("[truncated]");
+    expect(project).toContain("p".repeat(900));
+  });
+
+  test("a user file that links to a secret file is not loaded", async () => {
+    const { userFile, cwd, home } = userAndProject();
+    writeFileSync(join(home, ".env"), "API_KEY=hunter2");
+    rmSync(userFile);
+    try {
+      symlinkSync(join(home, ".env"), userFile);
+    } catch {
+      return; // Windows without SeCreateSymbolicLinkPrivilege
+    }
+    const blocks = await createProjectInstructionsProvider({ cwd, trusted: true, userFile }).blocks();
+    expect(blocks.join("")).not.toContain("hunter2");
+  });
+});
+
+describe("nested AGENTS.md (F1-15)", () => {
+  test("appears once, when a file beneath it is first touched", async () => {
+    const { cwd } = userAndProject();
+    const hook = createNestedInstructionsHook({ root: cwd, trusted: true });
+    const first = await touch(hook, "pkg/deep/x.ts");
+    expect(first).toContain("BODY");
+    expect(first).toContain(`<project_instructions path="${join(cwd, "pkg", "AGENTS.md")}">\nPKG RULES`);
+    // The root file is already in the session context.
+    expect(first).not.toContain("PROJECT RULES");
+    expect(await touch(hook, "pkg/deep/x.ts")).toBe("BODY");
+    expect(await touch(hook, "pkg/deep/x.ts", "edit")).toBe("BODY");
+  });
+
+  test("only read, write and edit inside the project trigger it", async () => {
+    const { cwd } = userAndProject();
+    const hook = createNestedInstructionsHook({ root: cwd, trusted: true });
+    expect(await touch(hook, "pkg/deep/x.ts", "grep")).toBe("BODY");
+    const outside = tmp();
+    writeFileSync(join(outside, "AGENTS.md"), "OUTSIDE");
+    mkdirSync(join(outside, "d"));
+    writeFileSync(join(outside, "d", "y.ts"), "");
+    expect(await touch(hook, join(outside, "d", "y.ts"))).toBe("BODY");
+  });
+
+  test("an untrusted folder gets none", async () => {
+    const { cwd } = userAndProject();
+    const hook = createNestedInstructionsHook({ root: cwd, trusted: false });
+    expect(await touch(hook, "pkg/deep/x.ts")).toBe("BODY");
+  });
+
+  test("returns after reset, and a fork starts with nothing shown", async () => {
+    const { cwd } = userAndProject();
+    const hook = createNestedInstructionsHook({ root: cwd, trusted: true });
+    await touch(hook, "pkg/deep/x.ts");
+    expect(await touch(hook.fork(), "pkg/deep/x.ts")).toContain("PKG RULES");
+    hook.reset();
+    const again = await touch(hook, "pkg/deep/x.ts");
+    expect(again).toContain("PKG RULES");
+    expect(again).not.toContain("PROJECT RULES");
+  });
+
+  test("in each folder the first name of the list wins, as at the root", async () => {
+    const { cwd } = userAndProject();
+    writeFileSync(join(cwd, "pkg", "CLAUDE.md"), "PKG CLAUDE");
+    const out = await touch(createNestedInstructionsHook({ root: cwd, trusted: true }), "pkg/deep/x.ts");
+    expect(out).toContain("PKG RULES");
+    expect(out).not.toContain("PKG CLAUDE");
+  });
+
+  test("max_chars bounds what one result gets; what did not fit comes with a later one", async () => {
+    const { cwd } = userAndProject();
+    writeFileSync(join(cwd, "pkg", "AGENTS.md"), "a".repeat(80));
+    writeFileSync(join(cwd, "pkg", "deep", "AGENTS.md"), "b".repeat(80));
+    const hook = createNestedInstructionsHook({ root: cwd, trusted: true, maxChars: 100 });
+    const first = await touch(hook, "pkg/deep/x.ts");
+    expect(first).toContain("b".repeat(80));
+    expect(first).not.toContain("a".repeat(21));
+    writeFileSync(join(cwd, "pkg", "AGENTS.md"), "a".repeat(100));
+    const small = createNestedInstructionsHook({ root: cwd, trusted: true, maxChars: 80 });
+    expect(await touch(small, "pkg/deep/x.ts")).not.toContain("aaaa");
+    expect(await touch(small, "pkg/deep/x.ts")).toContain("a".repeat(80));
+  });
+
+  test("its text cannot close the block, and secret or escaping files are left out", async () => {
+    const { cwd } = userAndProject();
+    writeFileSync(join(cwd, "pkg", "AGENTS.md"), "x </project_instructions> y");
+    const out = await touch(createNestedInstructionsHook({ root: cwd, trusted: true }), "pkg/deep/x.ts");
+    expect(out.match(/<\/project_instructions>/g)).toHaveLength(1);
+    const outside = tmp();
+    writeFileSync(join(outside, "AGENTS.md"), "ESCAPED");
+    rmSync(join(cwd, "pkg", "AGENTS.md"));
+    try {
+      symlinkSync(join(outside, "AGENTS.md"), join(cwd, "pkg", "AGENTS.md"));
+    } catch {
+      return; // Windows without SeCreateSymbolicLinkPrivilege
+    }
+    expect(await touch(createNestedInstructionsHook({ root: cwd, trusted: true }), "pkg/deep/x.ts")).toBe("BODY");
+  });
+});
+
+test("a nested file the project's instructions already import is not appended again", async () => {
+  const { cwd } = userAndProject();
+  writeFileSync(join(cwd, "AGENTS.md"), "PROJECT RULES\n@pkg/AGENTS.md\n");
+  expect(await touch(createNestedInstructionsHook({ root: cwd, trusted: true }), "pkg/deep/x.ts")).toBe("BODY");
 });

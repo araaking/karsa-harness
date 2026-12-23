@@ -23,6 +23,10 @@ export function openParams(
     ...(extra?.systemPrompt !== undefined ? { systemPrompt: extra.systemPrompt } : {}),
     clientFs: clientFsFor(link, slot),
     clientTerminal: clientTerminalFor(link, slot),
+    onWarning(message: string) {
+      if (slot.warn) slot.warn(message);
+      else (slot.warnings ??= []).push(message);
+    },
     async onPlan(entries: PlanEntryUpdate[], planId?: string) {
       const plan: PlanEntry[] = entries.map((e) => ({
         content: e.content,
@@ -43,9 +47,9 @@ export function openParams(
     }),
     askUser: async (req, signal) => {
       const opts = req.options ?? [];
+      // v1: each mode is advertised on its own, so `{}` or `{ url: {} }` allows no form.
       const hasElicitation =
-        capabilities()?.elicitation === true ||
-        (typeof capabilities()?.elicitation === "object" && capabilities()?.elicitation !== null);
+        capabilities()?.elicitation === true || asRecord(asRecord(capabilities()?.elicitation)?.form) !== undefined;
       if (hasElicitation) {
         const requestedSchema =
           opts.length > 0
@@ -67,7 +71,7 @@ export function openParams(
           const raw = asRecord(
             await conn.request(
               "elicitation/create",
-              { sessionId: slot.id ?? "", message: req.question, requestedSchema },
+              { sessionId: slot.id ?? "", mode: "form", message: req.question, requestedSchema },
               { signal },
             ),
           );

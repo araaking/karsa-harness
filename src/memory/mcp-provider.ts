@@ -11,17 +11,22 @@
 //                                      # they land in your config file; Karsa's own secrets are never passed through)
 //   context_tool = "brief"              # optional: called once per session for the context block
 //   tool_prefix = "memory"              # optional tool name prefix (default "memory")
+//   cwd = "project"                     # optional: "project" or "home" (an empty folder in the
+//                                      # Karsa home). Default: the project only when it is trusted
 //
 // Its tools are exposed as `<prefix>__<tool>`. Annotations follow the MCP defaults: `readOnlyHint`
 // marks a tool read-only; a tool is irreversible (never allowed by default, never offered to a
 // background review) when `destructiveHint` is true, or when it has no `destructiveHint` and is not
 // read-only.
 
+import { mkdir } from "node:fs/promises";
+import type { McpCwd } from "../config";
 import { filterSecretEnv } from "../core/secret-env";
 import type { Tool } from "../core/types";
 import { errorMessage } from "../shared/errors";
+import { createLink, NotRepeatedError } from "../shared/reconnect";
 import { openStdioMcp } from "./stdio-mcp";
-import type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "./types";
+import type { Check, MemoryProvider, MemorySession, ServerFolders, SetupIO, SetupOptions, StartContext } from "./types";
 
 const START_TIMEOUT_MS = 35_000;
 const CALL_TIMEOUT_MS = 60_000;
@@ -32,6 +37,7 @@ interface GenericSettings {
   env: Record<string, string>;
   contextTool?: string;
   toolPrefix: string;
+  cwd?: McpCwd;
 }
 
 function asStringArray(v: unknown): string[] {
@@ -55,7 +61,8 @@ function readSettings(settings: Record<string, unknown>): GenericSettings {
     typeof settings.tool_prefix === "string" && /^[A-Za-z0-9_-]+$/.test(settings.tool_prefix.trim())
       ? settings.tool_prefix.trim()
       : "memory";
-  return { command, args: asStringArray(settings.args), env: asStringEnv(settings.env), contextTool, toolPrefix: prefix };
+  const cwd = settings.cwd === "project" || settings.cwd === "home" ? settings.cwd : undefined;
+  return { command, args: asStringArray(settings.args), env: asStringEnv(settings.env), contextTool, toolPrefix: prefix, cwd };
 }
 
 function sanitizePart(name: string): string {
@@ -84,7 +91,7 @@ interface ListedTool {
 
 interface Connection {
   tools: ListedTool[];
-  call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<{ texts: string[]; isError: boolean }>;
+  call(name: string, args: Record<string, unknown>, opts?: { signal?: AbortSignal; readOnly?: boolean }): Promise<{ texts: string[]; isError: boolean }>;
   close(): Promise<void>;
 }
 
@@ -99,15 +106,20 @@ async function connect(
   settings: Required<Pick<GenericSettings, "command">> & GenericSettings,
   cwd: string,
   baseEnv: Record<string, string | undefined> = process.env,
+  onWarning?: (message: string) => void,
 ): Promise<Connection> {
-  const server = await openStdioMcp({
-    command: settings.command,
-    args: settings.args,
-    cwd,
-    env: { ...filterSecretEnv(baseEnv), ...settings.env },
-    startTimeoutMs: START_TIMEOUT_MS,
-  });
-  const tools: ListedTool[] = server.tools.map((t) => {
+  const openOne = () =>
+    openStdioMcp({
+      command: settings.command,
+      args: settings.args,
+      cwd,
+      env: { ...filterSecretEnv(baseEnv), ...settings.env },
+      startTimeoutMs: START_TIMEOUT_MS,
+      ...(onWarning ? { onWarning } : {}),
+    });
+  const first = await openOne();
+  const link = createLink(first, openOne, { label: `Memory server "${settings.command}"` });
+  const tools: ListedTool[] = first.tools.map((t) => {
     const ann = (t.annotations ?? {}) as { readOnlyHint?: unknown; destructiveHint?: unknown };
     const readOnly = ann.readOnlyHint === true;
     return {
@@ -115,26 +127,37 @@ async function connect(
       description: t.description ?? "",
       inputSchema: (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
       readOnly,
-      // MCP defaults a tool to destructive unless it says otherwise: only an explicit
-      // `destructiveHint: false` or a read-only claim is not irreversible.
       destructive: ann.destructiveHint === true || (ann.destructiveHint === undefined && !readOnly),
     };
   });
+  const callOnce = async (server: typeof first, name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
+    const res = await server.client.callTool({ name, arguments: args }, { timeout: CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
+    const texts: string[] = [];
+    for (const part of Array.isArray(res.content) ? res.content : []) {
+      if (part && typeof part === "object" && (part as { type?: string }).type === "text") {
+        texts.push(String((part as { text?: unknown }).text ?? ""));
+      } else if (part && typeof part === "object" && (part as { type?: string }).type === "image") {
+        texts.push("[image content from the memory server]");
+      }
+    }
+    return { texts, isError: res.isError === true };
+  };
   return {
     tools,
-    async call(name, args, signal) {
-      const res = await server.client.callTool({ name, arguments: args }, { timeout: CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
-      const texts: string[] = [];
-      for (const part of Array.isArray(res.content) ? res.content : []) {
-        if (part && typeof part === "object" && (part as { type?: string }).type === "text") {
-          texts.push(String((part as { text?: unknown }).text ?? ""));
-        } else if (part && typeof part === "object" && (part as { type?: string }).type === "image") {
-          texts.push("[image content from the memory server]");
+    async call(name, args, opts) {
+      try {
+        return await link.call((server) => callOnce(server, name, args, opts?.signal), {
+          retry: opts?.readOnly === true,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        });
+      } catch (err) {
+        if (err instanceof NotRepeatedError) {
+          throw new Error(`Memory server "${settings.command}" restarted after closing; call was not retried because it is not read-only.`);
         }
+        throw err;
       }
-      return { texts, isError: res.isError === true };
     },
-    close: server.close,
+    close: () => link.close(),
   };
 }
 
@@ -184,6 +207,14 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
     return { ...cfg, command: cfg.command };
   }
 
+  /** A server started in a folder the user does not trust could run that folder's code. */
+  async function startDir(cwd: string, folders: ServerFolders | undefined): Promise<string> {
+    const where = cfg.cwd ?? (folders?.trusted === false ? "home" : "project");
+    if (where === "project" || folders === undefined) return cwd;
+    await mkdir(folders.neutralDir, { recursive: true, mode: 0o700 });
+    return folders.neutralDir;
+  }
+
   return {
     name: "mcp",
 
@@ -209,7 +240,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
           `After setup, put this in ~/.karsa/config.toml so later runs find it:\n  [memory.mcp]\n  command = ${JSON.stringify(effective.command)}${argsLine}`,
         );
       }
-      const conn = await connect(requireCommand(effective), opts.cwd, opts.env);
+      const conn = await connect(requireCommand(effective), await startDir(opts.cwd, opts.folders), opts.env);
       try {
         const names = conn.tools.map((t) => t.name).join(", ") || "(no tools)";
         io.info(`Connected to the memory server "${effective.command}": ${conn.tools.length} tool(s): ${names}.`);
@@ -218,7 +249,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
       }
     },
 
-    async doctor(): Promise<Check[]> {
+    async doctor(at): Promise<Check[]> {
       if (cfg.command === undefined) {
         return [
           {
@@ -229,7 +260,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
         ];
       }
       try {
-        const conn = await connect(requireCommand(), process.cwd());
+        const conn = await connect(requireCommand(), await startDir(at?.cwd ?? process.cwd(), at?.folders));
         try {
           const checks: Check[] = [
             {
@@ -264,7 +295,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
     },
 
     async start(ctx: StartContext): Promise<MemorySession> {
-      const conn = await connect(requireCommand(), ctx.cwd, ctx.env);
+      const conn = await connect(requireCommand(), await startDir(ctx.cwd, ctx.folders), ctx.env, ctx.onWarning);
       const taken = new Set<string>();
       const prefix = cfg.toolPrefix;
       const exposed: { tool: Tool; raw: string }[] = [];
@@ -297,7 +328,10 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
                 return { content: [{ type: "text", text: "The arguments must be a JSON object." }], isError: true };
               }
               try {
-                const res = await conn.call(t.name, params as Record<string, unknown>, signal);
+                const res = await conn.call(t.name, params as Record<string, unknown>, {
+                  ...(signal ? { signal } : {}),
+                  readOnly: t.readOnly,
+                });
                 const text = res.texts.join("\n") || "(the memory server returned no content)";
                 return { content: [{ type: "text", text }], ...(res.isError ? { isError: true } : {}) };
               } catch (err) {
@@ -329,7 +363,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
         session.contextProvider = {
           async blocks(_query, signal) {
             try {
-              const res = await conn.call(cfg.contextTool!, {}, signal);
+              const res = await conn.call(cfg.contextTool!, {}, { ...(signal ? { signal } : {}), readOnly: true });
               const text = res.texts.join("\n").trim();
               return text === "" ? [] : [`<memory-context>\n${text}\n</memory-context>`];
             } catch (e) {

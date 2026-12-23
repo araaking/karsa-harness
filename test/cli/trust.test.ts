@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli/cli";
+import { inspectProjectTrustFiles, resolveFolderTrust } from "../../src/cli/session/session-toolset";
 import { loadTrustedFolders, trustKey } from "../../src/config";
 import { makeHarness, makeSandbox, waitFor, writeTestConfig, type Sandbox } from "./helpers";
 
@@ -37,6 +38,39 @@ describe("karsa trust", () => {
     expect(h.err.text()).toContain("does not exist");
     expect(await runCli(["trust", "--list", "x"], h.deps)).toBe(2);
     expect(loadTrustedFolders(sb.home).size).toBe(0);
+  });
+});
+
+describe("folder trust inventory and root", () => {
+  test("a project with only .agents/commands is noticed and warned about (BUG-71)", async () => {
+    await mkdir(join(sb.cwd, ".agents", "commands"), { recursive: true });
+    expect(inspectProjectTrustFiles(sb.cwd)).toMatchObject({ commands: true, any: true });
+    const warnings: string[] = [];
+    const h = makeHarness(sb);
+    const trust = resolveFolderTrust({
+      cwd: sb.cwd, home: sb.home, deps: { ...h.deps, env: {} }, onWarning: (m) => warnings.push(m),
+    });
+    expect(trust.trusted).toBe(false);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("commands");
+    expect(warnings[0]).toContain("not trusted");
+  });
+
+  test("with a git-managed home, a sub-folder is trusted on its own (IMP-29)", async () => {
+    const fakeHome = join(sb.root, "userhome");
+    const download = join(fakeHome, "Downloads", "x");
+    await mkdir(join(fakeHome, ".git"), { recursive: true });
+    await mkdir(download, { recursive: true });
+    const h = makeHarness(sb);
+    h.deps.cwd = download;
+    h.deps.homedir = fakeHome;
+    expect(await runCli(["trust"], h.deps)).toBe(0);
+    expect([...loadTrustedFolders(sb.home)]).toEqual([trustKey(download)]);
+    // Trusting home itself says nothing about the folders under it.
+    expect(await runCli(["trust", "--revoke"], h.deps)).toBe(0);
+    expect(await runCli(["trust", fakeHome], h.deps)).toBe(0);
+    const trust = resolveFolderTrust({ cwd: download, home: sb.home, deps: { ...h.deps, env: {} }, onWarning: () => {} });
+    expect(trust).toMatchObject({ trusted: false, root: download });
   });
 });
 

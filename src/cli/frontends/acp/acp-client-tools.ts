@@ -43,16 +43,27 @@ export function clientReadTool(fs: ClientFs, cwd: string, fileState?: FileStateS
       } catch (e) {
         return errResult(`Cannot read ${abs}: ${errorMessage(e)}`);
       }
-      // The model has now seen the client's text: a local edit of the same content counts as fresh.
-      fileState?.recordRead(abs, { mtimeMs: 0, size: Buffer.byteLength(content, "utf8") }, hashContent(content));
       const lines = content.split("\n");
       if (lines[lines.length - 1] === "") lines.pop();
+      // What the model is about to see of the client's text: a local edit of the same content counts
+      // as fresh, a local overwrite only when all of it was shown.
+      const remember = (first: number, last: number) =>
+        fileState?.recordRead(abs, { mtimeMs: 0, size: Buffer.byteLength(content, "utf8") }, hashContent(content), {
+          first,
+          last,
+          total: lines.length,
+        });
       const offset = typeof p.offset === "number" && p.offset >= 1 ? Math.floor(p.offset) : 1;
       const limit = typeof p.limit === "number" && p.limit >= 1 ? Math.floor(p.limit) : 2000;
-      if (lines.length === 0 && offset <= 1) return okResult("", { path: abs, totalLines: 0 }); // an empty file reads as empty, not as an error
+      if (lines.length === 0 && offset <= 1) {
+        remember(1, 0);
+        return okResult("", { path: abs, totalLines: 0 }); // an empty file reads as empty, not as an error
+      }
       if (offset > lines.length) return errResult(`offset ${offset} is beyond the end of the file (${lines.length} lines).`);
       const slice = lines.slice(offset - 1, offset - 1 + Math.min(limit, 2000)).join("\n");
       const capped = truncateMiddle(slice);
+      // A cut drops lines from the middle, so then none of this window counts as seen.
+      remember(offset, capped.truncated ? offset - 1 : offset - 1 + Math.min(limit, 2000, lines.length - offset + 1));
       const complete = offset === 1 && offset - 1 + Math.min(limit, 2000) >= lines.length && !capped.truncated;
       const text = complete
         ? capped.text
@@ -132,6 +143,8 @@ export function clientBashTool(
   term: ClientTerminal,
   cwd: string,
   bashCfg: { timeoutS: number; maxTimeoutS: number },
+  /** The emergency stop: the client's terminal cannot be cut off from the network, so a network stop counts too. */
+  stopped?: () => string | undefined,
 ): Tool {
   const schema = Type.Object({
     command: Type.String({ minLength: 1, description: "Shell command to run in the client's terminal." }),
@@ -149,6 +162,8 @@ export function clientBashTool(
       const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, unknown>;
       const command = typeof p.command === "string" ? p.command : "";
       if (command === "") return errResult("bash needs a command.");
+      const stop = stopped?.();
+      if (stop !== undefined) return errResult(stop);
       const requested = typeof p.timeout_s === "number" && p.timeout_s >= 1 ? Math.floor(p.timeout_s) : bashCfg.timeoutS;
       const timeoutMs = Math.min(requested, bashCfg.maxTimeoutS) * 1000;
       const started = Date.now();

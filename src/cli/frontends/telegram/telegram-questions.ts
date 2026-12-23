@@ -77,6 +77,8 @@ export function createQuestionQueue(opts: {
         if (queue.length === 1) show(chatId);
       });
     },
+    /** True while a question of this chat waits for a reply. */
+    open: (chatId: number): boolean => queues.has(chatId),
     /** Uses `text` as the answer to the question on screen. False when it is not one. */
     answer(chatId: number, text: string): boolean {
       const head = queues.get(chatId)?.[0];

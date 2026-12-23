@@ -21,7 +21,9 @@ export function createChatAsk(ui: ChatUi): { ask: AskPermission; askUser: AskUse
             deps.stdin,
             deps.stdout,
             `Permission needed (${req.tool})`,
-            items,
+            req.options.some((o) => o.kind === "reject_once")
+              ? [...items, { value: "__reject_note__", label: "Reject with a note…" }]
+              : items,
             0,
             ui.color,
             {
@@ -35,6 +37,20 @@ export function createChatAsk(ui: ChatUi): { ask: AskPermission; askUser: AskUse
               signal: AbortSignal.any([signal, ui.stop.signal]),
             },
           );
+          if (picked === "__reject_note__") {
+            const rejectOpt = req.options.find((o) => o.kind === "reject_once");
+            if (!rejectOpt) return { outcome: "cancelled" };
+            const noteSignal = AbortSignal.any([signal, ui.stop.signal]);
+            const typed = await ui.reader.readLine(
+              ui.pretty ? `${ui.s.yellow("✕")} Reject note: ` : "Reject note (empty for plain reject): ",
+              noteSignal,
+            );
+            if (typed === undefined || noteSignal.aborted) return { outcome: "cancelled" };
+            const feedback = typed.trim();
+            return feedback !== ""
+              ? { outcome: "selected", optionId: rejectOpt.id, feedback }
+              : { outcome: "selected", optionId: rejectOpt.id };
+          }
           return { outcome: "selected", optionId: picked };
         } catch (e) {
           if (e instanceof PromptCancelledError) {

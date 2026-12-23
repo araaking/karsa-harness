@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+  conversationItems,
   INTERRUPTED_TEXT,
   parseSessionLog,
   repairMessages,
+  replayEntries,
   replaySession,
   type ReplayResult,
   type SessionEntry,
@@ -303,5 +305,148 @@ describe("parseSessionLog", () => {
     const r = parseSessionLog(logText(h.sink.entries));
     expect(r.ok && r.log.entries.length).toBe(h.sink.entries.length - 1);
     expect(ok("x")).toBeDefined();
+  });
+});
+
+describe("replay: session context re-injected by a compaction (BUG-47)", () => {
+  const block = "<project_instructions>\nRULE\n</project_instructions>";
+  const limits = { contextWindow: 100_000, compaction: { keepRecent: 4 } };
+  const big = textTool("t", () => "x".repeat(1000));
+  const usage = (input: number) => ({ input, output: 3, cacheRead: 0, cacheWrite: 0 });
+  const calls = (from: number, n: number, last = 10) =>
+    Array.from({ length: n }, (_, i) =>
+      toolCallTurn([{ id: `c${from + i}`, name: "t", args: {} }], { usage: usage(i === n - 1 ? last : 10) }),
+    );
+
+  test("an automatic and then a manual compaction replay to the very same history", async () => {
+    const long = textReply("word ".repeat(400), { usage: usage(10) });
+    const h = makeAgent([...calls(0, 3, 90_000), long, long, long], {
+      tools: [big],
+      limits,
+      contextProviders: [{ blocks: async () => [block] }],
+    });
+    await h.agent.prompt("go");
+    expectSameHistory(h);
+    expect(h.agent.messages[0]!.content[0]).toEqual({ type: "text", text: block });
+    await h.agent.prompt("more");
+    await h.agent.prompt("and more");
+    expect(await h.agent.compactNow()).toBe(true);
+    expectSameHistory(h);
+    expect(h.agent.messages[0]!.content[0]).toEqual({ type: "text", text: block });
+  });
+
+  const header = { type: "session", version: 1, id: "s", createdAt: 1, cwd: "/w", model: "m" };
+  const entry = (type: string, seq: number, data: unknown) => ({ type, seq, time: seq, data });
+  const log = (data: Record<string, unknown>) =>
+    [
+      header,
+      entry("user/message", 1, { text: "one" }),
+      entry("assistant/message", 2, { message: { role: "assistant", content: [{ type: "text", text: "a" }] } }),
+      entry("user/message", 3, { text: "two" }),
+      entry("compaction/run", 4, { summary: "sum", keepRecent: 1, droppedMessages: 2, ...data }),
+    ]
+      .map((e) => JSON.stringify(e))
+      .join("\n") + "\n";
+  const firstParts = (text: string): unknown[] => {
+    const r = replaySession(text);
+    if (!r.ok) throw new Error(r.error);
+    return r.replay.messages[0]!.content;
+  };
+
+  test("a log without `context` (the old format) replays as before", () => {
+    expect(firstParts(log({}))).toEqual([{ type: "text", text: expect.stringMatching(/^<compaction>/) }]);
+  });
+
+  test("`context` comes back before the summary; anything that is not text in it is ignored", () => {
+    expect(firstParts(log({ context: ["<environment>e</environment>", 7, null] }))).toEqual([
+      { type: "text", text: "<environment>e</environment>" },
+      { type: "text", text: expect.stringMatching(/^<compaction>/) },
+    ]);
+    expect(firstParts(log({ context: "nope" }))).toHaveLength(1);
+  });
+});
+
+describe("replay: conversation rewind and redo (F2-03)", () => {
+  const CONTEXT = { blocks: async () => ["<context>PROJECT-RULES</context>"] };
+  const texts = (messages: readonly Message[]): string[] =>
+    messages.map((m) => m.content.map((c) => (c.type === "text" ? c.text : c.type)).join("|"));
+  /** The history at the point where `count` prompts were done, as `/rewind` computes it. */
+  const rewind = async (h: Harness, toSeq: number): Promise<void> => {
+    const parsed = parseSessionLog(logText(h.sink.entries));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const prefix = parsed.log.entries.filter((e) => e.seq <= toSeq);
+    await h.agent.rewindTo(toSeq, replayEntries(parsed.log.header, prefix).messages);
+  };
+  const lastSeq = (h: Harness): number => h.agent.logSeq;
+
+  test("a rewind and its redo are both logged, so replay equals the live history", async () => {
+    const h = makeAgent([textReply("A1"), textReply("B1")]);
+    await h.agent.prompt("first");
+    const after1 = lastSeq(h);
+    await h.agent.prompt("second");
+    await rewind(h, after1);
+    expectSameHistory(h);
+    expect(texts(h.agent.messages)).toEqual(["first", "A1"]);
+    // What ACP replays on session/load leaves the rewound turn out too.
+    const parsed = parseSessionLog(logText(h.sink.entries));
+    expect(parsed.ok && conversationItems(parsed.log.entries).map((i) => (i.kind === "user" ? i.text : i.kind))).toEqual(["first", "assistant_text"]);
+    expect(await h.agent.redoRewind()).toBe(true);
+    expect(texts(h.agent.messages)).toEqual(["first", "A1", "second", "B1"]);
+    expectSameHistory(h);
+    expect(await h.agent.redoRewind()).toBe(false); // one step only
+  });
+
+  test("a new prompt disarms redo", async () => {
+    const h = makeAgent([textReply("A1"), textReply("B1"), textReply("C1")]);
+    await h.agent.prompt("first");
+    const after1 = lastSeq(h);
+    await h.agent.prompt("second");
+    await rewind(h, after1);
+    await h.agent.prompt("third");
+    expect(await h.agent.redoRewind()).toBe(false);
+    expect(texts(h.agent.messages)).toEqual(["first", "A1", "third", "C1"]);
+    expectSameHistory(h);
+  });
+
+  test("rewinding before the first prompt attaches the session context again", async () => {
+    const h = makeAgent([textReply("A1"), textReply("B1")], { contextProviders: [CONTEXT] });
+    await h.agent.prompt("first");
+    await rewind(h, 0);
+    await h.agent.prompt("again");
+    expect(texts(h.llm.requests[1]!.messages)).toEqual(["<context>PROJECT-RULES</context>|again"]);
+    expectSameHistory(h);
+  });
+
+  test("a resumed session keeps the cost of the rewound calls", async () => {
+    const h = makeAgent([textReply("A1"), textReply("B1")], { costOf: () => 1 });
+    await h.agent.prompt("first");
+    const after1 = lastSeq(h);
+    await h.agent.prompt("second");
+    await rewind(h, after1);
+    const replay = replayOf(h);
+    expect(h.agent.cost).toBe(2);
+    expect(replay.cost).toBe(2);
+    expect(replay.calls).toBe(2);
+    expect(replay.usage).toEqual(h.agent.usage);
+  });
+
+  test("steering does not move the point a checkpoint names", async () => {
+    let steered = false;
+    const h = makeAgent([toolCallTurn([{ id: "c1", name: "note", args: {} }]), textReply("A1"), textReply("B1")], {
+      tools: [textTool("note", () => "noted")],
+    });
+    h.agent.subscribe((e) => {
+      if (e.type === "tool_execution_end" && !steered) {
+        steered = true;
+        h.agent.steer("also this");
+      }
+    });
+    await h.agent.prompt("first");
+    await h.agent.recordCheckpoint("ref-2");
+    await h.agent.prompt("second");
+    const at = replayOf(h).checkpoints!.find((c) => c.ref === "ref-2")!.atSeq;
+    await rewind(h, at);
+    expect(texts(h.agent.messages)).toEqual(["first", "tool_call", "noted", "also this", "A1"]);
+    expectSameHistory(h);
   });
 });

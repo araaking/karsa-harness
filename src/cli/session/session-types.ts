@@ -3,12 +3,12 @@
 import type { Config, PermissionMode, SessionModeName } from "../../config";
 import type { Agent, AskPermission, AskUser, FileStateStore, GateDecision, Tool, ToolCallInfo } from "../../core";
 import type { costOf } from "../../llm";
-import type { McpTools } from "../../mcp";
+import type { McpPromptRef, McpTools } from "../../mcp";
 import type { MemorySession } from "../../memory";
 import type { Skills } from "../../skills";
 import type { CliDeps } from "../deps";
 import type { ReviewKit } from "./review";
-import type { UndoResult } from "./session-checkpoints";
+import type { RedoneRewind, RewindRecord, UndoOptions, UndoResult } from "./session-checkpoints";
 import type { PlanUpdate } from "./session-subagent";
 import type { SpendSurface } from "../store/spend";
 import type { FolderTrust } from "./session-toolset";
@@ -60,21 +60,24 @@ export interface SessionOptions {
    * Default: `[mode] default` from the config, else `standard`.
    */
   sessionMode?: SessionModeName;
+  /** `--max-turns` of a run: wins over a mode's `max_turns` and `[limits] max_turns`. */
+  maxTurns?: number;
   /** Extra folders a `read` may use without asking (ACP `additionalDirectories`). */
   additionalCwds?: string[];
   /** Replaces the static system prompt (ACP unstable `systemPrompt`); memory guidance is appended. */
   systemPrompt?: string;
   /** Live plan updates for the client (ACP `plan_update`), currently from the subagent runner. */
   onPlan?: PlanUpdate;
-  /** Tools replacing the built-in ones of the same name (ACP client-fs / client-terminal delegation). */
-  toolOverrides?: Tool[];
   /**
-   * What the model last read of each file (edit/write refuse unread or changed files). Default: a new
-   * store per session. ACP passes the store its client-delegated read/write tools record into.
+   * Tools replacing the built-in ones of the same name (ACP client-fs / client-terminal delegation).
+   * Called once per agent (the main one, each sub-agent, the reviewer) with that agent's own record of
+   * what it has read, which delegated read/write tools must record into.
    */
-  fileState?: FileStateStore;
+  toolOverrides?: (fileState: FileStateStore) => Tool[];
   /** Take shadow-git workspace checkpoints at each prompt start (true for interactive `chat`). */
   checkpoints?: boolean;
+  /** Optional per-run wall-clock limit in seconds (`karsa run --max-time`). */
+  maxWallS?: number;
   /** True when the ACP client overrides read/write tools (disables local `[verify]` shell checks). */
   clientDelegatedFs?: boolean;
 }
@@ -90,6 +93,8 @@ export interface Session {
   readonly mode: SessionModeName;
   /** Switches the session mode live: filters the agent's tools and its parallel setting. */
   setMode(mode: SessionModeName): void;
+  /** Optional MCP prompt references (`/<server>:<prompt>`, F2-17). */
+  mcpPrompts?: McpPromptRef[];
   /** When true, the permission gate refuses all mutating tool calls. */
   readonly planMode: boolean;
   setPlanMode(on: boolean): void;
@@ -100,6 +105,10 @@ export interface Session {
   contextWindow: number | undefined;
   /** Effective context window for `modelId` (explicit config for primary model -> models.dev -> built-in). */
   windowOf: (modelId: string) => number | undefined;
+  /** True when the config or the model catalog knows `modelId`. */
+  knowsModel: (modelId: string) => boolean;
+  /** Switches the model, with that model's context window, max_tokens and effort. */
+  setModel: (modelId: string) => void;
   memory: MemorySession;
   tools: Tool[];
   /** Skills, or `undefined` when `[skills] enabled = false`. */
@@ -116,10 +125,20 @@ export interface Session {
   recordSpend: (model: string, usage: Parameters<typeof costOf>[1], cost: number | undefined) => Promise<void>;
   /** One-line summary of a tool call, from the tool's own `describe`. */
   describe: (toolName: string, args: unknown) => string | undefined;
+  /** Writes to the ledger what was spent outside a prompt (`/btw`). */
+  flushSpend: () => Promise<void>;
   /** Stops the memory and MCP sessions, then closes the session log. Safe to call more than once; never throws. */
   stop: () => Promise<void>;
+  /** Called after `/rewind` or its redo: instructions injected once into dropped messages are injected again. */
+  historyRewritten: () => void;
+  /** True when the session takes workspace checkpoints (`/undo`, `/diff`, `/rewind`). */
+  readonly checkpointing: boolean;
   /** Workspace checkpoints taken at each prompt start (shadow git), newest first. */
-  listCheckpoints: () => Promise<{ ref: string; label: string }[]>;
+  listCheckpoints: () => Promise<{ ref: string; label: string; time?: number }[]>;
   /** Restores the workspace to before the last prompt; throws with a clear message when impossible. */
-  undo: () => Promise<UndoResult>;
+  undo: (opts?: UndoOptions) => Promise<UndoResult>;
+  /** Remembers the last `/rewind` until the next prompt. */
+  noteRewind: (record: RewindRecord) => void;
+  /** Takes the last rewind's files back, once. `undefined`: nothing to redo. */
+  redoRewind: () => Promise<RedoneRewind | undefined>;
 }

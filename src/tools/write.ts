@@ -3,13 +3,17 @@ import { dirname } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe";
 import { hashContent, type FileStateStore } from "../core/file-state";
-import type { Tool, ToolDescription, ToolResult } from "../core/types";
+import { countRedactedPlaceholders } from "../core/secret-redact";
+import type { Tool, ToolDescription, ToolPreview, ToolResult } from "../core/types";
+import { buildPatchDiff } from "./unified-diff";
 import { errnoCode, errorMessage } from "../shared/errors";
 import {
   capDiffText,
+  diffSide,
   errorResult,
   fileStateProblem,
   looksBinary,
+  MAX_DIFF_BYTES,
   recordOwnWrite,
   resolvePath,
   StaleFileError,
@@ -27,7 +31,7 @@ const schema = Type.Object({
   content: Type.String({ description: "Full file content (UTF-8). Replaces any existing content." }),
 });
 
-export function createWriteTool(options: { cwd: string; fileState?: FileStateStore }): Tool {
+export function createWriteTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number }): Tool {
   return {
     name: "write",
     description:
@@ -40,6 +44,30 @@ export function createWriteTool(options: { cwd: string; fileState?: FileStateSto
       const bytes = v.ok ? Buffer.byteLength(v.value.content, "utf8") : 0;
       const { shown, detail } = summaryPath(resource);
       return { action: "write", resource, summary: `Write ${bytes} bytes to ${shown}`, ...(detail ? { detail } : {}) };
+    },
+    async preview(params, _signal, redact): Promise<ToolPreview | undefined> {
+      const v = validate("write", schema, params);
+      if (!v.ok) return undefined;
+      const abs = resolvePath(options.cwd, v.value.path);
+      // Whatever the old side is (large, binary, unreadable as text), the new content is always shown.
+      let old: { text: string; note?: string } = { text: "" };
+      let created = false;
+      try {
+        const s = await stat(abs);
+        if (s.isDirectory()) return undefined;
+        old =
+          s.size > MAX_DIFF_BYTES
+            ? { text: "", note: `(the current file, ${s.size} bytes, is too large to compare)` }
+            : diffSide(await readFile(abs));
+      } catch (e) {
+        if (errnoCode(e) !== "ENOENT") return undefined;
+        created = true;
+      }
+      const d = buildPatchDiff([{ label: abs, oldText: old.text, newText: v.value.content, created, note: old.note }], {
+        maxLines: options.diffPreviewLines,
+        redact,
+      });
+      return { diff: d.diff, files: [abs], truncated: d.truncated };
     },
     async execute(_id, params): Promise<ToolResult> {
       const v = validate("write", schema, params);
@@ -77,6 +105,9 @@ export function createWriteTool(options: { cwd: string; fileState?: FileStateSto
           }
         } catch (e) {
           if (errnoCode(e) !== "ENOENT") return errorResult(`Cannot write ${abs}: ${errorMessage(e)}`);
+        }
+        if (countRedactedPlaceholders(v.value.content) > countRedactedPlaceholders(previousText ?? "")) {
+          return errorResult(`Refused to write a new [REDACTED:...] placeholder into ${abs}; provide the real content instead.`);
         }
         try {
           await mkdir(dirname(abs), { recursive: true });

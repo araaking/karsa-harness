@@ -4,11 +4,13 @@
 import { parseArgs } from "node:util";
 import { DEFAULT_MODE, permissionsPath } from "../../config";
 import type { ToolCallInfo } from "../../core";
-import { createFileRuleStore, explain, policyContext, repoMayRunPrograms, type Explanation } from "../../permissions";
+import { createFileRuleStore, explain, policyContext, repoFacts, type Explanation } from "../../permissions";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { ASK_USER_TOOL, createTools } from "../../tools";
 import { loadCliConfig, parsePermissionMode, parseSessionMode } from "../session/config-loader";
+import { modeRestriction } from "../session/session-modes";
 import { CliError, type CliDeps } from "../deps";
+import { instructionFileReader } from "../session/session-gate";
 import { filterToolsForMode, resolveFolderTrust } from "../session/session-toolset";
 
 export const PERM_HELP = `Usage: karsa perm test [options] "<command>"
@@ -17,7 +19,7 @@ Says whether Karsa would run this shell command in this folder, ask first, or de
 The command is not run and nothing is changed.
 
 Options:
-      --mode <m>        minimal, standard or parallel (default: [mode] default of the config)
+      --mode <m>        minimal, standard, parallel or a [modes.<name>] (default: [mode] default)
       --permission <m>  strict, ask, auto-edit or auto (default: [permissions] default_mode)
       --allow <x>       As in \`karsa run\`: a tool name, or a bash command prefix (repeatable)
   -h, --help            Show this help
@@ -58,10 +60,10 @@ export async function permCommand(args: string[], deps: CliDeps): Promise<number
   if (sub !== "test" || command === undefined || command.trim() === "" || extra.length > 0) {
     throw new CliError('usage: karsa perm test "<command>" (quote the command). See `karsa perm --help`.', 2);
   }
-  const flagMode = parseSessionMode(values.mode);
   const flagPermission = parsePermissionMode(values.permission);
 
   const { config, home } = await loadCliConfig(deps);
+  const flagMode = parseSessionMode(values.mode, config.modes);
   const warn = (m: string) => void deps.stderr.write(`warning: ${stripTerminalControls(m)}\n`);
   const cwd = deps.cwd;
   const mode = flagMode ?? config.mode?.default ?? DEFAULT_MODE.default;
@@ -96,9 +98,10 @@ export async function permCommand(args: string[], deps: CliDeps): Promise<number
       defaultAllowTools: new Set(),
       knownTools: new Set([...tools.map((t) => t.name), ASK_USER_TOOL]),
       getPermissionMode: () => permissionMode,
+      instructionFiles: instructionFileReader(cwd, config.instructions.files, deps.homedir),
     });
-    const unsafeRepo = await repoMayRunPrograms(call, cwd, trust.trusted);
-    decision = explain(call, unsafeRepo ? { ...ctx, repoExecConfig: true } : ctx);
+    const customMode = modeRestriction(config.modes, mode);
+    decision = explain(call, { ...ctx, ...(await repoFacts(call, cwd, trust.trusted)), ...(customMode ? { customMode } : {}) });
   }
   deps.stdout.write(report(decision));
   return EXIT_CODES[decision.verdict.kind];

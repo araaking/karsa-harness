@@ -447,6 +447,7 @@ describe("karsa update", () => {
       stderr: (l) => err.push(l),
       exec: (cmd, args) => {
         calls.push(`${cmd} ${args.join(" ")}`);
+        if (args.includes("--abbrev-ref")) return { status: 0, stdout: "main\n", stderr: "" };
         if (args[0] === "rev-parse") return { status: 0, stdout: revCalls++ === 0 ? "aaa1111\n" : "bbb2222\n", stderr: "" };
         if (args[0] === "status") return { status: 0, stdout: "", stderr: "" };
         return { status: 0, stdout: "Updating aaa1111..bbb2222\n", stderr: "" };
@@ -462,7 +463,7 @@ describe("karsa update", () => {
       repoRoot: fakeRepo,
       stdout: (l) => out.push(l),
       stderr: (l) => err.push(l),
-      exec: (_cmd, args) => ({ status: 0, stdout: args[0] === "rev-parse" ? "bbb2222\n" : "", stderr: "" }),
+      exec: (_cmd, args) => ({ status: 0, stdout: args.includes("--abbrev-ref") ? "main\n" : args[0] === "rev-parse" ? "bbb2222\n" : "", stderr: "" }),
     });
     expect(same).toBe(0);
     expect(out.join("\n")).toContain("Already up to date (bbb2222).");
@@ -506,11 +507,12 @@ describe("slash command completion and picker", () => {
     // Shift+Tab cycles permission mode right from the composer bar.
     stdin.write("\x1b[Z");
     await waitFor(() => buf.includes("Permission mode: auto-edit"));
-    // No Enter pressed: typing "/" alone must immediately show the dropdown below the bottom rule.
+    // No Enter pressed: typing "/" alone must immediately show the dropdown below the bottom rule. The
+    // list is longer than the menu, so it shows the first commands and the position counter.
     stdin.write("/");
-    await waitFor(() => buf.includes("/compact") && buf.includes("/help") && buf.includes("Show this help"));
+    await waitFor(() => buf.includes("/compact") && /1\/\d+/.test(buf));
     stdin.write("help");
-    await waitFor(() => buf.includes("❯") && buf.includes("/help"));
+    await waitFor(() => buf.includes("❯") && buf.includes("/help") && buf.includes("Show this help"));
     stdin.write("\r");
     await waitFor(() => buf.includes("Commands") && buf.includes("Shortcuts: Shift+Tab"));
     stdin.write("/exit\r");

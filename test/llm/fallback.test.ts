@@ -218,3 +218,66 @@ describe("fallback and cancel", () => {
     expect((ev as { error: string }).error).toContain("57 s");
   });
 });
+
+/** A client whose stream yields `before` and then throws (an SDK or socket error that is no event). */
+class Throwing implements LlmClient {
+  calls = 0;
+  constructor(
+    private readonly failure: Error,
+    private readonly before: StreamEvent[] = [],
+    private readonly beforeThrow?: () => void,
+  ) {}
+  stream(): AsyncIterable<StreamEvent> {
+    this.calls++;
+    const { before, failure, beforeThrow } = this;
+    return (async function* () {
+      for (const e of before) yield e;
+      beforeThrow?.();
+      throw failure;
+    })();
+  }
+}
+
+describe("a client that throws instead of yielding an error (F1-20)", () => {
+  test("before any content: the next entry answers", async () => {
+    const primary = new Throwing(new Error("socket hang up"));
+    const backup = new Scripted(() => [done("from backup")]);
+    const evs = await collect(createFallbackLlmClient([{ client: primary }, { client: backup, model: "b" }]));
+    expect(evs.map((e) => e.type)).toEqual(["done"]);
+    expect([primary.calls, backup.calls]).toEqual([1, 1]);
+  });
+
+  test("before any content with no other entry: its message is the error", async () => {
+    const evs = await collect(createFallbackLlmClient([{ client: new Throwing(new Error("socket hang up")) }]));
+    expect(evs).toEqual([err("socket hang up")]);
+  });
+
+  test("a fatal one surfaces and no other entry is tried", async () => {
+    const backup = new Scripted(() => [done("never")]);
+    const client = createFallbackLlmClient([{ client: new Throwing(new Error("401 Unauthorized")) }, { client: backup, model: "b" }]);
+    expect(await collect(client)).toEqual([err("401 Unauthorized")]);
+    expect(backup.calls).toBe(0);
+  });
+
+  test("after content: the error is reported and nothing is restarted", async () => {
+    const primary = new Throwing(new Error("connection reset"), [{ type: "text_delta", text: "partial " }]);
+    const backup = new Scripted(() => [done("never")]);
+    const evs = await collect(createFallbackLlmClient([{ client: primary }, { client: backup, model: "b" }]));
+    expect(evs).toEqual([{ type: "text_delta", text: "partial " }, err("connection reset")]);
+    expect(backup.calls).toBe(0);
+  });
+
+  test("because of a cancel: nothing is yielded and it counts as no failure", async () => {
+    const ctl = new AbortController();
+    const primary = new Throwing(new Error("aborted"), [], () => ctl.abort());
+    const backup = new Scripted(() => [done("never")]);
+    const client = createFallbackLlmClient([{ client: primary }, { client: backup, model: "b" }], { failureThreshold: 1 });
+    const evs: StreamEvent[] = [];
+    for await (const ev of client.stream(req(), ctl.signal)) evs.push(ev);
+    expect(evs).toEqual([]);
+    expect(backup.calls).toBe(0);
+    // Not cooling down: the next request starts with the primary again.
+    await collect(client);
+    expect(primary.calls).toBe(2);
+  });
+});

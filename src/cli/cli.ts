@@ -27,6 +27,9 @@ Commands:
   trust       Trust this folder's AGENTS.md and project skills (karsa trust [--revoke] [folder])
   skills      List, add, remove skills, or undo curator snapshots (karsa skills list|add|remove)
   mcp         Manage MCP servers in config.toml (karsa mcp list|add|remove|enable|disable)
+  eval        Run offline replay or live evaluation cases (karsa eval <dir> --replay|--live)
+  estop       Engage or inspect the emergency stop switch (karsa estop [status|resume])
+  schedule    Run due scheduled jobs or inspect schedule status (karsa schedule tick|status)
   update      Pull the latest Karsa updates and sync dependencies (karsa update [--check])
 
 Options:
@@ -55,7 +58,8 @@ const COMMANDS: Record<string, () => Promise<CommandEntry>> = {
   },
   sessions: async () => {
     const m = await import("./commands/sessions");
-    return { run: m.sessionsCommand, help: m.SESSIONS_HELP };
+    const startChat: Command = async (args, deps) => (await import("./frontends/chat/chat")).chatCommand(args, deps);
+    return { run: (args, deps) => m.sessionsCommand(args, deps, startChat), help: m.SESSIONS_HELP };
   },
   run: async () => {
     const m = await import("./commands/run");
@@ -97,6 +101,18 @@ const COMMANDS: Record<string, () => Promise<CommandEntry>> = {
     const m = await import("./commands/mcp");
     return { run: m.mcpCommand, help: m.MCP_HELP };
   },
+  eval: async () => {
+    const m = await import("./commands/eval");
+    return { run: m.evalCommand, help: m.EVAL_HELP };
+  },
+  estop: async () => {
+    const m = await import("./commands/estop");
+    return { run: m.estopCommand, help: m.ESTOP_HELP };
+  },
+  schedule: async () => {
+    const m = await import("./commands/schedule");
+    return { run: m.scheduleCommand, help: m.SCHEDULE_HELP };
+  },
   update: async () => {
     const m = await import("./commands/update");
     return { run: m.updateCommand, help: m.UPDATE_HELP };
@@ -125,7 +141,7 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   try {
     const home = resolveHome(deps.env, deps.homedir ?? homedir());
     const [env, entry] = await Promise.all([mergeHomeEnv(home, deps.env), COMMANDS[first]!()]);
-    return await entry.run(rest, env === deps.env ? deps : { ...deps, env });
+    return await entry.run(rest, env === deps.env ? deps : { ...deps, env, shellEnv: deps.env });
   } catch (e) {
     if (e instanceof CliError) {
       deps.stderr.write(`error: ${e.message}\n`);

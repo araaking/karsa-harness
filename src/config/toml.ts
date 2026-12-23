@@ -1,17 +1,9 @@
 // Reading TOML tables: the config errors and the typed getters that name the offending key.
 
 import { isEnvVarName } from "../shared/env-name";
+import { ConfigError } from "../shared/errors";
 
-/** A problem with the config; `key` names the offending key (for example `llm.model`). */
-export class ConfigError extends Error {
-  constructor(
-    message: string,
-    readonly key?: string,
-  ) {
-    super(message);
-    this.name = "ConfigError";
-  }
-}
+export { ConfigError };
 
 export class ConfigNotFoundError extends ConfigError {
   constructor(readonly path: string) {

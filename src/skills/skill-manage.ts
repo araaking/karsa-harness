@@ -17,7 +17,7 @@ import {
 } from "./discover";
 import { parseFrontmatter } from "../shared/frontmatter";
 import { isFile, isSymlink, readHead, resolveInSkill } from "./files";
-import { checkImportHost, createGuardedFetch, defaultLookup, type HostLookup, type ImportFetch } from "./netguard";
+import { beforeAbort, checkImportHost, createGuardedFetch, defaultLookup, type HostLookup, type ImportFetch } from "./netguard";
 import { deletionMarker, markPendingDeletion, pendingSkillsDir } from "./pending";
 import { errorResult, looksBinary, textResult, validate } from "./util";
 
@@ -81,16 +81,6 @@ function snippet(text: string, max: number): string {
   const last = t.charCodeAt(end - 1);
   if (last >= 0xd800 && last <= 0xdbff) end--;
   return `${t.slice(0, end)}…`;
-}
-
-/** `work`, but rejects when `signal` aborts even if the fetch or the body ignores it. */
-function beforeAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 function countMatches(haystack: string, needle: string): number {

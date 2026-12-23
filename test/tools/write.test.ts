@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createFileStateStore } from "../../src/core/file-state";
+import { createEditTool } from "../../src/tools/edit";
 import { createReadTool } from "../../src/tools/read";
 import { createWriteTool } from "../../src/tools/write";
 import { makeTmp, textOf } from "./helpers";
@@ -123,5 +124,132 @@ describe("write", () => {
       await tool.execute("1", { path: "c.txt", content: "a" });
       expect((await tool.execute("2", { path: "c.txt", content: "b" })).isError).toBeUndefined();
     });
+  });
+});
+
+describe("partial reads (IMP-05)", () => {
+  const body = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+  const setup = async (content = body) => {
+    const fileState = createFileStateStore();
+    const path = join(tmp.dir, "p.txt");
+    await writeFile(path, content);
+    const reader = createReadTool({ cwd: tmp.dir, fileState });
+    const writer = createWriteTool({ cwd: tmp.dir, fileState });
+    const editor = createEditTool({ cwd: tmp.dir, fileState });
+    return {
+      path,
+      read: (args: { offset?: number; limit?: number } = {}) => reader.execute("r", { path, ...args }),
+      write: () => writer.execute("w", { path, content: "new\n" }),
+      edit: (oldText: string, newText: string) => editor.execute("e", { path, oldText, newText }),
+    };
+  };
+  const expectPartial = async (s: Awaited<ReturnType<typeof setup>>, content = body) => {
+    const r = await s.write();
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("only read in part");
+    expect(r.details).toMatchObject({ reason: "file_state", status: "partial" });
+    expect(await readFile(s.path, "utf8")).toBe(content);
+  };
+
+  test("a read with limit does not allow an overwrite", async () => {
+    const s = await setup();
+    await s.read({ limit: 3 });
+    await expectPartial(s);
+  });
+
+  test("a read that starts past line 1 does not allow an overwrite", async () => {
+    const s = await setup();
+    await s.read({ offset: 2 });
+    await expectPartial(s);
+  });
+
+  test("reads that together cover the whole file allow an overwrite, in either order", async () => {
+    for (const windows of [
+      [{ limit: 4 }, { offset: 5 }],
+      [{ offset: 5 }, { limit: 4 }],
+    ]) {
+      const s = await setup();
+      for (const w of windows) await s.read(w);
+      expect((await s.write()).isError).toBeUndefined();
+    }
+  });
+
+  test("a gap between two reads keeps the file partial", async () => {
+    const s = await setup();
+    await s.read({ limit: 4 });
+    await s.read({ offset: 6 });
+    await expectPartial(s);
+  });
+
+  test("lines read before the file changed do not count for the new text", async () => {
+    const s = await setup();
+    await s.read({ limit: 4 });
+    const changed = body.replace("line 1\n", "line one\n");
+    await writeFile(s.path, changed);
+    await s.read({ offset: 5 });
+    await expectPartial(s, changed);
+  });
+
+  test("a narrower read of a file already seen whole changes nothing", async () => {
+    const s = await setup();
+    await s.read();
+    await s.read({ limit: 2 });
+    expect((await s.write()).isError).toBeUndefined();
+  });
+
+  test("a read past the end shows nothing and records nothing", async () => {
+    const s = await setup();
+    await s.read({ offset: 50 });
+    const r = await s.edit("line 1\n", "x\n");
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("you have not read it");
+  });
+
+  test("a line too long to be shown whole leaves the file partial", async () => {
+    const long = `${"a".repeat(60 * 1024)}\n`;
+    const s = await setup(long);
+    await s.read();
+    await expectPartial(s, long);
+  });
+
+  test("edit is allowed after a partial read and does not turn it into a full one", async () => {
+    const s = await setup();
+    await s.read({ limit: 2 });
+    expect((await s.edit("line 2", "line two")).isError).toBeUndefined();
+    expect((await s.edit("line two", "LINE 2")).isError).toBeUndefined();
+    await expectPartial(s, body.replace("line 2", "LINE 2"));
+    await s.read();
+    expect((await s.write()).isError).toBeUndefined();
+  });
+
+  test("an edit of a file seen whole keeps it that way", async () => {
+    const s = await setup();
+    await s.read();
+    expect((await s.edit("line 2", "line two")).isError).toBeUndefined();
+    expect((await s.write()).isError).toBeUndefined();
+  });
+
+  test("an empty file and a file the agent wrote itself are seen whole", async () => {
+    const empty = await setup("");
+    await empty.read();
+    expect((await empty.write()).isError).toBeUndefined();
+    const created = createWriteTool({ cwd: tmp.dir, fileState: createFileStateStore() });
+    await created.execute("1", { path: "own.txt", content: body });
+    expect((await created.execute("2", { path: "own.txt", content: "b" })).isError).toBeUndefined();
+  });
+});
+
+// F1-11 AC3: a masked value must not be written back over the real one.
+describe("write refuses a new redaction placeholder", () => {
+  test("over an existing file and in a new one; nothing is written", async () => {
+    await writeFile(join(tmp.dir, "f.txt"), "key = real\n");
+    const tool = createWriteTool({ cwd: tmp.dir });
+    for (const [path, marker] of [["f.txt", "[REDACTED:API_KEY]"], ["new.txt", "[REDACTED:api_key]"], ["new.txt", "[REDACTED]"]] as const) {
+      const r = await tool.execute("1", { path, content: `key = ${marker}\n` });
+      expect([path, marker, r.isError]).toEqual([path, marker, true]);
+      expect(textOf(r)).toContain("placeholder");
+    }
+    expect(await readFile(join(tmp.dir, "f.txt"), "utf8")).toBe("key = real\n");
+    expect(await readdir(tmp.dir)).toEqual(["f.txt"]);
   });
 });

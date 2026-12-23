@@ -7,10 +7,12 @@ import { delimiter, extname, isAbsolute, join } from "node:path";
 import { configPath, loadConfig, resolveHome, type Config } from "../../config";
 import { estimateToolSpecsTokens } from "../../core";
 import { memoryConfigOptions, type Check } from "../../memory";
+import { detectSandbox, sandboxInstallHint } from "../../shared/sandbox";
 import { createTools, isShFallback, resolveShell, SH_FALLBACK_WARNING } from "../../tools";
 import { errorMessage, type CliDeps } from "../deps";
 import { loadModelRegistry, pendingRegistryRefresh, registryCacheExists } from "../store/models-cache";
 import { makeMemoryProvider } from "../session/config-loader";
+import { serverFolders } from "../session/session-toolset";
 
 export const DOCTOR_HELP = `Usage: karsa doctor
 
@@ -104,6 +106,16 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
     add("shell", "fail", errorMessage(e));
   }
 
+  const sandboxMode = config?.sandbox?.mode ?? "off";
+  if (sandboxMode !== "off") {
+    const platform = (deps.platform ?? process.platform) as NodeJS.Platform;
+    const launcher = detectSandbox(platform, deps.env.PATH ?? "");
+    const set = `[sandbox] mode = "${sandboxMode}"`;
+    if (launcher) add("sandbox", "pass", `${launcher} is installed (${set}); not tried out here`);
+    else if (sandboxMode === "require") add("sandbox", "fail", `${set} but there is none: bash is refused. ${sandboxInstallHint(platform)}`);
+    else add("sandbox", "warn", `${set} but there is none: bash runs unsandboxed. ${sandboxInstallHint(platform)}`);
+  }
+
   try {
     const builtins = createTools({ cwd: deps.cwd, outputsDir: join(home, "sessions") });
     add(
@@ -156,7 +168,7 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
   } else {
     try {
       const provider = makeMemoryProvider(deps, config);
-      const results = await provider.doctor();
+      const results = await provider.doctor({ cwd: deps.cwd, folders: serverFolders(deps, home) });
       if (results.length === 0) add("memory", "skip", `provider ${provider.name} has no checks`);
       for (const r of results) add(`memory/${r.name}`, r.status, r.detail);
     } catch (e) {

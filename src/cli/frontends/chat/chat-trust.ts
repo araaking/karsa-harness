@@ -1,7 +1,8 @@
 // The "Folder access" question for a folder that has project files and no trust decision yet.
 
+import { homedir } from "node:os";
 import { isFolderTrusted, setFolderTrusted } from "../../../config";
-import { findGitRoot } from "../../../prompt";
+import { findTrustRoot } from "../../../prompt";
 import { stripTerminalControls } from "../../../shared/terminal-text";
 import type { ChatUi } from "./chat-ui";
 import { errorMessage } from "../../deps";
@@ -20,16 +21,18 @@ export function createFolderTrustPrompt(ui: ChatUi, home: string): FolderTrustPr
   const untrustedSkippedRoots = new Set<string>();
   const ask = async (targetCwd: string): Promise<"ok" | "exit" | "interrupt"> => {
     if (!ui.rawTty || deps.env.KARSA_TRUST_PROJECT === "1") return "ok";
-    const root = findGitRoot(targetCwd) ?? targetCwd;
+    const userHome = deps.homedir ?? homedir();
+    const root = findTrustRoot(targetCwd, userHome);
     if (promptedTrustRoots.has(root)) return "ok";
     if (isFolderTrusted(home, root, deps.platform)) return "ok";
-    const found = inspectProjectTrustFiles(targetCwd);
+    const found = inspectProjectTrustFiles(targetCwd, userHome);
     if (!found.any) return "ok";
     promptedTrustRoots.add(root);
     const itemsFound: string[] = [];
     if (found.instructions) itemsFound.push("AGENTS.md");
     if (found.rules) itemsFound.push(".agents/rules");
     if (found.skills) itemsFound.push(".agents/skills");
+    if (found.commands) itemsFound.push(".agents/commands");
     if (found.mcp) itemsFound.push(".agents/mcp.toml");
     const listed =
       itemsFound.length > 1

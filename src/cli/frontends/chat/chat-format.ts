@@ -1,12 +1,12 @@
 // Short texts the chat shows about folders, ages and resumed messages.
 
-import { basename, dirname } from "node:path";
+import { basename, dirname, sep } from "node:path";
 import type { Message } from "../../../core";
 import { stripTerminalControlsMultiline } from "../../../shared/terminal-text";
 
 export function shortCwd(cwd: string, home?: string): string {
   let shown = cwd;
-  if (home && cwd.startsWith(home)) shown = `~${cwd.slice(home.length)}`;
+  if (home && (cwd === home || cwd.startsWith(home + sep))) shown = `~${cwd.slice(home.length)}`;
   if (shown.length <= 44) return shown;
   const leaf = basename(shown);
   const parent = basename(dirname(shown));
@@ -31,7 +31,7 @@ export function previewResumedMessages(messages: readonly Message[], limit = 4):
     const joined = m.content
       .filter((c): c is { type: "text"; text: string } => c.type === "text")
       .map((c) => c.text)
-      .filter((t) => !t.startsWith("<environment>") && !t.startsWith("<skills>") && !t.startsWith("<project_instructions>") && !t.startsWith("<memory"))
+      .filter((t) => !t.startsWith("<environment>") && !t.startsWith("<skills>") && !t.startsWith("<project_instructions") && !t.startsWith("<memory"))
       .join(" ");
     // A summary of compacted or handed-off history is not something the user typed.
     const said = joined.startsWith("<compaction>") ? "(summary of earlier work)" : joined;

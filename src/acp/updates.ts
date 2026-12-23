@@ -7,6 +7,8 @@
 // Every call that was announced is closed (`failed` if nothing better is known) before a turn ends.
 
 import { contextTokens, type AgentEvent, type Tool, type ToolResult, type Usage } from "../core";
+import { isRecord } from "../shared/is-record";
+import { stripTerminalControlsMultiline } from "../shared/terminal-text";
 import { callLocations, callTitle, describeCall, isReadOnlyTool, toolKind, type ToolKind } from "./tool-meta";
 
 export interface SessionUpdate {
@@ -45,6 +47,10 @@ export interface TranslatorOptions {
    * `plan_update`/`plan_removed`). Without it, plans MUST go out as the sticky `plan` update.
    */
   clientAdvertisesPlan?: boolean;
+  /** The client advertised `session.compaction`; without it no `compaction_update` may be sent. */
+  clientAdvertisesCompaction?: boolean;
+  /** The client advertised `session.notices`; without it no `notice` may be sent. */
+  clientAdvertisesNotices?: boolean;
 }
 
 interface CallState extends ToolCallSnapshot {
@@ -54,10 +60,6 @@ interface CallState extends ToolCallSnapshot {
 
 function textOf(result: ToolResult): string {
   return result.content.map((c) => (c.type === "text" ? c.text : "")).join("");
-}
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** The typed ACP diff item(s) from a tool result's `details.diff`/`details.diffs` (edit/write). */
@@ -116,6 +118,9 @@ export function toolContent(text: string): { type: "content"; content: { type: "
   return text === "" ? [] : [{ type: "content", content: textBlock(text) }];
 }
 
+/** Longest `title` of a notice; the whole text goes into `description` when it does not fit. */
+const NOTICE_TITLE_CHARS = 100;
+
 export const UNFINISHED_CALL_TEXT = "The model's response ended before this call could run.";
 
 export class TurnTranslator {
@@ -137,8 +142,7 @@ export class TurnTranslator {
           }
         } else if (event.delta.type === "thinking_delta") {
           // Thought chunks go out only when thinking was explicitly opted into (config or the
-          // client's own `thinking` config option) — never by default. plan/compaction updates
-          // are standard v1 kinds sent as-is; `notice` is never sent. (See PLAN v0.4.)
+          // client's own `thinking` config option) — never by default.
           if (this.opts.showThinking === true && event.delta.text !== "") {
             await this.send({ sessionUpdate: "agent_thought_chunk", content: textBlock(event.delta.text) });
           }
@@ -157,7 +161,11 @@ export class TurnTranslator {
         await this.complete(event.toolCallId, event.toolName, event.result, event.isError);
         break;
       case "compaction":
-        await this.send({ sessionUpdate: "compaction_update", status: "completed" });
+        if (this.opts.clientAdvertisesCompaction === true) {
+          // The id must never be used again in this session, also not by a later process that
+          // resumes it, so it is random rather than a counter.
+          await this.send({ sessionUpdate: "compaction_update", compactionId: crypto.randomUUID(), status: "completed" });
+        }
         break;
       case "turn_end":
       case "agent_end":
@@ -249,6 +257,15 @@ export class TurnTranslator {
     }
     const merged = [...this.plans.values()].flat();
     await this.send({ sessionUpdate: "plan", entries: merged });
+  }
+
+  /** A warning as a `notice` update, for a client that advertised them. */
+  async notice(message: string): Promise<void> {
+    const text = stripTerminalControlsMultiline(message).trim();
+    if (this.opts.clientAdvertisesNotices !== true || text === "") return;
+    const line = text.split("\n")[0]!;
+    const title = line.length > NOTICE_TITLE_CHARS ? `${line.slice(0, NOTICE_TITLE_CHARS - 3)}...` : line;
+    await this.send({ sessionUpdate: "notice", severity: "warning", title, ...(title !== text ? { description: text } : {}) });
   }
 
   /** `usage_update` for the last model call; nothing when the context window is unknown. */

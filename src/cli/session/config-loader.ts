@@ -2,7 +2,7 @@
 // front-ends can use them without pulling in the whole session graph.
 
 import { homedir } from "node:os";
-import { configPath, loadConfig, MODES, PERMISSION_MODES, resolveHome, type Config, type PermissionMode, type SessionModeName } from "../../config";
+import { configPath, findMode, loadConfig, modeNames, PERMISSION_MODES, resolveHome, type Config, type PermissionMode, type SessionModeName } from "../../config";
 import { createMemoryProvider, memoryConfigOptions, type MemoryProvider } from "../../memory";
 import { CliError, errorMessage, type CliDeps } from "../deps";
 import type { LoadedConfig } from "./session-types";
@@ -30,12 +30,13 @@ export function makeMemoryProvider(deps: CliDeps, config: Config): MemoryProvide
 }
 
 /** Validates a `--mode` flag value; `undefined` stays undefined (config default applies). */
-export function parseSessionMode(value: string | undefined): SessionModeName | undefined {
+export function parseSessionMode(value: string | undefined, modes: Config["modes"]): SessionModeName | undefined {
   if (value === undefined) return undefined;
-  if (!(MODES as readonly string[]).includes(value)) {
-    throw new CliError(`--mode must be one of: ${MODES.join(", ")} (got "${value}").`, 2);
+  const mode = findMode(modes, value);
+  if (mode === undefined) {
+    throw new CliError(`--mode must be one of: ${modeNames(modes).join(", ")} (got "${value}").`, 2);
   }
-  return value as SessionModeName;
+  return mode;
 }
 
 /** Validates a `--permission` flag value; `undefined` stays undefined (config default applies). */

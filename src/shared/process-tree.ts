@@ -149,3 +149,61 @@ export async function terminateTree(pid: number, graceMs: number): Promise<void>
   for (const child of tree.slice(1)) if (isPidAlive(child)) signalPid(child, "SIGKILL");
   await waitUntilGone(AFTER_KILL_WAIT_MS);
 }
+
+/** What ending its server takes of a library's stdio transport. */
+export interface ServerTransport {
+  /** The server's pid while the transport holds it, else null. */
+  readonly pid: number | null;
+  close(): Promise<void>;
+}
+
+/**
+ * The close function of a server a library started for us (an MCP transport), ending everything the server
+ * started too. Call it before the library uses `transport`: the tree is listed in front of the first close
+ * of the transport, because the library also closes it by itself (a failed handshake) and forgets the pid,
+ * and once a launcher ends, its children cannot be found through it.
+ *
+ * The function runs `closeClient`, force-ends the tree when that takes longer than `graceMs`, then ends
+ * whatever is left of it. Without a `transport` (a remote server) only the time limit applies. It never
+ * throws, and later calls return the first promise.
+ */
+export function treeCloser(
+  transport: ServerTransport | undefined,
+  closeClient: () => Promise<unknown>,
+  graceMs: number,
+): () => Promise<void> {
+  let listed: Promise<number[]> | undefined;
+  const processes = (): Promise<number[]> =>
+    (listed ??= (async () => {
+      const pid = transport?.pid;
+      return pid ? [pid, ...(await descendantPids(pid))] : [];
+    })());
+  if (transport) {
+    const closeTransport = transport.close.bind(transport);
+    transport.close = async () => {
+      await processes();
+      await closeTransport();
+    };
+  }
+
+  let closing: Promise<void> | undefined;
+  return () =>
+    (closing ??= (async () => {
+      const tree = await processes();
+      const pid = tree[0];
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const killer = new Promise<void>((resolve) => {
+        killTimer = setTimeout(() => {
+          // Awaited: a fire-and-forget kill races process exit and can orphan the server.
+          if (pid) void terminateTree(pid, graceMs).then(resolve, resolve);
+          else resolve();
+        }, graceMs);
+      });
+      try {
+        await Promise.race([closeClient().catch(() => {}), killer]);
+      } finally {
+        if (killTimer) clearTimeout(killTimer);
+      }
+      await Promise.all(tree.filter(isPidAlive).map((p) => terminateTree(p, graceMs)));
+    })());
+}

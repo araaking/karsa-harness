@@ -22,7 +22,8 @@ function fakeClone(failures: number) {
   let head = "aaaaaaa";
   const exec: ExecFn = (cmd, args) => {
     const ok = (stdout = "") => ({ status: 0, stdout, stderr: "" });
-    if (args[0] === "rev-parse") return ok(`${head}\n`);
+    // Real git answers `--abbrev-ref` with the branch name, not a hash: update only runs on main.
+    if (args[0] === "rev-parse") return ok(args.includes("--abbrev-ref") ? "main\n" : `${head}\n`);
     if (args[0] === "status") {
       statusArgs.push(args);
       return ok();
@@ -57,6 +58,18 @@ describe("karsa update", () => {
     const third = await update(clone.exec);
     expect(third.out).toContain("Already up to date");
     expect(clone.installs).toHaveLength(2);
+  });
+
+  test.each(["feature/x", "HEAD"])("on branch %s it stops without pulling (F1-21)", async (branch) => {
+    const calls: string[] = [];
+    const exec: ExecFn = (_cmd, args) => {
+      calls.push(args[0]!);
+      const stdout = args.includes("--abbrev-ref") ? `${branch}\n` : args[0] === "rev-parse" ? "aaaaaaa\n" : "";
+      return { status: 0, stdout, stderr: "" };
+    };
+    await expect(update(exec)).rejects.toThrow(/not "main".*git checkout main/s);
+    expect(calls).not.toContain("pull");
+    expect(calls).not.toContain("install");
   });
 
   test("untracked files are not counted, and the dev dependencies are mentioned", async () => {

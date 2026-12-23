@@ -2,6 +2,7 @@
 // (`host.runCommand`, or a whole typed line with `host.dispatchLine`). Built-in commands are marked
 // protected so markdown commands never shadow them.
 
+import { existsSync } from "node:fs";
 import { parseSlashInput, type SlashInput } from "./commands";
 
 export interface CommandResult {
@@ -31,6 +32,8 @@ export interface CommandMeta {
   argumentHint?: string;
   /** Built-in commands cannot be overwritten by user/project markdown commands. */
   builtin?: boolean;
+  /** May run while a turn is running: it only reads, or flips a setting the running loop reads live. */
+  midTurn?: boolean;
 }
 
 export interface ListedCommand {
@@ -40,18 +43,24 @@ export interface ListedCommand {
   builtin: boolean;
 }
 
-export type CommandHandler = (args: string) => CommandResult | Promise<CommandResult>;
+export interface CommandContext {
+  /** Aborted when the user gives up on the command (Ctrl+C). */
+  signal?: AbortSignal;
+}
+
+export type CommandHandler = (args: string, context?: CommandContext) => CommandResult | Promise<CommandResult>;
 
 export interface CommandRegistry {
   register(name: string, handler: CommandHandler, meta?: CommandMeta): boolean;
   has(name: string): boolean;
+  runsMidTurn(name: string): boolean;
   names(): string[];
   list(): ListedCommand[];
-  run(name: string, args: string): Promise<CommandResult>;
+  run(name: string, args: string, context?: CommandContext): Promise<CommandResult>;
 }
 
 export function createCommandRegistry(): CommandRegistry {
-  const handlers = new Map<string, { handler: CommandHandler; meta: ListedCommand }>();
+  const handlers = new Map<string, { handler: CommandHandler; meta: ListedCommand; midTurn: boolean }>();
   const key = (name: string) => name.replace(/^\//, "").toLowerCase();
   return {
     register(name, handler, meta = {}) {
@@ -60,6 +69,7 @@ export function createCommandRegistry(): CommandRegistry {
       if (existing?.meta.builtin && !meta.builtin) return false;
       handlers.set(k, {
         handler,
+        midTurn: meta.midTurn === true,
         meta: {
           name: k,
           description: meta.description ?? "",
@@ -70,25 +80,40 @@ export function createCommandRegistry(): CommandRegistry {
       return true;
     },
     has: (name) => handlers.has(key(name)),
+    runsMidTurn: (name) => handlers.get(key(name))?.midTurn === true,
     names: () => [...handlers.keys()].sort(),
     list: () => [...handlers.values()].map((v) => v.meta).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
-    async run(name, args) {
+    async run(name, args, context) {
       const entry = handlers.get(key(name));
       if (!entry) return { handled: false };
-      return entry.handler(args);
+      return entry.handler(args, context);
     },
   };
 }
 
 /** The one slash pipeline: parse the line, look the command up, run it. */
-export async function dispatchLine(registry: CommandRegistry, text: string): Promise<Dispatched> {
+export async function dispatchLine(registry: CommandRegistry, text: string, context?: CommandContext): Promise<Dispatched> {
   const slash = parseSlashInput(text);
   if (slash === undefined) return { kind: "unknown" };
-  const result = await registry.run(slash.name, slash.args);
+  const result = await registry.run(slash.name, slash.args, context);
   if (!result.handled) return { kind: "unknown", slash };
   if (result.exit) return { kind: "exit", output: result.output ?? "" };
   if (result.prompt !== undefined) return { kind: "prompt", text: result.prompt };
   return { kind: "output", output: result.output ?? "" };
+}
+
+/**
+ * The slash pipeline for a line typed while a turn runs. `unknown` means plain text, to steer the turn
+ * with. A command line never does that: it runs (`midTurn` commands) or is answered with a refusal.
+ */
+export async function dispatchMidTurn(registry: CommandRegistry, text: string): Promise<Dispatched> {
+  const slash = parseSlashInput(text);
+  if (slash === undefined) return { kind: "unknown" };
+  if (registry.runsMidTurn(slash.name)) return dispatchLine(registry, text);
+  if (registry.has(slash.name)) return { kind: "output", output: `/${slash.name} is available after the current turn.` };
+  // `/tmp is full` is a remark about a folder, not a command.
+  if (existsSync(`/${slash.raw}`)) return { kind: "unknown", slash };
+  return { kind: "output", output: `Unknown command /${slash.raw}: it was not sent to the model.` };
 }
 
 /** A command handler that refuses arguments. */

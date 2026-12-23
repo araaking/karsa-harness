@@ -1,8 +1,9 @@
+import { join, resolve } from "node:path";
 import { errorMessage } from "../shared/errors";
 import { createNoneProvider, createNoneSession } from "./none";
 import type { MemoryProvider, MemorySession, StartContext } from "./types";
 
-export type { Check, MemoryProvider, MemorySession, SetupIO, SetupOptions, StartContext } from "./types";
+export type { Check, MemoryProvider, MemorySession, ServerFolders, SetupIO, SetupOptions, StartContext } from "./types";
 export { createNoneProvider, createNoneSession } from "./none";
 
 /** Stands in for a provider until it is first used, so an unused one (and the MCP SDK) is never loaded. */
@@ -12,7 +13,7 @@ function lazyProvider(name: string, load: () => Promise<MemoryProvider>): Memory
   return {
     name,
     setup: async (io, opts) => (await real()).setup(io, opts),
-    doctor: async () => (await real()).doctor(),
+    doctor: async (at) => (await real()).doctor(at),
     start: async (ctx) => (await real()).start(ctx),
   };
 }
@@ -46,8 +47,28 @@ const settingTypes = {
     recall_budget_tokens: "number",
     directive_capture: "boolean",
   },
-  mcp: { command: "string", args: "strings", env: "table", context_tool: "string", tool_prefix: "string" },
+  mcp: { command: "string", args: "strings", env: "table", context_tool: "string", tool_prefix: "string", cwd: "cwd" },
 } as const;
+
+/**
+ * The folders on this machine that hold memory data, whichever provider is active: what the OS sandbox
+ * hides from commands. The home `[memory.ingatan] env` or the environment names (read as the server reads
+ * it: `~` expanded, relative to the folder it starts in), and the default one, which other tools may use.
+ */
+export function memoryDataDirs(at: {
+  settings: Readonly<Record<string, Record<string, unknown>>>;
+  env: Readonly<Record<string, string | undefined>>;
+  userHome: string;
+  cwd: string;
+}): string[] {
+  const table = at.settings.ingatan?.env as Record<string, unknown> | undefined;
+  const configured = table?.INGATAN_HOME ?? at.env.INGATAN_HOME;
+  const named = typeof configured === "string" ? configured.trim() : "";
+  const fallback = join(at.userHome, ".ingatan");
+  if (named === "") return [fallback];
+  const expanded = named === "~" || named.startsWith("~/") ? join(at.userHome, named.slice(1)) : named;
+  return [...new Set([resolve(at.cwd, expanded), fallback])];
+}
 
 /** What `loadConfig` and `parseConfig` need to know about memory providers. */
 export const memoryConfigOptions = { defaultMemoryProvider: defaultMemoryProviderName, memoryKeys: settingTypes };

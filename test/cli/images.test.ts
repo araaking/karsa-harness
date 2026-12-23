@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, realpath, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runCli } from "../../src/cli";
@@ -276,5 +277,147 @@ describe("image size limit for the configured provider chain", () => {
     expect(imageByteLimitForConfig(llm("anthropic"))).toBe(5 * 1024 * 1024);
     expect(imageByteLimitForConfig(llm("openai-compat"))).toBe(20 * 1024 * 1024);
     expect(imageByteLimitForConfig(llm("openai-compat", [{ provider: "anthropic" }]))).toBe(5 * 1024 * 1024);
+  });
+});
+
+describe("image tokens anywhere in the line (BUG-64)", () => {
+  let sb: Sandbox;
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const image = { type: "image", data: PNG.toString("base64"), mediaType: "image/png" };
+  const text = (t: string) => ({ type: "text", text: t });
+  beforeEach(async () => {
+    sb = await makeSandbox();
+    await writeTestConfig(sb);
+    for (const name of ["a.png", "b.png", "my shot.png"]) await Bun.write(join(sb.cwd, name), PNG);
+  });
+  afterEach(async () => {
+    await sb.cleanup();
+  });
+
+  /** What one chat line sends to the model (after the context blocks), and what the chat printed. */
+  async function send(line: string, parts: number) {
+    const h = makeHarness(sb, { turns: [textReply("ok")], stdin: scriptedStdin([line, "/exit"]) });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    const content = h.llm.requests[0]!.messages[0]!.content as { type: string }[];
+    return { content: content.slice(-parts), images: content.filter((c) => c.type === "image").length, out: h.out.text() };
+  }
+
+  test("an image after typed text is sent as an image, with the text", async () => {
+    const got = await send(`apa yang salah image:${join(sb.cwd, "a.png")}`, 2);
+    expect(got.content).toEqual([text("apa yang salah"), image] as never);
+    expect(got.images).toBe(1);
+  });
+
+  test("two pasted images give two image blocks", async () => {
+    const got = await send("image:a.png image:b.png ", 3);
+    expect(got.content).toEqual([image, image, text("What is in these images?")] as never);
+    expect(got.images).toBe(2);
+  });
+
+  test("text and images keep their order, quoted paths and punctuation included", async () => {
+    const got = await send('before image:a.png between image:"my shot.png" after image:b.png?', 7);
+    expect(got.content).toEqual([text("before"), image, text("between"), image, text("after"), image, text("?")] as never);
+  });
+
+  test("a dragged path followed by a pasted image sends both", async () => {
+    const got = await send(`${join(sb.cwd, "a.png")} compare image:b.png`, 3);
+    expect(got.content).toEqual([image, text("compare"), image] as never);
+  });
+
+  test("a space after a leading image: still works, and the rest of the line is kept as typed", async () => {
+    const got = await send("image: a.png is this image: fine", 2);
+    expect(got.content).toEqual([image, text("is this image: fine")] as never);
+  });
+
+  test("a later token that names no file stays text, and the chat says so", async () => {
+    const got = await send("why does image:nope.png break", 1);
+    expect(got.content).toEqual([text("why does image:nope.png break")] as never);
+    expect(got.images).toBe(0);
+    expect(got.out).toContain("No image file at nope.png");
+  });
+});
+
+describe("what an image: token may attach", () => {
+  let sb: Sandbox;
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const DENY = '[[permissions.rules]]\naction = "read"\nresource = "*private*"\neffect = "deny"\n';
+  beforeEach(async () => {
+    sb = await makeSandbox();
+    await writeTestConfig(sb, { extra: DENY });
+    for (const name of ["a.png", "b.png", "secrets.png", "private.png", ".git/x.png"]) await Bun.write(join(sb.cwd, name), PNG);
+    await Bun.write(join(sb.cwd, "image.png"), "API_KEY=not an image at all");
+  });
+  afterEach(async () => {
+    await sb.cleanup();
+  });
+
+  /** One chat line; `shown` is what was on screen when the model was called. */
+  async function chat(line: string, env: Record<string, string> = {}) {
+    let shown = "";
+    const h = makeHarness(sb, {
+      env,
+      turns: [
+        async function* () {
+          shown = h.out.text();
+          yield* textReply("model-reply");
+        },
+      ],
+      stdin: scriptedStdin([line, "/exit"]),
+    });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    return { out: h.out.text(), calls: h.llm.calls, shown, sent: JSON.stringify(h.llm.requests[0]?.messages ?? []) };
+  }
+
+  async function refused(line: string, why: string, env: Record<string, string> = {}): Promise<void> {
+    const got = await chat(line, env);
+    expect(got.calls).toBe(0);
+    expect(got.out).toContain("Could not send the image");
+    expect(got.out).toContain(why);
+    expect(got.out).not.toContain("Attaching image");
+  }
+
+  test("a file that is not an image is not attached, whatever its name", async () => {
+    await refused("look at image:image.png", "unsupported or corrupt image data");
+    await refused("image:a.png image:image.png", "unsupported or corrupt"); // nor is the rest sent without it
+  });
+
+  test("a secret-looking file is never attached, however it is named in the line", async () => {
+    for (const line of ["see image:secrets.png", "image:secrets.png", "secrets.png", `${join(sb.cwd, "secrets.png")} look`]) {
+      await refused(line, "secret");
+    }
+  });
+
+  test("nor is one in .git, or one a read rule denies", async () => {
+    await refused("see image:.git/x.png", "protected");
+    await refused("see image:private.png", "denied");
+  });
+
+  test.skipIf(process.platform === "win32")("nor is one reached through a link", async () => {
+    await symlink(join(sb.cwd, "secrets.png"), join(sb.cwd, "shot.png"));
+    await refused("see image:shot.png", "secret");
+    await mkdir(join(sb.cwd, "pics"), { recursive: true });
+    await symlink(join(sb.cwd, ".git", "x.png"), join(sb.cwd, "pics", "y.png"));
+    await refused("see image:pics/y.png", "protected");
+  });
+
+  test("a clipboard paste inside Karsa's data folder is attached; the rest of that folder is not", async () => {
+    const home = join(sb.root, ".karsa");
+    await Bun.write(join(home, "config.toml"), configToml());
+    const paste = join(home, "sessions", "p", "20261209T100000_x", "outputs", "paste-1-abcd.png");
+    await Bun.write(paste, PNG);
+    await Bun.write(join(home, "logo.png"), PNG);
+    const got = await chat(`what is image:${paste} `, { KARSA_HOME: home });
+    expect(got.calls).toBe(1);
+    expect(got.sent).toContain(PNG.toString("base64"));
+    await refused(`what is image:${join(home, "logo.png")}`, "protected", { KARSA_HOME: home });
+  });
+
+  test("every attached file is named before the message is sent", async () => {
+    const got = await chat("compare image:a.png with image:b.png");
+    expect(got.calls).toBe(1);
+    for (const name of ["a.png", "b.png"]) {
+      expect(got.shown).toContain(`Attaching image: ${await realpath(join(sb.cwd, name))} (1 KB)`);
+    }
+    expect(got.shown).not.toContain("model-reply");
   });
 });

@@ -2,6 +2,7 @@
 // slash pipeline of the session host.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
@@ -190,6 +191,89 @@ describe("typing while a turn runs", () => {
 
 const write = (id: string, path: string, content: string) => ({ id, name: "write", args: { path, content } });
 
+describe("slash commands typed while a turn runs (BUG-57)", () => {
+  const write = toolCallTurn([{ id: "w1", name: "write", args: { path: "mid.txt", content: "x" } }]);
+  const sent = (requests: LlmRequest[]) => JSON.stringify(requests.map((r) => r.messages));
+
+  /** Types `line` while the first model call is held, then lets that call ask for a write. */
+  async function midTurn(line: string, answer: string, events = write) {
+    const held = heldTurn(events);
+    const chat = await startChat({ turns: [held.turn, textReply("turn over")] });
+    await chat.seen("Ask anything");
+    chat.type("go\r");
+    await waitFor(() => chat.h.llm.calls === 1, "the model call");
+    chat.type(`${line}\r`);
+    await chat.seen(answer);
+    return { chat, release: held.release };
+  }
+  async function finish(chat: Awaited<ReturnType<typeof startChat>>) {
+    await chat.idle("turn over");
+    chat.type("/exit\r");
+    expect(await chat.done).toBe(0);
+  }
+
+  test("/plan on takes effect in the running turn and is not sent to the model", async () => {
+    const { chat, release } = await midTurn("/plan on", "Plan mode enabled");
+    release();
+    await finish(chat);
+    expect(existsSync(join(sb.cwd, "mid.txt"))).toBe(false);
+    expect(sent(chat.h.llm.requests)).not.toContain("/plan on");
+    expect(chat.tty.text()).not.toContain("(steer queued)");
+  });
+
+  test("/perm auto-edit takes effect in the running turn and is not sent to the model", async () => {
+    const { chat, release } = await midTurn("/perm auto-edit", "Permission mode set to auto-edit");
+    release();
+    await finish(chat); // "ask" mode would have stopped at a permission question
+    expect(existsSync(join(sb.cwd, "mid.txt"))).toBe(true);
+    expect(sent(chat.h.llm.requests)).not.toContain("/perm");
+  });
+
+  test("/perm without a mode lists the modes instead of opening the picker", async () => {
+    const { chat, release } = await midTurn("/perm", "Set with: /perm");
+    chat.type("/plan on\r"); // the steer input still reads lines
+    await chat.seen("Plan mode enabled");
+    release();
+    await finish(chat);
+    expect(sent(chat.h.llm.requests)).not.toContain("/perm");
+  });
+
+  test("other commands are refused with a message; /queue without text shows its usage", async () => {
+    const { chat, release } = await midTurn("/compact keep it", "/compact is available after the current turn");
+    chat.type("/permission strict\r");
+    await chat.seen("Unknown command /permission");
+    chat.type("/queue\r");
+    await chat.seen("Usage: /queue <message>");
+    chat.type("/plan on\r");
+    await chat.seen("Plan mode enabled");
+    release();
+    await finish(chat);
+    const all = sent(chat.h.llm.requests);
+    for (const line of ["/compact", "/permission", "/queue"]) expect(all).not.toContain(line);
+    expect(chat.h.llm.calls).toBe(2);
+  });
+
+  test("/queue, /help and /dequeue work mid-turn", async () => {
+    const { chat, release } = await midTurn("/queue say more", "(follow-up queued)", textReply("turn over"));
+    chat.type("/help\r");
+    await chat.seen("Show this help");
+    chat.type("/dequeue\r");
+    await chat.seen("Cleared 1 queued follow-up(s).");
+    release();
+    await finish(chat);
+    expect(chat.h.llm.calls).toBe(1);
+    expect(sent(chat.h.llm.requests)).not.toContain("say more");
+  });
+
+  test("a line that starts with a real path is still steering text", async () => {
+    const { chat, release } = await midTurn("/tmp is nearly full", "(steer queued)", textReply("noted"));
+    release();
+    await waitFor(() => chat.h.llm.calls === 2, "the next call");
+    expect(userTexts(chat.h.llm.requests[1]!)).toContain("/tmp is nearly full");
+    await finish(chat);
+  });
+});
+
 describe("/diff and the change line", () => {
   test("/diff shows the last prompt's changes, /diff all every prompt's; secrets never show", async () => {
     await Bun.write(join(sb.cwd, "kept.txt"), "before\n");
@@ -279,6 +363,18 @@ describe("/handoff", () => {
     expect(JSON.parse(log.split("\n")[0]!).parentId).toBe("sess0001");
   });
 
+  test("the handed-off session is sent the project instructions with its first prompt (BUG-47)", async () => {
+    await Bun.write(join(sb.cwd, "AGENTS.md"), "HANDOFF-RULE-MARKER\n");
+    const h = makeHarness(sb, {
+      turns: [textReply("first answer"), textReply("THE-BRIEF"), textReply("continuing")],
+      stdin: scriptedStdin(["start", "/handoff", "go on", "/exit"]),
+    });
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    const next = userTexts(h.llm.requests[2]!);
+    expect(next.join("").split("HANDOFF-RULE-MARKER")).toHaveLength(2);
+    expect(next.some((t) => t.startsWith("<environment>"))).toBe(true);
+  });
+
   test("its cost is in the spend ledger, and a reached cap refuses it and /compact", async () => {
     const extra = `[limits]\nmax_cost_usd_per_day = 1.5\n[pricing."fake-model"]\ninput = 1\noutput = 2`;
     await writeTestConfig(sb, { extra, contextWindow: 10_000_000 });
@@ -326,7 +422,10 @@ describe("one slash pipeline", () => {
       transport: { notice: () => {} },
       features: { checkpoints: false, review: false, steering: false },
     });
-    expect(host.commands.names()).toEqual(["compact", "plan"]);
+    // Every front end shares the other host commands; the checkpoint ones are missing.
+    const names = host.commands.names();
+    expect(names).toEqual(expect.arrayContaining(["compact", "context", "effort", "mode", "model", "plan"]));
+    for (const name of ["undo", "checkpoints", "diff", "rewind"]) expect(names).not.toContain(name);
     expect(await host.dispatchLine("/plan on")).toEqual({ kind: "output", output: expect.stringContaining("enabled") });
     expect(await host.dispatchLine("/diff")).toEqual({ kind: "unknown", slash: { name: "diff", raw: "diff", args: "" } });
     expect(await host.dispatchLine("/etc/hosts is odd")).toEqual({ kind: "unknown" });

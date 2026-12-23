@@ -1,11 +1,12 @@
-// Can `git` run a program that this repository itself chose? Asked before a git command is allowed
-// without a prompt in a folder the user has not trusted. Only reads: no command used here runs a hook,
-// an fsmonitor, a filter or a diff driver.
+// What the permission gate has to ask `git` about a repository before a git command is allowed without
+// a prompt: can it run a program the repository itself chose, and does it track secret-looking files?
+// Only reads: no command used here runs a hook, an fsmonitor, a filter or a diff driver.
 
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { isSecretPath } from "../core";
 import { errorMessage } from "../shared/errors";
 
 const TIMEOUT_MS = 3_000;
@@ -71,5 +72,15 @@ export async function inspectRepoConfig(cwd: string): Promise<string | undefined
     return undefined;
   } catch (e) {
     return `the repository could not be inspected (${errorMessage(e).split("\n")[0]})`;
+  }
+}
+
+/** Is it certain that no tracked file of the repository around `cwd` looks like a secret? False when it cannot be told. */
+export async function tracksNoSecrets(cwd: string): Promise<boolean> {
+  try {
+    const tracked = await git(cwd, ["ls-files", "-z", "--recurse-submodules", "--", ":/"]);
+    return !tracked.split("\0").some((file) => isSecretPath(file));
+  } catch {
+    return false;
   }
 }

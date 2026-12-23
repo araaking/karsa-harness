@@ -1,7 +1,8 @@
 // Karsa's permission question <-> `session/request_permission`.
 
 import type { AskPermission, PermissionOutcome, PermissionRequest } from "../core";
-import { stripTerminalControlsMultiline } from "../shared/terminal-text";
+import { isRecord } from "../shared/is-record";
+import { revealInvisible, stripTerminalControlsMultiline } from "../shared/terminal-text";
 import type { Connection } from "./jsonrpc";
 import { toolContent, type ToolCallSnapshot } from "./updates";
 
@@ -16,7 +17,8 @@ export function permissionParams(sessionId: string, req: PermissionRequest, call
     sessionId,
     toolCall: {
       toolCallId: call.toolCallId,
-      title: call.title,
+      // The client's title comes from the tool, not from the gate's request.
+      title: revealInvisible(call.title),
       kind: call.kind,
       ...(req.detail !== undefined && req.detail !== ""
         ? { content: toolContent(stripTerminalControlsMultiline(req.detail)) }
@@ -27,16 +29,12 @@ export function permissionParams(sessionId: string, req: PermissionRequest, call
   };
 }
 
-function isObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 /**
  * The client's answer as a Karsa outcome. Only `selected` with the id of one of OUR options counts;
  * `cancelled`, an unknown option id and any other shape are `cancelled`, never an approval.
  */
 export function parsePermissionResponse(result: unknown, req: PermissionRequest): PermissionOutcome {
-  if (!isObject(result) || !isObject(result.outcome)) return CANCELLED;
+  if (!isRecord(result) || !isRecord(result.outcome)) return CANCELLED;
   const outcome = result.outcome;
   if (outcome.outcome !== "selected") return CANCELLED;
   const optionId = outcome.optionId;

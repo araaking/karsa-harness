@@ -10,12 +10,13 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { parseSessionFolder, resolveHome, sessionLogPath, sessionsRoot } from "../../config";
 import { stripTerminalControls } from "../../shared/terminal-text";
+import { parseAgeSpec, pruneSessions } from "../store/session-retention";
 import { formatListedSession, listStoredSessions } from "../store/session-list";
-import { chatCommand } from "../frontends/chat/chat";
 import { CliError, type CliDeps } from "../deps";
 import { branchStoredSession, loadSessionForChat, parseBranchAt } from "../store/session-store";
 
 export const SESSIONS_HELP = `Usage: karsa sessions [options]
+       karsa sessions prune --older-than <age> [--dry-run]
 
 Lists earlier sessions, newest first. With --resume or --branch it drops you into the chat.
 
@@ -29,7 +30,7 @@ Options:
       --at <seq>      With --branch: copy entries up to this seq instead of the whole log
       --search <text> Search session contents for words; ranked by hit count, with a snippet
       --model <id>    (with --resume/--branch) model for the chat
-      --mode <m>      (with --resume/--branch) minimal, standard or parallel
+      --mode <m>      (with --resume/--branch) minimal, standard, parallel or a [modes.<name>]
       --allow <x>     (with --resume/--branch) allow a tool or bash prefix, repeatable
       --allow-all     (with --resume/--branch) allow everything except irreversible tools
   -h, --help          Show this help
@@ -300,7 +301,43 @@ export function describeCoverage(c: SearchCoverage): string | undefined {
   return `searched ${c.searched} of ${c.total} sessions (skipped ${parts.join(", ")}); narrow the search with --cwd to cover more`;
 }
 
-export async function sessionsCommand(args: string[], deps: CliDeps): Promise<number> {
+/** `startChat` opens the chat for `--resume` and `--branch`; the router passes it (commands do not import front ends). */
+export async function sessionsCommand(
+  args: string[],
+  deps: CliDeps,
+  startChat: (args: string[], deps: CliDeps) => Promise<number>,
+): Promise<number> {
+  if (args[0] === "prune") {
+    const { values } = parseArgs({
+      args: args.slice(1),
+      options: {
+        "older-than": { type: "string" },
+        "dry-run": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+      allowPositionals: false,
+      strict: true,
+    });
+    if (values.help) {
+      deps.stdout.write(SESSIONS_HELP);
+      return 0;
+    }
+    const ageSpec = values["older-than"] ?? "";
+    const olderThanMs = parseAgeSpec(ageSpec);
+    if (olderThanMs === undefined) {
+      throw new CliError('Usage: karsa sessions prune --older-than <Nd|Nh|Nm> [--dry-run]', 2);
+    }
+    const home = resolveHome(deps.env, deps.homedir ?? homedir());
+    const res = pruneSessions({ home, olderThanMs, dryRun: values["dry-run"] === true, nowMs: deps.now() });
+    const mb = (res.bytes / (1024 * 1024)).toFixed(2);
+    const verb = values["dry-run"] ? "Would remove" : "Removed";
+    deps.stdout.write(
+      `${verb} ${values["dry-run"] ? res.candidates.length : res.removed} session(s) (${mb} MiB)` +
+        (res.skippedLocked > 0 ? `; skipped ${res.skippedLocked} active/locked` : "") +
+        ".\n",
+    );
+    return 0;
+  }
   const { values } = parseArgs({ args, options: SESSIONS_OPTIONS, allowPositionals: false, strict: true });
   if (values.help) {
     deps.stdout.write(SESSIONS_HELP);
@@ -325,10 +362,10 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
     throw new CliError("--model, --mode, --allow and --allow-all only apply together with --resume or --branch.", 2);
   }
   if (values.resume !== undefined) {
-    return chatCommand(["--resume", values.resume, ...forward], deps);
+    return startChat(["--resume", values.resume, ...forward], deps);
   }
   if (values.branch !== undefined) {
-    const source = await loadSessionForChat(home, deps.cwd, values.branch);
+    const source = await loadSessionForChat(home, deps.cwd, values.branch, out);
     const atSeq = parseBranchAt(values.at, source.replay.lastSeq);
     const branched = await branchStoredSession(home, source, {
       newId: deps.newSessionId?.() ?? randomUUID().slice(0, 8),
@@ -339,7 +376,7 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
       `Branched ${source.replay.header.id} -> ${branched.replay.header.id} ` +
         `(copied up to seq ${branched.replay.header.branchFromSeq ?? 0}; log: ${branched.logPath})`,
     );
-    return chatCommand(["--resume", branched.replay.header.id, ...forward], deps);
+    return startChat(["--resume", branched.replay.header.id, ...forward], deps);
   }
   if (values.at !== undefined) throw new CliError("--at only makes sense together with --branch.", 2);
 
@@ -360,7 +397,7 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
     if (note !== undefined) void deps.stderr.write(`${note}\n`);
     if (hits.length === 0) out(`No sessions match "${values.search}".`);
     for (const h of hits) {
-      out(`${h.sessionId}  ${h.updatedAt}  ${h.cwd}  (${h.score} hit${h.score === 1 ? "" : "s"})`);
+      out(stripTerminalControls(`${h.sessionId}  ${h.updatedAt}  ${h.cwd}  (${h.score} hit${h.score === 1 ? "" : "s"})`));
       out(`  ${h.snippet}`);
     }
     return 0;
@@ -370,7 +407,7 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
     out(dir !== undefined ? `No sessions for ${dir} yet.` : "No sessions yet.");
     return 0;
   }
-  for (const s of page.sessions) out(formatListedSession(s));
+  for (const s of page.sessions) out(stripTerminalControls(formatListedSession(s)));
   if (page.hasMore) out("... more (raise --limit to see them)");
   return 0;
 }

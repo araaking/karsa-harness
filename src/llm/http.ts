@@ -2,6 +2,7 @@
 // Nothing here reads the environment; keys only ever arrive as arguments.
 
 import { errorMessage } from "../shared/errors";
+import { parseLenientJson } from "../shared/json-repair";
 import type { Content } from "./types";
 
 export interface FetchInit {
@@ -33,6 +34,9 @@ export const defaultSleep: SleepFn = (ms, signal) =>
     }, ms);
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+
+/** Sent in a request, never stored, where a failed tool result has no text of its own. */
+export const NO_ERROR_OUTPUT = "(no error output)";
 
 /** Replaces every occurrence of each secret in `text`, so a key can never reach an error message. */
 export function redact(text: string, secrets: readonly string[]): string {
@@ -85,7 +89,7 @@ export async function describeHttpErrorInfo(
 }
 
 /** Parses accumulated tool-call argument JSON. Empty text means "no arguments". */
-export function parseToolArgs(raw: string): { args: unknown; argsError?: string } {
+export function parseToolArgs(raw: string): { args: unknown; argsError?: string; repairs?: string[] } {
   if (raw.trim() === "") return { args: {} };
   try {
     const value: unknown = JSON.parse(raw);
@@ -94,6 +98,13 @@ export function parseToolArgs(raw: string): { args: unknown; argsError?: string 
     }
     return { args: value };
   } catch (e) {
+    const repaired = parseLenientJson(raw);
+    if (repaired) {
+      if (repaired.value === null || typeof repaired.value !== "object" || Array.isArray(repaired.value)) {
+        return { args: {}, argsError: "Tool arguments must be a JSON object" };
+      }
+      return { args: repaired.value, repairs: repaired.repairs };
+    }
     return { args: {}, argsError: `Invalid JSON in tool arguments: ${errorMessage(e)}` };
   }
 }

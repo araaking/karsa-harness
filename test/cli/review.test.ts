@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readdir } from "node:fs/promises";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { EXIT_REVIEW_NOTICE } from "../../src/cli/ui/notices";
@@ -314,6 +314,45 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
     expect(h.out.text()).not.toContain("Permission needed");
     expect(JSON.stringify(h.llm.requests[2]!.messages)).toContain("Unknown tool: write");
     expect(h.err.text()).not.toContain("[review:"); // nothing saved: silent
+  });
+
+  test("BUG-51: a review's read does not refresh what the chat has seen", async () => {
+    await writeTestConfig(sb, { memory: "fake", review: REVIEW_ON("memory_interval = 1\nskill_interval = 0\n") });
+    const notes = join(sb.cwd, "notes.md");
+    await writeFile(notes, "v1\n");
+    const stdin = openStdin();
+    const h = makeHarness(sb, {
+      memory: fakeMemory(),
+      stdin,
+      turns: [
+        toolCallTurn([{ id: "p1", name: "read", args: { path: "notes.md" } }]),
+        textReply("read it"),
+        // The review: the user edits the file first, then the reviewer reads the new text.
+        () =>
+          (async function* () {
+            await writeFile(notes, "user edit\n");
+            yield* toolCallTurn([{ id: "v1", name: "read", args: { path: "notes.md" } }]);
+          })(),
+        textReply("Nothing to save."),
+        toolCallTurn([{ id: "p2", name: "write", args: { path: "notes.md", content: "chat text\n" } }]),
+        textReply("done"),
+        textReply("Nothing to save."),
+        textReply("Nothing to save."),
+      ],
+    });
+    const done = runCli(["chat"], h.deps);
+    stdin.write("read notes.md\n");
+    await waitFor(() => h.llm.calls === 4, "the review to finish");
+    await Bun.sleep(30);
+    stdin.write("overwrite it\n");
+    await waitFor(() => h.out.text().includes("Permission needed"), "the permission question");
+    stdin.write("y\n");
+    await waitFor(() => h.llm.calls >= 6, "the answer to the write");
+    stdin.write("/exit\n");
+    expect(await done).toBe(0);
+    expect(JSON.stringify(h.llm.requests[3]!.messages)).toContain("user edit");
+    expect(JSON.stringify(h.llm.requests[5]!.messages)).toContain("changed on disk since you last read it");
+    expect(await readFile(notes, "utf8")).toBe("user edit\n");
   });
 
   test("at exit, one final review runs (and waits), with the notice on stderr", async () => {

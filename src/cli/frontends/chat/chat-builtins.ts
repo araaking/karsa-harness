@@ -43,7 +43,7 @@ export function registerChatBuiltins(scope: ChatScope): void {
       );
       return { handled: true, output: lines.join("\n") };
     }),
-    { description: "Show this help", builtin: true },
+    { description: "Show this help", builtin: true, midTurn: true },
   );
   host.commands.register(
     "dequeue",
@@ -51,14 +51,15 @@ export function registerChatBuiltins(scope: ChatScope): void {
       const n = agent.clearFollowUps();
       return { handled: true, output: n === 0 ? "No queued follow-ups." : `Cleared ${n} queued follow-up(s).` };
     }),
-    { description: "Cancel queued follow-up prompts", builtin: true },
+    { description: "Cancel queued follow-up prompts", builtin: true, midTurn: true },
   );
   host.commands.register(
     "perm",
     async (cmdArgs) => {
       const arg = cmdArgs.trim().toLowerCase();
       if (arg === "") {
-        if (!ui.rawTty) {
+        // Mid-turn the keyboard belongs to the steering line, and the reply is still streaming.
+        if (!ui.rawTty || agent.running) {
           const rows = PERMISSION_MODES.map(
             (m) => `  ${m === session.permissionMode ? "*" : " "} ${m.padEnd(10)} ${PERMISSION_MODE_DESC[m]}`,
           );
@@ -103,7 +104,7 @@ export function registerChatBuiltins(scope: ChatScope): void {
       session.setPermissionMode(next);
       return { handled: true, output: `Permission mode set to ${next} — ${PERMISSION_MODE_DESC[next]}.` };
     },
-    { description: "Switch permission mode", argumentHint: "[strict|ask|auto-edit|auto]", builtin: true },
+    { description: "Switch permission mode", argumentHint: "[strict|ask|auto-edit|auto]", builtin: true, midTurn: true },
   );
   host.commands.register(
     "paste",
@@ -132,6 +133,6 @@ export function registerChatBuiltins(scope: ChatScope): void {
       void host.followUp(cmdArgs).catch((e) => ui.warn(`queued follow-up failed: ${errorMessage(e)}`));
       return { handled: true, output: "(follow-up queued)" };
     },
-    { description: "Queue a follow-up prompt", argumentHint: "<text>", builtin: true },
+    { description: "Queue a follow-up prompt", argumentHint: "<text>", builtin: true, midTurn: true },
   );
 }

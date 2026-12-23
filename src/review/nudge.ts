@@ -2,7 +2,7 @@
 
 import type { StopReason } from "../core";
 
-export type ReviewKind = "memory" | "skill" | "combined" | "curate";
+export type ReviewKind = "memory" | "skill" | "combined" | "curate" | "flush";
 
 export interface NudgeOptions {
   /** User prompts between memory reviews; 0 turns memory review off. */
@@ -80,8 +80,9 @@ export class Nudges {
     return undefined;
   }
 
-  /** A review of this kind has started: its counters start over. (`curate` counts as skill.) */
+  /** A review of this kind has started: its counters start over. (`curate` counts as skill; `flush` leaves counters alone.) */
   consume(kind: ReviewKind): void {
+    if (kind === "flush") return;
     if (kind !== "skill" && kind !== "curate") this.memory = 0;
     if (kind !== "memory") this.skill = 0;
   }

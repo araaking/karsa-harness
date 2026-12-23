@@ -2,7 +2,7 @@
 
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
-import { findGitRoot } from "../../../prompt";
+import { findTrustRoot } from "../../../prompt";
 import { stripTerminalControls } from "../../../shared/terminal-text";
 import { formatListedSession, listStoredSessions } from "../../store/session-list";
 import { createChatAsk } from "./chat-ask";
@@ -45,7 +45,7 @@ async function startingSession(values: ChatValues, loaded: LoadedConfig, ui: Cha
     throw new CliError("Give either --branch or --resume, not both.", 2);
   }
   if (values.branch !== undefined) {
-    const source = await loadSessionForChat(loaded.home, deps.cwd, values.branch);
+    const source = await loadSessionForChat(loaded.home, deps.cwd, values.branch, ui.out);
     const atSeq = parseBranchAt(values.at, source.replay.lastSeq);
     const branched = await branchStoredSession(loaded.home, source, {
       newId: deps.newSessionId?.() ?? randomUUID().slice(0, 8),
@@ -57,7 +57,7 @@ async function startingSession(values: ChatValues, loaded: LoadedConfig, ui: Cha
   }
   if (values.resume === undefined) return undefined;
   if (values.at !== undefined) throw new CliError("--at only makes sense together with --branch.", 2);
-  return loadSessionForChat(loaded.home, deps.cwd, values.resume);
+  return loadSessionForChat(loaded.home, deps.cwd, values.resume, ui.out);
 }
 
 /** How long leaving during the start waits to close a session that is just about open. */
@@ -94,7 +94,7 @@ async function runChatSession(
   let renderer: ReturnType<typeof createRenderer> | undefined;
   const { ask, askUser } = createChatAsk(ui);
   const permissionMode = parsePermissionMode(values.permission);
-  const sessionMode = parseSessionMode(values.mode);
+  const sessionMode = parseSessionMode(values.mode, loaded.config.modes);
   // A session resumed from another folder runs in its own folder (tools, memory, rules).
   const cwd = resume?.replay.header.cwd || deps.cwd;
   const view: ComposerView = {
@@ -135,7 +135,7 @@ async function runChatSession(
       },
       features: { checkpoints: true, review: true, steering: true, notify: "terminal" },
     });
-    const scope: ChatScope = { ui, loaded, host, cwd, switchTo: undefined };
+    const scope: ChatScope = { ui, loaded, host, cwd, switchTo: undefined, command: undefined };
     registerChatBuiltins(scope);
     registerSessionCommands(scope);
     registerToolCommands(scope);
@@ -212,8 +212,9 @@ async function runChatSession(
   ui.breakLine = () => screen.breakLine();
   ui.onInterrupt = (signal) => {
     const stopping = signal === "SIGTERM" || signal === "SIGHUP";
-    const busy = agent.running;
-    if (busy) agent.abort();
+    const busy = agent.running || scope.command !== undefined;
+    if (agent.running) agent.abort();
+    scope.command?.abort();
     if (stopping || !busy) {
       ui.stopBySignal(stopping ? signal : "SIGINT");
       ui.releaseReader();
@@ -285,7 +286,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
         ui.exitCode = 130;
         break;
       }
-      const targetRoot = findGitRoot(targetCwd) ?? targetCwd;
+      const targetRoot = findTrustRoot(targetCwd, deps.homedir);
       const skippedTrustRoot = trust.skipped.has(targetRoot) ? targetRoot : undefined;
       ui.suppressUntrustedWarning = skippedTrustRoot !== undefined;
 

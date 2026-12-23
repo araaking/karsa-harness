@@ -2,17 +2,14 @@
 // and anything else is summarised as text (audio and binary resources are never inlined).
 
 import { MAX_IMAGE_BYTES_ANTHROPIC, sniffImage, type Content, type ToolResult } from "../core";
-
-function isObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
+import { isRecord } from "../shared/is-record";
 
 function size(data: unknown): string {
   return typeof data === "string" ? `${data.length} base64 characters` : "unknown size";
 }
 
 function partToText(part: unknown): string {
-  if (!isObject(part)) return `[unsupported content]`;
+  if (!isRecord(part)) return `[unsupported content]`;
   switch (part.type) {
     case "text":
       return typeof part.text === "string" ? part.text : "";
@@ -25,8 +22,8 @@ function partToText(part: unknown): string {
       return `[resource_link] ${String(part.name ?? "")} ${String(part.uri ?? "")}`.trimEnd();
     case "resource": {
       const r = part.resource;
-      if (isObject(r) && typeof r.text === "string") return r.text;
-      return `[resource ${isObject(r) ? String(r.uri ?? "") : ""}: binary content not shown]`.replace(" :", ":");
+      if (isRecord(r) && typeof r.text === "string") return r.text;
+      return `[resource ${isRecord(r) ? String(r.uri ?? "") : ""}: binary content not shown]`.replace(" :", ":");
     }
     default:
       return `[unsupported content: ${String(part.type)}]`;
@@ -38,7 +35,7 @@ function partToText(part: unknown): string {
  * only sent on when its bytes are a supported format within `maxImageBytes`.
  */
 export function mapCallResult(res: unknown, maxImageBytes: number = MAX_IMAGE_BYTES_ANTHROPIC): ToolResult {
-  const r = isObject(res) ? res : {};
+  const r = isRecord(res) ? res : {};
   const parts = Array.isArray(r.content) ? r.content : [];
   const content: Content[] = [];
   const pushText = (text: string): void => {
@@ -49,7 +46,7 @@ export function mapCallResult(res: unknown, maxImageBytes: number = MAX_IMAGE_BY
   };
   for (const part of parts) {
     if (
-      isObject(part) && part.type === "image" &&
+      isRecord(part) && part.type === "image" &&
       typeof part.data === "string" && part.data !== "" &&
       typeof part.mimeType === "string" && part.mimeType !== ""
     ) {
@@ -59,6 +56,11 @@ export function mapCallResult(res: unknown, maxImageBytes: number = MAX_IMAGE_BY
     } else {
       pushText(partToText(part));
     }
+  }
+  // Whitespace-only text is no text: left in, it would hide the fallbacks below.
+  for (let i = content.length - 1; i >= 0; i--) {
+    const c = content[i]!;
+    if (c.type === "text" && c.text.trim() === "") content.splice(i, 1);
   }
   if (content.length === 0 && r.structuredContent !== undefined) {
     try {

@@ -4,6 +4,7 @@
 // (legacy flat `cost.input`, newer nested `cost.text.input.price`); anything else
 // unrecognized is skipped per-model instead of failing the whole catalog.
 
+import { isRecord } from "../shared/is-record";
 import type { ModelPrice, PriceOverrides } from "./pricing";
 
 export interface RegistryModel {
@@ -12,10 +13,6 @@ export interface RegistryModel {
 }
 
 export type ModelRegistry = ReadonlyMap<string, RegistryModel>;
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 
 function num(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;

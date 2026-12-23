@@ -13,4 +13,6 @@ export interface ChatScope {
   cwd: string;
   /** Set by `/new` and `/resume`; the loop then leaves and the next session starts. */
   switchTo: StoredSession | "new" | undefined;
+  /** The slash command now running: Ctrl+C aborts it instead of leaving the chat. */
+  command: AbortController | undefined;
 }

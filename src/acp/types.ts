@@ -57,10 +57,12 @@ export interface AcpModel {
   name?: string;
 }
 
+/** A `SessionConfigOption` of ACP v1; only the `select` kind is used. `category` is a UX hint. */
 export interface ConfigOptionDef {
   id: string;
   name: string;
-  type: "enum";
+  type: "select";
+  category?: "mode" | "model" | "thought_level";
   currentValue: string;
   options: { value: string; name: string }[];
 }
@@ -79,8 +81,10 @@ export interface HostSession {
   contextWindow: number | undefined;
   /** Forward thinking deltas as `agent_thought_chunk` updates. */
   showThinking?: boolean;
-  /** Current session mode id (`minimal` | `standard` | `parallel`). */
+  /** Current session mode id (`minimal` | `standard` | `parallel`, or a custom one). */
   mode?: string;
+  /** The mode ids `session/set_mode` accepts, when there are more than the built-in ones. */
+  modeIds?: readonly string[];
   /** Current model id. */
   model?: string;
   /** Existing session title, if any. */
@@ -124,6 +128,11 @@ export interface OpenParams {
   additionalDirectories?: string[];
   /** Client-supplied system prompt (unstable ACP field); replaces the static one. */
   systemPrompt?: string;
+  /**
+   * A warning of this session. Sent as a `notice` update when the client advertised
+   * `session.notices` (else dropped here: the wiring layer also writes it to stderr).
+   */
+  onWarning?(message: string): void;
   /** Plan updates to forward as `plan` / `plan_update` notifications. */
   onPlan?(entries: PlanEntryUpdate[], planId?: string): void | Promise<void>;
 }

@@ -5,10 +5,13 @@ import { join } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { filterSecretEnv } from "../core/secret-env";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
+import { AGENT_SHELL_ENV } from "../shared/env-name";
 import { isGroupAlive, liveBashGroups, type LiveGroups } from "../shared/live-groups";
 import { killGroupNow } from "../shared/process-tree";
+import { isolateNetwork, wrapCommand, type SandboxKind, type SandboxPolicy } from "../shared/sandbox";
 import { stripTerminalControls } from "../shared/terminal-text";
 import { condenseOutput } from "./condense";
+import type { JobManager } from "./jobs";
 import { resolveShell, ShellNotFoundError } from "./shell";
 import { byteLength, MAX_BYTES, MAX_LINES, truncateMiddle, truncateMiddleSampled } from "./truncate";
 import { errorMessage } from "../shared/errors";
@@ -35,6 +38,18 @@ export interface BashToolOptions {
   liveGroups?: LiveGroups;
   /** Fold noisy output (progress rewrites, escape codes, repeated lines) before the model sees it. Default true. */
   condense?: boolean;
+  /** Optional background job manager (F2-06). */
+  jobManager?: JobManager;
+  /** Offers `background: true` (`[bash] background`; needs `jobManager`). Default false. */
+  background?: boolean;
+  /** A command that exceeds `timeout_s` goes on as a job of `jobManager` instead of being killed. */
+  promoteOnTimeout?: boolean;
+  /** Optional OS sandbox wrapper (F2-09). */
+  sandbox?: { kind: SandboxKind; policy: SandboxPolicy } | { refused: string };
+  /** The emergency stop (F2-09), read before every spawn. */
+  estop?: () => { halted?: string | undefined; network: boolean };
+  /** Cuts the network of an otherwise unsandboxed command while a network stop is on. */
+  netIsolation?: SandboxKind | undefined;
 }
 
 export interface BashDetails {
@@ -43,13 +58,21 @@ export interface BashDetails {
   outputPath: string;
   truncated: boolean;
   timedOut: boolean;
+  jobId?: string;
+  promoted?: boolean;
 }
 
-const schema = Type.Object({
+const baseParams = {
   command: Type.String({ minLength: 1, description: "Shell command to run with bash." }),
   timeout_s: Type.Optional(
     Type.Integer({ minimum: 1, description: "Timeout in seconds (capped by the configured maximum)." }),
   ),
+};
+/** Offered when `[bash] background` is off: the schema of a plain bash tool. */
+const schema = Type.Object(baseParams);
+const backgroundSchema = Type.Object({
+  ...baseParams,
+  background: Type.Optional(Type.Boolean({ description: "Run as a background job and return job_id immediately." })),
 });
 
 const COMMAND_ENV = "KARSA_BASH_COMMAND";
@@ -112,6 +135,11 @@ class OutputSampler {
     }
   }
 
+  /** What is held in memory: everything, or the head and tail of a long output. */
+  text(): string {
+    return this.head + this.tail;
+  }
+
   get lines(): number {
     return this.newlines + (this.lastChar === "" || this.lastChar === "\n" ? 0 : 1);
   }
@@ -140,13 +168,38 @@ export function createBashTool(options: BashToolOptions): Tool {
   const maxTimeout = Math.max(options.maxTimeoutS ?? 600, defaultTimeout);
   let shell: string | undefined;
 
+  /**
+   * How a shell argv is spawned right now: inside the sandbox, with the network cut by a network stop.
+   * A network stop that nothing can apply refuses the command instead (an emergency stop fails closed).
+   */
+  const confinement = (): { wrap: (argv: string[]) => string[]; networkIsolated: boolean } | { refused: string } => {
+    const cut = options.estop?.().network === true;
+    const box = options.sandbox && "kind" in options.sandbox ? options.sandbox : undefined;
+    if (box) {
+      const policy = cut ? { ...box.policy, network: false } : box.policy;
+      return { wrap: (argv) => wrapCommand(box.kind, argv, policy), networkIsolated: !policy.network };
+    }
+    const only = cut ? options.netIsolation : undefined;
+    if (only) return { wrap: (argv) => isolateNetwork(only, argv), networkIsolated: true };
+    if (cut) {
+      return {
+        refused:
+          "Emergency stop (network) is active and there is no OS sandbox (bubblewrap / sandbox-exec) to cut bash off from the network, so bash is refused. Run `karsa estop resume` in your own terminal to clear it.",
+      };
+    }
+    return { wrap: (argv) => argv, networkIsolated: false };
+  };
+
   return {
     name: "bash",
     description:
       `Run a shell command with bash in the working directory. stdout and stderr are combined. ` +
-      `Default timeout ${defaultTimeout}s (max ${maxTimeout}s via timeout_s); on timeout the whole process tree is killed. ` +
+      `Default timeout ${defaultTimeout}s (max ${maxTimeout}s via timeout_s); on timeout ` +
+      (options.promoteOnTimeout && options.jobManager
+        ? `the command goes on as a background job (manage it with the job tool). `
+        : `the whole process tree is killed. `) +
       `Output beyond ${MAX_LINES} lines or ${MAX_BYTES / 1024} KB is cut in the middle; the full output is saved to a file named in the result.`,
-    parameters: schema,
+    parameters: options.background && options.jobManager ? backgroundSchema : schema,
     describe(params): ToolDescription {
       const raw = (params as { command?: unknown } | null)?.command;
       const command = typeof raw === "string" ? raw : "";
@@ -158,7 +211,7 @@ export function createBashTool(options: BashToolOptions): Tool {
       return { action: "bash", resource: command, summary: `Run: ${shown}`, ...(shown !== command ? { detail: command } : {}) };
     },
     async execute(toolCallId, params, signal, onUpdate): Promise<ToolResult> {
-      const v = validate("bash", schema, params);
+      const v = validate("bash", backgroundSchema, params);
       if (!v.ok) return errorResult(v.error);
       const { command } = v.value;
       const timeoutS = Math.min(Math.max(v.value.timeout_s ?? defaultTimeout, 1), maxTimeout);
@@ -180,6 +233,36 @@ export function createBashTool(options: BashToolOptions): Tool {
         return errorResult(e instanceof ShellNotFoundError ? e.message : errorMessage(e));
       }
 
+      if (options.sandbox && "refused" in options.sandbox) {
+        return errorResult(options.sandbox.refused);
+      }
+      const halted = options.estop?.().halted;
+      if (halted !== undefined) return errorResult(halted);
+      const groups = options.liveGroups ?? liveBashGroups;
+      const baseEnv = { ...(options.baseEnv ?? process.env), [AGENT_SHELL_ENV]: "1" };
+
+      if (v.value.background) {
+        if (!options.background || !options.jobManager) {
+          return errorResult("Background bash jobs are disabled. Enable `[bash] background = true` in config.");
+        }
+        if (signal?.aborted) return errorResult("[interrupted]");
+        const how = confinement();
+        if ("refused" in how) return errorResult(how.refused);
+        const started = options.jobManager.start(command, {
+          cwd: options.cwd,
+          baseEnv,
+          ...(options.envPassthrough ? { envPassthrough: options.envPassthrough } : {}),
+          shellPath: shell,
+          liveGroups: groups,
+          ...how,
+        });
+        if (!started.ok) return errorResult(started.error);
+        return {
+          content: [{ type: "text", text: `Started background job ${started.id}. Use the \`job\` tool (status/output/wait/kill) to manage it.` }],
+          details: { jobId: started.id, background: true },
+        };
+      }
+
       const outputPath = join(options.outputsDir, `${safeFileName(toolCallId)}.txt`);
       try {
         await mkdir(options.outputsDir, { recursive: true, mode: 0o700 });
@@ -190,11 +273,12 @@ export function createBashTool(options: BashToolOptions): Tool {
       const finalize = async (
         sampler: OutputSampler,
         file: WriteStream | undefined,
-        info: { exitCode: number | null; durationS: number; timedOut: boolean; interrupted: boolean },
+        info: { exitCode: number | null; durationS: number; timedOut: boolean; interrupted: boolean; promotedTo?: string },
       ): Promise<ToolResult> => {
-        if (file && !file.destroyed) await new Promise<void>((done) => file.end(() => done()));
+        const promoted = info.promotedTo !== undefined; // the job keeps writing to the file
+        if (!promoted && file && !file.destroyed) await new Promise<void>((done) => file.end(() => done()));
         // Room for the marker is reserved inside truncateMiddle; the status line is one more line.
-        const failed = info.timedOut || info.interrupted || info.exitCode !== 0;
+        const failed = !promoted && (info.timedOut || info.interrupted || info.exitCode !== 0);
         const note = `[output condensed; full output: ${outputPath}]`;
         let condensed = false;
         const transform = (text: string, isEnd: boolean): string => {
@@ -206,7 +290,9 @@ export function createBashTool(options: BashToolOptions): Tool {
         // One line each for the condense note and the status.
         const cut = sampler.truncate(outputPath, MAX_LINES - 2, MAX_BYTES - 128 - byteLength(note), transform);
         const secs = info.durationS.toFixed(1);
-        const status = info.timedOut
+        const status = promoted
+          ? `[still running after ${timeoutS}s: promoted to background job ${info.promotedTo} (use the \`job\` tool: status/output/wait/kill); full output keeps going to ${outputPath}]`
+          : info.timedOut
           ? `[killed after ${timeoutS}s timeout]`
           : info.interrupted
             ? "[interrupted]"
@@ -221,6 +307,7 @@ export function createBashTool(options: BashToolOptions): Tool {
           outputPath,
           truncated: cut.truncated,
           timedOut: info.timedOut,
+          ...(promoted ? { jobId: info.promotedTo!, promoted: true } : {}),
         };
         return { content: [{ type: "text", text }], details, ...(failed ? { isError: true } : {}) };
       };
@@ -229,8 +316,10 @@ export function createBashTool(options: BashToolOptions): Tool {
       if (signal?.aborted) {
         return finalize(sampler, undefined, { exitCode: null, durationS: 0, timedOut: false, interrupted: true });
       }
+      const confined = confinement();
+      if ("refused" in confined) return errorResult(confined.refused);
 
-      const env = filterEnv(options.baseEnv ?? process.env, options.envPassthrough);
+      const env = filterEnv(baseEnv, options.envPassthrough);
       // Windows: the command travels in an environment variable. Passing it as an argument
       // was observed to lose backslashes in Git Bash (see report); an env value is byte-exact.
       // The variable is copied and removed before the command runs so it does not leak into
@@ -250,13 +339,13 @@ export function createBashTool(options: BashToolOptions): Tool {
         fileDead = true;
         resumeStreams();
       });
-      const groups = options.liveGroups ?? liveBashGroups;
 
       return new Promise<ToolResult>((resolve) => {
         const started = Date.now();
         let child: ChildProcess;
         try {
-          child = spawn(shell!, args, {
+          const spawnArgv = confined.wrap([shell!, ...args]);
+          child = spawn(spawnArgv[0]!, spawnArgv.slice(1), {
             cwd: options.cwd,
             env,
             windowsHide: true,
@@ -350,8 +439,10 @@ export function createBashTool(options: BashToolOptions): Tool {
           accept(decoders[idx]!.decode(chunk, { stream: true }));
           if (exited && !settled) armDrain();
         };
-        child.stdout?.on("data", onData(0));
-        child.stderr?.on("data", onData(1));
+        const onStdout = onData(0);
+        const onStderr = onData(1);
+        child.stdout?.on("data", onStdout);
+        child.stderr?.on("data", onStderr);
 
         const onAbort = () => {
           interrupted = true;
@@ -397,7 +488,7 @@ export function createBashTool(options: BashToolOptions): Tool {
           });
         };
 
-        child.on("error", (err) => {
+        const onError = (err: Error) => {
           if (settled) return;
           settled = true;
           clearTimeout(timeoutTimer);
@@ -407,24 +498,61 @@ export function createBashTool(options: BashToolOptions): Tool {
           if (!win && groupPid !== undefined) groups.remove(groupPid);
           file.end();
           resolve(errorResult(`Failed to start shell ${shell}: ${err.message}`));
-        });
+        };
+        child.on("error", onError);
         // The shell's own exit ends the call. Waiting for `close` would wait for every holder of the
         // pipes, including a background child (`cmd &`); a short drain collects what is still in flight.
-        child.on("exit", (code) => {
+        const onExit = (code: number | null) => {
           exited = true;
           exitCode = code;
           exitedAt = Date.now();
           armDrain();
-        });
-        child.on("close", (code) => {
+        };
+        child.on("exit", onExit);
+        const onClose = (code: number | null) => {
           // When the call already settled with survivors, `close` comes later, once the last background
           // holder of the pipes is gone: forget the group then, so an exit-time kill cannot hit a reused
           // pid. (No liveness probe here: an exited but not yet reaped child still counts as a member.)
           if (settled && !win && groupPid !== undefined) groups.remove(groupPid);
           finish(code ?? exitCode);
-        });
+        };
+        child.on("close", onClose);
+
+        /** `promote_on_timeout`: the running command goes on as a job, with the same spill file. */
+        const promote = (): boolean => {
+          if (!options.promoteOnTimeout || !options.jobManager || exited || settled) return false;
+          emit();
+          const job = options.jobManager.adopt({
+            command,
+            child,
+            output: sampler.text(),
+            decoders: [decoders[0]!, decoders[1]!],
+            onChunk: writeFile,
+            onDone: () => {
+              resumeStreams();
+              if (!file.destroyed) file.end();
+            },
+            outputPath,
+            networkIsolated: confined.networkIsolated,
+            liveGroups: groups,
+          });
+          if (!job.ok) return false; // no free job slot
+          // The job listens now; stop listening here.
+          settled = true;
+          clearTimeout(updateTimer);
+          signal?.removeEventListener("abort", onAbort);
+          child.stdout?.off("data", onStdout);
+          child.stderr?.off("data", onStderr);
+          child.off("error", onError);
+          child.off("exit", onExit);
+          child.off("close", onClose);
+          const durationS = (Date.now() - started) / 1000;
+          void finalize(sampler, file, { exitCode: null, durationS, timedOut: true, interrupted: false, promotedTo: job.id }).then(resolve);
+          return true;
+        };
 
         timeoutTimer = setTimeout(() => {
+          if (!interrupted && promote()) return;
           timedOut = true;
           stop();
         }, timeoutS * 1000);

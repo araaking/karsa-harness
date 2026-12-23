@@ -31,7 +31,8 @@ export interface RenderOptions {
   /** Cost of one model call; `undefined` means unknown. */
   costOf: (usage: Usage) => number | undefined;
   contextWindow?: number;
-  maxTurns: number;
+  /** Model calls one prompt may take; a function when a mode switch can change it. */
+  maxTurns: number | (() => number);
   maxCostUsd?: number;
   /** Shown at the end of the status line, for example "<provider>: acme / karsa". */
   memoryLabel?: string;
@@ -437,7 +438,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
         const sentence = explainStop(event.stopReason, {
           ...(event.detail !== undefined ? { detail: stripTerminalControlsMultiline(event.detail) } : {}),
           ...(event.error !== undefined ? { error: stripTerminalControlsMultiline(event.error) } : {}),
-          maxTurns: opts.maxTurns,
+          maxTurns: typeof opts.maxTurns === "function" ? opts.maxTurns() : opts.maxTurns,
           ...(opts.maxCostUsd !== undefined ? { maxCostUsd: opts.maxCostUsd } : {}),
         });
         if (sentence) line(red(pretty ? `  ! ${sentence}` : sentence));

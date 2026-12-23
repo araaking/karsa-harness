@@ -67,6 +67,19 @@ describe("scanner: passing samples", () => {
       expect(rulesFor(path, `import { x } from "${spec}";`)).toEqual(["cli-area"]);
     }
   });
+  test("commands import no front end; ui and store take only types from cli, and no memory (F2-19 e)", () => {
+    for (const [path, source] of [
+      ["src/cli/commands/sessions.ts", `import { chatCommand } from "../frontends/chat/chat";`],
+      ["src/cli/store/session-store.ts", `import { CliError } from "../deps";`],
+      ["src/cli/ui/io.ts", `export { errorMessage } from "../deps";`],
+      ["src/cli/ui/io.ts", `import type { SetupIO } from "../../memory";`],
+      ["src/cli/store/a.ts", `import { x } from "../../memory";`],
+    ] as const) {
+      expect(rulesFor(path, source)).toEqual(["cli-area"]);
+    }
+    clean("src/cli/store/env-file.ts", `import type { Env } from "../deps";\nimport { CliError } from "../../shared/errors";`);
+    clean("src/cli/session/session.ts", `import { CliError } from "../deps";\nimport { x } from "../../memory";`);
+  });
   test("ingatan is allowed in memory/ingatan and memory/index.ts", () => {
     clean("src/memory/ingatan/mcp.ts", `const n = "ingatan";`);
     clean("src/memory/index.ts", `// Ingatan registry`);

@@ -75,6 +75,12 @@ describe("env-file helpers", () => {
     await expect(saveEnvVar(sb.home, "BAD_VAL", "a\nb")).rejects.toThrow(/single line/);
   });
 
+  test("saveEnvVar leaves no later duplicate that would win over the new value", async () => {
+    await Bun.write(envFilePath(sb.home), 'DUP_KEY=old1\nOTHER=1\nexport DUP_KEY=old2\n');
+    const path = await saveEnvVar(sb.home, "DUP_KEY", "new");
+    expect(await Bun.file(path).text()).toBe('DUP_KEY="new"\nOTHER=1\n');
+  });
+
   test("mergeHomeEnv lets non-empty shell env win and fills empty/unset vars from .env", async () => {
     await saveEnvVar(sb.home, "A_KEY", "from-file");
     await saveEnvVar(sb.home, "B_KEY", "from-file-b");

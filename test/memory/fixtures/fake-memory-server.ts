@@ -28,8 +28,10 @@ const TOOLS = [
 ];
 
 // `--probe NAME` (repeatable): the `brief` tool also reports whether NAME is in this process's env;
+// `--probe-cwd`: it also reports the folder the process runs in;
 // `--paginate`: tools/list answers two tools per page, following `nextCursor`.
 const argv = process.argv.slice(2);
+const probeCwd = argv.includes("--probe-cwd");
 const probes = argv.flatMap((a, i) => (a === "--probe" && argv[i + 1] !== undefined ? [argv[i + 1]!] : []));
 const paginate = argv.includes("--paginate");
 
@@ -74,7 +76,7 @@ rl.on("line", (line) => {
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       const text =
         name === "brief"
-          ? ["FACTS: deploy is on fridays", ...probes.map((n) => `${n}=${process.env[n] ?? "<unset>"}`)].join("\n")
+          ? ["FACTS: deploy is on fridays", ...probes.map((n) => `${n}=${process.env[n] ?? "<unset>"}`), ...(probeCwd ? [`cwd=${process.cwd()}`] : [])].join("\n")
           : name === "recall"
             ? `found: ${String(args.q ?? "")}`
             : name === "remember"

@@ -1,6 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runCli } from "../../src/cli/cli";
+import { connectConfiguredMcpServers } from "../../src/cli/session/mcp-config";
+import { openSession } from "../../src/cli/session/session";
+import { parseConfig, setFolderTrusted, type McpServerConfig } from "../../src/config";
 import { connectMcpServers, mapCallResult, mcpToolName, sanitizePart, type McpStdioServer, type McpTools } from "../../src/mcp";
+import type { ServerFolders } from "../../src/memory";
+import { capture, configToml, fakeMemory, KEY_NAME, KEY_VALUE, makeHarness, makeSandbox, writeTestConfig } from "../cli/helpers";
+import { FakeLlmClient } from "../support/fake-llm";
+import { launcherTree, type LauncherTree } from "../support/launcher-tree";
+import { unframe } from "../support/mcp-frame";
 
 const SERVER = join(import.meta.dir, "fake-server.ts");
 
@@ -45,6 +57,11 @@ async function connect(servers: McpStdioServer[], over: Partial<Parameters<typeo
 }
 
 const byName = <T extends { name: string }>(tools: T[], name: string): T => tools.find((t) => t.name === name)!;
+
+/** What the fake server's `who` tool reported, out of its untrusted frame. */
+function report(result: { content: unknown[] }): { pid: number; cwd: string; value: string | null } {
+  return JSON.parse(unframe((result.content[0] as { text: string }).text));
+}
 
 describe("names", () => {
   test("sanitising keeps letters, digits, underscore and dash", () => {
@@ -120,6 +137,20 @@ describe("result mapping", () => {
     expect(r.content.every((c) => c.type === "text")).toBe(true);
     expect(JSON.stringify(r)).toContain("[image:");
   });
+  test("whitespace-only text counts as no content, so a blank error still says something (BUG-50)", () => {
+    const blank = { type: "text", text: "\n" };
+    expect(mapCallResult({ content: [blank], isError: true })).toEqual({
+      content: [{ type: "text", text: "(the tool returned no content)" }],
+      isError: true,
+    });
+    expect(mapCallResult({ content: [blank, { type: "text", text: "  " }], structuredContent: { a: 1 } }).content).toEqual([
+      { type: "text", text: '{"a":1}' },
+    ]);
+    // Blank lines between real text are part of it.
+    expect(mapCallResult({ content: [{ type: "text", text: "a" }, blank, { type: "text", text: "b" }] }).content).toEqual([
+      { type: "text", text: "a\n\n\nb" },
+    ]);
+  });
   test("structured content is the fallback; nothing at all gets a placeholder; junk does not throw", () => {
     expect((mapCallResult({ content: [], structuredContent: { a: 1 } }).content[0] as { text: string }).text).toBe('{"a":1}');
     expect((mapCallResult({ content: [] }).content[0] as { text: string }).text).toContain("no content");
@@ -142,7 +173,9 @@ describe("connecting to a stdio server", () => {
     expect(echo.description).toContain("Echoes the text back.");
     expect(echo.parameters).toMatchObject({ type: "object", required: ["text"] });
     const res = await echo.execute("c1", { text: "hi" });
-    expect(res).toEqual({ content: [{ type: "text", text: "echo: hi" }] });
+    expect(res.isError).toBeUndefined();
+    expect(res.content).toHaveLength(1);
+    expect(unframe((res.content[0] as { text: string }).text, "mcp:fake.srv:echo")).toBe("echo: hi");
   });
 
   test("an error result from the server is isError; the connection stays usable", async () => {
@@ -286,7 +319,7 @@ describe("connecting to a stdio server", () => {
       env: { ...process.env, FROM_BASE: "base-value", KARSA_TEST_KEY: "must-not-pass" },
     });
     const who = byName(tools, "mcp__s__who");
-    const out = async (name: string) => JSON.parse(((await who.execute("c", { env: name })).content[0] as { text: string }).text);
+    const out = async (name: string) => report(await who.execute("c", { env: name }));
     expect((await out("FROM_SERVER")).value).toBe("server-value");
     expect((await out("FROM_BASE")).value).toBe("base-value");
     expect((await out("FROM_SERVER")).cwd.toLowerCase()).toBe(dir.toLowerCase());
@@ -298,7 +331,7 @@ describe("connecting to a stdio server", () => {
     process.env.KARSA_PROBE_SECRET = "the-llm-key";
     try {
       const { tools } = await connect([server("s")], { env });
-      const res = JSON.parse(((await byName(tools, "mcp__s__who").execute("c", { env: "KARSA_PROBE_SECRET" })).content[0] as { text: string }).text);
+      const res = report(await byName(tools, "mcp__s__who").execute("c", { env: "KARSA_PROBE_SECRET" }));
       expect(res.value).toBeNull();
     } finally {
       delete process.env.KARSA_PROBE_SECRET;
@@ -309,7 +342,7 @@ describe("connecting to a stdio server", () => {
     const r = await connect([server("a"), server("b")]);
     const pids: number[] = [];
     for (const name of ["mcp__a__who", "mcp__b__who"]) {
-      pids.push(JSON.parse(((await byName(r.tools, name).execute("c", {})).content[0] as { text: string }).text).pid);
+      pids.push(report(await byName(r.tools, name).execute("c", {})).pid);
     }
     expect(pids.every(alive)).toBe(true);
     await r.stop();
@@ -326,7 +359,7 @@ describe("connecting to a stdio server", () => {
       env: {},
     };
     const r = await connect([stubborn], { shutdownGraceMs: 300 });
-    const pid = JSON.parse(((await byName(r.tools, "mcp__stubborn__who").execute("c", {})).content[0] as { text: string }).text).pid;
+    const pid = report(await byName(r.tools, "mcp__stubborn__who").execute("c", {})).pid;
     expect(alive(pid)).toBe(true);
     await r.stop();
     expect(await waitDead(pid)).toBe(true);
@@ -340,7 +373,7 @@ describe("connecting to a stdio server", () => {
       env: {},
     };
     const r = await connect([stubborn], { shutdownGraceMs: 300 });
-    const pid = JSON.parse(((await byName(r.tools, "mcp__stubborn__who").execute("c", {})).content[0] as { text: string }).text).pid;
+    const pid = report(await byName(r.tools, "mcp__stubborn__who").execute("c", {})).pid;
     const t = Date.now();
     await r.stop();
     // the client library alone would need ~4 s (stdin close wait + SIGTERM wait) before its own SIGKILL
@@ -353,4 +386,155 @@ describe("connecting to a stdio server", () => {
     expect(r.tools).toEqual([]);
     await r.stop();
   });
+});
+
+describe("a server behind a launcher leaves no process behind (BUG-53)", () => {
+  const posix = process.platform !== "win32";
+  let tree: LauncherTree | undefined;
+  afterEach(async () => {
+    await tree?.cleanup();
+    tree = undefined;
+  });
+  const launch = async (mode: "serves" | "mute", startTimeoutMs: number) => {
+    tree = await launcherTree(SERVER);
+    return connect([{ name: "launched", command: "sh", args: tree.args(mode), env: {} }], { startTimeoutMs });
+  };
+
+  test.skipIf(!posix)("stop() ends the launcher, its background child and the grandchild", async () => {
+    const r = await launch("serves", 15_000);
+    expect(r.warnings).toEqual([]);
+    const pids = await tree!.started();
+    expect(pids.filter(alive)).toHaveLength(3);
+    await r.stop();
+    for (const pid of pids) expect(await waitDead(pid, 1000)).toBe(true);
+  }, 20_000);
+
+  test.skipIf(!posix)("a server that never answers the handshake leaves nothing behind either", async () => {
+    const r = await launch("mute", 1500);
+    expect(r.tools).toEqual([]);
+    expect(r.warnings).toEqual([expect.stringContaining('MCP server "launched" was skipped')]);
+    expect(tree!.pids()).toHaveLength(3);
+    for (const pid of tree!.pids()) expect(await waitDead(pid, 1000)).toBe(true);
+  }, 20_000);
+});
+
+// A bun-based server started in an untrusted project would load that project's bunfig.toml and .env.
+describe("where a configured server starts", () => {
+  const who = async (tools: McpTools["tools"], name: string, env?: string): Promise<{ cwd: string; value: string | null }> => {
+    return report(await byName(tools, name).execute("c", env === undefined ? {} : { env }));
+  };
+  const roots: string[] = [];
+  afterEach(async () => {
+    while (roots.length > 0) await rm(roots.pop()!, { recursive: true, force: true });
+  });
+
+  async function folders() {
+    const root = realpathSync(await mkdtemp(join(tmpdir(), "karsa-mcpcwd-")));
+    roots.push(root);
+    const project = join(root, "project");
+    const home = join(root, "home");
+    await mkdir(project);
+    await mkdir(home);
+    // What `karsa setup` writes: a server started in the home itself would read it.
+    await writeFile(join(home, ".env"), "KARSA_PROBE_STORED_KEY=sk-stored-by-setup\n");
+    return { project, home, neutral: join(home, "mcp-cwd") };
+  }
+
+  async function connectIn(trusted: boolean, extra: Partial<McpServerConfig> = {}) {
+    const dirs = await folders();
+    const env: Record<string, string | undefined> = { ...process.env };
+    delete env.KARSA_PROBE_STORED_KEY;
+    const r = await connectConfiguredMcpServers({
+      config: { mcp: { enabled: true, servers: { s: { command: process.execPath, args: [SERVER], ...extra } } } },
+      cwd: dirs.project,
+      home: dirs.home,
+      trust: { trusted, root: dirs.project, quotedRoot: dirs.project },
+      env,
+      hiddenEnv: [],
+      onWarning: () => {},
+    });
+    open.push(r);
+    return { ...dirs, got: await who(r.tools, "mcp__s__who", "KARSA_PROBE_STORED_KEY") };
+  }
+
+  test("untrusted folder: an empty folder in the Karsa home, not the project and not the home with its .env", async () => {
+    const { got, neutral } = await connectIn(false);
+    expect(got.cwd).toBe(neutral);
+    expect(got.value).toBeNull();
+  });
+
+  test("trusted folder: the project, as before", async () => {
+    const { got, project } = await connectIn(true);
+    expect(got.cwd).toBe(project);
+  });
+
+  test('cwd = "project" wins in an untrusted folder', async () => {
+    const { got, project } = await connectIn(false, { cwd: "project" });
+    expect(got.cwd).toBe(project);
+  });
+
+  test('cwd = "home" wins in a trusted folder', async () => {
+    const { got, neutral } = await connectIn(true, { cwd: "home" });
+    expect(got.cwd).toBe(neutral);
+  });
+
+  test("a session applies the folder's trust, to its servers and to what it tells the memory provider", async () => {
+    const sb = await makeSandbox();
+    roots.push(sb.root);
+    const toml = configToml({
+      memory: "fake",
+      extra: `[mcp.servers.s]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(SERVER)}]\n`,
+    });
+    const config = parseConfig(toml, { defaultMemoryProvider: "none" });
+    const mem = fakeMemory({ name: "fake" });
+    const openIn = async () => {
+      const session = await openSession({
+        mode: "unattended",
+        allow: [],
+        allowAll: false,
+        deps: {
+          cwd: sb.cwd,
+          env: { KARSA_HOME: sb.home, [KEY_NAME]: KEY_VALUE, PATH: process.env.PATH },
+          stdout: capture(),
+          stderr: capture(),
+          stdin: process.stdin,
+          now: () => 0,
+          createLlmClient: () => new FakeLlmClient([]),
+          createMemoryProvider: () => mem.provider,
+        },
+        loaded: { config, home: sb.home, path: join(sb.home, "config.toml") },
+        onWarning: () => {},
+      });
+      try {
+        return await who(session.tools.slice(), "mcp__s__who");
+      } finally {
+        await session.stop();
+      }
+    };
+    const neutralDir = join(sb.home, "mcp-cwd");
+    expect((await openIn()).cwd).toBe(realpathSync(neutralDir));
+    expect(mem.calls.start.at(-1)?.folders).toEqual({ trusted: false, neutralDir });
+    await setFolderTrusted(sb.home, sb.cwd, true);
+    expect((await openIn()).cwd).toBe(realpathSync(sb.cwd));
+    expect(mem.calls.start.at(-1)?.folders).toEqual({ trusted: true, neutralDir });
+  }, 30_000);
+
+  test("`karsa doctor` and `karsa setup` tell the memory provider the same", async () => {
+    const sb = await makeSandbox();
+    roots.push(sb.root);
+    await writeTestConfig(sb, { memory: "fake" });
+    const mem = fakeMemory({ name: "fake" });
+    const seen: (ServerFolders | undefined)[] = [];
+    mem.provider.doctor = async (at) => {
+      seen.push(at?.folders);
+      return [];
+    };
+    const env = { KARSA_TRUST_PROJECT: "0" };
+    const expected = { trusted: false, neutralDir: join(sb.home, "mcp-cwd") };
+    expect(await runCli(["doctor"], makeHarness(sb, { memory: mem, env }).deps)).toBeLessThanOrEqual(1);
+    expect(seen).toEqual([expected]);
+    const h = makeHarness(sb, { memory: mem, env });
+    expect(await runCli(["setup", "--yes", "--memory", "fake"], h.deps), h.err.text()).toBe(0);
+    expect(mem.calls.setup.at(-1)?.opts.folders).toEqual(expected);
+  }, 30_000);
 });

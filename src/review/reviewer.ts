@@ -108,6 +108,8 @@ export interface Reviewer {
   readonly totals: { runs: number; usage: Usage; cost: number | undefined };
   /** Runs one last review if enough happened since the previous one, and waits for it (or for the one running). */
   finish(options: FinishOptions): Promise<FinishResult>;
+  /** Runs a bounded pre-compaction memory flush review over `dropped` messages (F2-12). */
+  flush?(dropped: readonly Message[], signal?: AbortSignal): Promise<ReviewOutcome | undefined>;
   /** Stops listening and cancels a running review. */
   dispose(): void;
 }
@@ -167,7 +169,7 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     fence: string,
     cur: Current,
     consumed: { prompts: number; tools: number },
-  ): Promise<void> {
+  ): Promise<ReviewOutcome> {
     const toolCalls: string[] = [];
     const saved: string[] = [];
     let result: PromptResult;
@@ -251,6 +253,7 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     } catch (e) {
       internalError(e);
     }
+    return outcome;
   }
 
   /** Starts a review of `kind` unless one is already running. */
@@ -276,7 +279,7 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     // `execute` guards its own work, but bookkeeping after the guarded block can still throw
     // (a malformed usage object, for one); nothing may escape as an unhandled rejection.
     cur.done = execute(runKind, history, fence, cur, consumed)
-      .catch(internalError)
+      .then(() => undefined, internalError)
       .finally(() => {
         if (current === cur) current = undefined;
       });
@@ -390,6 +393,24 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
         cancelGrace?.();
       }
       return outcome;
+    },
+    async flush(dropped: readonly Message[], signal?: AbortSignal): Promise<ReviewOutcome | undefined> {
+      if (disposed || !nudges.memoryOn || dropped.length === 0 || signal?.aborted) return undefined;
+      const fence = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+      const history = digestHistory(dropped, { tail: options.tail ?? DIGEST_TAIL, fence });
+      const cur: Current = { kind: "flush", run: undefined, done: Promise.resolve(), cancelled: false };
+      let captured: ReviewOutcome | undefined;
+      const onAbort = () => {
+        cur.cancelled = true;
+        try { cur.run?.agent.abort(); } catch {}
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        captured = await execute("flush", history, fence, cur, { prompts: 0, tools: 0 });
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+      return captured;
     },
     dispose() {
       if (disposed) return;

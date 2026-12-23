@@ -50,39 +50,44 @@ export function buildCompactionSummarizer(opts: CompactionOptions): CompactWith 
     if (signal.aborted) ac.abort();
     else signal.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? COMPACTION_TIMEOUT_MS);
+    const requestedModel = opts.model();
+    let text = "";
+    let usage: Usage | undefined;
+    let usedModel: string | undefined;
+    const emptyWithUsage = (): CompactionSummaryResult | undefined =>
+      usage !== undefined ? { summary: "", usage, model: usedModel ?? requestedModel } : undefined;
     try {
-      const requestedModel = opts.model();
-      let text = "";
-      let usage: Usage | undefined;
-      let usedModel: string | undefined;
       for await (const ev of opts.llm.stream(
         {
           model: requestedModel,
           system: COMPACTION_SYSTEM,
           messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
           tools: [],
+          onUsage: (u) => {
+            usage = { ...u };
+          },
         },
         ac.signal,
       )) {
         if (ev.type === "text_delta") text += ev.text;
         else if (ev.type === "done") {
-          usage = ev.usage;
+          if (!ev.usageMissing) usage = ev.usage;
           usedModel = ev.model ?? requestedModel;
           if (text === "") text = ev.message.content.map((c) => (c.type === "text" ? c.text : "")).join("");
         } else if (ev.type === "error") {
-          return undefined;
+          return emptyWithUsage();
         }
       }
       const summary = text.trim();
       return summary === ""
-        ? undefined
+        ? emptyWithUsage()
         : {
             summary,
             ...(usage !== undefined ? { usage } : {}),
             ...(usedModel !== undefined ? { model: usedModel } : {}),
           };
     } catch {
-      return undefined;
+      return emptyWithUsage();
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
@@ -113,5 +118,6 @@ export async function writeHandoffBrief(inputs: {
   const summarize = buildCompactionSummarizer(resolveCompactionLlm({ config, chain, apiKey, mainModel: () => inputs.model }));
   const result = await summarize(buildStructuredCompactionPrompt(inputs.messages, inputs.focus || undefined), signal);
   if (signal.aborted) return { refused: "cancelled" };
-  return result ?? { refused: "the summarizer failed" };
+  if (!result || result.summary.trim() === "") return { refused: "the summarizer failed" };
+  return result;
 }

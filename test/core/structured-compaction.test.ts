@@ -94,6 +94,16 @@ describe("Agent compactNow with an injected summarizer", () => {
     expect(entry.data.via).toBe("deterministic");
   });
 
+  test("an empty summary that was billed falls back to the deterministic one and counts its usage", async () => {
+    const h = await seededAgent(async () => ({ summary: "", usage: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0 } }));
+    const before = h.agent.usage.input;
+    expect(await h.agent.compactNow()).toBe(true);
+    expect(textOfMessage(h.agent.messages[0]!)).toContain("first question");
+    expect(h.agent.usage.input).toBe(before + 100);
+    const entry = entriesOfType(h.sink.entries, "compaction/run")[0] as { data: { via?: string } };
+    expect(entry.data.via).toBe("deterministic");
+  });
+
   test("llmSummary=false never calls the summarizer", async () => {
     let calls = 0;
     const h = await seededAgent(
@@ -181,6 +191,30 @@ describe("Agent compactNow with an injected summarizer", () => {
     if (!replayed.ok) return;
     expect(replayed.replay.usage.input).toBe(h.agent.usage.input);
     expect(replayed.replay.usage.output).toBe(h.agent.usage.output);
+  });
+
+  test("a summarizer that fails after spending still has its call recorded and priced, once (F1-19)", async () => {
+    const priced: string[] = [];
+    const long = "word ".repeat(160);
+    const h = makeAgent([textReply(long), textReply(long), textReply(long)], {
+      // What the summarizer returns for an error or an empty answer: no text, but what the call cost.
+      compactWith: async () => ({ summary: "", usage: { input: 70, output: 3, cacheRead: 0, cacheWrite: 0 }, model: "summarizer" }),
+      limits: { compaction: { keepRecent: 4 } },
+      costOf: (m) => {
+        priced.push(m);
+        return m === "summarizer" ? 0.02 : 0;
+      },
+    });
+    await h.agent.prompt("first");
+    await h.agent.prompt("second");
+    await h.agent.prompt("third");
+    const before = { input: h.agent.usage.input, cost: h.agent.cost ?? 0 };
+    expect(await h.agent.compactNow()).toBe(true);
+    expect(h.agent.usage.input - before.input).toBe(70);
+    expect((h.agent.cost ?? 0) - before.cost).toBeCloseTo(0.02, 6);
+    expect(priced.filter((m) => m === "summarizer")).toHaveLength(1);
+    const entry = entriesOfType(h.sink.entries, "compaction/run")[0] as { data: { via?: string; cost?: number } };
+    expect(entry.data).toMatchObject({ via: "deterministic", cost: 0.02 });
   });
 
   test("prices compaction usage with the summarizer's returned model when set", async () => {

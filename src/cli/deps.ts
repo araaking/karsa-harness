@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import type { LlmConfig, LlmProviderName } from "../config";
 import type { LlmClient } from "../llm";
 import type { MemoryProvider } from "../memory";
-import { errorMessage } from "../shared/errors";
+import { CliError, errorMessage } from "../shared/errors";
 import { liveBashGroups } from "../shared/live-groups";
 
 /** One model-listing request from `karsa setup`. */
@@ -31,6 +31,8 @@ export interface CliDeps {
   stdout: OutStream;
   stderr: OutStream;
   env: Env;
+  /** `env` before `<home>/.env` was merged under it; set by `runCli` when that file holds variables. */
+  shellEnv?: Env;
   cwd: string;
   /** Clock in ms. */
   now: () => number;
@@ -180,15 +182,4 @@ export function realDeps(): CliDeps {
   };
 }
 
-/** An error whose message is meant for the user; printed as `error: <message>`, exit code 1. */
-export class CliError extends Error {
-  constructor(
-    message: string,
-    readonly exitCode = 1,
-  ) {
-    super(message);
-    this.name = "CliError";
-  }
-}
-
-export { errorMessage };
+export { CliError, errorMessage };

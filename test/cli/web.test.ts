@@ -117,6 +117,38 @@ describe("karsa serve (web UI)", () => {
     expect((await fetch(`${base}/api/sessions/${sessionId}`, { headers: headers() })).status).toBe(200);
   });
 
+  test("BUG-57: during a turn a slash command acts or is refused; only plain text steers", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    await startWeb([
+      async function* () {
+        await gate;
+        yield* toolCallTurn([{ id: "w1", name: "write", args: { path: "mid.txt", content: "x" } }]);
+      },
+      textReply("done"),
+    ]);
+    const created = await fetch(`${base}/api/sessions`, { method: "POST", headers: headers(), body: JSON.stringify({ cwd: sb.cwd }) });
+    const { sessionId } = (await created.json()) as { sessionId: string };
+    const send = async (text: string) => {
+      const res = await fetch(`${base}/api/sessions/${sessionId}/prompt`, { method: "POST", headers: headers(), body: JSON.stringify({ text }) });
+      return { status: res.status, body: (await res.json()) as { mode?: string; handled?: boolean; output?: string; stopReason?: string } };
+    };
+    const turn = send("go");
+    await waitFor(() => h.llm.calls === 1, "the model call");
+
+    expect(await send("/plan on")).toMatchObject({ status: 200, body: { handled: true, output: expect.stringContaining("enabled") } });
+    expect((await send("/compact")).body.output).toContain("/compact is available after the current turn");
+    expect((await send("/perm strict")).body.output).toContain("Unknown command /perm");
+    expect(await send("plain words")).toMatchObject({ status: 202, body: { mode: "steer" } });
+
+    release();
+    expect((await turn).body.stopReason).toBe("end_turn");
+    expect(existsSync(join(sb.cwd, "mid.txt"))).toBe(false); // plan mode blocked the write
+    const sent = JSON.stringify(h.llm.requests.map((r) => r.messages));
+    expect(sent).toContain("plain words");
+    for (const line of ["/plan", "/compact", "/perm"]) expect(sent).not.toContain(line);
+  });
+
   test("a token guards the API", async () => {
     await startWeb([], "sekret");
     expect((await fetch(`${base}/api/sessions`)).status).toBe(401);
@@ -141,6 +173,21 @@ describe("karsa serve (web UI)", () => {
     const events = await fetch(`${base}/api/sessions/${createdBody.sessionId}/events?token=sekret`);
     expect(events.status).toBe(200); // EventSource cannot set headers: query allowed here
     await events.body?.cancel();
+  });
+
+  test("a custom [modes.<name>] is offered by the page and accepted for a session", async () => {
+    await writeTestConfig(sb, { extra: '[modes."re<view"]\ngroups = ["read"]\n' });
+    await startWeb([]);
+    const html = await (await fetch(`${base}/?token=${server!.token}`)).text();
+    expect(html).toContain("<option>re&lt;view</option>");
+    const open = (mode: string) =>
+      fetch(`${base}/api/sessions`, { method: "POST", headers: headers(), body: JSON.stringify({ cwd: sb.cwd, mode }) });
+    const created = await open("re<view");
+    expect(created.status).toBe(200);
+    expect(((await created.json()) as { mode: string }).mode).toBe("re<view");
+    const refused = await open("turbo");
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toContain("re<view");
   });
 
   test("a cross-origin POST and a rebinding Host are refused on a loopback bind", async () => {

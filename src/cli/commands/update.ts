@@ -102,6 +102,19 @@ export async function runUpdate(opts: {
     );
   }
 
+  // Only `main` is updated (K12): a pull here never lands on another branch or a detached HEAD.
+  const branchRes = exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], repoRoot);
+  if (branchRes.status !== 0) {
+    throw new CliError(`git rev-parse failed: ${branchRes.stderr.trim() || "unknown error"}`, 1);
+  }
+  const branch = branchRes.stdout.trim();
+  if (branch !== "main") {
+    throw new CliError(
+      `Refusing to update: currently on branch "${branch}" (not "main"). Switch to \`main\` first (\`git checkout main\`) and re-run \`karsa update\`.`,
+      1,
+    );
+  }
+
   let pull = exec("git", ["pull", "--ff-only"], repoRoot);
   if (pull.status !== 0 && /no tracking information/i.test(pull.stderr)) {
     pull = exec("git", ["pull", "--ff-only", "origin", "main"], repoRoot);

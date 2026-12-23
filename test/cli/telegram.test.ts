@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { runCli } from "../../src/cli/cli";
 import {
+  createTelegramApi,
   createTelegramHandler,
   parseTelegramAnswer,
   pollUpdates,
@@ -8,9 +9,9 @@ import {
   type TelegramApiLike,
   type TelegramSessionLike,
 } from "../../src/cli/frontends/telegram/telegram";
-import type { AgentListener, PermissionRequest } from "../../src/core";
-import { makeAgent } from "../support/agent-helpers";
-import { textReply } from "../support/fake-llm";
+import type { AgentListener, AskUserAnswer, AskUserRequest, Message, PermissionRequest } from "../../src/core";
+import { makeAgent, ok, toolWith } from "../support/agent-helpers";
+import { textReply, throwingTurn, toolCallTurn, type Turn } from "../support/fake-llm";
 import { makeHarness, makeSandbox, waitFor, writeTestConfig, type Sandbox } from "./helpers";
 
 class FakeApi implements TelegramApiLike {
@@ -530,5 +531,416 @@ describe("typing indicator and status line", () => {
     await running;
     expect(t.cancelled()).toBe(1);
     await t.h.close();
+  });
+});
+
+/** A reply that is held back until `gate` resolves, so a test can act while the turn runs. */
+const gatedReply = (text: string, gate: Promise<void>): Turn => () =>
+  (async function* () {
+    await gate;
+    yield* textReply(text);
+  })();
+
+function gate() {
+  let open!: () => void;
+  const promise = new Promise<void>((r) => (open = r));
+  return { promise, open };
+}
+
+function handlerFor(api: TelegramApiLike, session: TelegramSessionLike, errors: string[] = []) {
+  return createTelegramHandler({
+    api,
+    allowedChatIds: [42],
+    listingCwd: "/work",
+    home: "/none",
+    maxTurns: 50,
+    openSessionFor: async () => session,
+    onError: (m) => errors.push(m),
+  });
+}
+
+const sessionOf = (agent: TelegramSessionLike["agent"], extra: Partial<TelegramSessionLike> = {}): TelegramSessionLike => ({
+  sessionId: "s",
+  agent,
+  async close() {},
+  ...extra,
+});
+
+const answers = (api: FakeApi) => api.sent.map((s) => s.text).filter((t) => t !== "(follow-up queued)");
+
+describe("BUG-52: one reply for every cycle of a prompt", () => {
+  test("a prompt and its /queue follow-ups are all answered, in order, each as soon as it is done", async () => {
+    const api = new FakeApi();
+    const first = gate();
+    const second = gate();
+    const { agent } = makeAgent([
+      gatedReply("ANSWER ONE", first.promise),
+      gatedReply("ANSWER TWO", second.promise),
+      textReply("ANSWER THREE"),
+    ]);
+    const h = handlerFor(api, sessionOf(agent));
+    const running = h.handle(msg(42, "one"));
+    await waitFor(() => agent.running, "the prompt");
+    await h.handle(msg(42, "/queue two"));
+    await h.handle(msg(42, "/queue three"));
+    first.open();
+    await waitFor(() => api.texts().includes("ANSWER ONE"), "the first answer before the follow-up is done");
+    second.open();
+    await running;
+    expect(answers(api)).toEqual(["ANSWER ONE", "ANSWER TWO", "ANSWER THREE"]);
+    await h.close();
+  });
+
+  test("how a cycle ended is told with that cycle's reply only", async () => {
+    const api = new FakeApi();
+    const first = gate();
+    const { agent } = makeAgent([gatedReply("ANSWER ONE", first.promise), throwingTurn("overloaded")]);
+    const h = handlerFor(api, sessionOf(agent));
+    const running = h.handle(msg(42, "one"));
+    await waitFor(() => agent.running, "the prompt");
+    await h.handle(msg(42, "/queue two"));
+    first.open();
+    await running;
+    const sent = answers(api);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toBe("ANSWER ONE");
+    expect(sent[1]).toContain("overloaded");
+    expect(sent[1]).not.toContain("ANSWER ONE");
+    await h.close();
+  });
+
+  test("a /queue sent while /compact runs is answered too", async () => {
+    const api = new FakeApi();
+    const summary = gate();
+    const text = (role: "user" | "assistant", t: string): Message => ({ role, content: [{ type: "text", text: t }] });
+    const { agent } = makeAgent([textReply("ANSWER AFTER COMPACTION")], {
+      limits: { compaction: { keepRecent: 4 } },
+      compactWith: async () => {
+        await summary.promise;
+        return { summary: "S" };
+      },
+      resume: {
+        messages: [
+          text("user", "a".repeat(4000)),
+          text("assistant", "b".repeat(4000)),
+          ...Array.from({ length: 4 }, () => text("user", "c")),
+        ],
+        lastSeq: 0,
+      },
+    });
+    const session = sessionOf(agent, {
+      async dispatchLine() {
+        await agent.compactNow();
+        return { kind: "output", output: "Conversation compacted." };
+      },
+    });
+    const h = handlerFor(api, session);
+    const compacting = h.handle(msg(42, "/plan")); // opens the session
+    await waitFor(() => agent.running, "the compaction");
+    await h.handle(msg(42, "/queue next"));
+    summary.open();
+    await compacting;
+    await waitFor(() => api.texts().includes("ANSWER AFTER COMPACTION"), "the queued answer");
+    await h.close();
+  });
+});
+
+describe("BUG-52: /queue with no turn running", () => {
+  const prompts = (llm: ReturnType<typeof makeAgent>["llm"]) =>
+    llm.requests.map((r) => r.messages.at(-1)!.content.map((c) => (c.type === "text" ? c.text : "")).join(""));
+
+  test("the text is an ordinary prompt, as in chat", async () => {
+    const api = new FakeApi();
+    const { agent, llm } = makeAgent([textReply("ANSWER")]);
+    const h = handlerFor(api, sessionOf(agent));
+    await h.handle(msg(42, "/Queue do it\nplease"));
+    expect(prompts(llm)).toEqual(["do it\nplease"]);
+    expect(api.sent.map((s) => s.text)).toEqual(["ANSWER"]);
+    await h.close();
+  });
+
+  test("sent while the session is still opening, it runs after the first prompt", async () => {
+    const api = new FakeApi();
+    const opening = gate();
+    let opened = 0;
+    const { agent, llm } = makeAgent([textReply("ANSWER ONE"), textReply("ANSWER TWO")]);
+    const h = createTelegramHandler({
+      api,
+      allowedChatIds: [42],
+      listingCwd: "/work",
+      home: "/none",
+      maxTurns: 50,
+      openSessionFor: async () => {
+        opened++;
+        await opening.promise;
+        return sessionOf(agent);
+      },
+    });
+    const first = h.handle(msg(42, "one"));
+    await waitFor(() => opened === 1, "the session to start opening");
+    const second = h.handle(msg(42, "/queue two"));
+    opening.open();
+    await Promise.all([first, second]);
+    expect(prompts(llm)).toEqual(["one", "two"]);
+    expect(api.sent.map((s) => s.text)).toEqual(["ANSWER ONE", "ANSWER TWO"]);
+    expect(opened).toBe(1);
+    await h.close();
+  });
+
+  test("without text it shows the usage and opens nothing", async () => {
+    const api = new FakeApi();
+    const factory = fakeFactory([]);
+    const h = handler(api, factory);
+    await h.handle(msg(42, "/queue"));
+    expect(api.sent.map((s) => s.text)).toEqual(["Usage: /queue <text>"]);
+    expect(factory.made).toHaveLength(0);
+    await h.close();
+  });
+});
+
+describe("BUG-58: slash commands while a question is open", () => {
+  /** A real agent whose one tool asks the user through the handler. */
+  function asking(req: AskUserRequest, commandNames: string[] = []) {
+    const api = new FakeApi();
+    const got: AskUserAnswer[] = [];
+    let h!: ReturnType<typeof handlerFor>;
+    const ask = toolWith("ask", async (_id, _params, signal) => {
+      got.push(await h.askUserFor(42)(req, signal!));
+      return ok("noted");
+    });
+    const { agent } = makeAgent([toolCallTurn([{ id: "c1", name: "ask", args: {} }]), textReply("DONE"), textReply("LATER")], {
+      tools: [ask],
+    });
+    h = handlerFor(api, sessionOf(agent, { commandNames: () => commandNames }));
+    return {
+      api,
+      agent,
+      got,
+      h,
+      async start() {
+        const running = h.handle(msg(42, "go"));
+        await waitFor(() => api.texts().includes("Question:"), "the question");
+        await tick();
+        return { running };
+      },
+    };
+  }
+
+  test("/help answers at once, the question stays open and can still be answered", async () => {
+    const t = asking({ question: "Which colour?" });
+    const { running } = await t.start();
+    await t.h.handle(msg(42, "/help"));
+    expect(t.api.texts()).toContain("/new start a new session");
+    expect(t.got).toEqual([]);
+    await t.h.handle(msg(42, "blue"));
+    await running;
+    expect(t.got).toEqual([{ kind: "text", text: "blue" }]);
+    expect(t.api.texts()).toContain("DONE");
+    await t.h.close();
+  });
+
+  test("with options only, a command does not cancel the question", async () => {
+    const t = asking({ question: "Pick", options: [{ id: "a", label: "A" }], allowFreeText: false });
+    const { running } = await t.start();
+    await t.h.handle(msg(42, "/Help"));
+    expect(t.got).toEqual([]);
+    await t.h.handle(msg(42, "1"));
+    await running;
+    expect(t.got).toEqual([{ kind: "option", id: "a" }]);
+    await t.h.close();
+  });
+
+  test("/cancel still cancels the question and the turn", async () => {
+    const t = asking({ question: "Which colour?" });
+    const { running } = await t.start();
+    await t.h.handle(msg(42, "/cancel"));
+    await running;
+    expect(t.got).toEqual([{ kind: "cancelled" }]);
+    expect(t.api.texts()).not.toContain("DONE");
+    await t.h.close();
+  });
+
+  test("a command that needs the turn to end says so and runs after it", async () => {
+    const t = asking({ question: "Which colour?" });
+    const { running } = await t.start();
+    const later = t.h.handle(msg(42, "/new"));
+    await waitFor(() => t.api.texts().includes("/new runs after the current turn"), "the notice");
+    expect(t.got).toEqual([]);
+    expect(t.api.texts()).not.toContain("New session");
+    await t.h.handle(msg(42, "blue"));
+    await running;
+    await later;
+    expect(t.api.texts()).toContain("New session");
+    await t.h.close();
+  });
+
+  test("waiting commands keep their order when the notice is slow to send", async () => {
+    const t = asking({ question: "Which colour?" });
+    const { running } = await t.start();
+    const notice = gate();
+    const send = t.api.request.bind(t.api);
+    t.api.request = async (method, payload) => {
+      if (String((payload as { text?: string }).text).startsWith("/resume runs")) await notice.promise;
+      return send(method, payload);
+    };
+    const resume = t.h.handle(msg(42, "/resume"));
+    const fresh = t.h.handle(msg(42, "/new"));
+    await tick();
+    notice.open();
+    await t.h.handle(msg(42, "blue"));
+    await Promise.all([running, resume, fresh]);
+    const at = (part: string) => t.api.sent.findIndex((s) => s.text.startsWith(part));
+    expect(at("Usage: /resume")).toBeGreaterThan(-1);
+    expect(at("Usage: /resume")).toBeLessThan(at("New session"));
+    await t.h.close();
+  });
+
+  test("a custom command and /queue are not taken as the answer", async () => {
+    const t = asking({ question: "Which colour?" }, ["review"]);
+    const { running } = await t.start();
+    const later = t.h.handle(msg(42, "/review now"));
+    await t.h.handle(msg(42, "/queue more"));
+    expect(t.api.texts()).toContain("(follow-up queued)");
+    expect(t.got).toEqual([]);
+    await t.h.handle(msg(42, "blue"));
+    await running;
+    await later;
+    await t.h.close();
+  });
+
+  test("text that only looks like a command is still an answer", async () => {
+    const t = asking({ question: "Where?" });
+    const { running } = await t.start();
+    await t.h.handle(msg(42, "/tmp"));
+    await running;
+    expect(t.got).toEqual([{ kind: "text", text: "/tmp" }]);
+    await t.h.close();
+  });
+});
+
+describe("IMP-06: every Bot API request is bounded", () => {
+  const TOKEN = "123456:SECRET-TOKEN";
+  const servers: { stop(force?: boolean): unknown }[] = [];
+  afterEach(() => {
+    for (const s of servers.splice(0)) s.stop(true);
+  });
+
+  /** A local Bot API stand-in, and a fetch that sends the client's requests to it. */
+  function botServer(answer: (method: string, body: Record<string, unknown>) => Response | Promise<Response>) {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: async (req) => answer(new URL(req.url).pathname.split("/").at(-1)!, (await req.json()) as Record<string, unknown>),
+    });
+    servers.push(server);
+    const fetchFn = ((url: string, init?: RequestInit) =>
+      fetch(`http://127.0.0.1:${server.port}${new URL(url).pathname}`, init)) as typeof fetch;
+    return fetchFn;
+  }
+  const never = () => new Promise<Response>(() => {});
+
+  test("a send that is never answered fails after the timeout and the chat's queue goes on", async () => {
+    const delivered: string[] = [];
+    let sends = 0;
+    const fetchFn = botServer((method, body) => {
+      if (method === "sendMessage") {
+        if (++sends === 1) return never();
+        delivered.push(String(body.text));
+      }
+      return Response.json({ ok: true, result: { message_id: sends } });
+    });
+    const errors: string[] = [];
+    const { agent } = makeAgent([textReply("ANSWER ONE"), textReply("ANSWER TWO")]);
+    const h = handlerFor(createTelegramApi(TOKEN, fetchFn, 100), sessionOf(agent), errors);
+    const first = h.handle(msg(42, "one"));
+    const second = h.handle(msg(42, "two"));
+    await Promise.all([first, second]);
+    expect(delivered).toEqual(["ANSWER TWO"]);
+    expect(errors.join("\n")).toContain("Telegram sendMessage failed: no answer within 0.1 s");
+    expect(errors.join("\n")).not.toContain("SECRET-TOKEN");
+    expect(errors.join("\n")).not.toContain("api.telegram.org");
+    await h.close();
+  });
+
+  test("a reply whose body never ends is a failure, not a success", async () => {
+    const fetchFn = botServer(
+      () =>
+        new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode('{"ok":true,')) }), {
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    await expect(createTelegramApi(TOKEN, fetchFn, 100).request("sendMessage", {})).rejects.toThrow("no answer within");
+  });
+
+  test("the default limit of a request is 30 s", async () => {
+    const { REQUEST_TIMEOUT_MS } = await import("../../src/cli/frontends/telegram/telegram");
+    expect(REQUEST_TIMEOUT_MS).toBe(30_000);
+  });
+
+  test("the caller's signal still aborts, and getUpdates has the long-poll's own limit", async () => {
+    const slow = botServer(async () => {
+      await new Promise((r) => setTimeout(r, 120));
+      return Response.json({ ok: true, result: [] });
+    });
+    const api = createTelegramApi(TOKEN, slow, 30);
+    await expect(api.request("getUpdates", {})).resolves.toEqual([]);
+    await expect(api.request("sendMessage", {})).rejects.toThrow("no answer within");
+    const stop = new AbortController();
+    const pending = createTelegramApi(TOKEN, botServer(never)).request("sendMessage", {}, stop.signal);
+    stop.abort();
+    await expect(pending).rejects.toThrow("Telegram sendMessage failed");
+  });
+
+  test("a network error never quotes the URL, which holds the token", async () => {
+    const fetchFn = (async (url: string) => {
+      throw new Error(`Unable to connect to ${url}`);
+    }) as unknown as typeof fetch;
+    const failure = await createTelegramApi(TOKEN, fetchFn)
+      .request("sendMessage", {})
+      .catch((e: Error) => e);
+    expect((failure as Error).message).toContain("Telegram sendMessage failed");
+    expect((failure as Error).message).not.toContain("SECRET-TOKEN");
+  });
+
+  test("a status line that hangs does not pile up requests", async () => {
+    const release = gate();
+    const done = gate();
+    let statusSends = 0;
+    let tickTimer: (() => void) | undefined;
+    const h = createTelegramHandler({
+      api: {
+        async request(method) {
+          if (method === "sendMessage") {
+            statusSends++;
+            await release.promise;
+            throw new Error("timed out");
+          }
+          return true;
+        },
+      },
+      allowedChatIds: [42],
+      listingCwd: "/work",
+      home: "/none",
+      maxTurns: 50,
+      openSessionFor: async () =>
+        sessionOf({
+          messages: [],
+          abort() {},
+          async prompt() {
+            await done.promise;
+            return { stopReason: "end_turn" as const };
+          },
+        }),
+      timers: { after: () => () => {}, every: (_ms, fn) => ((tickTimer = fn), () => {}) },
+    });
+    const running = h.handle(msg(42, "go"));
+    await waitFor(() => tickTimer !== undefined, "the progress timer");
+    for (let i = 0; i < 20; i++) tickTimer!();
+    await tick();
+    done.open();
+    release.open();
+    await running;
+    expect(statusSends).toBe(1);
+    await h.close();
   });
 });

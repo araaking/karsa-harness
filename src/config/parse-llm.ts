@@ -1,6 +1,7 @@
 // Parses the tables that choose and limit models: `[llm]`, `[review]`, `[compaction]`, `[subagent]`.
 
 import { isEnvVarName } from "../shared/env-name";
+import { isLoopbackHost } from "../shared/loopback";
 import {
   LLM_PROVIDERS,
   MAX_TOKENS_PARAMS,
@@ -9,6 +10,7 @@ import {
   type LlmFallbackConfig,
   FALLBACK_POLICIES,
   type CompactionConfig,
+  type Config,
   type SubagentConfig,
   type ReviewConfig,
   DEFAULT_COMPACTION,
@@ -27,6 +29,44 @@ import {
   optNumber,
   optEnum,
 } from "./toml";
+
+/**
+ * `http://` to another machine sends the API key and the whole conversation unencrypted. Not an error
+ * (local networks and test servers exist), so the front ends say it once. The host only is named: a URL
+ * can carry credentials.
+ */
+export function cleartextWarning(baseUrl: string | undefined): string | undefined {
+  if (baseUrl === undefined || !URL.canParse(baseUrl)) return undefined;
+  const { protocol, hostname, host } = new URL(baseUrl);
+  if (protocol !== "http:" || isLoopbackHost(hostname)) return undefined;
+  return `${host} is reached over plain http://, so the API key and everything you send travel unencrypted. Use https:// unless you trust that network.`;
+}
+
+/** One warning per distinct cleartext host among the base URLs the config names. */
+export function cleartextWarnings(config: Pick<Config, "llm" | "review">): string[] {
+  const urls = [config.llm.baseUrl, ...(config.llm.fallbacks ?? []).map((f) => f.baseUrl), config.review.baseUrl];
+  return [...new Set(urls.flatMap((url) => cleartextWarning(url) ?? []))];
+}
+
+/**
+ * One warning per section that names a key variable of its own but takes `[llm]`'s base URL: whoever
+ * changes `llm.base_url` also changes where that key is sent. `karsa setup` pins such sections itself,
+ * so this is for hand-edited files.
+ */
+export function inheritedKeyWarnings(config: Pick<Config, "llm" | "review">): string[] {
+  const { llm, review } = config;
+  if (llm.baseUrl === undefined || !URL.canParse(llm.baseUrl)) return [];
+  const { host } = new URL(llm.baseUrl);
+  const sections = [
+    // A review that is off sends nothing.
+    ...(review.enabled ? [{ ...review, name: "[review]" }] : []),
+    ...(llm.fallbacks ?? []).map((f, i) => ({ ...f, name: `[[llm.fallback]] #${i + 1}` })),
+  ];
+  return sections.flatMap(({ name, provider = llm.provider, baseUrl, apiKeyEnv }) => {
+    if (baseUrl !== undefined || provider !== llm.provider || !apiKeyEnv || apiKeyEnv === llm.apiKeyEnv) return [];
+    return [`${name} names its own key variable (${apiKeyEnv}) but no base_url, so that key is sent to ${host}, taken from [llm]. Set base_url in ${name} to say where it goes.`];
+  });
+}
 
 export function parseLlm(root: Table): LlmConfig {
   const t = section(root, "llm");
@@ -111,7 +151,7 @@ export function parseLlm(root: Table): LlmConfig {
       const sec = `llm.fallback.${i}`;
       if (typeof entry !== "object" || entry === null || Array.isArray(entry)) fail(sec, "must be a table.");
       const ft = entry as Table;
-      rejectUnknown(ft, sec, ["provider", "model", "base_url", "api_key_env"]);
+      rejectUnknown(ft, sec, ["provider", "model", "base_url", "api_key_env", "max_tokens", "max_tokens_param", "effort"]);
       const fProvider = optEnum(ft, sec, "provider", LLM_PROVIDERS);
       if (fProvider === undefined) fail(`${sec}.provider`, `is required (one of: ${LLM_PROVIDERS.join(", ")}).`);
       const fModel = reqString(ft, sec, "model");
@@ -140,11 +180,17 @@ export function parseLlm(root: Table): LlmConfig {
           "is required when a fallback targets a different provider or base_url (set \"\" for no key).",
         );
       }
+      const fMaxTokens = optNumber(ft, sec, "max_tokens", { integer: true, min: 1 });
+      const fMaxTokensParam = optEnum(ft, sec, "max_tokens_param", MAX_TOKENS_PARAMS);
+      const fEffort = optEnum(ft, sec, "effort", EFFORTS);
       fallbacks.push({
         provider: fProvider,
         model: fModel,
         ...(fBase !== undefined ? { baseUrl: fBase } : {}),
         ...(fKey !== undefined ? { apiKeyEnv: fKey } : {}),
+        ...(fMaxTokens !== undefined ? { maxTokens: fMaxTokens } : {}),
+        ...(fMaxTokensParam !== undefined ? { maxTokensParam: fMaxTokensParam } : {}),
+        ...(fEffort !== undefined ? { effort: fEffort } : {}),
       });
     }
     if (fallbacks.length > 0) out.fallbacks = fallbacks;
@@ -169,6 +215,7 @@ export function parseReview(root: Table, main: LlmConfig): ReviewConfig {
     "curator_interval",
     "fallback",
     "auto_accept_skills",
+    "memory_flush",
   ]);
   const d = DEFAULT_REVIEW;
   const out: ReviewConfig = {
@@ -222,6 +269,8 @@ export function parseReview(root: Table, main: LlmConfig): ReviewConfig {
   if (curatorInterval !== undefined) out.curatorInterval = curatorInterval;
   const fallback = optEnum(t, "review", "fallback", FALLBACK_POLICIES);
   if (fallback !== undefined) out.fallback = fallback;
+  const memoryFlush = optBool(t, "review", "memory_flush");
+  if (memoryFlush !== undefined) out.memoryFlush = memoryFlush;
   return out;
 }
 
@@ -257,14 +306,65 @@ export function parseCompaction(root: Table): CompactionConfig | undefined {
 export function parseSubagent(root: Table): SubagentConfig | undefined {
   if (root.subagent === undefined) return undefined;
   const t = section(root, "subagent");
-  rejectUnknown(t, "subagent", ["enabled", "model", "max_turns", "fallback"]);
+  rejectUnknown(t, "subagent", [
+    "enabled",
+    "model",
+    "max_turns",
+    "fallback",
+    "deny_tools",
+    "max_result_chars",
+    "batch",
+    "persist",
+    "max_resumes",
+    "max_running",
+    "max_queued",
+    "background",
+    "max_wakes",
+    "stall_idle_s",
+    "stall_tool_s",
+    "timeout_s",
+    "worktree",
+    "btw",
+  ]);
   const model = optString(t, "subagent", "model");
   if (model !== undefined && model.trim() === "") fail("subagent.model", "must not be empty.");
   const subFallback = optEnum(t, "subagent", "fallback", FALLBACK_POLICIES);
+  const denyTools = Array.isArray(t.deny_tools) && t.deny_tools.every((x) => typeof x === "string")
+    ? [...(t.deny_tools as string[])]
+    : t.deny_tools !== undefined
+      ? fail("subagent.deny_tools", "must be an array of strings.")
+      : undefined;
+  const maxResultChars = optNumber(t, "subagent", "max_result_chars", { integer: true, min: 0 });
+  const batch = optBool(t, "subagent", "batch");
+  const persist = optBool(t, "subagent", "persist");
+  const maxResumes = optNumber(t, "subagent", "max_resumes", { integer: true, min: 0 });
+  const maxRunning = optNumber(t, "subagent", "max_running", { integer: true, min: 1 });
+  const maxQueued = optNumber(t, "subagent", "max_queued", { integer: true, min: 0 });
+  const background = optBool(t, "subagent", "background");
+  const maxWakes = optNumber(t, "subagent", "max_wakes", { integer: true, min: 0 });
+  const stallIdleS = optNumber(t, "subagent", "stall_idle_s", { min: 0, max: MAX_TIMEOUT_S });
+  const stallToolS = optNumber(t, "subagent", "stall_tool_s", { min: 0, max: MAX_TIMEOUT_S });
+  const timeoutS = optNumber(t, "subagent", "timeout_s", { min: 0, max: MAX_TIMEOUT_S });
+  const worktree = optBool(t, "subagent", "worktree");
+  const btw = optBool(t, "subagent", "btw");
   return {
     enabled: optBool(t, "subagent", "enabled") ?? DEFAULT_SUBAGENT.enabled,
     ...(model !== undefined ? { model } : {}),
     ...(subFallback !== undefined ? { fallback: subFallback } : {}),
     maxTurns: optNumber(t, "subagent", "max_turns", { integer: true, min: 1 }) ?? DEFAULT_SUBAGENT.maxTurns,
+    ...(denyTools !== undefined ? { denyTools } : {}),
+    ...(maxResultChars !== undefined ? { maxResultChars } : {}),
+    ...(batch !== undefined ? { batch } : {}),
+    ...(persist !== undefined ? { persist } : {}),
+    ...(maxResumes !== undefined ? { maxResumes } : {}),
+    ...(maxRunning !== undefined ? { maxRunning } : {}),
+    ...(maxQueued !== undefined ? { maxQueued } : {}),
+    ...(background !== undefined ? { background } : {}),
+    ...(maxWakes !== undefined ? { maxWakes } : {}),
+    ...(stallIdleS !== undefined ? { stallIdleS } : {}),
+    ...(stallToolS !== undefined ? { stallToolS } : {}),
+    ...(timeoutS !== undefined ? { timeoutS } : {}),
+    ...(worktree !== undefined ? { worktree } : {}),
+    ...(btw !== undefined ? { btw } : {}),
   };
 }

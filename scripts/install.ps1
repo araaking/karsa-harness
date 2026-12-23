@@ -55,50 +55,49 @@ if (-not (Test-Path $bunBin)) {
   New-Item -ItemType Directory -Path $bunBin -Force | Out-Null
 }
 
-# Bun's `bun link <pkg>` launcher (.exe + .bunx) fails on some Windows setups with
-# "error: bun is not installed in %PATH%". Use a direct .cmd shim pointing to the resolved bun binary,
-# and remove a broken Bun-generated karsa.exe/karsa.bunx pair (since .exe shadows .cmd via PATHEXT).
-$bunShimExe = Join-Path $bunBin "karsa.exe"
-$bunShimMeta = Join-Path $bunBin "karsa.bunx"
-$keepExistingExe = $false
-if ((Test-Path $bunShimExe) -and (Test-Path $bunShimMeta)) {
-  try {
-    & $bunShimExe --help *> $null
-    if ($LASTEXITCODE -eq 0) {
-      $keepExistingExe = $true
-    } else {
-      Remove-Item $bunShimExe, $bunShimMeta -Force
-      Write-Host "Removed broken Bun launcher shim ($bunShimExe)."
-    }
-  } catch {
-    Remove-Item $bunShimExe, $bunShimMeta -Force
-    Write-Host "Removed broken Bun launcher shim ($bunShimExe)."
+# Every way to start Karsa must keep Bun from reading the current folder's bunfig.toml (its preload
+# runs code) and .env, so both shims pass the flags. Bun's own `bun link <pkg>` launcher (.exe + .bunx)
+# passes none, and .exe shadows .cmd via PATHEXT: remove it.
+foreach ($bunLauncher in @((Join-Path $bunBin "karsa.exe"), (Join-Path $bunBin "karsa.bunx"))) {
+  if (Test-Path $bunLauncher) {
+    Remove-Item $bunLauncher -Force
+    Write-Host "Removed Bun's launcher ($bunLauncher); the karsa.cmd shim replaces it."
   }
 }
+# An empty file of this repo, so that --config does not depend on how Bun treats NUL.
+$noConfig = Join-Path $repoRoot "scripts\empty-bunfig.toml"
 
-if (-not $keepExistingExe) {
-  $shimPath = Join-Path $bunBin "karsa.cmd"
-  # cmd.exe expands %NAME% inside a .cmd file, so % in a path is doubled; `call` expands the line twice.
-  $useCall = $bunPath -match '\.(cmd|bat)$'
-  $percent = if ($useCall) { "%%%%" } else { "%%" }
-  $cmdBun = $bunPath.Replace("%", $percent)
-  $cmdEntry = $entry.Replace("%", $percent)
-  $invoke = if ($useCall) { "call `"$cmdBun`"" } else { "`"$cmdBun`"" }
-  $shim = @(
-    "@echo off"
-    "$invoke run `"$cmdEntry`" %*"
-  ) -join "`r`n"
-  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  [System.IO.File]::WriteAllText($shimPath, $shim + "`r`n", $utf8NoBom)
-  Write-Host "Created wrapper shim at $shimPath (using $bunPath)"
+$shimPath = Join-Path $bunBin "karsa.cmd"
+# cmd.exe expands %NAME% inside a .cmd file, so % in a path is doubled; `call` expands the line twice.
+$useCall = $bunPath -match '\.(cmd|bat)$'
+$percent = if ($useCall) { "%%%%" } else { "%%" }
+$cmdBun = $bunPath.Replace("%", $percent)
+$cmdEntry = $entry.Replace("%", $percent)
+$cmdNoConfig = $noConfig.Replace("%", $percent)
+$invoke = if ($useCall) { "call `"$cmdBun`"" } else { "`"$cmdBun`"" }
+# The shim switches the console to UTF-8 (paths may hold non-ASCII characters) and puts the user's
+# code page back afterwards, keeping karsa's exit code.
+$shim = @(
+  "@echo off"
+  "setlocal"
+  "for /f `"tokens=2 delims=:.`" %%a in ('chcp') do for %%b in (%%a) do set `"KARSA_CP=%%b`""
+  "chcp 65001 >nul"
+  "$invoke --no-env-file `"--config=$cmdNoConfig`" run `"$cmdEntry`" %*"
+  "set `"KARSA_EXIT=%ERRORLEVEL%`""
+  "if defined KARSA_CP chcp %KARSA_CP% >nul"
+  "exit /b %KARSA_EXIT%"
+) -join "`r`n"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($shimPath, $shim + "`r`n", $utf8NoBom)
+Write-Host "Created wrapper shim at $shimPath (using $bunPath)"
 
-  # Also create a POSIX shim so `karsa` works inside Git Bash on Windows (PATHEXT still picks karsa.cmd in PowerShell/CMD).
-  $shShimPath = Join-Path $bunBin "karsa"
-  $shBun = ($bunPath -replace '\\', '/') -replace "'", "'\''"
-  $shEntry = ($entry -replace '\\', '/') -replace "'", "'\''"
-  $shShim = "#!/usr/bin/env sh`nexec '$shBun' run '$shEntry' " + '"$@"' + "`n"
-  [System.IO.File]::WriteAllText($shShimPath, $shShim, $utf8NoBom)
-}
+# Also create a POSIX shim so `karsa` works inside Git Bash on Windows (PATHEXT still picks karsa.cmd in PowerShell/CMD).
+$shShimPath = Join-Path $bunBin "karsa"
+$shBun = ($bunPath -replace '\\', '/') -replace "'", "'\''"
+$shEntry = ($entry -replace '\\', '/') -replace "'", "'\''"
+$shNoConfig = ($noConfig -replace '\\', '/') -replace "'", "'\''"
+$shShim = "#!/usr/bin/env sh`nexec '$shBun' --no-env-file --config='$shNoConfig' run '$shEntry' " + '"$@"' + "`n"
+[System.IO.File]::WriteAllText($shShimPath, $shShim, $utf8NoBom)
 
 # Read and write the registry value itself: [Environment]::GetEnvironmentVariable returns %VAR%
 # entries expanded, and writing that back would freeze them.

@@ -158,6 +158,8 @@ export interface LlmRequest {
    * Anthropic adapter needs it; the others cache by prefix on their own.
    */
   cacheAnchors?: number[];
+  /** Optional reasoning effort override for this request (`"off"` omits it). */
+  effort?: "low" | "medium" | "high" | "xhigh" | "max" | "off";
   /** Usage the provider reported while the response was still streaming: billed even if it then fails. */
   onUsage?: (usage: Usage) => void;
 }

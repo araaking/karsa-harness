@@ -6,9 +6,11 @@
 // (https://api-docs.deepseek.com/guides/thinking_mode).
 
 import { errorMessage } from "../shared/errors";
+import { isRecord } from "../shared/is-record";
 import {
   defaultFetch,
   defaultSleep,
+  NO_ERROR_OUTPUT,
   parseToolArgs,
   redact,
   textOf,
@@ -40,6 +42,8 @@ export interface OpenAiCompatOptions extends TimeoutOptions {
   sleep?: SleepFn;
   /** Extra request headers; they win over the defaults. */
   headers?: Record<string, string>;
+  /** Told once when the server refused a parameter and it was dropped. */
+  onNotice?: (message: string) => void;
   /** Name of the output-limit field. Default `max_tokens` (most compatible servers); OpenAI's newer models want `max_completion_tokens`. */
   maxTokensParam?: "max_tokens" | "max_completion_tokens";
 }
@@ -62,10 +66,6 @@ type WireMessage =
   | { role: "assistant"; content: string | null; tool_calls?: WireToolCall[]; reasoning_content?: string }
   | { role: "tool"; tool_call_id: string; content: string | WirePart[] };
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 function isDeepSeek(baseUrl: string): boolean {
   try {
     const host = new URL(baseUrl).hostname;
@@ -76,13 +76,25 @@ function isDeepSeek(baseUrl: string): boolean {
 }
 
 /**
+ * A copy with a placeholder where the wire message would say nothing: servers may refuse an empty one,
+ * and there is no error flag here, so a blank failed result would not even read as a failure.
+ */
+function fillBlank(m: Message): Message {
+  const carries = m.role === "assistant" ? "tool_call" : "image";
+  if (textOf(m.content).trim() !== "" || m.content.some((c) => c.type === carries)) return m;
+  const text = m.role === "user" ? "(empty message)" : m.role === "tool" && m.isError ? NO_ERROR_OUTPUT : "(no output)";
+  return { ...m, content: [...m.content.filter((c) => c.type !== "text"), { type: "text", text }] } as Message;
+}
+
+/**
  * Thinking and opaque blocks are not sent back: reasoning is provider-local by convention here.
  * `reasoning` sends the blocks the server marked as `reasoning_content` (DeepSeek).
  */
 export function toWireMessages(system: string, messages: Message[], reasoning = false): WireMessage[] {
   const out: WireMessage[] = [];
   if (system !== "") out.push({ role: "system", content: system });
-  for (const m of messages) {
+  for (const message of messages) {
+    const m = fillBlank(message);
     if (m.role === "user") {
       // With images the content becomes parts; without, the plain string form is kept.
       const parts: WirePart[] = [];
@@ -133,7 +145,8 @@ export function toWireMessages(system: string, messages: Message[], reasoning = 
 function withTrailer(messages: Message[], trailer: string | undefined): Message[] {
   if (trailer === undefined || trailer === "" || messages.length === 0) return messages;
   const copy = messages.slice();
-  const last = copy[copy.length - 1]!;
+  // Filled before the trailer goes on: the status line must not stand in for the result.
+  const last = fillBlank(copy[copy.length - 1]!);
   copy[copy.length - 1] = { ...last, content: [...last.content, { type: "text", text: `\n${trailer}` }] } as Message;
   return copy;
 }
@@ -217,6 +230,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
   const maxTokensParam = options.maxTokensParam ?? "max_tokens";
   const secrets = [options.apiKey];
   const deepSeek = isDeepSeek(options.baseUrl);
+  let effortUnsupported = false;
 
   async function* run(request: LlmRequest, signal: AbortSignal, guard: RequestGuard): AsyncGenerator<StreamEvent, void, void> {
     {
@@ -229,15 +243,48 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
       };
       if (request.maxTokens !== undefined) body[maxTokensParam] = request.maxTokens;
       if (request.tools.length > 0) body.tools = toWireTools(request.tools);
+      const sentEffort = !effortUnsupported && request.effort !== undefined && request.effort !== "off";
+      if (sentEffort) {
+        // OpenAI-compatible servers commonly accept low|medium|high; clamp xhigh/max to high.
+        body.reasoning_effort = request.effort === "xhigh" || request.effort === "max" ? "high" : request.effort;
+      }
       const headers: Record<string, string> = {
         "content-type": "application/json",
         accept: "text/event-stream",
         ...(options.apiKey === "" ? {} : { authorization: `Bearer ${options.apiKey}` }),
         ...options.headers,
       };
-      const payload = JSON.stringify(body);
+      let payload = JSON.stringify(body);
 
-      const responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      let responseBody: ReadableStream<Uint8Array> | undefined;
+      let droppedEffort = false;
+      const gen = postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      for (;;) {
+        const next = await gen.next();
+        if (next.done) {
+          responseBody = next.value;
+          break;
+        }
+        const ev = next.value;
+        if (
+          ev.type === "error" &&
+          sentEffort &&
+          !droppedEffort &&
+          ev.status === 400 &&
+          /reasoning_effort|effort|unknown.*param|unrecognized/i.test(ev.error)
+        ) {
+          droppedEffort = true;
+          effortUnsupported = true;
+          options.onNotice?.(`The server refused reasoning_effort for model ${request.model}; it is left out for the rest of this session.`);
+          delete body.reasoning_effort;
+          payload = JSON.stringify(body);
+          break;
+        }
+        yield ev;
+      }
+      if (droppedEffort) {
+        responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      }
       if (!responseBody) return;
 
       let text = "";

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { runCli } from "../../src/cli";
@@ -275,6 +276,20 @@ describe("interactive Folder access trust gate", () => {
     expect(isFolderTrusted(sb.home, sb.cwd)).toBe(false);
     expect(h.err.text()).not.toContain("not trusted");
     stdin.write("/exit\r");
+    expect(await done).toBe(0);
+  });
+
+  test("a project with only .agents/commands is asked about too (BUG-71)", async () => {
+    await rm(join(sb.cwd, "AGENTS.md"));
+    await Bun.write(join(sb.cwd, ".agents", "commands", "ship.md"), "Ship it.\n");
+    const stdin = makeRawStdin();
+    const stdout = new MockTtyOut(100);
+    const h = makeUntrustedTty(stdout, stdin);
+    const done = runCli(["chat"], h.deps);
+
+    await waitForText(stdout, () => stdout.buf.includes("Folder access"));
+    expect(stdout.buf).toContain(".agents/commands");
+    stdin.write("\x1b");
     expect(await done).toBe(0);
   });
 

@@ -18,6 +18,15 @@ export interface ToolCallInfo {
   args: unknown;
   /** Output of the tool's `describe(params)`; absent when the tool has none or it threw. */
   describe?: ToolDescription;
+  /** Optional multi-target descriptions (e.g. `apply_patch`); policy evaluates every target. */
+  resources?: ToolDescription[];
+  /**
+   * Set when the model reply this call came from holds several calls (compared by identity): a reject
+   * note applies to the calls of one such batch only.
+   */
+  batch?: object;
+  /** Optional preview callback run by the gate ONLY when the policy verdict is `ask`; secrets are masked. */
+  preview?: (signal?: AbortSignal) => Promise<{ diff: string; files: string[]; truncated: boolean } | undefined>;
 }
 
 /**
@@ -43,6 +52,7 @@ export interface Hooks {
   /**
    * Optional spending cap: called at the start of every `prompt()`. The returned check gets the cost
    * of this prompt so far; a message from it refuses the prompt, or ends it before the next model call.
+   * A throw, here or in the check, does the same (fail closed): return `undefined` when there is no cap.
    */
   spendCheck?(): Promise<((promptCost: number) => string | undefined) | undefined>;
   /** Called before each tool call that passes validation. A denied call is never executed. */
@@ -53,6 +63,11 @@ export interface Hooks {
    * the original result untouched.
    */
   afterToolCall?(call: ToolCallInfo, result: ToolResult, signal?: AbortSignal): Promise<ToolResult>;
+  /**
+   * Optional: called when the model ends a turn with `end_turn` and no tool calls (stop-gate chain).
+   * Returning a non-empty string appends it as a recorded user message and continues the loop.
+   */
+  beforeStop?(info: { nudges: number; toolCallsSinceNudge: number }): Promise<string | undefined>;
   /**
    * Optional: called before compaction drops older messages (e.g. to flush durable facts to memory).
    * Must be time-bounded by the caller; throwing never blocks compaction.
@@ -67,8 +82,9 @@ export interface Hooks {
 }
 
 /**
- * Supplies tagged blocks prepended to user messages. `session` (default) runs once on the first
- * prompt; `prompt` runs on every prompt and receives the user's own text.
+ * Supplies tagged blocks prepended to user messages. `session` (default) runs on the first prompt
+ * and again at each compaction (which drops that message); `prompt` runs on every prompt and
+ * receives the user's own text.
  */
 export interface ContextProvider {
   scope?: "session" | "prompt";
@@ -91,7 +107,9 @@ export interface PermissionRequest {
   options: { id: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" }[];
 }
 
-export type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
+export type PermissionOutcome =
+  | { outcome: "selected"; optionId: string; feedback?: string }
+  | { outcome: "cancelled" };
 
 export type AskPermission = (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionOutcome>;
 

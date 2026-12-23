@@ -199,6 +199,17 @@ describe("composer editing", () => {
     expect(await pending).toBe("ok");
   });
 
+  test("Ctrl+V right after a word keeps the image marker a word of its own (BUG-64)", async () => {
+    const { tty, open } = composer({ onPasteImage: async () => ({ path: "/tmp/a.png" }) });
+    const pending = open();
+    tty.stdin.write("wrong here");
+    await delivered();
+    tty.stdin.write("\x16");
+    await waitFor(() => tty.text().includes("Attached clipboard image"), "the image");
+    tty.stdin.write("\r");
+    expect(await pending).toBe("wrong here image:/tmp/a.png ");
+  });
+
   test("a 256 KB single-line paste is quick, and so is the next keystroke", async () => {
     const big = "word ".repeat(52_429);
     for (const chunk of [PASTE(big), big]) {

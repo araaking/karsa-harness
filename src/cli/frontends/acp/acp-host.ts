@@ -4,16 +4,17 @@
 import { rm, stat } from "node:fs/promises";
 import pkg from "../../../../package.json";
 import { ErrorCode, RpcError, sessionNotFound, type HostSession, type McpServerSpec, type OpenParams, type SessionHost } from "../../../acp";
-import type { SessionModeName } from "../../../config";
-import { conversationItems, createFileStateStore, filterSecretEnv, type Tool } from "../../../core";
+import { modeNames } from "../../../config";
+import { conversationItems, filterSecretEnv, type FileStateStore, type Tool } from "../../../core";
 import { connectMcpServers, sanitizePart, type McpServerInput } from "../../../mcp";
 import { clientBashTool, clientReadTool, clientWriteTool } from "./acp-client-tools";
+import { estopReasonFor } from "../../store/estop-store";
 import { findSessionFolder, findStoredSessionDirAnywhere, listStoredSessions, readStoredConversation, readStoredTitle, saveStoredTitle } from "../../store/session-list";
 import { deleteCheckpoints } from "../../store/checkpoints";
+import { configuredModels } from "../../session/model-switch";
 import { errorMessage, type CliDeps } from "../../deps";
 import { imageByteLimitForConfig } from "../../session/llm";
-import { loadConfiguredMcpServers } from "../../session/mcp-config";
-import { createMcpTextCap } from "../../session/mcp-output";
+import { loadConfiguredMcpServers, mcpExposeOptions, mcpStartDir } from "../../session/mcp-config";
 import { EXIT_REVIEW_NOTICE } from "../../ui/notices";
 import { secretEnvNames, shellBaseEnv, type LoadedConfig } from "../../session/session";
 import { createSessionHost, type SessionHost as KarsaSessionHost } from "../../session/session-host";
@@ -66,7 +67,7 @@ export function createHost(ctx: HostContext): SessionHost {
   const { deps, home, warn } = ctx;
 
   /** The client's servers, without those Karsa already connects from its own config. */
-  async function clientMcpInputs(loaded: LoadedConfig, params: OpenParams): Promise<McpServerInput[]> {
+  async function clientMcpInputs(loaded: LoadedConfig, params: OpenParams, warn: (m: string) => void): Promise<McpServerInput[]> {
     const inputs = mcpServerInputs(params.mcpServers, warn);
     if (inputs.length === 0) return inputs;
     // Warnings are left to the session, which loads the same files again.
@@ -86,6 +87,11 @@ export function createHost(ctx: HostContext): SessionHost {
       throw new RpcError(ErrorCode.InternalError, ctx.startupError ?? "Karsa could not load its configuration.");
     }
     const loaded = ctx.loaded;
+    // A warning of this session goes to stderr, and to a client that shows notices.
+    const sessionWarn = (message: string): void => {
+      warn(message);
+      params.onWarning?.(message);
+    };
     const stored =
       sessionId !== undefined
         ? await (async () => {
@@ -95,15 +101,16 @@ export function createHost(ctx: HostContext): SessionHost {
         : undefined;
 
     await requireFolder(params.cwd);
-    const clientServers = await clientMcpInputs(loaded, params);
-    // When the client advertised its fs/terminal, those tools run over ACP instead of locally.
-    const toolOverrides: Tool[] = [];
-    const fileState = createFileStateStore();
-    if (params.clientFs?.canRead) toolOverrides.push(clientReadTool(params.clientFs, params.cwd, fileState));
-    if (params.clientFs?.canWrite) toolOverrides.push(clientWriteTool(params.clientFs, params.cwd, fileState));
-    if (params.clientTerminal) {
-      toolOverrides.push(clientBashTool(params.clientTerminal, params.cwd, loaded.config.bash));
-    }
+    const clientServers = await clientMcpInputs(loaded, params, sessionWarn);
+    // When the client advertised its fs/terminal, those tools run over ACP instead of locally. Each
+    // agent of the session gets its own set, recording into its own view of what it has read.
+    const toolOverrides = (fileState: FileStateStore): Tool[] => [
+      ...(params.clientFs?.canRead ? [clientReadTool(params.clientFs, params.cwd, fileState)] : []),
+      ...(params.clientFs?.canWrite ? [clientWriteTool(params.clientFs, params.cwd, fileState)] : []),
+      ...(params.clientTerminal
+        ? [clientBashTool(params.clientTerminal, params.cwd, loaded.config.bash, () => estopReasonFor(home, "bash", "bash"))]
+        : []),
+    ];
     const host: KarsaSessionHost = await createSessionHost({
       deps,
       loaded,
@@ -114,19 +121,22 @@ export function createHost(ctx: HostContext): SessionHost {
         allowAll: false,
         ...(ctx.model !== undefined ? { model: ctx.model } : {}),
         cwd: params.cwd,
-        connectExtraMcp: ({ outputsDir, takenNames }) =>
+        connectExtraMcp: async ({ outputsDir, takenNames }) =>
           connectMcpServers(clientServers, {
-            cwd: params.cwd,
+            cwd: await mcpStartDir({
+              cwd: params.cwd,
+              home,
+              trusted: resolveFolderTrust({ cwd: params.cwd, home, deps, onWarning: () => {} }).trusted,
+            }),
             env: filterSecretEnv(shellBaseEnv(deps.env, secretEnvNames(loaded.config))),
-            onWarning: warn,
+            onWarning: sessionWarn,
             clientVersion: pkg.version,
-            capText: createMcpTextCap(() => outputsDir),
+            ...mcpExposeOptions(loaded.config, outputsDir),
             maxImageBytes: imageByteLimitForConfig(loaded.config),
             takenNames,
           }),
         gateObserver: params.onGateDecision,
-        ...(toolOverrides.length > 0 ? { toolOverrides } : {}),
-        fileState,
+        toolOverrides,
         ...(params.clientFs?.canWrite ? { clientDelegatedFs: true } : {}),
         ...(params.additionalDirectories !== undefined
           ? { additionalCwds: params.additionalDirectories }
@@ -141,7 +151,7 @@ export function createHost(ctx: HostContext): SessionHost {
         ask: params.ask,
         ...(params.askUser ? { askUser: params.askUser } : {}),
         notice: (line) => ctx.stderr(`${line}\n`),
-        warn,
+        warn: sessionWarn,
       },
       features: { checkpoints: false, review: true, steering: true },
     });
@@ -158,18 +168,14 @@ export function createHost(ctx: HostContext): SessionHost {
       get mode() {
         return session.mode;
       },
+      modeIds: modeNames(loaded.config.modes),
       get model() {
         return session.agent.model;
       },
       get title() {
         return currentTitle;
       },
-      availableModels: [
-        { modelId: loaded.config.llm.model },
-        ...Object.keys(loaded.config.pricing)
-          .filter((m) => m !== loaded.config.llm.model)
-          .map((modelId) => ({ modelId })),
-      ],
+      availableModels: configuredModels(loaded.config).map((modelId) => ({ modelId })),
       availableCommands: host.commands.list().map((c) => ({
         name: c.name,
         description: c.description || `/${c.name}`,
@@ -177,13 +183,11 @@ export function createHost(ctx: HostContext): SessionHost {
       })),
       setTitle: async (title) => {
         currentTitle = title;
-        await saveStoredTitle(session.dir, title).catch((e) => warn(`could not save session title: ${errorMessage(e)}`));
+        await saveStoredTitle(session.dir, title).catch((e) => sessionWarn(`could not save session title: ${errorMessage(e)}`));
       },
       dispatchLine: (text) => host.dispatchLine(text),
-      setMode: (mode) => session.setMode(mode as SessionModeName),
-      setModel: (modelId) => {
-        session.agent.setModel(modelId, session.windowOf(modelId));
-      },
+      setMode: (mode) => session.setMode(mode),
+      setModel: (modelId) => session.setModel(modelId),
       setShowThinking: () => {
         // The ACP server owns the translator flag; nothing session-side to flip.
       },

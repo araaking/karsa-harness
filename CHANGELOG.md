@@ -7,6 +7,464 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Fixed & Added — last revision round (F1-13, F1-15, F1-20, F2-01, F2-02, F2-03, F2-14, F2-16)
+
+- **User-global and nested instructions** (F1-15). `<home>/AGENTS.md` is loaded before the project's, in
+  untrusted folders too (`[instructions] user`, default `true`). `[instructions] nested` (default `false`)
+  attaches a subfolder's `AGENTS.md` once when `read`, `write` or `edit` touches a file below it (trusted
+  folders only, again after a compaction).
+- Fixed in it: `max_chars` under 2,000 was ignored; a user file linking to a secret file was sent to the
+  model; nested mode attached both `AGENTS.md` and `CLAUDE.md` of a folder, with no total limit, and never
+  reached sub-agents.
+- **`/rewind redo` restores the files too** (F2-03), not only the conversation. It never overwrites a file
+  changed since the rewind, and a redone rewind can be rewound or undone again.
+- **`/mode` and `/effort`** (F1-13) switch the session mode (`minimal`, `standard`, `parallel`) and the
+  reasoning effort (`low` … `max`, `off`) from the next request, in chat, web, Telegram and ACP.
+- **`karsa eval <dir> --replay | --live`** (F2-01): runs cases (`*.json`: prompt, fixture, recording,
+  `allow`, checks) in temporary copies of their fixtures and reports pass or fail, also as JSONL.
+- **`[checkpoints] surfaces`** (F2-02; default `["chat"]`) chooses which front ends take workspace
+  checkpoints (`run`, `web`, `telegram`, `acp`); `max_untracked_mb` (2) limits what is stored.
+- **Deferred MCP tools** (F2-14; `[mcp] deferred = "auto"`, default `"off"`): from `deferred_threshold`
+  (20) MCP tools on, the model gets `tool_search` and `mcp_call` instead of every schema.
+- **Telegram photos and documents** (F2-16; `[telegram] accept_media`, default `false`, `max_file_mb` 20)
+  are saved under `<home>/telegram-inbox/<chat>/` and named in the prompt.
+### Security — secret redaction and emergency stop (F1-11, F2-09)
+
+- **Secret redaction** (`[security] redact = "values" | "values+patterns" | "off"`, default `"values"`): the
+  values of the configured key variables never reach the model, the session log or a front end, and `edit`,
+  `write` and `apply_patch` refuse a new `[REDACTED…]` placeholder.
+- **Text added after a tool result was not redacted**: `[verify]` and `post_tool` output, nested `AGENTS.md`,
+  a `pre_tool` denial, the stop gate's message and bash's live updates. All are masked now, before they are
+  logged or sent. A new placeholder also went through with a lowercase variable name, or into a new file made
+  by `apply_patch`.
+- **`karsa estop --network` fails closed** (behaviour change): it denies MCP tool calls (the memory server's
+  tools included) and `skill_manage import_url`, and where no OS sandbox can cut bash off from the network,
+  bash is refused (it used to run with a warning). An ACP client's terminal is refused too.
+- A tool frozen while a permission question was open still ran through `mcp_call`. A network stop killed
+  background jobs that were already cut off from the network.
+- The OS sandbox hides the memory home too. A worktree child started from a repository sub-folder can write
+  in its whole worktree.
+- The diff an `edit` or `write` sends to an ACP client (and the terminal's diff view) was not redacted; it
+  now goes through the session's redactor.
+- A network stop covers `[verify]` commands and user hooks too: cut off from the network where a sandbox
+  launcher is installed, otherwise not started (one notice; a call guarded by a `pre_tool` hook is denied).
+
+### Added — web tools, off by default (F2-10, K13)
+
+- **`[web] enabled = true` offers `web_fetch`** (a public `http(s)` page as text); `search = "searxng"` or
+  `"brave"` adds `web_search`. Defaults: `enabled = false`, `search = "off"` (owner decision K13). A
+  SearXNG you configured may be on loopback or the LAN; URLs chosen by the model may not.
+- **HTML pages are converted in linear time** (200 KB of `<` took 13 s), and one fetch now has a total
+  deadline (60 s, search 30 s), not only an idle timeout.
+- **A redirect to another host is no longer followed**, so it cannot reach a host nobody was asked about.
+- **“Allow for this session” and “Always allow” on a web call covered every host.** Both are now tied to the
+  host (`web_search`: the provider). A saved whole-tool allow for `web_fetch` or `web_search` no longer
+  applies, so it is asked again.
+- **The search key (`web.api_key_env`) no longer reaches `bash`** and other child processes.
+### Added — diff preview, reject with a note, `apply_patch` and anchored edits (F1-01, F1-02, F2-13)
+
+- **Permission questions for `edit`, `write` and `apply_patch` carry a diff** (`[permissions] diff_preview`,
+  default on; `diff_preview_lines`, default 200). Every hunk is shown within one budget, omissions are
+  counted, secrets are masked by the session's redactor, and large or binary old files still show the new
+  content.
+- **Reject with a note** (terminal, Telegram, web). The note goes to the model and answers the other calls of
+  the same reply only.
+- **`apply_patch` and anchored edits**, both off by default (`[edit] patch_models = []`, `anchors = false`)
+  until an eval shows they help. Every target of a patch is judged and listed; a delete is never approved by
+  `auto-edit`, a saved answer, a session grant or an `edit` rule; an anchored edit replaces exactly the tagged
+  lines.
+
+### Fixed — permissions (Phase 1/2 review: findings 1, 2, 18, 23, 30)
+
+- After one reject with a note, every later question of the session was denied.
+- The diff preview showed one cut hunk, which could hide added lines; anchored edits and files over 256 KB
+  had none.
+- `apply_patch` judged and listed only its first file, so a `.git/config` or delete further down slipped
+  through.
+- With deferred MCP tools, "always allow" on one tool allowed every tool through `mcp_call`, destructive ones
+  included. `mcp_call` is now judged as its target (old `mcp_call` answers no longer match).
+- A custom mode without the `mcp` group still allowed `mcp_resource_read`.
+### Added — background jobs, user hooks, OS sandbox and emergency stop (F2-06, F2-08, F2-09)
+
+- **Background bash jobs** (`[bash] background`, `promote_on_timeout`, `max_jobs`, `ring_kb`; all off or
+  unchanged by default). Jobs run under the same sandbox wrapper as foreground bash and are refused under
+  `[sandbox] mode = "require"` without one. They are on the forced-exit kill list; stopping one, or closing
+  the session, ends its whole process tree, `cmd &` leftovers included. A promoted command keeps its
+  full-output file. The `background` parameter is offered only when `background = true`. The `job` tool and
+  `subagent_status` no longer ask for permission (they act on what the session itself started).
+- **User hooks** (`[[hooks]]`, user config only). Exit `0` passes, `2` denies, any other result is a hook
+  failure that blocks only with `fail_closed = true` (default `false`); a timeout kills the whole process
+  group. The payload is complete on stdin; the environment copy is marked when it is cut.
+- **OS sandbox** (`[sandbox] mode`, default `"off"`, owner decision K5: `auto` warns once, `require`
+  refuses bash). Paths that do not exist are left out of the bwrap arguments; the sandbox now has its own
+  PID namespace. `karsa doctor` reports the state. Real isolation has not been run yet (no bubblewrap on
+  the development machine).
+- **Emergency stop** (`karsa estop`). Running sessions kill their background commands; a full stop also
+  keeps verify commands and hooks from starting. `--network` cuts bash off from the network where a sandbox
+  launcher is installed and refuses bash where none is. The model cannot lift a stop: such commands are denied
+  whatever the rules say, and `resume` needs a terminal outside any shell Karsa started.
+### Added — sub-agents, agent profiles and custom modes (F1-10, F2-04, F2-05, F2-07)
+
+- **Sub-agent isolation (F1-10).** A child never gets `subagent`, `ask_user`, `skill_manage` or a
+  memory-writing tool; `[subagent] deny_tools` denies more. `kind: "explore"` gives read-only tools only.
+  A result over `[subagent] max_result_chars` (default 24000, owner decision K8; `0` = none) is cut head and
+  tail, with the full text in the session's `outputs/`.
+- **Child transcripts and `resume` (F2-04).** `[subagent] persist` (default `true`, as the plan says) keeps
+  `subagents/<id>.jsonl` (0600) and offers `resume`, at most `max_resumes` (3) times.
+- **Batch and background children (F2-05), both off by default:** `[subagent] batch = true` offers `tasks`
+  (up to 8, with `after`); `background = true` offers `background` and `subagent_status`. Limits:
+  `max_running`, `max_queued`, `max_wakes`, `stall_idle_s`, `stall_tool_s`, `timeout_s`.
+- **Agent profiles and custom modes (F2-07):** Markdown profiles, listed by `/agent`; `[models] fast` /
+  `strong`; `[modes.<name>]` with `groups`, `edit_globs`, `model`, `prompt`, `max_turns`, selected with
+  `/mode`, `--mode`, `[mode] default`, the web and ACP pickers. `karsa perm test --mode` knows them.
+
+### Fixed — sub-agent defaults, custom modes and profile parsing (final review)
+
+- **An agent profile failed open:** an indented `  groups: read` or a misspelled `edit globs:` was dropped
+  and the child got more than intended. Profile frontmatter is now read strictly; such a profile is unusable.
+- **Custom modes could not be selected** and their `model`, `prompt` and `max_turns` were ignored.
+- **The `subagent` schema offered `tasks`, `background` and `agent` although nothing turned them on.** A
+  parameter is now in the schema only when its feature is (`agent`: at least one usable profile). Behaviour
+  change: `tasks` needs `[subagent] batch = true`.
+
+### Security — sub-agents, agent profiles and the worktree child (revision of F1-10, F2-04, F2-05, F2-07, F2-18)
+
+- A sub-agent now has the session's secret redactor: its requests, its `subagents/*.jsonl` transcript, the spill file of a long result and a worktree diff are masked like the parent's. It also gets the parent's wall-clock and token limits, repetition guard, project stream rules and `post_tool` hooks, and a stop reason is now said in its result.
+- A sub-agent can no longer start background jobs (it has no `job` tool); its bash has no `background` and no promote-on-timeout.
+- Agent profiles fail closed: `edit_globs` limits bash to read-only commands (and MCP to read-only tools), an empty `groups` or `edit_globs` list allows nothing, an unknown group or key makes the profile unusable, a profile intersects with the session's `[modes]` restriction instead of replacing it, and a project profile cannot raise `max_turns`. `[modes.<name>] edit_globs` follows the same rules.
+- `isolation: "worktree"` is deferred (owner decision K15): off unless `[subagent] worktree = true`, and not in the tool schema otherwise. When on, file tools, bash (and `[sandbox]`), gate, hooks and read-before-edit records work in the worktree; writes outside it are refused; the diff includes new files' contents and commits; the worktree is removed only after the diff was taken.
+- The stall watchdog does not count time spent on a permission question, and notices short thresholds. Cancelling the parent stops background children too, and a cancel before a child's first model call no longer lets it run.
+- `/btw` can be cancelled (Ctrl+C, or the front end's stop), obeys the cost caps, is written to the spend ledger at once, and works after tool use.
+- `/btw` is now off by default (F2-18 deferred, owner decision K15): it is registered only with `[subagent] btw = true`.
+- `karsa trajectory export` includes sub-agent transcripts.
+### Added — core loop, guards, search and context (F1-03..F1-09, F1-12, F1-14, F1-16, F2-11, F2-14, F2-15)
+
+Everything here is off unless a config key turns it on; `grep` modes and `/context` are simply new.
+
+- `[limits] tool_concurrency = "safe" | "all"` and `max_parallel` (default `"serial"`, 8): read-only calls
+  run together, any other call is a barrier; `ask_user` and `todo` never overlap. Log and history keep the
+  call order.
+- `[limits] length_continuations` (default 0, K6): continue an answer cut off by the output limit.
+- `[stop_gate] todos` / `verify = "failed"` / `max_nudges` (off by default, K7): ask for one more turn when
+  todos are open or the last verify run failed.
+- `[limits] repetition_guard = "abort"`, `max_wall_s`, `max_total_tokens`, `wrap_up_at`, and
+  `karsa run --max-time`. A budget stop exits 3. **The token budget counts every token of every call,
+  prompt-cache reads and writes included.** Time spent waiting for you (permission questions, `ask_user`)
+  does not count against `max_wall_s`.
+- The loop guard now remembers across prompts (counters halved); the first call of a new prompt is never
+  stopped. Minor JSON defects in tool arguments (trailing comma, raw newline, code fence) are repaired;
+  cut-off input is still an error.
+- MCP, web, sub-agent and history results are framed as untrusted data; `[security] injection_scan = "warn"`
+  (default off) adds a warning on injection-like text.
+- `/context` shows what fills the window (memory blocks are their own row). `[debug] trace = true` or
+  `KARSA_TRACE=1` writes a request trace (0600, no auth headers or bodies, kept 7 days); a sudden
+  prompt-cache miss is reported once.
+- `grep` gained `context` (0–5), `output` (`content`, `files`, `count`) and `multiline`, shows long lines
+  around the match, and can use ripgrep with `[search] backend = "auto"` (default `"builtin"`).
+- `[[verify.rules]]`: per-glob `check` and `format` commands (trusted folders only); only new diagnostics
+  are reported. A `read` cut off by the size limits lists the symbols further down (TS/JS, Python, Go, Rust).
+- `[sessions] history_tool = true` (default off) offers a read-only `history` search over this project's
+  earlier sessions.
+- Stream rules: `stream:` / `scope:` / `interrupt:` in `.agents/rules/*.md` (trusted folders only).
+
+### Fixed — review of the Phase 1 and 2 work: core loop, guards and search
+
+- A re-read of a pruned result was refused by the loop guard ("use the earlier one") instead of returned.
+- With `parallel_tools`, tools ran before their `tool/call` log entry and start event, and end events came
+  only after the whole batch. A crash lost every result of the batch.
+- A multiline or long-line `grep` regex ran on the main thread, ignoring Ctrl+C (up to a frozen session).
+  A match past 32 KB into a line was not found.
+- `[search] backend = "auto"` searched secret files (context lines), the Karsa home, and with
+  `include="**"` also `.git` and `node_modules`. ripgrep now matches only the files the built-in walk picks.
+- The `history` tool was always offered and auto-allowed, also in `--mode minimal`. It is now opt-in.
+- The random id of the untrusted frame made the loop guard miss repeats; tag defusing was quadratic
+  (200 KB of `<system ` took 1.9 s) and a forged closing tag passed through.
+- An interrupting stream rule fired again on every model call until `max_turns`; a reminder on a final
+  answer was dropped (it now arrives with your next message).
+- A diagnostic on a shifted line, or with a new timing, was reported as new. `[stop_gate] verify = "failed"`
+  was read but did nothing.
+- Repetition detection missed tool arguments (JSON `\n`) and took different long rows for a loop. Pathological
+  stream-rule patterns are now refused. `/context` counted memory blocks as your messages. Every ranged
+  `read` got an outline.
+- A permission wait was excluded from `max_wall_s` but an `ask_user` wait was not; the token budget ignored
+  cached tokens.
+### Fixed — MCP restarts, resources and prompts, memory upkeep (Phase 1/2 revision: F1-19, F2-12, F2-17, F2-19)
+
+- **Stopping Karsa while a lost MCP or memory server was restarting left the new server running.** Closing now
+  waits for the restart and closes what it started. Restarts are lazy, capped at 5 per server per session,
+  with backoff; a call cut off under way is repeated only when read-only. One helper serves the `[mcp]` client
+  and both memory providers.
+- **A server's error reply that merely said "connection closed" restarted a healthy server.** Only the
+  transport's own state and error codes count now.
+- **The MCP SDK logged to the console**, whose debug level writes to stdout (`karsa run --json`, chat). Its
+  log now goes nowhere (debug) or to Karsa's warnings.
+- **Resources and prompts kept the dead connection after a restart.** They use the live one. Resource errors
+  are framed like results. The resources and prompts of servers handed over by an ACP client are no longer
+  dropped when a configured server has them too, and those servers get `[security] injection_scan` and
+  `[mcp] deferred` like the others.
+- **`/<server>:<prompt>` could not be typed** (the colon made it plain text for the model), only previewed,
+  and took one `{input}` argument. It now takes the prompt's declared arguments and sends the shown text
+  with `--send`. Names, descriptions and text are cleaned of terminal control sequences.
+- **`/memory maintain` ran `ingatan sleep --dry-run`, which does not exist.** It shows the read-only
+  `ingatan consolidate` preview. The `[memory] upkeep` key, which nothing read, was removed: there is no
+  automatic upkeep.
+- The pre-compaction memory flush (`[review] memory_flush`, off by default) now is `Reviewer.flush`, with one
+  numbering for review logs.
+- New: `[sessions] durability = "turn" | "entry" | "close"` (default `"turn"`, as before). Resume reads the
+  session log in pieces instead of as one string.
+- Cleanup: one glob compiler and one `.gitignore` reader in `shared`; `commands` no longer import a front
+  end; `store` and `ui` take only types from the CLI's shared files.
+### Fixed & Added — review of Phase 1/2: undo, rewind, checkpoints, models, eval, schedule (F1-13, F1-17, F1-18, F1-20, F1-21, F2-01, F2-02, F2-03, F2-16)
+
+- **`/undo` could revert your edits or delete your files** (BUG-28). It now refuses when a turn has no end
+  snapshot (Karsa killed or crashed) and points at `/undo all`; a close no longer drops a queued snapshot; edits
+  made while the end snapshot runs are conflicts; a file that existed before the turn without being stored (over
+  `max_untracked_mb`, gitignored, a nested repository) is never removed and is listed instead; `--preview`, also
+  `/undo all --preview`, lists exactly what would change. `/undo force` after a partial undo goes to the same prompt.
+- **`/rewind files` several turns back restored nothing.** It now takes back the agent's changes of every turn
+  from that point, keeping your edits made between turns. `/rewind redo` is written to the session log and a new
+  prompt disarms it; rewinding to the first prompt sends the session context again; a resumed session keeps the
+  cost of the rewound calls; `/checkpoints` uses the numbers of `/rewind`.
+- **`/model` accepted any id and kept the old limits.** An unknown id is refused (`--force` overrides); each
+  model gets only its own `max_tokens` and effort, also for fallback models; ACP's picker lists every configured
+  model. A server that refuses `reasoning_effort` now gets one warning.
+- Web, Telegram and ACP sessions that take checkpoints have `/undo`, `/checkpoints`, `/diff` and `/rewind`.
+- The shared shadow repo is `git gc`'d after old session refs go, so their space is freed. A lock left by a
+  killed git no longer stops checkpoints.
+- `[sessions] retention_days` is applied (0, the default, is off: K10); `max_spill_mb` (256) applies while a
+  session runs; spill pruning never follows a symlinked `outputs/`.
+- `karsa eval` ran replayed tools with no gate, the real HOME and environment, and `--live` never hit its cost
+  cap. Tools now pass the unattended gate inside a temporary HOME and a filtered environment; a case can list
+  `allow`; `--live` needs a priced model, stops at the cap and counts against the daily/monthly caps.
+- `karsa schedule tick` ran `HEARTBEAT.md` on every tick. New `[schedule] heartbeat_every` (default `30m`) and
+  `active_hours`, also per job. A task starting with `-` no longer fails to run. Pairing replies are limited to
+  one per 10 minutes per chat; reading the pairing file no longer writes it; a revoke cannot be undone by a
+  write from another process (pairing stays off by default: K11).
+- `karsa update` also refuses when the branch cannot be read (K12: `main` only). `karsa mcp` says where the copy
+  of a commented `config.toml` went. The Windows `karsa.cmd` restores the console code page (not run on Windows:
+  see docs/LIVE-CHECKLIST.md).
+
+### Fixed — Telegram replies, commands and timeouts (F0-08: BUG-52, BUG-58, IMP-06)
+
+- **`/queue` lost the answer to the running prompt.** Only the last reply of a run was sent. Every prompt and
+  queued follow-up now gets its own, in order, as soon as it is done, including one queued during `/compact`.
+  A `/queue` sent with nothing running (or while the session is still opening) is now run as the next prompt,
+  as in chat, instead of being answered with "Unknown command".
+- **A command sent while `ask_user` was waiting became the answer**, or cancelled a question with options
+  only. A known command is no longer an answer: `/help` and `/sessions` reply at once, `/queue` queues,
+  `/cancel` cancels, and the others say they run after the turn. Other text starting with `/` (a path) still
+  answers.
+- **A Bot API request that never got a reply held up its chat.** Each request now gives up after 30 s
+  (the long poll after 45 s), and request errors no longer risk quoting the URL, which holds the bot token.
+  A slow status line no longer builds up a backlog of requests.
+### Fixed — small correctness (F0-11: BUG-57, BUG-59, BUG-60, IMP-01)
+
+- **A slash command typed while the model worked was sent to it as text** (terminal chat and web UI), so
+  `/plan on` or `/perm ask` did nothing just when you wanted to tighten things. `/plan`, `/perm`, `/help`,
+  `/queue` and `/dequeue` now run mid-turn (the web UI has `/plan` only); other commands are answered with
+  a message. Only plain text steers the turn. A line that starts with an existing path is still text.
+- **The loop guard took `v1/a.ts` and `v2/a.ts` for the same failing call.** Digits are kept in `path` and
+  paging arguments and in words that name a file; ids and timestamps are still ignored.
+- **A spending cap that could not be checked let the prompt run without one.** It now refuses the prompt,
+  or ends it before the next model call, and says why.
+- **A runaway regular expression in `grep` froze the UI and Ctrl+C.** Regex matching now runs in its own
+  process, stopped by an abort or after 10 seconds of matching, with the partial result and a note.
+### Security — process and secret hygiene (F0-09: BUG-53, BUG-54, IMP-04)
+
+- **Stdio servers could leave processes running after Karsa stopped.** A launcher with something running
+  in the background left it alive: for the memory server on every close, and for it and the MCP servers of
+  `[mcp]` or an ACP client after a failed handshake. Closing now ends the whole process tree in all cases.
+- **Trajectory export masks eight more secret shapes:** Twilio `SK…` keys, Discord bot tokens,
+  `X-…-Auth` headers, `mysql -pSECRET`, URL passwords containing `/`, short `Bearer` tokens with a digit,
+  unquoted `password:` phrases that start a line, and bare AWS secret access keys; also URL passwords with
+  no user (`redis://:password@host`). It is still best effort:
+  a bare 40-character base64 value may be masked although it is no key, and a few real keys may pass.
+- **A variable mapped into an MCP server with `env = { X = "env:NAME" }` reached the model's shell and the
+  other MCP servers.** `NAME` is now hidden there, as with `headers`, and its value is masked in ACP errors.
+  `bash.env_passthrough` cannot bring it back. System variables (`PATH`, `HOME`, …) are not hidden.
+### Fixed — ACP v1 conformance (F0-10: BUG-55)
+
+- **Strict ACP clients could drop the mode and model pickers.** Config options went out as `type: "enum"`,
+  which v1 does not have. They are now `select`, with a `category` (`mode`, `model`, `thought_level`).
+- Every change of mode, model or thinking is followed by `config_option_update` with the full list.
+  `current_model_update`, which v1 does not have, is no longer sent. `session/set_model` and the `models`
+  field stay for older clients.
+- A model outside the configured list (`--model`) was shown as the current value of a picker that did not
+  offer it. It is now one of the options and can be picked again after switching away.
+- `compaction_update` now carries a `compactionId` and goes only to a client that advertised
+  `session.compaction`.
+- A client that advertised `session.notices` also gets a session's warnings (a skipped MCP server, an
+  untrusted folder) as `notice` updates. stderr still gets them.
+- `elicitation/create` now says `mode: "form"` and is used only when the client advertised
+  `elicitation.form`. A client that advertised `elicitation: {}` is now asked with
+  `session/request_permission`.
+### Fixed — setup and key handling (F0-12: BUG-63, BUG-66, BUG-67, IMP-25, IMP-30)
+
+- **`karsa setup` could send an API key to a new host.** A new `--base-url` kept the old `api_key_env`, and
+  `anthropic` with another base URL took `ANTHROPIC_API_KEY`. A key variable is now reused only for the same
+  endpoint (a preset's own URL still takes its variable). **Scripts that use `--yes --base-url` may now need
+  `--key-env`**; interactive setup asks without a default.
+- The same could happen to `[review]` and `[[llm.fallback]]` entries with a key variable of their own and no
+  `base_url`: they followed the new one. Setup now writes the old base URL (for `[review]` also the old model)
+  into them and prints one line each. A session warns about such a section in a hand-edited config.
+- A key that setup had saved in `<home>/.env` counted as "already set", so a wrong or rotated key could not
+  be replaced. Setup now offers to paste a new one (Enter keeps it). Older duplicate lines of that variable
+  are removed, so the new value is the one read.
+- Ctrl+C did nothing at the text prompts. Ctrl+C, Ctrl+D, SIGTERM and SIGHUP now cancel setup (exit 130)
+  without writing `config.toml`, and restore the cursor.
+- An `http://` base URL to a host other than this machine now gets a warning, at setup and when a session
+  starts. It is not blocked.
+### Fixed — small CLI and chat bugs (F0-13: BUG-64, BUG-65, BUG-68, BUG-69, BUG-70, BUG-72, BUG-73)
+
+- **An image pasted after some text never reached the model.** Ctrl+V put `image:<path>` at the cursor, but
+  only a line that started with it was sent as an image, so the model got a temp path as words. Every
+  `image:<path>` in a line is now sent as an image, in order with the text. A later one that names no file
+  stays text, and the chat says so.
+- Since pasted text can name a file this way, what may be attached is guarded: the chat names each file
+  before sending it, and never attaches one that is not really an image, a secret-looking file, one in
+  `.git` or Karsa's data folder (clipboard pastes excepted) or one a `read` rule denies, links included.
+  The message is then not sent.
+- **`karsa sessions` printed escape codes from session titles and folders** (list and `--search`). They are
+  now removed, as in the chat.
+- **`karsa skills add --force` deleted the old skill before a copy that could fail.** It now copies beside it
+  and swaps; on failure the old skill is untouched. A source inside the skill being replaced is refused.
+- **`--resume last` took the newest session of any project**, so `karsa run` could go on editing another
+  project without a word. It now takes this folder's newest session, and only when there is none the newest
+  anywhere, saying `resuming the session from <folder>` (owner decision K1). A session folder without a log
+  (an image pasted and never sent) is passed over instead of failing with "Cannot read the session log";
+  `trajectory export last` too.
+- **`karsa mcp add` dropped options and replaced servers silently.** `--env` with `--url` and `--transport`
+  without it are refused, and an existing name needs `--force`. In chat, `/mcp add` refuses an existing name
+  and any option.
+- **Ctrl+C during `/diff`, `/undo` or `/skills add <url>` left the chat.** A running command now counts as
+  busy: read-only ones and URL imports are cancelled, `/undo` finishes.
+- A folder next to your home folder whose name starts the same (`/home/alice2`) was shown as `~2`.
+
+### Fixed — stale-file checks per agent and partial reads (F0-07: BUG-51, IMP-05)
+
+- **A sub-agent's or review's read could let the main agent overwrite your edit.** All agents of a session
+  shared one record of what had been read. Read a file, edit it yourself, let a sub-agent or the background
+  review read it, and the main agent's next `write` replaced your change without complaint. Each agent now
+  has its own record, in ACP client-file-system sessions too. An agent can no longer change a file only
+  another agent has read, and of two sub-agents writing one file, the second is told to read it again.
+- **`write` could replace text the model had never seen.** Reading a few lines with `offset`/`limit`
+  counted as reading the whole file. `write` now refuses a file read only in part (or with a cut line);
+  reading the rest allows it, and `edit` works as before.
+
+### Fixed — blank tool results (F0-06: BUG-50)
+
+- **A tool that failed with a blank message could stop a session for good on Anthropic.** The request carried
+  `is_error: true` with no content, which the Messages API is expected to refuse (not yet tried against the
+  real API), and the result stayed in the history. It now sends `(no error output)`. Only the request
+  changes: the session log keeps what the tool said, so affected sessions work again when resumed.
+- OpenAI-compatible providers: an empty tool result, assistant reply or message now goes out with a short
+  placeholder. A failed result with no text no longer looks like a success with no output.
+- An MCP result that is only whitespace now counts as no content.
+
+### Fixed — memory auto-recall (F0-05: BUG-48)
+
+- **Auto-recall went silent once a fact had been shown.** Karsa sent `skip_served` as a list of fact ids;
+  `ingatan` takes a boolean, answered with an error, and Karsa dropped that without a word. With a fact in
+  the session brief this was every prompt. It now sends `skip_served: true`: the server keeps the list.
+- A recall adds a block only when the reply holds a fact or a document excerpt, not just ids already shown.
+- Facts the model may not have are asked for in full again, once: after a compaction, a cancelled prompt, a
+  recall that ran out of time, or a block cut to `recall_budget_tokens`.
+- An error reply to auto-recall is now reported, once per session.
+- The `ingatan` brief is still sent only once; after a compaction its facts come back through recall when a
+  prompt matches them.
+
+### Fixed — project context after a compaction (F0-04: BUG-47)
+
+- **The first compaction dropped the environment block, the project's `AGENTS.md` and the skills index for
+  the rest of the session.** Every compaction (automatic, after a context overflow, and `/compact`) now
+  reads the session context again and puts it in front of the summary, once. Instructions, date and skills
+  are the current ones, and the summarizer is no longer fed a cut copy of them.
+- A `/handoff` session starts from the brief alone and never got that context either; it now gets it with
+  its first prompt.
+- The `compaction/run` log entry has a new optional `context` field, so a resumed or replayed session
+  rebuilds the same request. Older logs replay as before; a session compacted by an older version gets
+  its context back at its next compaction.
+- `[memory.mcp] context_tool` is now called again at each compaction. The `ingatan` brief is still sent
+  only once.
+- If the context cannot fit the window even after compacting, the session goes on without it and says so.
+- The preview of a resumed chat showed the text of `AGENTS.md` instead of what you typed.
+
+### Security — agent instructions and config, folder trust (F0-03: BUG-49, BUG-71, IMP-29)
+
+**Behaviour that changes:** writing agent instructions or config always asks (and `karsa run` denies it),
+bash writes into `.git` or Karsa's data folder always ask, a bash command over 131,072 characters is
+refused, and a `$HOME` kept in git no longer covers the folders under it.
+
+- **Edit permission could become code execution** (BUG-49): under `auto-edit`, `auto`, a session grant or
+  a saved folder rule the model could write `.agents/mcp.toml` (spawned at the next start in a trusted
+  folder), skills, rules, commands or `AGENTS.md` without a question. Writes into any `.agents/` folder,
+  `AGENTS.md`, `CLAUDE.md`, the `[instructions] files` and the files they `@import` now offer only *Allow
+  once*; no session grant, saved rule, `auto`, `--allow-all` or `--allow` flag covers them, and unattended
+  runs deny them. A `[[permissions.rules]]` allow entry opens them (decision K2). Bash commands that name
+  them (also through a link or glob) and may change files are asked the same way. This is best effort,
+  not a sandbox: a script or `git checkout` can still change these files.
+- **Bash could write into `.git` or Karsa's data folder without a question** (same escalation as BUG-49):
+  `echo x >> .git/config`, `cp f .git/hooks/pre-commit` or a write into `~/.karsa` ran under `auto`,
+  `--allow-all`, a session grant or a saved prefix. They now ask every time and unattended runs deny
+  them, like the file tools; a config rule or an `--allow` flag still opens them. Reading (`cat
+  .git/HEAD`, `git status`) is unchanged.
+- **A bash command longer than 131,072 characters is refused** without being analysed (a 1 MB heredoc
+  took several seconds to check); Linux cannot start one that long anyway. Use the `write` tool for long
+  text. The body of a heredoc that only goes into a file is no longer read as a list of write targets.
+- A project with only `.agents/commands` now gets the trust prompt and the warning (BUG-71).
+- **A `$HOME` kept in git was the trust root of every folder without its own `.git`** (IMP-29): such a
+  folder is now trusted, and reads its `AGENTS.md`, on its own. **Action needed** if you relied on
+  trusting `$HOME`: run `karsa trust` in those folders.
+
+### Security — launcher and environment isolation (F0-01: BUG-61, BUG-62, IMP-23, IMP-24)
+
+**Action needed:** if you installed `karsa` with `scripts/install.ps1`, or `~/.bun/bin/karsa` is a shim
+script, run the installer again. `karsa update` does not rewrite shims (`karsa` now warns when it is
+started without the flags). Verified on Linux only; Windows and macOS are untested.
+
+- **A repository could run code on any `karsa` command** (BUG-61): Bun loaded the `preload` of the
+  working folder's `bunfig.toml` before any Karsa code. Every launcher now starts Bun with
+  `--no-env-file --config=…`: the shebang (`env -S`), the `install.sh` shim, and the `install.ps1`
+  shims (with the empty `scripts/empty-bunfig.toml`). `install.sh` rewrites older Karsa shims and
+  writes a shim where `env` has no `-S`; `install.ps1` removes Bun's own `karsa.exe` / `karsa.bunx`
+  launcher (decision K16: `package.json` is unchanged).
+- **A repository's `.env` was taken as your environment** (BUG-62): it could redirect the config
+  (and your API key) through `KARSA_HOME`, or run code through `BASH_ENV`. It is no longer read.
+  **Breaking:** an API key kept in a project `.env` is not picked up any more; export it or put it in
+  `<home>/.env`.
+- A relative `KARSA_HOME` is refused (IMP-24).
+- **MCP servers do not start in an untrusted folder** (IMP-23, decision K3): stdio servers from the
+  config, from an ACP client, and the generic memory server start in `<home>/mcp-cwd`, an empty
+  folder, unless the folder is trusted or the server says `cwd = "project"` (new key, also
+  `[memory.mcp] cwd`). It is a subfolder rather than the Karsa home itself, so that a server never
+  loads `<home>/.env` with your keys. The `ingatan` provider still starts in the project.
+
+### Security — read-only bash allow and permission prompts (F0-02: BUG-45, BUG-46, BUG-56, IMP-21)
+
+**Behaviour that changes:** more bash commands ask, and `karsa run` denies what asks. `--allow "<prefix>"` and
+a `[[permissions.rules]]` entry cover a command as before. A saved "always" answer, a session grant, `auto`
+mode and `--allow-all` no longer cover the two cases marked (all) below.
+
+- **A symlink was followed without asking** (BUG-45): `cat notes.txt` was auto-allowed when `notes.txt`
+  pointed at a secret file or out of the folder. File arguments are now resolved and must stay inside the
+  working folder (or an additional one) and not be secret. `rg` with a folder as operand asks.
+- **Recursive `grep` slipped through** (BUG-46) as `--rec`, `--dir=recurse`, `-d rec`, `-\r` or behind a
+  quoted `\"`, and `tail --fol`, `tail +f` were taken as finite. The built-in list is now an allow-list:
+  an option that is not on it, spelled in full, asks. So does a command whose words the shell would read
+  differently (a stray backslash, an unusual space character).
+- **A symlink to a secret also passed those lasting allows** (all): the words of every bash command are
+  followed on disk (through globs, `cd`, `env -C` and `..` after a link), and one that reaches a secret file
+  asks. The question offers only once or reject when an operand leads to a secret or out of the project, and
+  names where each link goes. **Limitation:** a path built by a variable or `$(…)`, a list of names read from
+  a file, and a command that walks a folder (`grep -R`, `tar -h`) are not followed.
+- **`git diff`, `git log -p`, `git show` printed tracked secrets** (BUG-56, decision K4, all): in a repository
+  that tracks a secret-looking file, or whose files cannot be listed, git output with file contents asks.
+  The lasting allows include any spelling (`git diff | head`, `git -C sub diff`, `git blame`, `git add -p`).
+  `git status`, `git log --oneline` and `--stat` forms of `diff` and `log` stay allowed. **Limitation:** a
+  secret that is only in git history is not detected.
+- **Permission prompts could be disguised** (IMP-21): bidi controls and zero-width characters are now
+  spelled out as `\u{XXXX}` in the question.
+
 ### Fixed, Changed & Added — Whole-harness audit (2026-12-21)
 
 **Behaviour that changed (read this when you upgrade)**

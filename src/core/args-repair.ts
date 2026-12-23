@@ -9,6 +9,7 @@
 // the precise error.
 
 import type { JsonSchema } from "../llm/types";
+import { isRecord } from "../shared/is-record";
 
 export interface RepairResult {
   /** The repaired arguments; the very same object when nothing changed. */
@@ -19,12 +20,8 @@ export interface RepairResult {
 
 type Schema = Record<string, unknown>;
 
-function isObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 function asSchema(v: unknown): Schema | undefined {
-  return isObject(v) ? v : undefined;
+  return isRecord(v) ? v : undefined;
 }
 
 /** The JSON types a schema position declares (`type`, or the union of `anyOf`/`oneOf` branches). */
@@ -121,7 +118,7 @@ function repairValue(schema: Schema, value: unknown, path: string, repairs: stri
     if ((wantsArray && text.startsWith("[")) || (wantsObject && text.startsWith("{"))) {
       try {
         const parsed: unknown = JSON.parse(text);
-        if ((wantsArray && Array.isArray(parsed)) || (wantsObject && isObject(parsed))) {
+        if ((wantsArray && Array.isArray(parsed)) || (wantsObject && isRecord(parsed))) {
           repairs.push(`${path}:json->${Array.isArray(parsed) ? "array" : "object"}`);
           // The parsed container may itself hold slips (a stringified array of stringified objects).
           const inner = repairValue(schema, parsed, path, repairs);
@@ -148,7 +145,7 @@ function repairValue(schema: Schema, value: unknown, path: string, repairs: stri
     return out ? { value: out, changed: true } : { value, changed: false };
   }
 
-  if (isObject(value)) {
+  if (isRecord(value)) {
     const target = objectSchemaFor(schema, value);
     if (target) return repairObject(target, value, path, repairs);
   }

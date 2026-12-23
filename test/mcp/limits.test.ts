@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { connectMcpServers, MAX_DESCRIPTION_CHARS, type ConnectOptions, type McpServerInput, type McpTools } from "../../src/mcp";
+import { unframe } from "../support/mcp-frame";
 
 const FAKE = join(import.meta.dir, "fake-server.ts");
 const STUBBORN = join(import.meta.dir, "stubborn-server.ts");
@@ -37,7 +38,8 @@ describe("limits", () => {
       return t.length > 100 ? "[cut]" : t;
     };
     const { tool } = await connect([fake("f", "--oversized")], { capText });
-    expect(textOf(await tool("mcp__f__big").execute("1", {}))).toBe("[cut]");
+    // The frame goes around the cut text, after the cap: the closing marker is never cut away.
+    expect(unframe(textOf(await tool("mcp__f__big").execute("1", {})), "mcp:f:big")).toBe("[cut]");
     expect(seen[0]).toBeGreaterThan(30_000);
     const mixed = await tool("mcp__f__mixed").execute("2", {});
     expect(mixed.content.filter((c) => c.type === "image")).toHaveLength(1);
@@ -76,7 +78,7 @@ describe("shutdown", () => {
   test.skipIf(process.platform === "win32")("a server started through a launcher is gone after stop()", async () => {
     const launched: McpServerInput = { name: "l", command: "sh", args: ["-c", `"${process.execPath}" "${STUBBORN}"; true`], env: {} };
     const { mcp, tool } = await connect([launched], { shutdownGraceMs: 200 });
-    const pid = JSON.parse(textOf(await tool("mcp__l__who").execute("1", {}))).pid as number;
+    const pid = JSON.parse(unframe(textOf(await tool("mcp__l__who").execute("1", {})))).pid as number;
     const alive = () => {
       try {
         process.kill(pid, 0);

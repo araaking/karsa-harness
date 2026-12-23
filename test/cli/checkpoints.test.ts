@@ -163,38 +163,54 @@ describe("checkpoint guard (BUG-11)", () => {
     await writeFile(join(cwd, "credentials.json"), "{}\n");
     const store = createCheckpointStore(tmp.dir, "sec1", cwd);
     expect(await takeCheckpoint(store, "prompt 1")).toBeDefined();
-    const tree = gitOut(store, "ls-tree", "-r", "--name-only", "HEAD").split("\n").filter(Boolean).sort();
+    // One shared repo per worktree (F2-02): a session's snapshots are on its own ref, not HEAD.
+    const tree = gitOut(store, "ls-tree", "-r", "--name-only", store.ref).split("\n").filter(Boolean).sort();
     expect(tree).toEqual([".env.example", "app.txt"]);
     // an older shadow repo (created before the exclude list existed) gets the list on first use
   }, 60_000);
 
-  test("a stale index.lock is removed before the next checkpoint", async () => {
-    const cwd = join(tmp.dir, "lock");
-    await mkdir(cwd, { recursive: true });
-    await writeFile(join(cwd, "a.txt"), "1");
-    const store = createCheckpointStore(tmp.dir, "lock1", cwd);
-    await takeCheckpoint(store, "prompt 1");
-    await writeFile(join(cwd, "a.txt"), "2");
-    const lock = join(store.gitDir, "index.lock");
-    await writeFile(lock, "");
-    const old = new Date(Date.now() - 60_000);
-    await utimes(lock, old, old);
-    expect(await takeCheckpoint(store, "prompt 2")).toBeDefined();
-    expect(existsSync(lock)).toBe(false);
-  }, 60_000);
+  // A shared repo stages into a temp index, so what a killed git can leave behind is the session's
+  // ref lock; a legacy per-session repo still has its `index.lock`.
+  const layouts = {
+    "shared ref lock": async (cwd: string) => {
+      const store = createCheckpointStore(tmp.dir, "lock1", cwd);
+      await takeCheckpoint(store, "prompt 1");
+      return { store, lock: join(store.gitDir, `${store.ref}.lock`) };
+    },
+    "legacy index.lock": async (cwd: string) => {
+      spawnSync("git", ["init", "-q", join(tmp.dir, "checkpoints", "lock2")]);
+      const store = createCheckpointStore(tmp.dir, "lock2", cwd);
+      expect(store.legacy).toBe(true);
+      await takeCheckpoint(store, "prompt 1");
+      return { store, lock: join(store.gitDir, "index.lock") };
+    },
+  };
 
-  test("a fresh index.lock (another git running) is left alone", async () => {
-    const cwd = join(tmp.dir, "lock2");
-    await mkdir(cwd, { recursive: true });
-    await writeFile(join(cwd, "a.txt"), "1");
-    const store = createCheckpointStore(tmp.dir, "lock2", cwd);
-    await takeCheckpoint(store, "prompt 1");
-    await writeFile(join(cwd, "a.txt"), "2");
-    const lock = join(store.gitDir, "index.lock");
-    await writeFile(lock, "");
-    await expect(takeCheckpoint(store, "prompt 2")).rejects.toThrow();
-    expect(existsSync(lock)).toBe(true);
-  }, 60_000);
+  for (const [name, setup] of Object.entries(layouts)) {
+    test(`a stale lock is removed before the next checkpoint (${name})`, async () => {
+      const cwd = join(tmp.dir, "lock");
+      await mkdir(cwd, { recursive: true });
+      await writeFile(join(cwd, "a.txt"), "1");
+      const { store, lock } = await setup(cwd);
+      await writeFile(join(cwd, "a.txt"), "2");
+      await writeFile(lock, "");
+      const old = new Date(Date.now() - 60_000);
+      await utimes(lock, old, old);
+      expect(await takeCheckpoint(store, "prompt 2")).toBeDefined();
+      expect(existsSync(lock)).toBe(false);
+    }, 60_000);
+
+    test(`a fresh lock (another git running) is left alone (${name})`, async () => {
+      const cwd = join(tmp.dir, "lock");
+      await mkdir(cwd, { recursive: true });
+      await writeFile(join(cwd, "a.txt"), "1");
+      const { store, lock } = await setup(cwd);
+      await writeFile(join(cwd, "a.txt"), "2");
+      await writeFile(lock, "");
+      await expect(takeCheckpoint(store, "prompt 2")).rejects.toThrow();
+      expect(existsSync(lock)).toBe(true);
+    }, 60_000);
+  }
 });
 
 describe("repeated /undo walks back (BUG-35)", () => {
@@ -358,11 +374,15 @@ describe("nested repositories", () => {
     await takeCheckpoint(store, "prompt 1");
     const head = git(join(cwd, "lib"), "rev-parse", "HEAD").stdout.trim();
     const shadow = (...a: string[]) => git(cwd, "--git-dir", store.gitDir, "--work-tree", cwd, ...a);
+    shadow("symbolic-ref", "HEAD", store.ref);
+    shadow("read-tree", store.ref);
     shadow("update-index", "--add", "--cacheinfo", `160000,${head},lib`);
     shadow("-c", "diff.ignoreSubmodules=all", "commit", "-q", "-m", "prompt 2");
     await writeFile(join(cwd, "top.txt"), "changed\n");
     await takeCheckpoint(store, "prompt 3");
-    await restoreCheckpoint(store, (await listCheckpoints(store))[1]!); // the one with the gitlink
+    const withGitlink = (await listCheckpoints(store))[1]!;
+    expect(withGitlink.label).toBe("prompt 2");
+    await restoreCheckpoint(store, withGitlink);
     await takeCheckpoint(store, "prompt 4");
     expect(markers(marker)).toEqual([]);
     expect(await read("top.txt")).toBe("top\n");
@@ -442,6 +462,8 @@ describe("what is stored and restored", () => {
     const store = createCheckpointStore(tmp.dir, "oldsec", cwd);
     await takeCheckpoint(store, "prompt 1");
     const shadow = (...a: string[]) => git(cwd, "--git-dir", store.gitDir, "--work-tree", cwd, ...a);
+    shadow("symbolic-ref", "HEAD", store.ref);
+    shadow("read-tree", store.ref);
     shadow("add", "-f", "prod.secret");
     shadow("commit", "-q", "-m", "prompt 2");
     await writeFile(join(cwd, "prod.secret"), "current\n");
@@ -476,7 +498,7 @@ describe("what is stored and restored", () => {
     expect((await listCheckpoints(store)).map((c) => c.label)).toEqual(["prompt 1"]);
 
     let counted = false;
-    void diffWorkspace(store, "HEAD", 0).then(() => (counted = true));
+    void diffWorkspace(store, store.ref, 0).then(() => (counted = true));
     await controller.settle();
     expect(counted).toBe(true);
 
@@ -599,10 +621,10 @@ describe("chat /undo integration", () => {
       stdin: scriptedStdin(["second", "/exit"]),
     });
     expect(await runCli(["chat", "--allow", "write", "--resume", "last"], h2.deps)).toBe(0);
-    const { readdir } = await import("node:fs/promises");
-    const ids = await readdir(join(sb.home, "checkpoints"));
-    expect(ids).toHaveLength(1);
-    const store = createCheckpointStore(sb.home, ids[0]!, sb.cwd);
+    // The shadow repo folder is named after the worktree; the snapshots are on the session's ref.
+    const { sessionFolder } = await import("./helpers");
+    const sessionId = (await sessionFolder(sb)).split("_").at(-1)!;
+    const store = createCheckpointStore(sb.home, sessionId, sb.cwd);
     const labels = (await listCheckpoints(store)).map((c) => c.label).filter((l) => l.startsWith("prompt"));
     expect(labels).toEqual(["prompt 2", "prompt 1"]);
   }, 60_000);

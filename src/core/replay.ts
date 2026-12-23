@@ -1,10 +1,12 @@
 // Rebuilds the agent's message history from a session log. Pure: text in, data out.
+// Uses typed runtime validators (no unsafe casts) and supports append-only `conversation/rewind` entries.
 
-import type { Message, ToolCallContent, Usage } from "../llm/types";
+import type { AssistantMessage, Content, Message, ToolCallContent, Usage } from "../llm/types";
+import { isRecord } from "../shared/is-record";
 import { applyCompaction } from "./compaction";
 import { stripImageBlocks } from "./images";
 import { INTERRUPTED_TEXT } from "./loop";
-import type { Envelope, EntryType, SessionHeader } from "./session-log";
+import type { SessionHeader } from "./session-log";
 import type { StopReason } from "./types";
 import { addUsage, emptyUsage } from "./usage";
 
@@ -16,21 +18,13 @@ export interface ParsedLog {
   entries: LogEnvelope[];
   /** The last line was cut off (a crash in the middle of a write) and is ignored. */
   tornTail: boolean;
-  /**
-   * The valid part of the text: the header and every whole line, each ending in a newline. In
-   * tolerant mode corrupt middle lines stay in it (only a torn tail is cut), so repairing a torn
-   * tail never deletes data.
-   */
+  /** The valid part of the text: the header and every whole line, each ending in a newline. */
   validText: string;
-  /** 1-based line numbers of corrupt middle lines that tolerant parsing skipped (always empty in strict mode). */
+  /** 1-based line numbers of corrupt middle lines that tolerant parsing skipped. */
   skippedLines: number[];
 }
 
 export interface ParseOptions {
-  /**
-   * Skip a corrupt line in the middle of the log instead of failing the whole parse. Default false
-   * (strict): tests and tools that must see a damaged log as an error keep that behaviour.
-   */
   tolerant?: boolean;
 }
 
@@ -38,90 +32,204 @@ export type ParseResult = { ok: true; log: ParsedLog } | { ok: false; error: str
 
 export const SUPPORTED_LOG_VERSION = 1;
 
-function isObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
+const STOP_REASONS: ReadonlySet<string> = new Set([
+  "end_turn",
+  "max_tokens",
+  "max_turn_requests",
+  "refusal",
+  "cancelled",
+  "error",
+]);
 
 function asEnvelope(v: unknown): LogEnvelope | undefined {
-  if (!isObject(v)) return undefined;
+  if (!isRecord(v)) return undefined;
   if (typeof v.type !== "string" || typeof v.seq !== "number" || !Number.isFinite(v.seq)) return undefined;
   return { type: v.type, seq: v.seq, time: typeof v.time === "number" ? v.time : 0, data: v.data };
 }
 
+function parseHeader(v: Record<string, unknown>): SessionHeader | undefined {
+  if (v.type !== "session" || v.version !== SUPPORTED_LOG_VERSION) return undefined;
+  if (typeof v.id !== "string" || typeof v.cwd !== "string" || typeof v.model !== "string") return undefined;
+  if (typeof v.createdAt !== "number" || !Number.isFinite(v.createdAt)) return undefined;
+  const header: SessionHeader = {
+    type: "session",
+    version: 1,
+    id: v.id,
+    createdAt: v.createdAt,
+    cwd: v.cwd,
+    model: v.model,
+  };
+  if (typeof v.system === "string") header.system = v.system;
+  if (typeof v.parentId === "string") header.parentId = v.parentId;
+  if (typeof v.branchFromSeq === "number" && Number.isFinite(v.branchFromSeq)) header.branchFromSeq = v.branchFromSeq;
+  return header;
+}
+
+function parseUsage(v: unknown): Usage | undefined {
+  if (!isRecord(v)) return undefined;
+  return {
+    input: typeof v.input === "number" && Number.isFinite(v.input) ? v.input : 0,
+    output: typeof v.output === "number" && Number.isFinite(v.output) ? v.output : 0,
+    cacheRead: typeof v.cacheRead === "number" && Number.isFinite(v.cacheRead) ? v.cacheRead : 0,
+    cacheWrite: typeof v.cacheWrite === "number" && Number.isFinite(v.cacheWrite) ? v.cacheWrite : 0,
+  };
+}
+
+function parseContentArray(raw: unknown): Content[] {
+  if (!Array.isArray(raw)) return [];
+  const out: Content[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.type !== "string") continue;
+    if (item.type === "text" && typeof item.text === "string") {
+      out.push({ type: "text", text: item.text });
+    } else if (item.type === "image" && typeof item.data === "string" && typeof item.mediaType === "string") {
+      out.push({ type: "image", data: item.data, mediaType: item.mediaType });
+    } else if (item.type === "thinking" && typeof item.text === "string") {
+      out.push({
+        type: "thinking",
+        text: item.text,
+        ...(typeof item.signature === "string" ? { signature: item.signature } : {}),
+        ...(item.field === "reasoning_content" ? { field: "reasoning_content" } : {}),
+      });
+    } else if (item.type === "tool_call" && typeof item.id === "string" && typeof item.name === "string") {
+      out.push({
+        type: "tool_call",
+        id: item.id,
+        name: item.name,
+        args: item.args,
+        ...(typeof item.argsError === "string" ? { argsError: item.argsError } : {}),
+        ...(item.providerData !== undefined ? { providerData: item.providerData } : {}),
+      });
+    } else if (item.type === "opaque" && typeof item.provider === "string") {
+      out.push({ type: "opaque", provider: item.provider, data: item.data });
+    }
+  }
+  return out;
+}
+
+function parseAssistantMessage(raw: unknown): AssistantMessage | undefined {
+  if (!isRecord(raw) || raw.role !== "assistant") return undefined;
+  const msg: AssistantMessage = {
+    role: "assistant",
+    content: parseContentArray(raw.content),
+  };
+  const u = parseUsage(raw.usage);
+  if (u) msg.usage = u;
+  if (raw.stopReason === "end_turn" || raw.stopReason === "tool_use" || raw.stopReason === "max_tokens" || raw.stopReason === "refusal") {
+    msg.stopReason = raw.stopReason;
+  }
+  if (isRecord(raw.stopDetails)) {
+    msg.stopDetails = {
+      ...(typeof raw.stopDetails.category === "string" || raw.stopDetails.category === null
+        ? { category: raw.stopDetails.category }
+        : {}),
+      ...(typeof raw.stopDetails.explanation === "string" || raw.stopDetails.explanation === null
+        ? { explanation: raw.stopDetails.explanation }
+        : {}),
+    };
+  }
+  return msg;
+}
+
+function parseHeaderLine(text: string): { header: SessionHeader } | { error: string } {
+  let first: unknown;
+  try {
+    first = JSON.parse(text);
+  } catch {
+    return { error: "This is not a Karsa session log (the first line is not valid JSON)." };
+  }
+  if (!isRecord(first) || first.type !== "session") {
+    return { error: "This is not a Karsa session log (the first line is not a session header)." };
+  }
+  if (first.version !== SUPPORTED_LOG_VERSION) {
+    return {
+      error: `Unsupported session log version ${JSON.stringify(first.version)}; this Karsa reads version ${SUPPORTED_LOG_VERSION}.`,
+    };
+  }
+  const header = parseHeader(first);
+  return header ? { header } : { error: "The session log header is malformed." };
+}
+
 /**
- * Parses the JSONL text of a session log: the header, then envelopes. A last line that does not
- * parse is a torn write and is ignored (`tornTail`); a bad line anywhere else, a missing header
- * or an unknown `version` is an error, unless `tolerant` (then a bad middle line is skipped and listed
- * in `skippedLines`; a bad header is still an error).
+ * Parses a session log one line at a time (without its newline), so a long log need not be held as
+ * one string. `keepText` collects `validText`; without it that stays empty.
+ */
+export function createSessionLogParser(opts: ParseOptions & { keepText?: boolean } = {}): {
+  push(line: string): void;
+  finish(): ParseResult;
+} {
+  let n = 0;
+  let header: SessionHeader | undefined;
+  let error: string | undefined;
+  /** A line that does not parse: a torn tail if nothing follows it. */
+  let bad: { n: number; text: string } | undefined;
+  const entries: LogEnvelope[] = [];
+  const valid: string[] = [];
+  const skippedLines: number[] = [];
+  const keep = (text: string): void => {
+    if (opts.keepText) valid.push(text);
+  };
+
+  return {
+    push(line) {
+      n++;
+      const text = line.endsWith("\r") ? line.slice(0, -1) : line;
+      if (error !== undefined || text.trim() === "") return;
+      if (header === undefined) {
+        const first = parseHeaderLine(text);
+        if ("error" in first) error = first.error;
+        else {
+          header = first.header;
+          keep(text);
+        }
+        return;
+      }
+      if (bad !== undefined) {
+        if (!opts.tolerant) {
+          error = `Line ${bad.n} of the session log is not a valid entry.`;
+          return;
+        }
+        skippedLines.push(bad.n);
+        keep(bad.text);
+        bad = undefined;
+      }
+      let env: LogEnvelope | undefined;
+      try {
+        env = asEnvelope(JSON.parse(text));
+      } catch {
+        env = undefined;
+      }
+      if (!env) {
+        bad = { n, text };
+        return;
+      }
+      entries.push(env);
+      keep(text);
+    },
+    finish() {
+      if (error !== undefined) return { ok: false, error };
+      if (header === undefined) return { ok: false, error: "The session log is empty." };
+      const validText = opts.keepText ? `${valid.join("\n")}\n` : "";
+      return { ok: true, log: { header, entries, tornTail: bad !== undefined, validText, skippedLines } };
+    },
+  };
+}
+
+/**
+ * Parses the JSONL text of a session log: the header, then envelopes.
  */
 export function parseSessionLog(text: string, opts: ParseOptions = {}): ParseResult {
-  const raw = text.split("\n");
-  if (raw[raw.length - 1] === "") raw.pop();
-  // Keep original line numbers for messages; skip blank lines.
-  const lines: { n: number; text: string }[] = [];
-  raw.forEach((l, i) => {
-    const t = l.endsWith("\r") ? l.slice(0, -1) : l;
-    if (t.trim() !== "") lines.push({ n: i + 1, text: t });
-  });
-  if (lines.length === 0) return { ok: false, error: "The session log is empty." };
-
-  let header: SessionHeader;
-  try {
-    const first: unknown = JSON.parse(lines[0]!.text);
-    if (!isObject(first) || first.type !== "session") {
-      return { ok: false, error: "This is not a Karsa session log (the first line is not a session header)." };
-    }
-    if (first.version !== SUPPORTED_LOG_VERSION) {
-      return {
-        ok: false,
-        error: `Unsupported session log version ${JSON.stringify(first.version)}; this Karsa reads version ${SUPPORTED_LOG_VERSION}.`,
-      };
-    }
-    header = first as unknown as SessionHeader;
-  } catch {
-    return { ok: false, error: "This is not a Karsa session log (the first line is not valid JSON)." };
-  }
-
-  const entries: LogEnvelope[] = [];
-  const valid: string[] = [lines[0]!.text];
-  const skippedLines: number[] = [];
-  let tornTail = false;
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i]!;
-    let env: LogEnvelope | undefined;
-    try {
-      env = asEnvelope(JSON.parse(line.text));
-    } catch {
-      env = undefined;
-    }
-    if (!env) {
-      if (i === lines.length - 1) {
-        tornTail = true;
-        break;
-      }
-      if (opts.tolerant) {
-        skippedLines.push(line.n);
-        valid.push(line.text); // kept verbatim in validText: repairing a torn tail must not delete data
-        continue;
-      }
-      return { ok: false, error: `Line ${line.n} of the session log is not a valid entry.` };
-    }
-    entries.push(env);
-    valid.push(line.text);
-  }
-  return { ok: true, log: { header, entries, tornTail, validText: `${valid.join("\n")}\n`, skippedLines } };
+  const parser = createSessionLogParser({ ...opts, keepText: true });
+  const lines = text.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  for (const line of lines) parser.push(line);
+  return parser.finish();
 }
 
 function synthetic(id: string): Message {
   return { role: "tool", toolCallId: id, content: [{ type: "text", text: INTERRUPTED_TEXT }], isError: true };
 }
 
-/**
- * Makes a history valid for both LLM APIs: every tool call of an assistant message gets a result
- * right after its results (a call whose result is missing, for example after a crash in the middle
- * of a turn, gets an error result with `INTERRUPTED_TEXT`), and a tool message that answers no
- * pending call is dropped. Returns a new array; the messages themselves are not copied.
- */
 export function repairMessages(messages: readonly Message[]): { messages: Message[]; repaired: number } {
   const out: Message[] = [];
   let pending: string[] = [];
@@ -136,7 +244,7 @@ export function repairMessages(messages: readonly Message[]): { messages: Messag
   for (const m of messages) {
     if (m.role === "tool") {
       const i = pending.indexOf(m.toolCallId);
-      if (i < 0) continue; // an orphan result
+      if (i < 0) continue;
       pending.splice(i, 1);
       out.push(m);
       continue;
@@ -153,51 +261,112 @@ export function repairMessages(messages: readonly Message[]): { messages: Messag
 
 export interface ReplayResult {
   header: SessionHeader;
-  /** The history as the agent had it, repaired. */
   messages: Message[];
-  /** Highest `seq` in the log (0 when there are no entries). */
   lastSeq: number;
-  /** Cumulative usage over the model calls in the log. */
   usage: Usage;
-  /** Cumulative cost; `undefined` when any call's cost was unknown (never 0 for unknown). */
   cost: number | undefined;
-  /** Usage of the last complete model call, if any. */
   lastCall?: Usage;
-  /** Number of complete model calls. */
   calls: number;
-  /** Reason of the last `turn/end`, if any. */
   lastReason?: StopReason;
-  /** Synthetic results added by the repair. */
   repaired: number;
-  /** Recorded spill-file paths keyed by `toolCallId` (for hard-cleared stubs after resume). */
   outputPaths?: Record<string, string>;
+  /** Checkpoints recorded in the log (`checkpoint/taken`). */
+  checkpoints?: { ref: string; atSeq: number }[];
 }
 
-type Data<K extends EntryType> = Envelope<K>["data"];
+/**
+ * Resolves the append-only `conversation/rewind` and `conversation/redo` markers into the entries
+ * whose effect is still in the history. A redo brings back what the last rewind dropped; like the
+ * live agent, a new prompt or a compaction after the rewind rules that out.
+ */
+function applyRewinds(entries: readonly LogEnvelope[]): { active: LogEnvelope[]; maxSeq: number } {
+  let maxSeq = 0;
+  let active: LogEnvelope[] = [];
+  let undone: { entries: LogEnvelope[]; at: number } | undefined;
+  for (const e of entries) {
+    if (e.seq > maxSeq) maxSeq = e.seq;
+    if (e.type === "conversation/rewind" && isRecord(e.data) && typeof e.data.toSeq === "number" && Number.isFinite(e.data.toSeq)) {
+      const toSeq = e.data.toSeq;
+      undone = { entries: active, at: e.seq };
+      active = active.filter((item) => item.seq <= toSeq);
+      continue;
+    }
+    if (e.type === "conversation/redo") {
+      if (undone) {
+        const since = undone.at;
+        active = [...undone.entries, ...active.filter((item) => item.seq > since)];
+        undone = undefined;
+      }
+      continue;
+    }
+    if (e.type === "user/message" || e.type === "compaction/run") undone = undefined;
+    active.push(e);
+  }
+  return { active, maxSeq };
+}
 
-/** Replays parsed envelopes into the history the model saw. */
-export function replayEntries(header: SessionHeader, entries: readonly LogEnvelope[]): ReplayResult {
-  const raw: Message[] = [];
-  let lastSeq = 0;
+/**
+ * What the model calls of the log spent. A rewind drops messages, not money: every call counts,
+ * whichever history it is part of now, so a resumed session's spend limits are not loosened.
+ */
+function spentIn(entries: readonly LogEnvelope[]): { usage: Usage; cost: number | undefined; calls: number; lastCall?: Usage } {
   let usage = emptyUsage();
   let costSum = 0;
   let costKnown = true;
-  let lastCall: Usage | undefined;
   let calls = 0;
+  /** The last call says how full the window is: meaningless once the history was rewritten. */
+  let lastCall: Usage | undefined;
+  const add = (u: Usage, cost: unknown): void => {
+    usage = addUsage(usage, u);
+    if (typeof cost === "number" && Number.isFinite(cost)) costSum += cost;
+    else costKnown = false;
+  };
+  for (const e of entries) {
+    if (e.type === "conversation/rewind" || e.type === "conversation/redo") lastCall = undefined;
+    if (!isRecord(e.data)) continue;
+    const d = e.data;
+    if (e.type === "assistant/message") {
+      const msg = parseAssistantMessage(d.message);
+      if (!msg) continue;
+      const u = parseUsage(d.usage) ?? emptyUsage();
+      // A partial message (stream failed or was cancelled) has no stop reason and cost nothing.
+      if (msg.stopReason === undefined) {
+        usage = addUsage(usage, u);
+        continue;
+      }
+      calls++;
+      lastCall = { ...u };
+      add(u, d.cost);
+    } else if (e.type === "compaction/run" && typeof d.summary === "string") {
+      lastCall = undefined;
+      const u = parseUsage(d.usage);
+      if (u) add(u, d.cost);
+    } else if (e.type === "usage/record") {
+      const u = parseUsage(d.usage);
+      if (u) add(u, d.cost);
+    }
+  }
+  return { usage, cost: costKnown ? costSum : undefined, calls, ...(lastCall ? { lastCall } : {}) };
+}
+
+/** Replays parsed envelopes into the history the model saw. */
+export function replayEntries(header: SessionHeader, entries: readonly LogEnvelope[]): ReplayResult {
+  const { active, maxSeq } = applyRewinds(entries);
+  const raw: Message[] = [];
   let lastReason: StopReason | undefined;
   const outputPaths: Record<string, string> = {};
+  const checkpoints: { ref: string; atSeq: number }[] = [];
 
-  for (const e of entries) {
-    if (e.seq > lastSeq) lastSeq = e.seq;
-    if (!isObject(e.data)) continue;
+  for (const e of active) {
+    if (!isRecord(e.data)) continue;
+    const d = e.data;
     switch (e.type) {
       case "user/message": {
-        const d = e.data as unknown as Data<"user/message">;
         if (typeof d.text !== "string") break;
-        const blocks = Array.isArray(d.contextBlocks) ? d.contextBlocks.filter((b) => typeof b === "string") : [];
-        const parts = Array.isArray(d.parts)
-          ? d.parts.filter((p) => p !== null && typeof p === "object" && typeof (p as { type?: unknown }).type === "string")
-          : undefined;
+        const blocks = Array.isArray(d.contextBlocks)
+          ? d.contextBlocks.filter((b): b is string => typeof b === "string")
+          : [];
+        const parts = Array.isArray(d.parts) ? parseContentArray(d.parts) : undefined;
         raw.push({
           role: "user",
           content: [
@@ -208,64 +377,43 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
         break;
       }
       case "assistant/message": {
-        const d = e.data as unknown as Data<"assistant/message">;
-        if (!isObject(d.message) || d.message.role !== "assistant") break;
-        raw.push(d.message);
-        usage = addUsage(usage, d.usage ?? emptyUsage());
-        // A partial message (stream failed or was cancelled) has no stop reason and cost nothing.
-        if (d.message.stopReason !== undefined) {
-          calls++;
-          lastCall = { ...(d.usage ?? emptyUsage()) };
-          if (typeof d.cost === "number" && Number.isFinite(d.cost)) costSum += d.cost;
-          else costKnown = false;
-        }
+        const msg = parseAssistantMessage(d.message);
+        if (msg) raw.push(msg);
         break;
       }
       case "tool/result": {
-        const d = e.data as unknown as Data<"tool/result">;
         if (typeof d.toolCallId !== "string" || !Array.isArray(d.content)) break;
-        raw.push({ role: "tool", toolCallId: d.toolCallId, content: d.content, isError: d.isError === true });
+        raw.push({
+          role: "tool",
+          toolCallId: d.toolCallId,
+          content: parseContentArray(d.content),
+          isError: d.isError === true,
+        });
         if (typeof d.outputPath === "string" && d.outputPath !== "") outputPaths[d.toolCallId] = d.outputPath;
         break;
       }
       case "turn/end": {
-        const d = e.data as unknown as Data<"turn/end">;
-        if (typeof d.reason === "string") lastReason = d.reason;
+        if (typeof d.reason === "string" && STOP_REASONS.has(d.reason)) {
+          lastReason = d.reason as StopReason;
+        }
         break;
       }
       case "compaction/run": {
-        const d = e.data as unknown as Data<"compaction/run">;
         if (typeof d.summary === "string") {
           const keep =
             typeof d.keepRecent === "number" && Number.isFinite(d.keepRecent) && d.keepRecent >= 1
               ? Math.floor(d.keepRecent)
               : 20;
-          const trim = (e.data as { tailTrimChars?: unknown }).tailTrimChars;
-          const tailTrim = typeof trim === "number" && Number.isFinite(trim) && trim > 0 ? Math.floor(trim) : undefined;
-          const compacted = applyCompaction(raw, d.summary, keep, tailTrim);
+          const tailTrim =
+            typeof d.tailTrimChars === "number" && Number.isFinite(d.tailTrimChars) && d.tailTrimChars > 0
+              ? Math.floor(d.tailTrimChars)
+              : undefined;
+          const context = Array.isArray(d.context)
+            ? d.context.filter((b): b is string => typeof b === "string")
+            : [];
+          const compacted = applyCompaction(raw, d.summary, keep, tailTrim, context);
           raw.splice(0, raw.length, ...compacted);
-          // The token count that triggered the compaction no longer describes the window.
-          lastCall = undefined;
-          if (isObject(d.usage)) {
-            const u = d.usage as Partial<Usage>;
-            usage = addUsage(usage, {
-              input: typeof u.input === "number" ? u.input : 0,
-              output: typeof u.output === "number" ? u.output : 0,
-              cacheRead: typeof u.cacheRead === "number" ? u.cacheRead : 0,
-              cacheWrite: typeof u.cacheWrite === "number" ? u.cacheWrite : 0,
-            });
-            if (typeof d.cost === "number" && Number.isFinite(d.cost)) costSum += d.cost;
-            else costKnown = false;
-          }
         }
-        break;
-      }
-      case "usage/record": {
-        const d = e.data as unknown as Data<"usage/record">;
-        if (!isObject(d.usage)) break;
-        usage = addUsage(usage, { ...emptyUsage(), ...d.usage });
-        if (typeof d.cost === "number" && Number.isFinite(d.cost)) costSum += d.cost;
-        else costKnown = false;
         break;
       }
       case "history/strip-images": {
@@ -273,8 +421,14 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
         raw.splice(0, raw.length, ...stripped.messages);
         break;
       }
+      case "checkpoint/taken": {
+        if (typeof d.ref === "string" && typeof d.atSeq === "number" && Number.isFinite(d.atSeq)) {
+          checkpoints.push({ ref: d.ref, atSeq: d.atSeq });
+        }
+        break;
+      }
       default:
-        break; // tool/call, permission/decision, memory/capture, review/run, and anything newer
+        break;
     }
   }
 
@@ -282,14 +436,12 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
   return {
     header,
     messages: fixed.messages,
-    lastSeq,
-    usage,
-    cost: costKnown ? costSum : undefined,
-    ...(lastCall ? { lastCall } : {}),
-    calls,
+    lastSeq: maxSeq,
+    ...spentIn(entries),
     ...(lastReason !== undefined ? { lastReason } : {}),
     repaired: fixed.repaired,
     ...(Object.keys(outputPaths).length > 0 ? { outputPaths } : {}),
+    ...(checkpoints.length > 0 ? { checkpoints } : {}),
   };
 }
 
@@ -297,17 +449,12 @@ export type ReplayParse =
   | { ok: true; log: ParsedLog; replay: ReplayResult }
   | { ok: false; error: string };
 
-/** `parseSessionLog` followed by `replayEntries`. Strict unless `opts.tolerant`. */
 export function replaySession(text: string, opts: ParseOptions = {}): ReplayParse {
   const parsed = parseSessionLog(text, opts);
   if (!parsed.ok) return parsed;
   return { ok: true, log: parsed.log, replay: replayEntries(parsed.log.header, parsed.log.entries) };
 }
 
-/**
- * One step of a conversation as a person would see it (what a UI shows when a session is loaded):
- * the user's own text (never the injected context blocks), assistant text, tool calls and their results.
- */
 export type ConversationItem =
   | { kind: "user"; text: string }
   | { kind: "assistant_text"; text: string }
@@ -315,39 +462,35 @@ export type ConversationItem =
   | { kind: "tool_result"; id: string; isError: boolean; text: string }
   | { kind: "compaction"; text: string };
 
-/**
- * Walks the log entries in order and lists the conversation. Unlike `replayEntries` it keeps the
- * user's own text apart from the context blocks, and does not repair anything: a call without a
- * result stays without one (the caller decides how to show it).
- */
 export function conversationItems(entries: readonly LogEnvelope[]): ConversationItem[] {
+  const { active } = applyRewinds(entries);
   const out: ConversationItem[] = [];
-  for (const e of entries) {
-    if (!isObject(e.data)) continue;
+  for (const e of active) {
+    if (!isRecord(e.data)) continue;
+    const d = e.data;
     switch (e.type) {
       case "user/message": {
-        const d = e.data as unknown as Data<"user/message">;
         if (typeof d.text === "string") out.push({ kind: "user", text: d.text });
         break;
       }
       case "assistant/message": {
-        const d = e.data as unknown as Data<"assistant/message">;
-        if (!isObject(d.message) || d.message.role !== "assistant" || !Array.isArray(d.message.content)) break;
-        for (const c of d.message.content) {
+        const msg = parseAssistantMessage(d.message);
+        if (!msg) break;
+        for (const c of msg.content) {
           if (c.type === "text" && c.text !== "") out.push({ kind: "assistant_text", text: c.text });
           else if (c.type === "tool_call") out.push({ kind: "tool_call", id: c.id, name: c.name, args: c.args });
         }
         break;
       }
       case "tool/result": {
-        const d = e.data as unknown as Data<"tool/result">;
         if (typeof d.toolCallId !== "string" || !Array.isArray(d.content)) break;
-        const text = d.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+        const text = parseContentArray(d.content)
+          .map((c) => (c.type === "text" ? c.text : ""))
+          .join("");
         out.push({ kind: "tool_result", id: d.toolCallId, isError: d.isError === true, text });
         break;
       }
       case "compaction/run": {
-        const d = e.data as unknown as Data<"compaction/run">;
         if (typeof d.summary === "string") out.push({ kind: "compaction", text: d.summary });
         break;
       }

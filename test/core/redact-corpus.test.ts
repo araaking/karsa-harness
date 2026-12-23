@@ -45,6 +45,24 @@ const SHAPES: Array<{ name: string; text: string; secret: string }> = [
   { name: "JSON api_key", text: '{ "api_key": "abcd1234efgh5678" }', secret: "abcd1234efgh5678" },
   { name: "quoted env password with spaces", text: 'DATABASE_PASSWORD="s3cr3t pass"', secret: "s3cr3t pass" },
   { name: "double-escaped JSON password", text: String.raw`{\"password\":\"hunter2-prod\"}`, secret: "hunter2-prod" },
+  // --- BUG-54 (F0-09): shapes that still leaked after BUG-34 ---
+  { name: "Twilio API key SK + 32 hex", text: j("twilio key ", "S", "K0123456789abcdef0123456789abcdef", " end"), secret: "0123456789abcdef0123456789abcdef" },
+  { name: "Discord bot token", text: j("bot ", "MTA1", "Ab3dEf6hIj9kLm2nOp5q", ".GabcDe.", "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb3dEf"), secret: "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb3dEf" },
+  { name: "custom X-…-Auth header", text: "X-Custom-Auth: Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z", secret: "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z" },
+  { name: "custom X-…-Auth header with a scheme", text: "curl -H 'X-Auth: Token Ab3dEf6hIj9k' https://x.test", secret: "Ab3dEf6hIj9k" },
+  { name: "custom X-…-Auth header in JSON", text: '{"x-gateway-auth": "Ab3dEf6hIj9kLm2n"}', secret: "Ab3dEf6hIj9kLm2n" },
+  { name: "mysql -pSECRET", text: "mysql -u root -pHunter2pwXyz db", secret: "Hunter2pwXyz" },
+  { name: "mysqldump -p'SECRET'", text: "mysqldump -h db.test -u root -p'hunter2 pw;x' app > dump.sql", secret: "hunter2 pw;x" },
+  { name: "mariadb -pSECRET after a quoted query", text: 'mariadb -e "select 1; select 2" -pHunter2pwXyz', secret: "Hunter2pwXyz" },
+  { name: "URL password containing a slash", text: "postgres://user:ab/Cd3fGh6jKl@db.test/x", secret: "Cd3fGh6jKl" },
+  { name: "URL password with an empty user (redis)", text: "redis://:sup3rsecretpw@cache.test:6379/0", secret: "sup3rsecretpw" },
+  { name: "URL password with an empty user (amqp)", text: "AMQP at amqp://:hunter2pw@mq.test/vhost", secret: "hunter2pw" },
+  { name: "URL password with an empty user and a slash", text: "postgres://:ab/Cd3fGh6jKl@db.test/x", secret: "Cd3fGh6jKl" },
+  { name: "short Bearer token", text: "Bearer abc123", secret: "abc123" },
+  { name: "unquoted password with spaces", text: "password: correct horse battery", secret: "horse battery" },
+  { name: "unquoted passphrase with spaces in YAML", text: "db:\n  - smtp_pass: correct horse battery\n  host: x", secret: "horse battery" },
+  { name: "bare AWS secret access key", text: j("value wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY end"), secret: "K7MDENG" },
+  { name: "bare AWS secret in quotes", text: j('["', "je7MtGbClwBF/2Zp9Utk/h3yCo8n", "vbEXAMPLEKEY", '"]'), secret: "h3yCo8n" },
 ];
 
 describe("redactSecrets corpus: every secret shape is masked", () => {
@@ -68,6 +86,23 @@ describe("redactSecrets corpus: every secret shape is masked", () => {
     expect(redactSecrets("curl -u admin:hunter2pw https://x.test")).toBe(`curl -u ${REDACTED} https://x.test`);
     expect(redactSecrets("Cookie: a=b; c=d\nnext line")).toBe(`Cookie: ${REDACTED}\nnext line`);
   });
+
+  test("keeps surrounding structure for the BUG-54 shapes", () => {
+    expect(redactSecrets("mysql -u root -pHunter2pwXyz db")).toBe(`mysql -u root -p${REDACTED} db`);
+    expect(redactSecrets("postgres://user:ab/cd@db.test/x")).toBe(`postgres://${REDACTED}@db.test/x`);
+    expect(redactSecrets("redis://:sup3rsecretpw@cache.test:6379/0")).toBe(`redis://${REDACTED}@cache.test:6379/0`);
+    expect(redactSecrets("db:\r\n  password: correct horse battery  # prod\r\n  host: x")).toBe(`db:\r\n  password: ${REDACTED}  # prod\r\n  host: x`);
+    // A variable in front of a command is not a phrase: the command stays.
+    expect(redactSecrets("DB_PASSWORD=hunter2pw node server.js")).toBe(`DB_PASSWORD=${REDACTED} node server.js`);
+    // Nor is a type with a comment behind it.
+    expect(redactSecrets("  password: string // the account password")).toBe(`  password: ${REDACTED} // the account password`);
+    // Only password-like names take a whole phrase.
+    expect(redactSecrets("api_token: abc123 expires soon")).toBe(`api_token: ${REDACTED} expires soon`);
+  });
+
+  test("masks a secret-named X-…-Auth key of a structured value", () => {
+    expect(redactDeep({ "X-Custom-Auth": "abc" })).toEqual({ "X-Custom-Auth": REDACTED });
+  });
 });
 
 describe("redactSecrets corpus: ordinary text and code identifiers are not masked", () => {
@@ -87,6 +122,25 @@ describe("redactSecrets corpus: ordinary text and code identifiers are not maske
     "import { Client } from '@modelcontextprotocol/client'; password-less login",
     "pass: 12 fail: 0 and bypass=true",
     "PWD=/home/user is the cwd",
+    // BUG-54 (F0-09): near misses of the new shapes
+    "SKU 0123456789abcdef and SK1234 and DESK0123456789abcdef0123456789abcdef",
+    "OrganizationMembershipSvc.create.validateAllPermissionsBeforeSaving",
+    "x-author: Jane Doe, X-Auth-Method: basic, OAuth: enabled, the x-auth header",
+    "mysql -u root -p app and mysql -h db -P 3306 --protocol=tcp",
+    "mysql app < dump.sql && mkdir -pv out; mysqld_safe -pid",
+    "http://localhost:4873/@types/node and http://[::1]:5173/@vite/client",
+    "docker://registry.test:5000/img@sha256:abc and https://x.test:443/users/@me",
+    "const url = `http://localhost:${port}/@fs/src`;",
+    "Bearer of bad news, Bearer auth, Bearer token",
+    "redis://:6379/0, tcp://:9090/metrics, http://:8080/@vite/client and amqp://:@mq.test",
+    "listen on redis://:6379 then mail ops@example.test",
+    "sha1 DA39A3EE5E6B4B0D3255bfef95601890afd80709 done", // 40 hex, mixed case
+    "open src/components/UserProfile/Avatar2/index now", // 40 characters
+    "open app/Http/Controllers/Api/V2/UserControl1 now", // 40 characters
+    "call getHttp2ServerConnectionTimeoutInMillise first", // 40 characters
+    "see /usr/lib/X11/Ab3/Cd5/Ef7/Gh9/Jk2/Lm4/Np6 then",
+    "base64 aGVsbG8gd29ybGQ= and digest 2jmj7l5rSw0yVb/vlWAYkK/YBwk=",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
   ];
   for (const text of clean) {
     test(text.slice(0, 48), () => {
@@ -124,6 +178,25 @@ describe("redactSecrets performance (BUG-33: linear time)", () => {
     "Cookie: chain": () => "Cookie: ".repeat(N / 8),
     "dashes": () => "-".repeat(N),
     "slash run": () => "/".repeat(N),
+    "SK chain": () => "SK0123456789abcdef".repeat(N / 18),
+    "discord-like chain": () => "M.AbCd12.".repeat(N / 9),
+    "discord-like dots": () => `M${"a".repeat(23)}.GabcDe.`.repeat(N / 32),
+    "x- chain": () => "x-".repeat(N / 2),
+    "X-Auth: chain": () => "x-auth: ".repeat(N / 8),
+    "mysql chain": () => "mysql ".repeat(N / 6),
+    "mysql quote chain": () => 'mysql "'.repeat(N / 7),
+    "mysql -p chain": () => "mysql -p".repeat(N / 8),
+    "mysql empty quotes": () => 'mysql ""'.repeat(N / 8),
+    "url with slash password chain": () => "a://u:a/".repeat(N / 8),
+    "url slash password run": () => "a://u:" + "/a".repeat(N / 2),
+    "url empty user chain": () => "a://:".repeat(N / 5),
+    "url empty user slash chain": () => "a://:a/".repeat(N / 7),
+    "url empty user run": () => "a://:" + "a".repeat(N),
+    "40-character blobs": () => `${rnd(30, "base64")} `.repeat(N / 41),
+    "password words": () => "password: " + "a ".repeat(N / 2),
+    "password lines": () => "password: a b\n".repeat(N / 14),
+    "password chain on one line": () => "password: a ".repeat(N / 12),
+    "indented password": () => `${" ".repeat(40)}password: a b\n`.repeat(N / 54),
   };
   for (const [name, make] of Object.entries(inputs)) {
     test(`${name}: 100 KB redacts in < 100 ms`, () => {

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { parseConfig, stringifyConfig } from "../../src/config";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { parseConfig, stringifyConfig, type Config } from "../../src/config";
+import { buildVerifyHooks } from "../../src/cli/session/session-verify";
 import { createEditBatches, createVerifyHook, formatVerifyBlock, runVerifyCommand } from "../../src/cli/session/verify";
 import { textReply, toolCallTurn } from "../support/fake-llm";
 import { makeAgent, textOfMessage, textTool } from "../support/agent-helpers";
@@ -173,4 +176,44 @@ api_key_env = ""
     expect(parseConfig(base, OPTS).verify).toBeUndefined();
     expect(() => parseConfig(`${base}\n[verify]\ncommand = ""\n`, OPTS)).toThrow("verify.command");
   });
+});
+
+describe("buildVerifyHooks: where [verify] never runs (F1-20)", () => {
+  const hooksFor = (over: { trusted: boolean; clientDelegatedFs: boolean }, warnings: string[]) =>
+    buildVerifyHooks({
+      config: { verify: { command: "touch ran.marker" }, bash: { envPassthrough: [] } } as unknown as Config,
+      cwd: tmp.dir,
+      deps: { env: process.env, platform: process.platform },
+      hiddenEnv: [],
+      trust: { trusted: over.trusted, root: tmp.dir, quotedRoot: tmp.dir },
+      clientDelegatedFs: over.clientDelegatedFs,
+      batches: createEditBatches(),
+      parallel: () => false,
+      onWarning: (m) => warnings.push(m),
+    });
+  const afterWrite = async (hooks: ReturnType<typeof buildVerifyHooks>) => {
+    const { agent } = makeAgent([toolCallTurn([{ id: "c1", name: "write", args: { path: "a.ts" } }]), textReply("done")], {
+      tools: [textTool("write", () => "written")],
+      ...(hooks.afterToolCall ? { hooks: { afterToolCall: hooks.afterToolCall } } : {}),
+    });
+    await agent.prompt("go");
+    return existsSync(join(tmp.dir, "ran.marker"));
+  };
+
+  test("a trusted folder with local files runs it", async () => {
+    const warnings: string[] = [];
+    expect(await afterWrite(hooksFor({ trusted: true, clientDelegatedFs: false }, warnings))).toBe(true);
+    expect(warnings).toEqual([]);
+  }, 30_000);
+
+  test.each([
+    ["an untrusted folder", { trusted: false, clientDelegatedFs: false }, "not trusted"],
+    ["files delegated to the ACP client", { trusted: true, clientDelegatedFs: true }, "delegated to the ACP client"],
+  ])("%s gets a warning and no hook", async (_name, over, why) => {
+    const warnings: string[] = [];
+    const hooks = hooksFor(over, warnings);
+    expect(hooks).toEqual({});
+    expect(await afterWrite(hooks)).toBe(false);
+    expect(warnings.join()).toContain(why);
+  }, 30_000);
 });

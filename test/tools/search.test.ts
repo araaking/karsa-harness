@@ -97,6 +97,71 @@ describe("grep", () => {
   });
 });
 
+describe("grep with a pathological regex (IMP-01)", () => {
+  /** Milliseconds and event-loop ticks of a call: ticks stay at 0 when a regex holds the thread. */
+  async function timed<T>(run: () => Promise<T>) {
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 20);
+    const start = performance.now();
+    try {
+      const value = await run();
+      return { value, ms: performance.now() - start, ticks };
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
+  test("an abort stops it quickly and the event loop keeps running", async () => {
+    const evil = Array.from({ length: 30 }, (_, i) => `${"a".repeat(24)}!${i}`).join("\n");
+    await writeFile(join(tmp.dir, "evil.txt"), evil);
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 400);
+    const grep = createGrepTool({ cwd: tmp.dir });
+    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "(a+)+$", regex: true }, abort.signal));
+    expect(ms).toBeLessThan(2000);
+    expect(ticks).toBeGreaterThan(5);
+    expect(textOf(value)).toContain("cancelled");
+    expect(value.details).toMatchObject({ truncated: true });
+  });
+
+  test("one endless line runs out of the time budget; earlier matches are kept", async () => {
+    await writeFile(join(tmp.dir, "1-hit.txt"), "aaab\n");
+    await writeFile(join(tmp.dir, "2-evil.txt"), "a".repeat(600));
+    const grep = createGrepTool({ cwd: tmp.dir, regexBudgetMs: 1500 });
+    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "a*a*a*a*b", regex: true }));
+    expect(ms).toBeLessThan(4000);
+    expect(ticks).toBeGreaterThan(5);
+    expect(value.isError).toBeUndefined();
+    expect(textOf(value)).toContain("1-hit.txt:1: aaab");
+    expect(textOf(value)).toContain("results are partial");
+    expect(value.details).toMatchObject({ matches: 1, truncated: true });
+  });
+
+  test("with nothing found before the budget ran out, it does not claim there are no matches", async () => {
+    await writeFile(join(tmp.dir, "evil.txt"), "a".repeat(600));
+    const grep = createGrepTool({ cwd: tmp.dir, regexBudgetMs: 300 });
+    const r = await grep.execute("1", { pattern: "a*a*a*a*b", regex: true, path: "evil.txt" });
+    expect(textOf(r)).not.toContain("No matches for");
+    expect(textOf(r)).toContain("results are partial");
+  });
+
+  test("the regex process ends itself when the process that started it is gone", async () => {
+    const gone = Bun.spawn(["git", "--version"], { stdout: "ignore" });
+    await gone.exited;
+    const script = join(import.meta.dir, "../../src/tools/grep-regex-child.ts");
+    const noConfig = join(import.meta.dir, "../../scripts/empty-bunfig.toml");
+    const child = Bun.spawn([process.execPath, "--no-env-file", `--config=${noConfig}`, "run", script, String(gone.pid)], {
+      stdout: "ignore",
+      ipc() {},
+    });
+    child.send({ source: "a*a*a*a*b", flags: "", text: "a".repeat(3000) });
+    const ended = await Promise.race([child.exited.then(() => true), Bun.sleep(4000).then(() => false)]);
+    child.kill("SIGKILL");
+    expect(ended).toBe(true);
+    expect(child.signalCode).toBe("SIGKILL");
+  });
+});
+
 describe("glob", () => {
   test("** and * patterns, ignored folders skipped", async () => {
     const glob = createGlobTool({ cwd: tmp.dir });

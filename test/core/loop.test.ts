@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentEvent, GateDecision, ToolCallInfo } from "../../src/core";
+import { createSecretRedactor, type AgentEvent, type GateDecision, type ToolCallInfo, type ToolResult } from "../../src/core";
 import type { ToolMessage } from "../../src/llm/types";
 import { entriesOfType, makeAgent, ok, roles, textOfMessage, textTool, toolWith } from "../support/agent-helpers";
 import {
@@ -559,5 +559,145 @@ describe("loop: events and listeners", () => {
     off();
     await h.agent.prompt("2");
     expect(got.length).toBe(n);
+  });
+});
+
+describe("loop: secrets never reach the model, the log or a front end (F1-11)", () => {
+  const KEY = "karsa-test-key-0123456789abcdef";
+  const redactor = (patterns = false) => {
+    const r = createSecretRedactor({ patterns });
+    r.register("TEST_KEY", KEY);
+    return r;
+  };
+  /** Everything the session logged, sent to the model, and told its subscribers. */
+  const seenBy = (h: ReturnType<typeof makeAgent>) => JSON.stringify([h.sink.entries, h.llm.requests, h.events, h.agent.messages]);
+  const callOnce = (name = "leak") => toolCallTurn([{ id: "c1", name, args: {} }]);
+
+  test("a key on stdout and in an error message is masked everywhere (AC2)", async () => {
+    const out = textTool("leak", () => `stdout ${KEY}`);
+    const boom = toolWith("boom", async () => {
+      throw new Error(`request failed for ${KEY}`);
+    });
+    const red = toolWith("red", async () => ok(`stderr ${KEY}`, { isError: true }));
+    const h = makeAgent(
+      [toolCallTurn([{ id: "c1", name: "leak", args: {} }, { id: "c2", name: "boom", args: {} }, { id: "c3", name: "red", args: {} }]), textReply("done")],
+      { tools: [out, boom, red], redactor: redactor() },
+    );
+    await h.agent.prompt("go");
+    expect(seenBy(h)).not.toContain(KEY);
+    expect(JSON.stringify(h.llm.requests[1])).toContain("request failed for [REDACTED:TEST_KEY]");
+    expect(entriesOfType(h.sink.entries, "tool/result")).toHaveLength(3);
+  });
+
+  test("live updates are masked in every shape a tool sends", async () => {
+    const live = toolWith("leak", async (_id, _params, _signal, onUpdate) => {
+      onUpdate?.(`as text ${KEY}`);
+      onUpdate?.({ output: `as bash sends it ${KEY}` });
+      onUpdate?.({ content: [{ type: "text", text: `as content ${KEY}` }] });
+      return ok("fine");
+    });
+    const h = makeAgent([callOnce(), textReply("done")], { tools: [live], redactor: redactor() });
+    await h.agent.prompt("go");
+    const updates = h.events.filter((e) => e.type === "tool_execution_update");
+    expect(updates).toHaveLength(3);
+    expect(JSON.stringify(updates)).not.toContain(KEY);
+  });
+
+  test("the diff an edit attaches for front ends is masked like the permission preview", async () => {
+    const edit = toolWith("edit", async () =>
+      ok("edited", {
+        details: {
+          path: "/work/cfg",
+          diff: { path: "/work/cfg", oldText: `old ${KEY}`, newText: `new ${KEY}` },
+          diffs: [{ path: "/work/cfg", oldText: KEY, newText: "gone" }],
+        },
+      }),
+    );
+    const h = makeAgent([callOnce("edit"), textReply("done")], { tools: [edit], redactor: redactor() });
+    await h.agent.prompt("go");
+    const end = h.events.find((e) => e.type === "tool_execution_end") as { result: ToolResult };
+    expect(JSON.stringify(end)).not.toContain(KEY);
+    expect(end.result.details).toMatchObject({
+      path: "/work/cfg",
+      diff: { oldText: "old [REDACTED:TEST_KEY]", newText: "new [REDACTED:TEST_KEY]" },
+      diffs: [{ oldText: "[REDACTED:TEST_KEY]", newText: "gone" }],
+    });
+  });
+
+  const appending = (text: string) => async (_call: unknown, result: ToolResult): Promise<ToolResult> => ({
+    ...result,
+    content: [...result.content, { type: "text", text }],
+  });
+
+  for (const parallelTools of [false, true]) {
+    test(`text an afterToolCall hook appends is masked too (parallel: ${parallelTools})`, async () => {
+      const h = makeAgent([callOnce(), textReply("done")], {
+        tools: [textTool("leak", () => "fine")],
+        redactor: redactor(),
+        limits: { parallelTools },
+        hooks: {
+          onSessionStart: async () => {},
+          beforeToolCall: async () => ({ decision: "allow", source: "default" }),
+          afterToolCall: appending(`[verify] exit 1: TOKEN is ${KEY}`),
+          onTurnEnd: async () => {},
+        },
+      });
+      await h.agent.prompt("go");
+      expect(seenBy(h)).not.toContain(KEY);
+      const logged = (entriesOfType(h.sink.entries, "tool/result")[0] as { data: { content: unknown } }).data;
+      // What was logged is what the history holds: replay stays exact.
+      expect(logged.content).toEqual((h.agent.messages[2] as ToolMessage).content);
+      expect(JSON.stringify(logged.content)).toContain("TOKEN is [REDACTED:TEST_KEY]");
+    });
+  }
+
+  test("after `read`, appended text gets the patterns and the file text does not", async () => {
+    const fileText = "password = hunter2-in-the-file";
+    const h = makeAgent([callOnce("read"), textReply("done")], {
+      tools: [textTool("read", () => fileText)],
+      redactor: redactor(true),
+      hooks: {
+        onSessionStart: async () => {},
+        beforeToolCall: async () => ({ decision: "allow", source: "default" }),
+        afterToolCall: appending(`nested AGENTS.md: ${KEY} and password = hunter2-appended`),
+        onTurnEnd: async () => {},
+      },
+    });
+    await h.agent.prompt("go");
+    const sent = JSON.stringify(h.llm.requests[1]);
+    expect(sent).toContain(fileText);
+    expect(sent).not.toContain(KEY);
+    expect(sent).not.toContain("hunter2-appended");
+  });
+
+  test("a denial that quotes a hook's output is masked in the result and in the decision entry", async () => {
+    const h = makeAgent([callOnce(), textReply("done")], {
+      tools: [textTool("leak", () => "never")],
+      redactor: redactor(),
+      hooks: {
+        onSessionStart: async () => {},
+        beforeToolCall: async () => ({ decision: "deny", source: "rule", reason: `Blocked by user pre_tool hook: ${KEY}` }),
+        onTurnEnd: async () => {},
+      },
+    });
+    await h.agent.prompt("go");
+    expect(seenBy(h)).not.toContain(KEY);
+  });
+
+  test("the stop gate's message is masked: it quotes check and hook output", async () => {
+    let asked = false;
+    const h = makeAgent([textReply("done"), textReply("really done")], {
+      redactor: redactor(),
+      hooks: {
+        onSessionStart: async () => {},
+        beforeToolCall: async () => ({ decision: "allow", source: "default" }),
+        onTurnEnd: async () => {},
+        beforeStop: async () => (asked ? undefined : ((asked = true), `[stop-gate] verify failed: ${KEY}`)),
+      },
+    });
+    await h.agent.prompt("go");
+    expect(h.llm.calls).toBe(2);
+    expect(seenBy(h)).not.toContain(KEY);
+    expect(JSON.stringify(h.llm.requests[1])).toContain("verify failed: [REDACTED:TEST_KEY]");
   });
 });

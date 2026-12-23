@@ -13,6 +13,7 @@ import {
 } from "../../src/acp";
 import type { AgentListener, ConversationItem, PromptResult } from "../../src/core";
 import { AcpPeer, tick, until } from "./helpers";
+import { schemaProblems, validate } from "./schema";
 
 class FakeAgent {
   listeners = new Set<AgentListener>();
@@ -48,6 +49,11 @@ class FakeHost implements SessionHost {
   delete?: (sessionId: string) => Promise<void>;
   listCalls: { cwd?: string; offset: number; limit: number }[] = [];
   all: SessionSummary[] = [];
+  /** Warnings the host reports while it opens a session. */
+  openWarnings: string[] = [];
+  commands: HostSession["availableCommands"];
+  /** What a session already reports when it opens. */
+  preset: Pick<HostSession, "model" | "availableModels"> = {};
   private n = 0;
 
   private make(id: string, params: OpenParams): HostSession {
@@ -71,7 +77,10 @@ class FakeHost implements SessionHost {
         host.closeLog.push(`end:${id}`);
       },
     };
+    if (this.commands !== undefined) session.availableCommands = this.commands;
+    Object.assign(session, this.preset);
     this.sessions.push({ session, agent, params });
+    for (const warning of this.openWarnings) params.onWarning?.(warning);
     return session;
   }
   async create(params: OpenParams) {
@@ -116,9 +125,9 @@ function boot(host = new FakeHost(), over: { redact?: (s: string) => string; pag
   return { peer, host, server, done, diagnostics };
 }
 
-async function ready(over: Parameters<typeof boot>[1] = {}, host = new FakeHost()) {
+async function ready(over: Parameters<typeof boot>[1] = {}, host = new FakeHost(), capabilities: Record<string, unknown> = {}) {
   const b = boot(host, over);
-  await b.peer.call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: true }, terminal: true } });
+  await b.peer.call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: true }, terminal: true, ...capabilities } });
   return b;
 }
 
@@ -178,7 +187,8 @@ describe("server: sessions", () => {
         {
           id: "mode",
           name: "Mode",
-          type: "enum",
+          type: "select",
+          category: "mode",
           currentValue: "standard",
           options: [
             { value: "minimal", name: "Minimal (read-only)" },
@@ -189,7 +199,8 @@ describe("server: sessions", () => {
         {
           id: "thinking",
           name: "Show thinking",
-          type: "enum",
+          type: "select",
+          category: "thought_level",
           currentValue: "off",
           options: [
             { value: "off", name: "Off" },
@@ -510,22 +521,41 @@ describe("server: mode, model, config options, delete, authenticate", () => {
     await b.done;
   });
 
-  test("session/set_mode applies and notifies current_mode_update; unknown modes are -32602", async () => {
+  /** `id=currentValue` of every option in a `config_option_update`. */
+  const values = (update: any): string[] => update.configOptions.map((o: any) => `${o.id}=${o.currentValue}`);
+
+  test("session/set_mode applies and notifies current_mode_update and the full config options; unknown modes are -32602", async () => {
     const { b, sessionId, calls } = await withCapableSession();
     expect(await b.peer.call("session/set_mode", { sessionId, modeId: "parallel" })).toEqual({});
     expect(calls).toEqual(["mode:parallel"]);
-    expect(b.peer.updates(sessionId).at(-1)).toMatchObject({ sessionUpdate: "current_mode_update", currentModeId: "parallel" });
+    const [current, options] = b.peer.updates(sessionId);
+    expect(current).toEqual({ sessionUpdate: "current_mode_update", currentModeId: "parallel" });
+    expect(options.sessionUpdate).toBe("config_option_update");
+    expect(values(options)).toEqual(["mode=parallel", "model=model-a", "thinking=off"]);
     expect((await b.peer.request("session/set_mode", { sessionId, modeId: "turbo" })).error!.code).toBe(-32602);
     expect((await b.peer.request("session/set_mode", { modeId: "minimal" })).error!.code).toBe(-32602);
     b.peer.end();
     await b.done;
   });
 
-  test("session/set_model applies and notifies; an unavailable model is -32602", async () => {
+  test("session/set_model (not in v1, kept for older clients) notifies config_option_update; an unavailable model is -32602", async () => {
     const { b, sessionId, calls } = await withCapableSession();
     expect(await b.peer.call("session/set_model", { sessionId, modelId: "model-b" })).toEqual({});
     expect(calls).toEqual(["model:model-b"]);
-    expect(b.peer.updates(sessionId).at(-1)).toMatchObject({ sessionUpdate: "current_model_update", currentModelId: "model-b" });
+    expect(b.peer.updates(sessionId).map((u) => u.sessionUpdate)).toEqual(["config_option_update"]);
+    const [update] = b.peer.updates(sessionId);
+    expect(values(update)).toEqual(["mode=standard", "model=model-b", "thinking=off"]);
+    expect(update.configOptions[1]).toEqual({
+      id: "model",
+      name: "Model",
+      type: "select",
+      category: "model",
+      currentValue: "model-b",
+      options: [
+        { value: "model-a", name: "model-a" },
+        { value: "model-b", name: "Model B" },
+      ],
+    });
     expect((await b.peer.request("session/set_model", { sessionId, modelId: "nope" })).error!.code).toBe(-32602);
     b.peer.end();
     await b.done;
@@ -542,6 +572,27 @@ describe("server: mode, model, config options, delete, authenticate", () => {
     expect(byMode.configOptions.find((o: { id: string }) => o.id === "mode").currentValue).toBe("minimal");
     expect((await b.peer.request("session/set_config_option", { sessionId, configId: "nope", value: "x" })).error!.code).toBe(-32602);
     expect((await b.peer.request("session/set_config_option", { sessionId, configId: "thinking", value: "yes" })).error!.code).toBe(-32602);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("every change through set_config_option sends config_option_update with the list it answers", async () => {
+    const { b, sessionId } = await withCapableSession();
+    for (const [configId, value] of [["mode", "minimal"], ["model", "model-b"], ["thinking", "on"]] as const) {
+      const before = b.peer.updates(sessionId).length;
+      const res = await b.peer.call("session/set_config_option", { sessionId, configId, value });
+      const sent = b.peer.updates(sessionId).slice(before);
+      expect(sent.map((u) => u.sessionUpdate)).toEqual(
+        configId === "mode" ? ["current_mode_update", "config_option_update"] : ["config_option_update"],
+      );
+      expect(sent.at(-1).configOptions).toEqual(res.configOptions);
+      expect(res.configOptions.find((o: { id: string }) => o.id === configId).currentValue).toBe(value);
+    }
+    // A refused value changes nothing and says nothing.
+    const count = b.peer.updates(sessionId).length;
+    await b.peer.request("session/set_config_option", { sessionId, configId: "model", value: "nope" });
+    expect(b.peer.updates(sessionId)).toHaveLength(count);
+    expect(schemaProblems(b.peer)).toEqual([]);
     b.peer.end();
     await b.done;
   });
@@ -628,6 +679,297 @@ describe("server: cancel while a slash command expands", () => {
     expect((await reply).result).toEqual({ stopReason: "cancelled" });
     expect(agent.prompts).toEqual([]);
     b.peer.end();
+    await b.done;
+  });
+});
+
+describe("server: the model in use is always one of the options", () => {
+  const listed = [{ modelId: "model-a", name: "A" }];
+
+  async function opened(preset: FakeHost["preset"]) {
+    const host = new FakeHost();
+    host.preset = preset;
+    const b = await ready({}, host);
+    const created = await b.peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    return { b, host, created, sessionId: created.sessionId as string };
+  }
+
+  const modelOption = (options: any[]) => options.find((o) => o.id === "model");
+  const choices = (options: any[]): string[] => modelOption(options).options.map((o: any) => o.value);
+
+  test("a model outside the list is added under its own id, and can be picked again after leaving it", async () => {
+    const { b, created, sessionId } = await opened({ model: "model-x", availableModels: listed });
+    const option = modelOption(created.configOptions);
+    expect(option.currentValue).toBe("model-x");
+    expect(choices(created.configOptions)).toContain(option.currentValue);
+    expect(option.options).toEqual([
+      { value: "model-a", name: "A" },
+      { value: "model-x", name: "model-x" },
+    ]);
+    expect(created.models).toEqual({
+      availableModels: [{ modelId: "model-a", name: "A" }, { modelId: "model-x" }],
+      currentModelId: "model-x",
+    });
+
+    const away = await b.peer.call("session/set_config_option", { sessionId, configId: "model", value: "model-a" });
+    expect(choices(away.configOptions)).toEqual(["model-a", "model-x"]);
+    const back = await b.peer.call("session/set_config_option", { sessionId, configId: "model", value: "model-x" });
+    expect(modelOption(back.configOptions).currentValue).toBe("model-x");
+    expect(schemaProblems(b.peer)).toEqual([]);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("a model the host switched to on its own is an option too", async () => {
+    const { b, host, sessionId } = await opened({ model: "model-a", availableModels: listed });
+    host.sessions[0]!.session.model = "model-y";
+    await b.peer.call("session/set_mode", { sessionId, modeId: "minimal" });
+    const update = b.peer.updates(sessionId).at(-1);
+    expect(modelOption(update.configOptions).currentValue).toBe("model-y");
+    expect(choices(update.configOptions)).toEqual(["model-a", "model-y"]);
+    expect(schemaProblems(b.peer)).toEqual([]);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("an empty list still means there is nothing to pick", async () => {
+    const { b, created } = await opened({ model: "model-x", availableModels: [] });
+    expect(modelOption(created.configOptions)).toBeUndefined();
+    expect("models" in created).toBe(false);
+    b.peer.end();
+    await b.done;
+  });
+});
+
+describe("server: compaction_update needs the client's session.compaction capability", () => {
+  const compaction = { type: "compaction", droppedMessages: 3, summary: "s" } as const;
+
+  async function compactTwice(capabilities: Record<string, unknown>) {
+    const b = await ready({}, new FakeHost(), capabilities);
+    const { sessionId } = await b.peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    const { agent } = b.host.sessions[0]!;
+    await agent.emit(compaction);
+    await agent.emit(compaction);
+    await tick(20);
+    const updates = b.peer.updates(sessionId);
+    expect(schemaProblems(b.peer)).toEqual([]);
+    b.peer.end();
+    await b.done;
+    return updates;
+  }
+
+  test("advertised: one completed update per compaction, each with its own compactionId", async () => {
+    const updates = await compactTwice({ session: { compaction: {} } });
+    expect(updates).toEqual([
+      { sessionUpdate: "compaction_update", compactionId: expect.any(String), status: "completed" },
+      { sessionUpdate: "compaction_update", compactionId: expect.any(String), status: "completed" },
+    ]);
+    expect(updates[0].compactionId).not.toBe("");
+    expect(updates[0].compactionId).not.toBe(updates[1].compactionId);
+  });
+
+  test("ids are not used again when the same session is opened by a new process", async () => {
+    const first = await compactTwice({ session: { compaction: {} } });
+    const second = await compactTwice({ session: { compaction: {} } });
+    expect(new Set([...first, ...second].map((u) => u.compactionId)).size).toBe(4);
+  });
+
+  test("not advertised (absent, null, or only another capability): nothing is sent", async () => {
+    for (const capabilities of [{}, { session: null }, { session: { compaction: null } }, { session: { notices: {} } }]) {
+      expect(await compactTwice(capabilities)).toEqual([]);
+    }
+  });
+});
+
+describe("server: warnings become notices when the client advertised session.notices", () => {
+  const WARNING = 'MCP server "x" was skipped: SECRET refused';
+  const NOTICES = { session: { notices: {} } };
+
+  async function warned(capabilities: Record<string, unknown>) {
+    const host = new FakeHost();
+    host.openWarnings = [WARNING];
+    const b = await ready({ redact: (t) => t.replaceAll("SECRET", "***") }, host, capabilities);
+    const { sessionId } = await b.peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    return { b, host, sessionId };
+  }
+
+  test("advertised: a warning from opening follows the session/new response; secrets are removed", async () => {
+    const { b, sessionId } = await warned(NOTICES);
+    await until(() => b.peer.updates(sessionId).length === 1, "the notice");
+    expect(b.peer.updates(sessionId)).toEqual([
+      { sessionUpdate: "notice", severity: "warning", title: 'MCP server "x" was skipped: *** refused' },
+    ]);
+    // The client learns the session id first.
+    const answer = b.peer.messages.findIndex((m) => m.result?.sessionId === sessionId);
+    const notice = b.peer.messages.findIndex((m) => m.method === "session/update");
+    expect(notice).toBeGreaterThan(answer);
+    expect(schemaProblems(b.peer)).toEqual([]);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("advertised: a later warning goes out at once; a long one has a short title and the full description", async () => {
+    const { b, host, sessionId } = await warned(NOTICES);
+    const long = `${"a".repeat(150)}\nsecond \u001b[31mline\u001b[0m`;
+    host.sessions[0]!.params.onWarning?.(long);
+    host.sessions[0]!.params.onWarning?.("   ");
+    await until(() => b.peer.updates(sessionId).length === 2, "the second notice");
+    await tick(20);
+    const updates = b.peer.updates(sessionId);
+    expect(updates).toHaveLength(2); // a blank warning is not a notice: `title` must not be empty
+    const notice = updates.find((u) => u.description !== undefined);
+    expect(notice.title).toBe(`${"a".repeat(97)}...`);
+    expect(notice.description).toBe(`${"a".repeat(150)}\nsecond line`);
+    expect(schemaProblems(b.peer)).toEqual([]);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("advertised: a load sends its warnings too, and nothing after session/close", async () => {
+    const host = new FakeHost();
+    host.openWarnings = ["careful"];
+    host.stored.set("old", [{ kind: "user", text: "hi" }]);
+    const b = await ready({}, host, NOTICES);
+    await b.peer.call("session/load", { sessionId: "old", cwd: CWD, mcpServers: [] });
+    await until(() => b.peer.updates("old").length === 2, "replay and notice");
+    expect(b.peer.updates("old").map((u) => u.sessionUpdate)).toEqual(["user_message_chunk", "notice"]);
+    await b.peer.call("session/close", { sessionId: "old" });
+    host.sessions[0]!.params.onWarning?.("review failed");
+    await tick(30);
+    expect(b.peer.updates("old")).toHaveLength(2);
+    b.peer.end();
+    await b.done;
+  });
+
+  test("not advertised: no notice at all", async () => {
+    for (const capabilities of [{}, { session: { notices: null } }, { session: { compaction: {} } }]) {
+      const { b, host, sessionId } = await warned(capabilities);
+      host.sessions[0]!.params.onWarning?.("later");
+      await tick(30);
+      expect(b.peer.updates(sessionId)).toEqual([]);
+      b.peer.end();
+      await b.done;
+    }
+  });
+});
+
+describe("server: elicitation", () => {
+  const question = { question: "Which?", options: [{ id: "a", label: "A" }], allowFreeText: false };
+
+  async function ask(capabilities: Record<string, unknown>) {
+    const b = await ready({}, new FakeHost(), capabilities);
+    b.peer.handlers["elicitation/create"] = () => ({ action: "accept", content: { choice: "a" } });
+    b.peer.handlers["session/request_permission"] = () => ({ outcome: { outcome: "selected", optionId: "a" } });
+    await b.peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    const answer = await b.host.sessions[0]!.params.askUser!(question, new AbortController().signal);
+    const methods = b.peer.incoming.map((m) => m.method);
+    expect(schemaProblems(b.peer)).toEqual([]);
+    const params = b.peer.incoming[0]!.params;
+    b.peer.end();
+    await b.done;
+    return { answer, methods, params };
+  }
+
+  test("form support: a form-mode elicitation", async () => {
+    const { answer, methods, params } = await ask({ elicitation: { form: {} } });
+    expect(methods).toEqual(["elicitation/create"]);
+    expect(params.mode).toBe("form");
+    expect(answer).toEqual({ kind: "option", id: "a" });
+  });
+
+  test("form not advertised: the question goes through request_permission", async () => {
+    for (const capabilities of [{}, { elicitation: {} }, { elicitation: { url: {} } }, { elicitation: { form: null } }]) {
+      const { answer, methods } = await ask(capabilities);
+      expect(methods).toEqual(["session/request_permission"]);
+      expect(answer).toEqual({ kind: "option", id: "a" });
+    }
+  });
+});
+
+describe("server: ACP v1 schema", () => {
+  test("the checker refuses the shapes Karsa used to send", () => {
+    const update = (u: unknown) => validate("SessionNotification", { sessionId: "s", update: u });
+    const option = { id: "mode", name: "Mode", currentValue: "a", options: [{ value: "a", name: "A" }] };
+    expect(update({ sessionUpdate: "config_option_update", configOptions: [{ ...option, type: "select" }] })).toEqual([]);
+    expect(update({ sessionUpdate: "config_option_update", configOptions: [{ ...option, type: "enum" }] })).not.toEqual([]);
+    expect(update({ sessionUpdate: "compaction_update", status: "completed" })).not.toEqual([]);
+    expect(update({ sessionUpdate: "current_model_update", currentModelId: "m" })).not.toEqual([]);
+    expect(update({ sessionUpdate: "notice", severity: "warning", title: "" })).not.toEqual([]);
+    expect(validate("CreateElicitationRequest", { sessionId: "s", message: "?", requestedSchema: { type: "object" } })).not.toEqual([]);
+  });
+
+  test("a session with every kind of message conforms", async () => {
+    const host = new FakeHost();
+    host.openWarnings = ["careful"];
+    host.commands = [{ name: "plan", description: "Plan", input: { hint: "[on|off]" } }];
+    host.stored.set("old", [
+      { kind: "user", text: "hi" },
+      { kind: "tool_call", id: "t1", name: "todo", args: {} },
+      { kind: "tool_result", id: "t1", isError: false, text: '[karsa:todo] {"e":[["step",2,0]]}' },
+      { kind: "assistant_text", text: "hello" },
+    ]);
+    host.all = [{ sessionId: "old", cwd: CWD, title: "t", updatedAt: new Date().toISOString() }];
+    host.delete = async () => {};
+    const b = await ready({}, host, { plan: {}, session: { compaction: {}, notices: {} } });
+    const peer = b.peer;
+    peer.handlers["session/request_permission"] = () => ({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    peer.handlers["fs/read_text_file"] = () => ({ content: "x" });
+
+    const { sessionId } = await peer.call("session/new", { cwd: CWD, mcpServers: [] });
+    const { session, agent, params } = host.sessions[0]!;
+    session.availableModels = [{ modelId: "model-a" }];
+    agent.behaviour = async () => {
+      const message = { role: "assistant" as const, content: [] };
+      await agent.emit({ type: "message_update", message, delta: { type: "text_delta", text: "a" } });
+      await agent.emit({ type: "message_update", message, delta: { type: "thinking_delta", text: "t" } } as any);
+      await agent.emit({ type: "message_update", message, delta: { type: "tool_call_start", id: "c1", name: "edit" } } as any);
+      await agent.emit({ type: "tool_execution_start", toolCallId: "c1", toolName: "edit", args: { path: "a" } });
+      await params.ask(
+        { id: "r", toolCallId: "c1", tool: "edit", summary: "Edit a", detail: "full", options: [{ id: "allow_once", name: "Allow", kind: "allow_once" }] },
+        new AbortController().signal,
+      );
+      await params.onGateDecision({ id: "c1", name: "edit", args: {} } as any, { decision: "allow" } as any);
+      await params.clientFs!.readTextFile(CWD);
+      const diff = { path: `${CWD}/a`, oldText: "x", newText: "y" };
+      await agent.emit({ type: "tool_execution_end", toolCallId: "c1", toolName: "edit", result: { content: [{ type: "text", text: "ok" }], details: { diff } }, isError: false });
+      await params.onPlan!([{ content: "step", status: "pending" }]);
+      await params.onPlan!([]);
+      await agent.emit({ type: "compaction", droppedMessages: 1, summary: "s" });
+      return { stopReason: "end_turn" };
+    };
+    await peer.call("session/set_config_option", { sessionId, configId: "thinking", value: "on" });
+    await peer.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] });
+    await peer.call("session/set_mode", { sessionId, modeId: "minimal" });
+    await peer.call("session/set_title", { sessionId, title: "New title" });
+    await peer.call("session/load", { sessionId: "old", cwd: CWD, mcpServers: [] });
+    await peer.call("session/resume", { sessionId: "old", cwd: CWD, mcpServers: [] });
+    await peer.call("session/list", {});
+    await peer.call("authenticate", {});
+    await peer.call("session/close", { sessionId: "old" });
+    await peer.call("session/delete", { sessionId });
+    await tick(20);
+
+    expect(schemaProblems(peer)).toEqual([]);
+    const kinds = new Set(peer.updates().map((u) => u.sessionUpdate));
+    for (const kind of [
+      "agent_message_chunk",
+      "agent_thought_chunk",
+      "available_commands_update",
+      "compaction_update",
+      "config_option_update",
+      "current_mode_update",
+      "notice",
+      "plan_removed",
+      "plan_update",
+      "session_info_update",
+      "tool_call",
+      "tool_call_update",
+      "user_message_chunk",
+    ]) {
+      expect(kinds).toContain(kind);
+    }
+    expect(peer.incoming.map((m) => m.method)).toEqual(["session/request_permission", "fs/read_text_file"]);
+    peer.end();
     await b.done;
   });
 });

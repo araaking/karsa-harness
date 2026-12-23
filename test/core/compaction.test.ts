@@ -6,11 +6,12 @@ import {
   buildCompactionSummary,
   replaySession,
   tryCompactMessages,
+  type ContextProvider,
   type Message,
   type SessionEntry,
 } from "../../src/core";
 import { makeAgent, textTool, entriesOfType } from "../support/agent-helpers";
-import { textReply, toolCallTurn } from "../support/fake-llm";
+import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
 
 const usage = (input: number) => ({ input, output: 3, cacheRead: 0, cacheWrite: 0 });
 const longTool = textTool("t", () => "x".repeat(1000));
@@ -283,5 +284,177 @@ describe("keep_recent_tokens: token-based cut (P1-6)", () => {
     const parsed = replaySession(h.sink.entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
     if (!parsed.ok) throw new Error(parsed.error);
     expect(parsed.replay.messages).toEqual([...h.agent.messages]);
+  });
+});
+
+describe("session context after a compaction (BUG-47)", () => {
+  const MARKER = "PROJECT-RULE-MARKER: never push to main";
+  const block = `<project_instructions>\n${MARKER}\n</project_instructions>`;
+  const fixed: ContextProvider = { blocks: async () => [block] };
+  const long = "word ".repeat(160);
+  const replies = (n: number): Turn[] => Array.from({ length: n }, () => textReply(long));
+  const limits = { keepRecent: 4 };
+  const count = (value: unknown, needle = MARKER): number => JSON.stringify(value).split(needle).length - 1;
+  const partsOf = (m: Message | undefined): string[] => (m?.content ?? []).map((c) => (c.type === "text" ? c.text : ""));
+
+  async function ask(h: ReturnType<typeof makeAgent>, ...prompts: string[]): Promise<void> {
+    for (const p of prompts) expect((await h.agent.prompt(p)).stopReason).toBe("end_turn");
+  }
+
+  test("compactNow: the next request has the context again, in the summary message, context first", async () => {
+    const h = makeAgent(replies(4), { contextProviders: [fixed], limits: { compaction: limits } });
+    await ask(h, "one", "two", "three");
+    expect(await h.agent.compactNow()).toBe(true);
+    await ask(h, "four");
+    const sent = h.llm.requests.at(-1)!.messages;
+    expect(count(sent)).toBe(1);
+    const first = partsOf(sent[0]);
+    expect(first).toHaveLength(2);
+    expect(first[0]).toBe(block);
+    expect(first[1]).toStartWith("<compaction>");
+  });
+
+  test("automatic compaction in the middle of a turn brings it back too", async () => {
+    const turns = [...longTurns(3, (i) => usage(i === 2 ? 90_000 : 10_000)), textReply("continued", { usage: usage(10) })];
+    const h = makeAgent(turns, {
+      tools: [longTool],
+      contextProviders: [fixed],
+      limits: { contextWindow: 100_000, compaction: limits },
+    });
+    await ask(h, "go");
+    const sent = h.llm.requests[3]!.messages;
+    expect(partsOf(sent[0])[0]).toBe(block);
+    expect(partsOf(sent[0]).at(-1)).toStartWith("<compaction>");
+    expect(count(sent)).toBe(1);
+  });
+
+  test("the retry after a context overflow carries it", async () => {
+    const h = makeAgent(
+      [...replies(3), [{ type: "error", error: "prompt is too long", kind: "context_overflow" }], textReply("recovered")],
+      { contextProviders: [fixed], limits: { contextWindow: 1_000_000, compaction: limits } },
+    );
+    await ask(h, "one", "two", "three", "four");
+    const sent = h.llm.requests.at(-1)!.messages;
+    expect(partsOf(sent[0])[0]).toBe(block);
+    expect(count(sent)).toBe(1);
+  });
+
+  test("a second compaction has it exactly once and the summarizer is never fed the old copy", async () => {
+    const prompts: string[] = [];
+    const h = makeAgent(replies(7), {
+      contextProviders: [fixed],
+      limits: { compaction: limits },
+      compactWith: async (p) => (prompts.push(p), { summary: "## Goal\nshort" }),
+    });
+    await ask(h, "one", "two", "three");
+    expect(await h.agent.compactNow()).toBe(true);
+    await ask(h, "four", "five");
+    expect(await h.agent.compactNow()).toBe(true);
+    await ask(h, "six");
+    expect(count(h.llm.requests.at(-1)!.messages)).toBe(1);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("PREVIOUS SUMMARY:\n## Goal");
+    expect(prompts[1]).not.toContain(MARKER);
+    const runs = entriesOfType(h.sink.entries, "compaction/run") as Extract<SessionEntry, { type: "compaction/run" }>[];
+    expect(runs.map((r) => r.data.context)).toEqual([[block], [block]]);
+    expect(runs[1]!.data.summary).not.toContain(MARKER);
+  });
+
+  test("session providers are read again at each compaction; prompt-scoped ones are not", async () => {
+    let version = 0;
+    const perPrompt: (string | undefined)[] = [];
+    const h = makeAgent(replies(4), {
+      contextProviders: [
+        { blocks: async () => [`<environment>v${++version}</environment>`] },
+        { scope: "prompt", blocks: async (q) => (perPrompt.push(q), []) },
+      ],
+      limits: { compaction: limits },
+    });
+    await ask(h, "one", "two", "three");
+    expect(await h.agent.compactNow()).toBe(true);
+    await ask(h, "four");
+    expect(version).toBe(2);
+    expect(perPrompt).toEqual(["one", "two", "three", "four"]);
+    expect(partsOf(h.llm.requests.at(-1)!.messages[0])[0]).toBe("<environment>v2</environment>");
+  });
+
+  test("a provider that fails is skipped and reported; the others still come back", async () => {
+    let calls = 0;
+    const h = makeAgent(replies(3), {
+      contextProviders: [
+        { blocks: async () => (++calls > 1 ? Promise.reject(new Error("unreadable")) : ["<environment>e</environment>"]) },
+        fixed,
+      ],
+      limits: { compaction: limits },
+    });
+    await ask(h, "one", "two", "three");
+    expect(await h.agent.compactNow()).toBe(true);
+    expect(partsOf(h.agent.messages[0])[0]).toBe(block);
+    expect(String(h.errors[0])).toContain("unreadable");
+  });
+
+  test("an agent without session providers (a sub-agent) logs no context", async () => {
+    const h = makeAgent(replies(3), { limits: { compaction: limits } });
+    await ask(h, "one", "two", "three");
+    expect(await h.agent.compactNow()).toBe(true);
+    expect(partsOf(h.agent.messages[0])).toHaveLength(1);
+    const [run] = entriesOfType(h.sink.entries, "compaction/run") as Extract<SessionEntry, { type: "compaction/run" }>[];
+    expect(run!.data).not.toHaveProperty("context");
+  });
+
+  test("cancelling while the context is read cancels the compaction and changes nothing", async () => {
+    let calls = 0;
+    const h = makeAgent(replies(3), {
+      // The second read never answers and ignores the signal.
+      contextProviders: [{ blocks: () => (++calls > 1 ? new Promise<string[]>(() => {}) : Promise.resolve([block])) }],
+      limits: { compaction: limits },
+    });
+    await ask(h, "one", "two", "three");
+    const before = h.agent.messages;
+    const running = h.agent.compactNow();
+    await new Promise((r) => setTimeout(r, 10));
+    h.agent.abort();
+    expect(await running).toBe(false);
+    expect(h.agent.messages).toEqual(before);
+    expect(entriesOfType(h.sink.entries, "compaction/run")).toHaveLength(0);
+  });
+
+  test("a kept message that still carries a block is not given it a second time", () => {
+    const messages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "old ".repeat(100) }] },
+      { role: "user", content: [{ type: "text", text: block }, { type: "text", text: "go" }] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+    ];
+    const out = applyCompaction(messages, "SUM", 2, undefined, [block, "<environment>e</environment>"]);
+    expect(count(out)).toBe(1);
+    expect(partsOf(out[0])).toEqual(["<environment>e</environment>", expect.stringContaining("SUM")]);
+  });
+
+  test("context that cannot fit the window is left out rather than stopping the session", async () => {
+    const messages: Message[] = Array.from({ length: 8 }, (_, i) => ({
+      role: "user" as const,
+      content: [{ type: "text" as const, text: `m${i} ${"z".repeat(3000)}` }],
+    }));
+    const errors: unknown[] = [];
+    const run = (context: string[]) =>
+      executeCompaction({
+        messages,
+        settings: { enabled: true, thresholdFraction: 0.85, keepRecent: 4 },
+        contextWindow: 8_000,
+        model: "m",
+        signal: new AbortController().signal,
+        context,
+        recordUsage: () => {},
+        internalError: (e) => errors.push(e),
+        requireFit: true,
+      });
+    const small = await run(["<environment>e</environment>"]);
+    expect(small?.context).toEqual(["<environment>e</environment>"]);
+    expect(errors).toEqual([]);
+    const huge = await run(["c".repeat(40_000)]);
+    expect(huge).toBeDefined();
+    expect(huge!.context).toBeUndefined();
+    expect(count(huge!.messages, "cccccccccc")).toBe(0);
+    expect(String(errors[0])).toContain("did not fit");
   });
 });

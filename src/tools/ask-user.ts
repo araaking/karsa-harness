@@ -32,6 +32,7 @@ export function createAskUserTool(ask: AskUser | undefined): Tool {
   return {
     name: ASK_USER_TOOL,
     readOnly: true,
+    waitsForUser: true,
     description:
       "Ask the user one short question (with up to 6 optional choices and optional free text) when a decision cannot be made from the repo alone.",
     parameters: schema,

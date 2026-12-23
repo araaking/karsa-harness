@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMemoryProvider } from "../../src/memory";
 import { createGenericMcpMemoryProvider, splitCommandLine } from "../../src/memory/mcp-provider";
 import type { MemoryProvider } from "../../src/memory";
+import { alive, serverState, STATEFUL_SERVER, until, type ServerState } from "../support/mcp-state";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "fake-memory-server.ts");
 const SETTINGS = { command: "bun", args: ["run", FIXTURE], context_tool: "brief" };
@@ -113,6 +115,40 @@ describe("generic MCP memory provider", () => {
     }
   });
 
+  // A folder the user has not trusted must not be where the server starts (a bun-based one would run
+  // its bunfig.toml preload).
+  test.each([
+    ["untrusted folder", false, undefined, "neutral"],
+    ["trusted folder", true, undefined, "project"],
+    ['cwd = "project" in an untrusted folder', false, "project", "project"],
+    ['cwd = "home" in a trusted folder', true, "home", "neutral"],
+  ] as const)("where the server starts: %s", async (_name, trusted, setting, expected) => {
+    const cwd = realpathSync(await tempCwd());
+    const neutralDir = join(cwd, "karsa-home", "mcp-cwd");
+    const provider = createGenericMcpMemoryProvider({
+      ...SETTINGS,
+      args: [...SETTINGS.args, "--probe-cwd"],
+      ...(setting !== undefined ? { cwd: setting } : {}),
+    });
+    const where = expected === "project" ? cwd : neutralDir;
+    const session = await provider.start({ cwd, sessionId: "s1", folders: { trusted, neutralDir } });
+    try {
+      expect((await session.contextProvider!.blocks())[0]).toContain(`cwd=${where}\n`);
+    } finally {
+      await session.stop();
+    }
+    // `karsa doctor` and `karsa setup` start it too.
+    const at = { cwd, folders: { trusted, neutralDir } };
+    expect((await provider.doctor(at))[0]!.status).toBe("pass");
+    expect(existsSync(neutralDir)).toBe(expected === "neutral");
+    const said: string[] = [];
+    await provider.setup(
+      { info: (m) => said.push(m), confirm: async () => true, input: async (_q, def) => def ?? "" },
+      { yes: true, cwd, options: {}, folders: at.folders },
+    );
+    expect(said.join("\n")).toContain("Connected to the memory server");
+  });
+
   test("doctor connects and lists what it found", async () => {
     const provider = createGenericMcpMemoryProvider(SETTINGS);
     const checks = await provider.doctor();
@@ -146,8 +182,73 @@ describe("generic MCP memory provider", () => {
     expect(infos.join("\n")).toContain("4 tool(s)");
   });
 
+  test("setup without a command asks for one, shows the config to keep, and refuses an empty answer", async () => {
+    const infos: string[] = [];
+    const io = (answer: string) => ({ info: (m: string) => void infos.push(m), confirm: async () => true, input: async () => answer });
+    const provider = createGenericMcpMemoryProvider({});
+    await provider.setup(io(`bun run ${JSON.stringify(FIXTURE)}`), { yes: false, cwd: await tempCwd(), options: {} });
+    expect(infos.join("\n")).toContain('command = "bun"');
+    expect(infos.join("\n")).toContain("tool(s)");
+    await expect(createGenericMcpMemoryProvider({}).setup(io("  "), { yes: false, cwd: await tempCwd(), options: {} })).rejects.toThrow("No command given");
+    await expect(createGenericMcpMemoryProvider({}).setup(io("x"), { yes: true, cwd: await tempCwd(), options: {} })).rejects.toThrow("No command given");
+  });
+
   test("splitCommandLine handles quoting", () => {
     expect(splitCommandLine(`my server --token "a b" 'c d'`)).toEqual(["my", "server", "--token", "a b", "c d"]);
     expect(splitCommandLine("")).toEqual([]);
+  });
+});
+
+describe("generic MCP memory provider: a lost server is restarted (F1-19)", () => {
+  let state: ServerState | undefined;
+  afterEach(async () => {
+    await state?.cleanup();
+    state = undefined;
+  });
+
+  async function start(flags: string[] = []) {
+    state = await serverState();
+    const provider = createGenericMcpMemoryProvider({ command: process.execPath, args: [STATEFUL_SERVER, state.dir, ...flags] });
+    const session = await provider.start({ cwd: state.dir, sessionId: "s1" });
+    const run = (name: string) => session.tools.find((t) => t.name === `memory__${name}`)!.execute("c", {});
+    return { state, session, run };
+  }
+
+  test("after the server dies the next call works on a new process; a write under it is not repeated", async () => {
+    const { state, session, run } = await start();
+    try {
+      await state.kill();
+      expect(JSON.stringify(await run("append"))).toContain("appended");
+      expect(state.pids()).toHaveLength(2);
+
+      const died = await run("append_crash");
+      expect(died.isError).toBe(true);
+      expect(JSON.stringify(died.content)).toContain("not retried");
+      expect(state.executed()).toBe(2);
+      expect(JSON.stringify(await run("echo"))).toContain("echo:");
+      expect(state.pids()).toHaveLength(3);
+    } finally {
+      await session.stop();
+    }
+  });
+
+  test('an error reply that says "connection closed" does not restart the server (#30)', async () => {
+    const { state, session, run } = await start();
+    try {
+      expect((await run("dberr")).isError).toBe(true);
+      expect(state.pids()).toHaveLength(1);
+    } finally {
+      await session.stop();
+    }
+  });
+
+  test("stop() while a restart is in flight leaves no server behind", async () => {
+    const { state, session, run } = await start(["--slow-restart"]);
+    const call = run("crash");
+    expect(await until(() => state.pids().length === 2)).toBe(true);
+    await session.stop();
+    await call;
+    expect(state.pids().filter(alive)).toEqual([]);
+    expect(state.pids()).toHaveLength(2);
   });
 });

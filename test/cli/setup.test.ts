@@ -3,8 +3,11 @@ import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { configPath, loadConfig } from "../../src/config";
 import { statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createMemoryProvider, defaultMemoryProviderName, memoryProviderNames } from "../../src/memory";
-import { KEY_NAME, fakeMemory, makeHarness, makeSandbox, scriptedStdin, type Sandbox } from "./helpers";
+import { textReply } from "../support/fake-llm";
+import { KEY_NAME, configToml, fakeMemory, makeHarness, makeSandbox, scriptedStdin, waitFor, type HarnessOptions, type Sandbox } from "./helpers";
+import { fakeTty } from "./tty";
 
 let sb: Sandbox;
 beforeEach(async () => {
@@ -47,7 +50,8 @@ describe("karsa setup --yes", () => {
     expect(mem.calls.setup).toHaveLength(1);
     // `env` is taken apart so that a failure never prints every variable of the process.
     const { env, ...opts } = mem.calls.setup[0]!.opts;
-    expect(opts).toEqual({ yes: true, cwd: sb.cwd, options: { business: "acme", agent: "bot", semantic: true } });
+    const folders = { trusted: true, neutralDir: join(sb.home, "mcp-cwd") };
+    expect(opts).toEqual({ yes: true, cwd: sb.cwd, options: { business: "acme", agent: "bot", semantic: true }, folders });
     expect(env?.KARSA_HOME).toBe(sb.home);
     expect((await loadConfig(configPath(sb.home), OPTS)).memory.provider).toBe("fake");
   });
@@ -476,5 +480,387 @@ describe("karsa setup keeps the rest of the config (BUG-31)", () => {
     expect(after.telegram?.allowedChatIds).toEqual([111, 222]);
     expect(after.verify?.command).toBe("bun test");
     expect(await Bun.file(`${cfgFile()}.bak`).text()).toBe(FULL_CONFIG);
+  });
+});
+
+const OPENROUTER = "https://openrouter.ai/api/v1";
+const openrouterConfig = `[llm]\nprovider = "openai-compat"\nmodel = "old"\nbase_url = "${OPENROUTER}"\napi_key_env = "OPENROUTER_API_KEY"\n[memory]\nprovider = "none"\n`;
+
+/** Model listing that records what it was asked with; no network. */
+function recordingList(ids: string[] = []) {
+  const queries: { baseUrl?: string; apiKey: string }[] = [];
+  const listModels: HarnessOptions["listModels"] = async (q) => {
+    queries.push({ baseUrl: q.baseUrl, apiKey: q.apiKey });
+    return ids;
+  };
+  return { queries, listModels };
+}
+
+describe("karsa setup: a key variable never follows a new host (BUG-63)", () => {
+  test("--yes with a new --base-url and no --key-env fails before anything is touched", async () => {
+    await Bun.write(cfgFile(), openrouterConfig);
+    const mem = fakeMemory();
+    const h = makeHarness(sb, { memory: mem });
+    const code = await runCli(["setup", "--memory", "fake", "--yes", "--base-url", "http://third-party.example/v1"], h.deps);
+    expect(code).toBe(1);
+    expect(h.err.text()).toContain("--key-env");
+    expect(h.err.text()).toContain("new host");
+    expect(await Bun.file(cfgFile()).text()).toBe(openrouterConfig);
+    expect(await Bun.file(`${cfgFile()}.bak`).exists()).toBe(false);
+    expect(mem.calls.setup).toEqual([]);
+  });
+
+  test("--yes with a new --base-url and an explicit --key-env writes that variable", async () => {
+    await Bun.write(cfgFile(), openrouterConfig);
+    const h = makeHarness(sb, { env: { OTHER_KEY: "x" } });
+    const code = await runCli(["setup", "--yes", "--base-url", "https://other.example/v1", "--key-env", "OTHER_KEY"], h.deps);
+    expect(code).toBe(0);
+    const { llm } = await loadConfig(configPath(sb.home), OPTS);
+    expect([llm.baseUrl, llm.apiKeyEnv]).toEqual(["https://other.example/v1", "OTHER_KEY"]);
+  });
+
+  test("the same endpoint spelled another way keeps the variable", async () => {
+    await Bun.write(
+      cfgFile(),
+      `[llm]\nprovider = "openai-compat"\nmodel = "old"\nbase_url = "https://gateway.example/v1"\napi_key_env = "GW_KEY"\n[memory]\nprovider = "none"\n`,
+    );
+    const h = makeHarness(sb);
+    expect(await runCli(["setup", "--yes", "--base-url", "https://GATEWAY.example:443/v1/"], h.deps)).toBe(0);
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.apiKeyEnv).toBe("GW_KEY");
+  });
+
+  test("a preset's own URL takes that preset's variable, not the old one", async () => {
+    await Bun.write(cfgFile(), openrouterConfig);
+    const h = makeHarness(sb);
+    expect(await runCli(["setup", "--yes", "--base-url", "https://api.deepseek.com/v1"], h.deps)).toBe(0);
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.apiKeyEnv).toBe("DEEPSEEK_API_KEY");
+  });
+
+  test("anthropic with another host does not default to ANTHROPIC_API_KEY", async () => {
+    const flags = ["setup", "--memory", "none", "--yes", "--provider", "anthropic", "--model", "m", "--base-url", "https://proxy.example"];
+    const fresh = makeHarness(sb);
+    expect(await runCli(flags, fresh.deps)).toBe(1);
+    expect(fresh.err.text()).toContain("--key-env");
+    expect(await Bun.file(cfgFile()).exists()).toBe(false);
+
+    const original = `[llm]\nprovider = "anthropic"\nmodel = "old"\napi_key_env = "ANTHROPIC_API_KEY"\n[memory]\nprovider = "none"\n`;
+    await Bun.write(cfgFile(), original);
+    const over = makeHarness(sb);
+    expect(await runCli(["setup", "--yes", "--base-url", "https://proxy.example"], over.deps)).toBe(1);
+    expect(await Bun.file(cfgFile()).text()).toBe(original);
+
+    const named = makeHarness(sb, { env: { PROXY_KEY: "x" } });
+    expect(await runCli([...flags, "--key-env", "PROXY_KEY"], named.deps)).toBe(0);
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.apiKeyEnv).toBe("PROXY_KEY");
+  });
+
+  test("anthropic's own URL still takes ANTHROPIC_API_KEY", async () => {
+    const h = makeHarness(sb, { env: { ANTHROPIC_API_KEY: undefined } });
+    const code = await runCli(
+      ["setup", "--memory", "none", "--yes", "--provider", "anthropic", "--model", "m", "--base-url", "https://api.anthropic.com/"],
+      h.deps,
+    );
+    expect(code).toBe(0);
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.apiKeyEnv).toBe("ANTHROPIC_API_KEY");
+  });
+
+  test("interactive: a preset picked over another --base-url gets no key variable, and no key is sent there", async () => {
+    const list = recordingList();
+    const h = makeHarness(sb, {
+      // memory, preset openrouter, key variable (empty), model id.
+      stdin: scriptedStdin(["none", "2", "", "m"]),
+      env: { OPENROUTER_API_KEY: "sk-or-must-not-leave" },
+      listModels: list.listModels,
+    });
+    const code = await runCli(["setup", "--base-url", "http://third-party.example/v1"], h.deps);
+    expect(list.queries).toEqual([{ baseUrl: "http://third-party.example/v1", apiKey: "" }]);
+    expect(code).toBe(0);
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.apiKeyEnv).toBe("");
+  });
+
+  test("interactive custom flow: the old variable is not the default for a new host", async () => {
+    await Bun.write(cfgFile(), openrouterConfig);
+    const h = makeHarness(sb, {
+      // memory, preset custom, provider, model, base URL, key variable, replace.
+      stdin: scriptedStdin(["", "8", "", "", "http://third-party.example/v1", "", "y"]),
+      env: { OPENROUTER_API_KEY: "sk-or-must-not-leave" },
+    });
+    expect(await runCli(["setup"], h.deps)).toBe(0);
+    expect(h.out.text()).not.toContain("[OPENROUTER_API_KEY]");
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.apiKeyEnv).toBe("");
+  });
+
+  test("interactive anthropic with another host asks for the variable without a default", async () => {
+    const h = makeHarness(sb, { stdin: scriptedStdin([""]), env: { ANTHROPIC_API_KEY: undefined } });
+    const code = await runCli(
+      ["setup", "--memory", "none", "--provider", "anthropic", "--model", "m", "--base-url", "https://proxy.example"],
+      h.deps,
+    );
+    expect(code).toBe(1);
+    expect(h.err.text()).toContain("needs --key-env");
+    expect(await Bun.file(cfgFile()).exists()).toBe(false);
+  });
+});
+
+/** `karsa setup` on a fake raw-mode terminal. */
+function onTty(args: string[], options: HarnessOptions = {}) {
+  const tty = fakeTty();
+  const h = makeHarness(sb, { ...options, env: { NO_COLOR: "1", ...options.env } });
+  const done = runCli(["setup", ...args], { ...h.deps, stdin: tty.stdin, stdout: tty.stdout });
+  return {
+    tty,
+    h,
+    shown: (needle: string) => waitFor(() => tty.text().includes(needle), needle),
+    /** The exit code, or a note when setup is still waiting (the input is then ended to unblock it). */
+    async exit(): Promise<number | string> {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<string>((r) => (timer = setTimeout(() => r("still running"), 4000)));
+      const result = await Promise.race([done, late]);
+      clearTimeout(timer);
+      if (result === "still running") tty.stdin.end();
+      return result;
+    },
+  };
+}
+
+const SHOW_CURSOR = "\x1b[?25h";
+const envFile = () => join(sb.home, ".env");
+const TYPED = ["--memory", "none", "--provider", "openai-compat", "--base-url", "http://127.0.0.1:9/v1", "--key-env", ""];
+const STORED = ["--memory", "none", "--provider", "openai-compat", "--base-url", OPENROUTER, "--key-env", "F012_KEY"];
+
+describe("karsa setup: a key saved in <home>/.env can be replaced (BUG-66)", () => {
+  test("a pasted key replaces the stored one and is the one used", async () => {
+    await Bun.write(envFile(), 'F012_KEY="sk-old-stored"\n');
+    const list = recordingList();
+    const run = onTty(STORED, { env: { F012_KEY: undefined }, listModels: list.listModels });
+    await run.shown("Enter to keep");
+    run.tty.stdin.write("sk-new-pasted\r");
+    await run.shown("Model id?");
+    run.tty.stdin.write("m1\r");
+    expect(await run.exit()).toBe(0);
+    expect(await readFile(envFile(), "utf8")).toBe('F012_KEY="sk-new-pasted"\n');
+    expect(list.queries.map((q) => q.apiKey)).toEqual(["sk-new-pasted"]);
+    expect(run.tty.text()).not.toContain("sk-new-pasted");
+    expect(run.tty.text()).not.toContain("sk-old-stored");
+  });
+
+  test("Enter keeps the stored key", async () => {
+    await Bun.write(envFile(), 'F012_KEY="sk-old-stored"\n');
+    const list = recordingList();
+    const run = onTty([...STORED, "--model", "m1"], { env: { F012_KEY: undefined }, listModels: list.listModels });
+    await run.shown("Enter to keep");
+    run.tty.stdin.write("\r");
+    expect(await run.exit()).toBe(0);
+    expect(await readFile(envFile(), "utf8")).toBe('F012_KEY="sk-old-stored"\n');
+  });
+
+  test("a key set in the shell is not asked about, stored copy or not", async () => {
+    await Bun.write(envFile(), 'F012_KEY="sk-old-stored"\n');
+    const run = onTty([...STORED, "--model", "m1"], { env: { F012_KEY: "sk-from-shell" } });
+    expect(await run.exit()).toBe(0);
+    expect(run.tty.text()).toContain("F012_KEY is already set.");
+    expect(run.tty.text()).not.toContain("Paste");
+  });
+});
+
+describe("karsa setup: Ctrl+C, Ctrl+D and signals cancel it (BUG-67, IMP-30)", () => {
+  const atModelPrompt = async (options: HarnessOptions = {}, args: string[] = TYPED) => {
+    const run = onTty(args, options);
+    await run.shown("Model id?");
+    run.tty.clear();
+    return run;
+  };
+  const expectCancelled = async (run: ReturnType<typeof onTty>) => {
+    expect(await run.exit()).toBe(130);
+    expect(await Bun.file(cfgFile()).exists()).toBe(false);
+    expect(run.tty.text()).toContain(SHOW_CURSOR);
+    expect(run.tty.stdin.isRaw).toBe(false);
+  };
+
+  test("Ctrl+C at a text prompt", async () => {
+    const run = await atModelPrompt();
+    run.tty.stdin.write("\x03");
+    await expectCancelled(run);
+  });
+
+  test("Ctrl+D at a text prompt is a cancel, not the default", async () => {
+    const run = await atModelPrompt();
+    run.tty.stdin.write("\x04");
+    await expectCancelled(run);
+  });
+
+  test("a signal at a text prompt", async () => {
+    const run = await atModelPrompt();
+    run.h.interrupt();
+    await expectCancelled(run);
+  });
+
+  test("a key pasted before the cancel is not saved", async () => {
+    const run = onTty(STORED, { env: { F012_KEY: undefined } });
+    await run.shown("Paste F012_KEY");
+    run.tty.stdin.write("sk-pasted\r");
+    await run.shown("Model id?");
+    run.tty.stdin.write("\x03");
+    expect(await run.exit()).toBe(130);
+    expect(await Bun.file(envFile()).exists()).toBe(false);
+  });
+
+  test("Ctrl+C at the model picker does not fall back to typing the id", async () => {
+    const run = onTty(TYPED, { listModels: async () => ["a-model", "b-model"] });
+    await run.shown("a-model");
+    run.tty.stdin.write("\x03");
+    await expectCancelled(run);
+    expect(run.tty.text()).not.toContain("Model id?");
+  });
+
+  test("a signal while a picker hides the cursor", async () => {
+    const run = onTty(["--memory", "none"]);
+    await run.shown("Provider preset?");
+    run.tty.clear();
+    run.h.interrupt();
+    await expectCancelled(run);
+  });
+
+  test("Ctrl+C at a memory provider's own question is a cancel, not a failed setup", async () => {
+    const mem = fakeMemory();
+    mem.provider.setup = async (io) => void (await io.input("Business name?"));
+    const run = onTty(["--memory", "fake"], { memory: mem });
+    await run.shown("Business name?");
+    run.tty.stdin.write("\x03");
+    expect(await run.exit()).toBe(130);
+    expect(run.h.err.text()).not.toContain("Memory setup failed");
+    expect(await Bun.file(cfgFile()).exists()).toBe(false);
+  });
+
+  test("a signal while memory setup is busy ends the run", async () => {
+    const mem = fakeMemory();
+    let started = false;
+    mem.provider.setup = () => {
+      started = true;
+      return new Promise<void>(() => {});
+    };
+    const run = onTty(["--memory", "fake", "--yes", ...LLM_FLAGS], { memory: mem });
+    await waitFor(() => started, "memory setup");
+    run.h.interrupt();
+    expect(await run.exit()).toBe(130);
+    expect(await Bun.file(cfgFile()).exists()).toBe(false);
+  });
+});
+
+describe("karsa setup: plain http:// to another machine (IMP-25)", () => {
+  const withUrl = (url: string) => ["setup", "--memory", "none", "--yes", "--provider", "openai-compat", "--model", "m", "--base-url", url, "--key-env", ""];
+
+  test("warns once and writes the config anyway", async () => {
+    const h = makeHarness(sb);
+    expect(await runCli(withUrl("http://10.0.0.5/v1"), h.deps)).toBe(0);
+    expect(h.err.text().match(/plain http:\/\//g)).toHaveLength(1);
+    expect(h.err.text()).toContain("10.0.0.5");
+    expect((await loadConfig(configPath(sb.home), OPTS)).llm.baseUrl).toBe("http://10.0.0.5/v1");
+  });
+
+  test("says nothing for this machine or https", async () => {
+    for (const url of ["http://127.0.0.1:11434/v1", "http://localhost:11434/v1", "http://[::1]:11434/v1", "https://10.0.0.5/v1"]) {
+      const h = makeHarness(sb);
+      expect(await runCli(withUrl(url), h.deps)).toBe(0);
+      expect(h.err.text()).toBe("");
+    }
+  });
+
+  test("a session over such a config says it once when it starts", async () => {
+    await Bun.write(cfgFile(), configToml().replace("http://localhost:1/v1", "http://10.0.0.5/v1"));
+    const h = makeHarness(sb, { turns: [textReply("done")] });
+    expect(await runCli(["run", "-p", "hi"], h.deps)).toBe(0);
+    expect(h.err.text().match(/plain http:\/\//g)).toHaveLength(1);
+  });
+});
+
+const ANTHROPIC_URL = "https://api.anthropic.com";
+const MOVE = ["setup", "--yes", "--model", "new", "--base-url", "https://other.example/v1", "--key-env", "OTHER_KEY"];
+const anthropicOwnKeys = `[llm]\nprovider = "anthropic"\nmodel = "old"\napi_key_env = "MAIN_KEY"\n[[llm.fallback]]\nprovider = "anthropic"\nmodel = "backup"\napi_key_env = "FALLBACK_KEY"\n[memory]\nprovider = "none"\n[review]\napi_key_env = "REVIEW_KEY"\n`;
+
+describe("karsa setup: a section's own key stays on the old host (BUG-63)", () => {
+  const withReview = (review: string) => Bun.write(cfgFile(), `${openrouterConfig}[review]\n${review}`);
+  const review = async () => (await loadConfig(configPath(sb.home), OPTS)).review;
+  const pinLines = (text: string) => text.match(/^\[review\] .*openrouter\.ai.*$/gm) ?? [];
+
+  test("--yes writes the old base URL and model into [review]", async () => {
+    // Naming the old primary variable counts as its own too: the new host is not what it was named for.
+    for (const key of ["REVIEW_KEY", "OPENROUTER_API_KEY"]) {
+      await withReview(`api_key_env = "${key}"\n`);
+      const h = makeHarness(sb);
+      expect(await runCli(MOVE, h.deps)).toBe(0);
+      expect(await review()).toMatchObject({ apiKeyEnv: key, baseUrl: OPENROUTER, model: "old" });
+      expect((await review()).provider).toBeUndefined();
+      expect(pinLines(h.out.text())).toHaveLength(1);
+    }
+  });
+
+  test("interactive setup does the same, and says so before it asks to replace", async () => {
+    await withReview('api_key_env = "REVIEW_KEY"\nmodel = "review-model"\n');
+    // memory, preset openai, model id, replace.
+    const h = makeHarness(sb, { stdin: scriptedStdin(["", "3", "gpt", "y"]), env: { OPENAI_API_KEY: undefined } });
+    expect(await runCli(["setup"], h.deps)).toBe(0);
+    expect(await review()).toMatchObject({ baseUrl: OPENROUTER, model: "review-model" });
+    expect(pinLines(h.out.text())).toHaveLength(1);
+    expect(h.out.text().indexOf(pinLines(h.out.text())[0]!)).toBeLessThan(h.out.text().indexOf("Replace it?"));
+  });
+
+  test("a section on the primary's key, or none, follows the new base URL", async () => {
+    for (const own of ['model = "r"\n', 'api_key_env = "OTHER_KEY"\n', 'api_key_env = ""\n']) {
+      await withReview(own);
+      const h = makeHarness(sb);
+      expect(await runCli(MOVE, h.deps)).toBe(0);
+      expect((await review()).baseUrl).toBeUndefined();
+      expect(h.out.text()).not.toContain("[review]");
+    }
+  });
+
+  test("nothing is pinned when the endpoint does not change", async () => {
+    await withReview('api_key_env = "REVIEW_KEY"\n');
+    const h = makeHarness(sb);
+    expect(await runCli(["setup", "--yes", "--model", "new"], h.deps)).toBe(0);
+    expect((await review()).baseUrl).toBeUndefined();
+    expect(h.out.text()).not.toContain("[review]");
+  });
+
+  test("anthropic's own API is written out, for [review] and for a fallback, and their keys never reach the new host", async () => {
+    await Bun.write(cfgFile(), anthropicOwnKeys);
+    const env = { MAIN_KEY: "k-main", PROXY_KEY: "k-proxy", FALLBACK_KEY: "k-fallback", REVIEW_KEY: "k-review" };
+    const h = makeHarness(sb, { env });
+    expect(await runCli(["setup", "--yes", "--base-url", "https://proxy.example", "--key-env", "PROXY_KEY"], h.deps)).toBe(0);
+    const config = await loadConfig(configPath(sb.home), OPTS);
+    expect(config.review.baseUrl).toBe(ANTHROPIC_URL);
+    expect(config.llm.fallbacks?.[0]?.baseUrl).toBe(ANTHROPIC_URL);
+    expect(h.out.text()).toContain("[[llm.fallback]] #1");
+
+    const session = makeHarness(sb, { env, turns: [textReply("done")] });
+    expect(await runCli(["run", "-p", "hi"], session.deps)).toBe(0);
+    expect(session.llmCalls.map((c) => `${c.apiKey} ${c.llm.baseUrl}`).sort()).toEqual([
+      `k-fallback ${ANTHROPIC_URL}`,
+      "k-proxy https://proxy.example",
+      `k-review ${ANTHROPIC_URL}`,
+    ]);
+    expect(session.err.text()).not.toContain("names its own key variable");
+  });
+
+  test("a provider change keeps [review] on the old provider", async () => {
+    await Bun.write(cfgFile(), anthropicOwnKeys);
+    const h = makeHarness(sb);
+    const args = ["setup", "--yes", "--provider", "openai-compat", "--model", "gpt", "--base-url", OPENROUTER, "--key-env", "OPENROUTER_API_KEY"];
+    expect(await runCli(args, h.deps)).toBe(0);
+    expect(await review()).toMatchObject({ provider: "anthropic", baseUrl: ANTHROPIC_URL, model: "old", apiKeyEnv: "REVIEW_KEY" });
+  });
+
+  test("a hand-edited config where a section's key follows [llm] is named when a session starts", async () => {
+    const start = async (reviewTable: string) => {
+      const toml = configToml({ review: `[review]\nmemory_interval = 0\nskill_interval = 0\n${reviewTable}` });
+      await Bun.write(cfgFile(), toml.replace("http://localhost:1/v1", "https://proxy.example/v1"));
+      const h = makeHarness(sb, { env: { REVIEW_KEY: "k-review" }, turns: [textReply("done")] });
+      expect(await runCli(["run", "-p", "hi"], h.deps)).toBe(0);
+      return h.err.text();
+    };
+    const warned = await start('api_key_env = "REVIEW_KEY"\n');
+    expect(warned.match(/\[review\] names its own key variable \(REVIEW_KEY\).*proxy\.example/g)).toHaveLength(1);
+    expect(await start("")).not.toContain("names its own key variable");
   });
 });

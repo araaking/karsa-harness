@@ -14,7 +14,7 @@ button{cursor:pointer} .ev{color:#666} .err{color:#b00}
 pre{white-space:pre-wrap;word-break:break-all;margin:6px 0;max-height:30vh;overflow:auto;background:#fff;padding:6px}
 </style></head><body>
 <div id="side"><h3>Sessions</h3><div id="list"></div>
-<select id="mode"><option value="">mode: config default</option><option>minimal</option><option>standard</option><option>parallel</option></select>
+<select id="mode"><option value="">mode: config default</option><!--modes--></select>
 <button id="newbtn">New session in server folder</button></div>
 <div id="main"><div id="log"></div>
 <div id="perm"></div>
@@ -57,7 +57,8 @@ function button(parent,label,action){const b=el("button",label);b.type="button";
 function answer(sub,id,body){return post(path(current,sub),{id,...body}).then(()=>drop(id)).catch(fail);}
 function showPerm(req){const c=card(req.id);c.appendChild(el("div","Permission needed: "+req.summary));
 if(req.detail)c.appendChild(el("pre",req.detail));
-for(const o of req.options)button(c,o.name,()=>answer("permission",req.id,{optionId:o.id}));}
+let note;if(req.options.some(o=>o.kind==="reject_once")){note=el("input");note.placeholder="Why reject? (optional)";c.appendChild(note);}
+for(const o of req.options)button(c,o.name,()=>{const why=o.kind==="reject_once"&&note.value.trim();return answer("permission",req.id,why?{optionId:o.id,feedback:why}:{optionId:o.id});});}
 function showAsk(q){const c=card(q.id);c.appendChild(el("div",q.question));const options=q.options||[];
 for(const o of options)button(c,o.label,()=>answer("ask_user",q.id,{optionId:o.id}));
 if(q.allowFreeText!==false||!options.length){const i=el("input");i.placeholder="Your answer";c.appendChild(i);
@@ -75,6 +76,10 @@ else if(r.stopReason&&r.stopReason!=="end_turn")line("stopped: "+r.stopReason+(r
 refresh().catch(fail);
 </script></body></html>`;
 
-export function renderPage(nonce: string): string {
-  return PAGE.replaceAll("NONCE", nonce);
+const ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+
+export function renderPage(nonce: string, modes: readonly string[]): string {
+  // Mode names come from the config's table keys: any text is possible.
+  const options = modes.map((m) => `<option>${m.replace(/[&<>"]/g, (c) => ENTITIES[c]!)}</option>`).join("");
+  return PAGE.replaceAll("NONCE", nonce).replace("<!--modes-->", () => options);
 }

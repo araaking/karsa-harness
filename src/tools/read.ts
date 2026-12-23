@@ -5,7 +5,9 @@ import { Type } from "@sinclair/typebox";
 import { hashContent, type FileStateStore } from "../core/file-state";
 import { MAX_IMAGE_BYTES_DEFAULT, sniffImageBytes, sniffImageKind } from "../core/images";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
+import { lineAnchor } from "./edit";
 import { MAX_BYTES, MAX_LINES, byteLength, sliceBytesStart, splitLines } from "./truncate";
+import { extractOutline, formatOutlineFooter } from "./outline";
 import { errnoCode, errorMessage } from "../shared/errors";
 import { errorResult, looksBinary, resolvePath, safeFileName, textResult, validate } from "./util";
 
@@ -99,6 +101,7 @@ export function createReadTool(options: {
   outputsDir?: string;
   fileState?: FileStateStore;
   maxImageBytes?: number;
+  anchors?: boolean;
 }): Tool {
   const maxImageBytes = options.maxImageBytes ?? MAX_IMAGE_BYTES_DEFAULT;
   return {
@@ -178,10 +181,15 @@ export function createReadTool(options: {
         seen = { lines: all.slice(offset - 1, offset - 1 + maxLines), total: all.length, bytes: buf.length, hash: hashContent(buf) };
       }
       const { lines: window, total, bytes: fileBytes, hash } = seen!;
-      // What the model is about to see: remember it, so edit/write can tell whether the file moved on since.
-      options.fileState?.recordRead(abs, { mtimeMs, size: fileBytes }, hash);
+      // What the model is about to see: remember it, so edit/write can tell whether the file moved on
+      // since, and whether all of it was shown.
+      const remember = (first: number, last: number) =>
+        options.fileState?.recordRead(abs, { mtimeMs, size: fileBytes }, hash, { first, last, total });
 
-      if (total === 0) return textResult("[file is empty]", { path: abs, totalLines: 0 });
+      if (total === 0) {
+        remember(1, 0);
+        return textResult("[file is empty]", { path: abs, totalLines: 0 });
+      }
       if (offset > total) {
         return errorResult(`offset ${offset} is beyond the end of the file (${total} lines).`);
       }
@@ -206,7 +214,11 @@ export function createReadTool(options: {
       if (!cutByCap && out.length >= maxLines && offset - 1 + out.length < total && maxLines === MAX_LINES) cutByCap = true;
       const first = offset;
       const last = offset + out.length - 1;
-      let text = out.join("\n");
+      // A cut line was not shown whole, so it does not count as seen.
+      remember(first, cutLine ? first - 1 : last);
+      let text = options.anchors
+        ? out.map((line, idx) => `${lineAnchor(first + idx, line)}| ${line}`).join("\n")
+        : out.join("\n");
       const complete = first === 1 && last === total && !cutLine;
       // Cut by the line/byte caps (not by the caller's own limit): keep the whole file reachable, as bash does.
       let spillPath: string | undefined;
@@ -226,6 +238,12 @@ export function createReadTool(options: {
         text += spillPath
           ? `\n[showing lines ${first}-${last} of ${total}; full file: ${spillPath}; use offset/limit to read more]`
           : `\n[showing lines ${first}-${last} of ${total}; use offset/limit to read more]`;
+        // A map of what was NOT shown, for a read the caps cut off. A ranged read is the model already
+        // navigating: it gets none (F2-11).
+        if (whole && cutByCap && offset === 1) {
+          const outlineFooter = formatOutlineFooter(extractOutline(abs, whole.toString("utf8"), undefined, last));
+          if (outlineFooter) text += `\n${outlineFooter}`;
+        }
       }
       return textResult(text, {
         path: abs,

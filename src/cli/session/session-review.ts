@@ -103,7 +103,9 @@ export interface ReviewKitInputs {
 
 export function buildReviewKit(inputs: ReviewKitInputs): ReviewKit {
   const { review } = inputs;
+  let claimed = 0;
   return {
+    claimIndex: (wanted) => (claimed = Math.max(claimed + 1, wanted)),
     llm: review.llm,
     model: review.model,
     system: inputs.system,

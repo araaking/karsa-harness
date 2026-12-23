@@ -6,6 +6,8 @@ import { errnoCode, errorMessage } from "../shared/errors";
 export type SavedRule =
   | { kind: "bash_prefix"; prefix: string }
   | { kind: "tool"; tool: string }
+  /** A tool for one resource only (a web call: `web_fetch` for one host). */
+  | { kind: "tool_resource"; tool: string; resource: string }
   | { kind: "tool_in_cwd"; tool: string; cwd: string };
 
 export interface RuleStore {
@@ -25,6 +27,8 @@ function isSavedRule(x: unknown): x is SavedRule {
       return typeof r.prefix === "string" && r.prefix.trim() !== "";
     case "tool":
       return typeof r.tool === "string" && r.tool !== "";
+    case "tool_resource":
+      return typeof r.tool === "string" && r.tool !== "" && typeof r.resource === "string" && r.resource !== "";
     case "tool_in_cwd":
       return typeof r.tool === "string" && r.tool !== "" && typeof r.cwd === "string" && r.cwd !== "";
     default:

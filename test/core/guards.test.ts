@@ -46,6 +46,44 @@ describe("guard: maxTurns", () => {
   });
 });
 
+describe("guard: a spend cap that cannot be checked refuses (BUG-60)", () => {
+  test("a throwing spendCheck hook ends the prompt with an error before any model call", async () => {
+    const h = makeAgent([textReply("never")], {
+      hooks: {
+        spendCheck: async () => {
+          throw new Error("ledger exploded");
+        },
+      },
+    });
+    const r = await h.agent.prompt("go");
+    expect(r.stopReason).toBe("error");
+    expect(r.detail).toBe("spend_cap");
+    expect(r.error).toContain("spend cap could not be checked");
+    expect(r.error).toContain("ledger exploded");
+    expect(h.llm.calls).toBe(0);
+    expect(h.agent.messages).toEqual([]);
+    expect(h.errors).toHaveLength(1);
+  });
+
+  test("a check that throws later stops before the next model call", async () => {
+    let checks = 0;
+    const h = makeAgent(endlessTools(5), {
+      tools: [noop],
+      hooks: {
+        spendCheck: async () => () => {
+          if (++checks > 2) throw new Error("boom");
+          return undefined;
+        },
+      },
+    });
+    const r = await h.agent.prompt("go");
+    expect(r.stopReason).toBe("error");
+    expect(r.error).toContain("spend cap could not be checked");
+    expect(h.llm.calls).toBe(1);
+    expect(h.agent.messages.at(-1)?.role).toBe("tool");
+  });
+});
+
 describe("guard: maxCostUsd", () => {
   test("stops with max_turn_requests / max_cost once known cost reaches the limit", async () => {
     const h = makeAgent(endlessTools(10), {

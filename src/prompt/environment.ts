@@ -1,5 +1,7 @@
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { trustKey } from "../config";
 import type { ContextProvider } from "../core/hooks";
 
 export interface EnvironmentOptions {
@@ -23,6 +25,16 @@ export function findGitRoot(start: string): string | undefined {
     if (parent === dir) return undefined;
     dir = parent;
   }
+}
+
+/**
+ * The folder a trust decision (and the project instructions) are about: the git root, else `cwd`. A
+ * home folder kept in git is the root of itself only, never of what is downloaded or made under it.
+ */
+export function findTrustRoot(cwd: string, home: string = homedir()): string {
+  const root = findGitRoot(cwd);
+  if (root === undefined) return cwd;
+  return trustKey(root) === trustKey(home) && trustKey(cwd) !== trustKey(home) ? cwd : root;
 }
 
 function osName(platform: string): string {

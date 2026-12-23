@@ -1,11 +1,13 @@
 // Finding and reading the session folders on disk (for `chat --resume` and `trajectory export`).
 
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdir, open, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { parseSessionFolder, pickSessionFolder, sessionDir, sessionLogPath, sessionsRoot } from "../../config";
-import { replaySession, type LogEnvelope, type ReplayResult } from "../../core";
+import { pickSessionFolder, sessionDir, sessionLogPath, sessionsRoot, type SessionPick } from "../../config";
+import { createSessionLogParser, replayEntries, type LogEnvelope, type ReplayResult } from "../../core";
 import type { Usage } from "../../llm";
-import { CliError, errorMessage } from "../deps";
+import { stripTerminalControls } from "../../shared/terminal-text";
+import { CliError, errorMessage } from "../../shared/errors";
 
 export interface StoredSession {
   /** The session folder (holds `session.jsonl`, `outputs/` and `reviews/`). */
@@ -29,10 +31,36 @@ export async function folderNames(root: string): Promise<string[]> {
   }
 }
 
+/** True when the folder holds a log with something in it. An image pasted and never sent leaves only `outputs/`. */
+async function hasLog(dir: string): Promise<boolean> {
+  try {
+    const path = sessionLogPath(dir);
+    if (!(await stat(path)).isFile()) return false; // checked first: opening a pipe would block
+    const handle = await open(path, "r");
+    try {
+      return (await handle.read(Buffer.alloc(1), 0, 1, 0)).bytesRead === 1;
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** `pickSessionFolder` over one project's sessions; `last` passes over folders with no log to read. */
+async function pickStored(root: string, ref: string): Promise<SessionPick> {
+  let names = await folderNames(root);
+  for (;;) {
+    const pick = pickSessionFolder(names, ref);
+    if (ref !== "last" || !pick.ok || (await hasLog(join(root, pick.name)))) return pick;
+    names = names.filter((name) => name !== pick.name);
+  }
+}
+
 /** A session id or `last`, looked up in the sessions of `cwd`. Returns the session folder. */
 export async function findSessionDir(home: string, cwd: string, ref: string): Promise<string> {
   const root = sessionsRoot(home, cwd);
-  const pick = pickSessionFolder(await folderNames(root), ref);
+  const pick = await pickStored(root, ref);
   if (!pick.ok) throw new CliError(pick.error);
   return join(root, pick.name);
 }
@@ -64,6 +92,19 @@ export async function resolveSessionRef(
   return { dir: dirname(abs), logPath: abs };
 }
 
+/** Feeds the log to the parser piece by piece, so a long log is never held as one string. */
+async function parseLogFile(path: string, tolerant: boolean) {
+  const parser = createSessionLogParser({ tolerant });
+  let rest = "";
+  for await (const chunk of createReadStream(path, { encoding: "utf8", highWaterMark: 1 << 20 })) {
+    const lines = (rest + (chunk as string)).split("\n");
+    rest = lines.pop()!;
+    for (const line of lines) parser.push(line);
+  }
+  if (rest !== "") parser.push(rest);
+  return parser.finish();
+}
+
 /**
  * Reads and replays one session log. Does not change it. User-facing loads are TOLERANT by default:
  * a corrupt line in the middle of the log is skipped (and listed in `skippedLines`) instead of making
@@ -74,18 +115,17 @@ export async function readStoredSession(
   logPath: string,
   opts: { strict?: boolean } = {},
 ): Promise<StoredSession> {
-  let text: string;
+  let parsed: Awaited<ReturnType<typeof parseLogFile>>;
   try {
-    text = await readFile(logPath, "utf8");
+    parsed = await parseLogFile(logPath, opts.strict !== true);
   } catch (e) {
     throw new CliError(`Cannot read the session log ${logPath}: ${errorMessage(e)}`);
   }
-  const parsed = replaySession(text, { tolerant: opts.strict !== true });
   if (!parsed.ok) throw new CliError(`${logPath}: ${parsed.error}`);
   return {
     dir,
     logPath,
-    replay: parsed.replay,
+    replay: replayEntries(parsed.log.header, parsed.log.entries),
     entries: parsed.log.entries,
     tornTail: parsed.log.tornTail,
     skippedLines: parsed.log.skippedLines,
@@ -98,22 +138,17 @@ export async function loadSessionForResume(home: string, cwd: string, ref: strin
   return readStoredSession(dir, sessionLogPath(dir));
 }
 
-/** Every project's session folders: those whose id is `ref`, and the newest one overall. */
+/** Every project's session folders: those whose id is `ref`, or for `last` the newest one with a log. */
 export async function scanSessionDirs(home: string, ref: string): Promise<{ hits: string[]; newest: string | undefined }> {
   const base = join(home, "sessions");
   const hits: string[] = [];
   let newest: { name: string; dir: string } | undefined;
   for (const rootName of await folderNames(base)) {
     const root = join(base, rootName);
-    const names = await folderNames(root);
-    for (const name of names) {
-      if (!parseSessionFolder(name)) continue;
-      if (!newest || name > newest.name) newest = { name, dir: join(root, name) };
-    }
-    if (ref !== "last") {
-      const pick = pickSessionFolder(names, ref);
-      if (pick.ok) hits.push(join(root, pick.name));
-    }
+    const pick = await pickStored(root, ref);
+    if (!pick.ok) continue;
+    if (ref !== "last") hits.push(join(root, pick.name));
+    else if (!newest || pick.name > newest.name) newest = { name: pick.name, dir: join(root, pick.name) };
   }
   return { hits, newest: newest?.dir };
 }
@@ -138,21 +173,31 @@ export async function findSessionDirAnywhere(home: string, ref: string): Promise
 }
 
 /**
- * Resolves a chat `--resume` reference: a path to a log/folder, `last` (the newest session in ANY
- * project), an id in this folder's sessions, or (fallback) an id in any other project. The
- * returned session keeps its own header `cwd`, so the caller should run the session in that folder.
+ * Resolves a chat `--resume` reference: a path to a log/folder, `last` (the newest session of this
+ * folder, else the newest of ANY project), an id in this folder's sessions, or (fallback) an id in any
+ * other project. The returned session keeps its own header `cwd`, so the caller should run the session
+ * in that folder. `notice` is told when `last` had to take another folder's session.
  *
  * A session FOUND in this folder whose log fails to load surfaces that error as-is: falling back
  * to another project's session with the same id would silently continue the wrong conversation.
  */
-export async function loadSessionForChat(home: string, cwd: string, ref: string): Promise<StoredSession> {
+export async function loadSessionForChat(
+  home: string,
+  cwd: string,
+  ref: string,
+  notice?: (message: string) => void,
+): Promise<StoredSession> {
   if (looksLikePath(ref)) {
     const { dir, logPath } = await resolveSessionRef(home, cwd, ref);
     return readStoredSession(dir, logPath);
   }
-  const here = ref === "last" ? undefined : pickSessionFolder(await folderNames(sessionsRoot(home, cwd)), ref);
-  const dir = here?.ok ? join(sessionsRoot(home, cwd), here.name) : await findSessionDirAnywhere(home, ref);
-  return readStoredSession(dir, sessionLogPath(dir));
+  const here = await pickStored(sessionsRoot(home, cwd), ref);
+  const dir = here.ok ? join(sessionsRoot(home, cwd), here.name) : await findSessionDirAnywhere(home, ref);
+  const stored = await readStoredSession(dir, sessionLogPath(dir));
+  if (ref === "last" && !here.ok) {
+    notice?.(stripTerminalControls(`resuming the session from ${stored.replay.header.cwd}`));
+  }
+  return stored;
 }
 
 /** Parses a `--at <seq>` branch point; `undefined` means the whole log. */

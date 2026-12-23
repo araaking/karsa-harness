@@ -163,12 +163,21 @@ const CLI_AREAS: Record<string, readonly string[]> = {
   ui: [],
   store: [],
   session: ["store"],
-  commands: ["session", "store", "ui", "frontends/chat"],
+  commands: ["session", "store", "ui"],
   "frontends/chat": ["session", "store", "ui", "commands"],
   "frontends/acp": ["session", "store", "ui"],
   "frontends/web": ["session", "store", "ui"],
   "frontends/telegram": ["session", "store", "ui"],
 };
+/** The lower folders of `src/cli/`: they take only types from the files beside them, and no memory. */
+const CLI_LOW_AREAS: ReadonlySet<string> = new Set(["ui", "store"]);
+
+/** Specifiers of imports and re-exports that carry a value (not `import type` / `export type`). */
+function valueSpecifiers(source: string): string[] {
+  const code = stripComments(source);
+  return [...code.matchAll(/\b(?:import|export)\s+(?!type\s)[^;"'`]*?\bfrom\s*["']([^"']+)["']/g)].map((m) => m[1]!);
+}
+
 /** The only files directly in `src/cli/` that may import from its folders. */
 const CLI_ENTRY_FILES = ["src/cli/main.ts", "src/cli/cli.ts", "src/cli/index.ts"];
 
@@ -242,6 +251,17 @@ export function scanSources(files: SourceFile[]): Violation[] {
         }
         const area = mod === "cli" && targetMod === "cli" ? cliAreaViolation(path, target) : undefined;
         if (area !== undefined) out.push({ path, rule: "cli-area", message: `${area} (${spec})` });
+        if (mod === "cli" && targetMod === "memory" && CLI_LOW_AREAS.has(cliArea(path))) {
+          out.push({ path, rule: "cli-area", message: `src/cli/${cliArea(path)}/ must not import from src/memory/ (${spec})` });
+        }
+      }
+    }
+    if (mod === "cli" && CLI_LOW_AREAS.has(cliArea(path))) {
+      for (const spec of valueSpecifiers(file.source)) {
+        const target = resolveSpecifier(path, spec);
+        if (target !== undefined && moduleOf(target + "/") === "cli" && cliArea(target) === "") {
+          out.push({ path, rule: "cli-area", message: `src/cli/${cliArea(path)}/ may import only types from ${spec}` });
+        }
       }
     }
 

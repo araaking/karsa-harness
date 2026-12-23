@@ -15,6 +15,7 @@ import { errorMessage } from "../shared/errors";
 import { estimateMessagesChars } from "./compaction";
 import { ABORTED, type LoopEnv } from "./loop-env";
 import { DEFAULT_PRUNE_SETTINGS, planPrune, type PrunePlan } from "./prune";
+import { createRepetitionDetector, createStreamRuleMatcher } from "./repetition";
 import { contextTokens } from "./usage";
 
 /** What the next request sends: the history with old tool output pruned. */
@@ -41,9 +42,11 @@ export interface ModelResult {
   message?: AssistantMessage;
   /** Model stop reason; defined only when the stream finished normally. */
   stop?: LlmStopReason;
-  failure?: { kind: "error"; error: string; errorKind?: LlmErrorKind } | { kind: "cancelled" };
+  failure?: { kind: "error"; error: string; errorKind?: LlmErrorKind; detail?: string } | { kind: "cancelled" };
   /** The model ended its turn with no text and no tool call; nothing was committed to the history or the log. */
   empty?: boolean;
+  /** A blocking stream rule interrupted generation; caller should inject `env.streamInterruptMessage` and retry. */
+  interruptedByRule?: boolean;
 }
 
 /** An answer that says nothing: no visible text and no tool call (thinking alone does not count). */
@@ -166,25 +169,39 @@ export async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<Mode
     return { message: await commitPartial(), failure: { kind: "cancelled" } };
   };
 
-  const fail = async (error: string, errorKind?: LlmErrorKind): Promise<ModelResult> => {
+  const fail = async (error: string, errorKind?: LlmErrorKind, detail?: string): Promise<ModelResult> => {
     if (env.signal.aborted) return cancelled();
     await recordAttempt("failed");
     return {
       message: await commitPartial(),
-      failure: { kind: "error", error, ...(errorKind !== undefined ? { errorKind } : {}) },
+      failure: {
+        kind: "error",
+        error,
+        ...(errorKind !== undefined ? { errorKind } : {}),
+        ...(detail !== undefined ? { detail } : {}),
+      },
     };
   };
+
+  const repetition = env.limits.repetitionGuard === "abort" ? createRepetitionDetector() : undefined;
+  // One matcher per call (its windows), one `fired` set per prompt: a rule interrupts or reminds once.
+  const ruleMatcher =
+    env.streamRules && env.streamRules.length > 0 ? createStreamRuleMatcher(env.streamRules, env.streamRulesFired) : undefined;
+  const streamAbort = new AbortController();
+  const onParentAbort = (): void => streamAbort.abort();
+  env.signal.addEventListener("abort", onParentAbort, { once: true });
+  if (env.signal.aborted) streamAbort.abort();
 
   let iterator: AsyncIterator<StreamEvent> | undefined;
   // One abort listener for the whole stream: a `Promise.race` per event would keep memory per event.
   let wake: ((v: typeof ABORTED) => void) | undefined;
   const onAbort = (): void => wake?.(ABORTED);
-  env.signal.addEventListener("abort", onAbort, { once: true });
+  streamAbort.signal.addEventListener("abort", onAbort, { once: true });
   const nextOrAbort = (p: Promise<IteratorResult<StreamEvent>>): Promise<IteratorResult<StreamEvent> | typeof ABORTED> =>
     new Promise((resolve, reject) => {
       wake = resolve;
       p.then(resolve, reject);
-      if (env.signal.aborted) resolve(ABORTED);
+      if (streamAbort.signal.aborted) resolve(ABORTED);
     });
   try {
     iterator = env.llm
@@ -201,8 +218,9 @@ export async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<Mode
           tools: specs,
           ...(env.statusLine !== undefined ? { trailer: env.statusLine } : {}),
           ...(env.maxTokens !== undefined ? { maxTokens: env.maxTokens } : {}),
+          ...(env.effort !== undefined ? { effort: env.effort } : {}),
         },
-        env.signal,
+        streamAbort.signal,
       )
       [Symbol.asyncIterator]();
     for (;;) {
@@ -251,13 +269,49 @@ export async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<Mode
         return { message, stop: ev.stopReason };
       }
       await ensureStart();
-      if (apply(ev)) await env.emit({ type: "message_update", message: snapshot(), delta: ev });
+      if (apply(ev)) {
+        await env.emit({ type: "message_update", message: snapshot(), delta: ev });
+        if (repetition) {
+          const rep =
+            ev.type === "text_delta"
+              ? repetition.push("text", ev.text)
+              : ev.type === "thinking_delta"
+                ? repetition.push("thinking", ev.text)
+                : ev.type === "tool_call_delta"
+                  ? repetition.push("args", ev.argsDelta)
+                  : undefined;
+          if (rep === "repeat") {
+            streamAbort.abort();
+            closeQuietly(iterator);
+            return await fail(
+              "Stopped: degenerate repetition detected in model output.",
+              undefined,
+              "repetition",
+            );
+          }
+        }
+        if (ruleMatcher && (ev.type === "text_delta" || ev.type === "tool_call_delta")) {
+          const hits = ruleMatcher.push(ev.type === "text_delta" ? "text" : "args", ev.type === "text_delta" ? ev.text : ev.argsDelta);
+          for (const hit of hits) {
+            if (hit.interrupt) {
+              streamAbort.abort();
+              closeQuietly(iterator);
+              await recordAttempt("cancelled");
+              env.streamInterruptMessage = hit.message;
+              return { message: await commitPartial(), interruptedByRule: true };
+            }
+            env.streamReminders ??= [];
+            env.streamReminders.push(hit.message);
+          }
+        }
+      }
     }
   } catch (err) {
     if (iterator) closeQuietly(iterator);
     return await fail(errorMessage(err));
   } finally {
-    env.signal.removeEventListener("abort", onAbort);
+    env.signal.removeEventListener("abort", onParentAbort);
+    streamAbort.signal.removeEventListener("abort", onAbort);
   }
 }
 

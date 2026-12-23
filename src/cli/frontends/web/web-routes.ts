@@ -1,6 +1,7 @@
 // The HTTP routes of the web UI: the page and the small JSON + event-stream API.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { modeNames } from "../../../config";
 import type { AskUserAnswer, AskUserOption } from "../../../core";
 import { CliError } from "../../deps";
 import { explainStop } from "../../ui/render";
@@ -26,11 +27,18 @@ async function prompt(ctx: RouteContext, ws: WebSession, req: IncomingMessage, r
   const text = typeof body.text === "string" ? body.text : "";
   if (text.trim() === "") return json(res, 400, { error: "text is required" });
   if (ctx.sessions.get(ws.id) !== ws) return json(res, 404, { error: `no such web session: ${ws.id}` });
-  const steer = () => {
-    ws.host.steer(text);
+  const steer = (line: string) => {
+    ws.host.steer(line);
     json(res, 202, { mode: "steer" });
   };
-  if (ws.busy) return steer();
+  // While a turn runs a slash line is still a command: only plain text steers it.
+  const midTurn = async () => {
+    const next = await ws.host.dispatchMidTurn(text);
+    if (next.kind === "unknown") return steer(text);
+    if (next.kind === "prompt") return steer(next.text);
+    json(res, 200, { handled: true, output: next.output });
+  };
+  if (ws.busy) return midTurn();
   // A command (`/compact`) can hold the agent without a turn that steering could join.
   if (ws.host.session.agent.running) return json(res, 409, { error: "the session is busy with a command; try again when it is done" });
   ws.active++;
@@ -38,11 +46,12 @@ async function prompt(ctx: RouteContext, ws: WebSession, req: IncomingMessage, r
   try {
     const next = await ws.host.dispatchLine(text);
     if (next.kind === "output" || next.kind === "exit") return json(res, 200, { handled: true, output: next.output });
-    if (ws.busy) return steer();
+    if (ws.busy) return await midTurn();
     ws.busy = true;
     try {
       const result = await ws.host.session.agent.prompt(next.kind === "prompt" ? next.text : text);
-      const { maxTurns, maxCostUsd } = ctx.loaded.config.limits;
+      const { maxCostUsd } = ctx.loaded.config.limits;
+      const { maxTurns } = ws.host.session.agent;
       const explanation = explainStop(result.stopReason, {
         ...(result.detail !== undefined ? { detail: result.detail } : {}),
         ...(result.error !== undefined ? { error: result.error } : {}),
@@ -67,7 +76,8 @@ async function answerPermission(ws: WebSession, req: IncomingMessage, res: Serve
   if (question === undefined) return json(res, 404, { error: `no pending permission request: ${id}` });
   const options = question.payload.options as { id: string }[];
   if (!options.some((o) => o.id === optionId)) return json(res, 400, { error: `unknown optionId: ${optionId}` });
-  question.settle({ outcome: "selected", optionId });
+  const feedback = typeof body.feedback === "string" && body.feedback.trim() !== "" ? body.feedback.trim() : undefined;
+  question.settle({ outcome: "selected", optionId, ...(feedback !== undefined ? { feedback } : {}) });
   json(res, 200, { ok: true });
 }
 
@@ -141,7 +151,7 @@ export async function route(ctx: RouteContext, req: IncomingMessage, res: Server
     // Served without a token: it holds nothing but static markup, and every API call is checked.
     const nonce = newToken();
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": pageCsp(nonce) });
-    res.end(renderPage(nonce));
+    res.end(renderPage(nonce, modeNames(ctx.loaded.config.modes)));
     return;
   }
   if (!url.pathname.startsWith("/api/")) return json(res, 404, { error: "not found" });

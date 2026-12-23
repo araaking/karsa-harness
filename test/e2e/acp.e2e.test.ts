@@ -10,6 +10,8 @@ import { AcpProcClient } from "./acp-client";
 import { startKarsa, type KarsaProcess } from "./karsa-process";
 import { KEY_NAME, KEY_VALUE, makeFixture, type Fixture } from "./support";
 import type { ScriptedResponse } from "./fake-openai";
+import { unframe } from "../support/mcp-frame";
+import { serverState, STATEFUL_SERVER } from "../support/mcp-state";
 
 const TIMEOUT = 90_000;
 const FAKE_MCP = join(import.meta.dir, "..", "mcp", "fake-server.ts");
@@ -133,7 +135,7 @@ describe("e2e v0.3: karsa acp", () => {
       expect((await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "who are you" }] })).result).toEqual({ stopReason: "end_turn" });
       expect(fx.fake.requests[0]!.body.tools!.map((t) => t.function.name)).toContain("mcp__fake__who");
       const done = client.updates().find((u) => u.toolCallId === "call_m1" && u.status === "completed")!;
-      const pid = JSON.parse(done.content[0].content.text).pid as number;
+      const pid = JSON.parse(unframe(done.content[0].content.text)).pid as number;
       expect(alive(pid)).toBe(true);
 
       proc.endInput();
@@ -143,6 +145,40 @@ describe("e2e v0.3: karsa acp", () => {
       const start = Date.now();
       while (alive(pid) && Date.now() - start < 8000) await new Promise((r) => setTimeout(r, 50));
       expect(alive(pid)).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an MCP server that is restarted mid-session: stdout stays JSON-RPC only, and its resources still work (F1-19)",
+    async () => {
+      fx = makeFixture([
+        { toolCalls: [{ id: "call_c1", name: "mcp__fake__crash", args: {} }] },
+        { toolCalls: [{ id: "call_r1", name: "mcp_resource_list", args: {} }] },
+        { text: "Done." },
+      ]);
+      fx.writeConfig("none");
+      // The restarted server no longer advertises resources, which the MCP SDK logs at debug level.
+      const state = await serverState();
+      const { proc, client } = spawn(fx);
+      client.handlers["session/request_permission"] = allowOnce;
+      try {
+        await init(client);
+        const { sessionId } = await client.call("session/new", {
+          cwd: fx.proj,
+          mcpServers: [{ name: "fake", command: process.execPath, args: [STATEFUL_SERVER, state.dir, "--resources", "--caps-once"], env: [] }],
+        });
+        expect((await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "crash it" }] })).result).toEqual({ stopReason: "end_turn" });
+        expect(state.pids()).toHaveLength(2);
+        expect(client.updates().find((u) => u.toolCallId === "call_r1" && u.status === "completed")).toBeDefined();
+        proc.endInput();
+        expect(await proc.exited).toBe(0);
+        // Every line of stdout parsed as a JSON-RPC message.
+        expect(client.badLines).toEqual([]);
+        expect(state.pids().filter(alive)).toEqual([]);
+      } finally {
+        await state.cleanup();
+      }
     },
     TIMEOUT,
   );

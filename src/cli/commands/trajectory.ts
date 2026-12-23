@@ -1,17 +1,18 @@
 // `karsa trajectory export`: a view of a session log as training/archive data. Never writes the log.
 
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { resolveHome } from "../../config";
-import { toMessagesDocument, toShareGpt } from "../../core";
+import { resolveHome, subagentsDir } from "../../config";
+import { replaySession, toMessagesDocument, toShareGpt, type ReplayResult } from "../../core";
 import { CliError, errorMessage, type CliDeps } from "../deps";
 import { readStoredSession, resolveSessionRef } from "../store/session-store";
 
 export const TRAJECTORY_HELP = `Usage: karsa trajectory export <session> [options]
 
 Writes one session as a trajectory: a view over its log. The log itself is never changed.
+Its sub-agent transcripts come with it: one more sharegpt line each, or "subagents" in messages.
 
 <session> is a session id or "last" (looked up in this folder's sessions), or the path of a
 session.jsonl (or of a session folder).
@@ -29,6 +30,24 @@ in the log, so still read the result before you share it.
 `;
 
 const FORMATS = ["sharegpt", "messages"] as const;
+
+/** The stored transcripts of a session's sub-agents, in name order. */
+async function readChildren(dir: string, warn: (message: string) => void): Promise<{ id: string; replay: ReplayResult }[]> {
+  const folder = subagentsDir(dir);
+  let names: string[];
+  try {
+    names = (await readdir(folder)).filter((n) => n.endsWith(".jsonl")).sort();
+  } catch {
+    return []; // the session had none
+  }
+  const out: { id: string; replay: ReplayResult }[] = [];
+  for (const name of names) {
+    const parsed = replaySession(await readFile(join(folder, name), "utf8"), { tolerant: true });
+    if (parsed.ok) out.push({ id: name.slice(0, -".jsonl".length), replay: parsed.replay });
+    else warn(`sub-agent transcript ${name} was left out: ${parsed.error}`);
+  }
+  return out;
+}
 
 export async function trajectoryCommand(args: string[], deps: CliDeps): Promise<number> {
   const [sub, ...rest] = args;
@@ -71,10 +90,12 @@ export async function trajectoryCommand(args: string[], deps: CliDeps): Promise<
   if (stored.tornTail) deps.stderr.write("warning: the last line of the log was cut off and was left out.\n");
 
   const trajOpts = { redact: values["no-redact"] === true ? false : true };
+  const children = await readChildren(dir, (m) => deps.stderr.write(`warning: ${m}\n`));
+  const subagents = children.map((c) => ({ ...toMessagesDocument(c.replay, trajOpts), id: c.id }));
   const text =
     format === "messages"
-      ? `${JSON.stringify(toMessagesDocument(stored.replay, trajOpts), null, 2)}\n`
-      : `${JSON.stringify(toShareGpt(stored.replay, trajOpts))}\n`;
+      ? `${JSON.stringify({ ...toMessagesDocument(stored.replay, trajOpts), ...(subagents.length > 0 ? { subagents } : {}) }, null, 2)}\n`
+      : [stored.replay, ...children.map((c) => c.replay)].map((r) => `${JSON.stringify(toShareGpt(r, trajOpts))}\n`).join("");
 
   if (values.out === undefined) {
     deps.stdout.write(text);

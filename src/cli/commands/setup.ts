@@ -12,6 +12,7 @@ import {
   DEFAULT_SKILLS,
   DEFAULT_TIMEOUT_S,
   LLM_PROVIDERS,
+  cleartextWarning,
   configPath,
   isEnvVarName,
   loadConfig,
@@ -34,9 +35,11 @@ import {
   type MemoryProvider,
 } from "../../memory";
 import { CliError, errorMessage, type CliDeps } from "../deps";
+import { serverFolders } from "../session/session-toolset";
 import { envFilePath, saveEnvVar } from "../store/env-file";
 import { createPrompter } from "../ui/io";
 import { PromptCancelledError, renderBanner, renderStep, style } from "../ui/prompt-ui";
+import { disableMode } from "../ui/terminal-state";
 
 export const SETUP_HELP = `Usage: karsa setup [options]
 
@@ -62,13 +65,17 @@ Options:
       --base-url <url>    API base URL (required for openai-compat)
       --key-env <NAME>    NAME of the environment variable that holds the API key
                           (never the key itself). Empty is allowed for a local server.
+                          A variable is never carried over to a new base URL: with --yes
+                          name it again when the base URL changes. [review] and fallback
+                          entries with a variable of their own keep the old base URL.
       --force             Replace an existing config that is not valid (it is saved as
                           config.toml.bak first; its values are not carried over)
   -h, --help              Show this help
 
 The API key is never written into config.toml. During interactive setup you can paste it
 directly to save it in ~/.karsa/.env (mode 0600 on POSIX), or set the environment variable
-yourself before you run karsa chat.
+yourself before you run karsa chat. A key saved there can be replaced by running setup again.
+Ctrl+C (or Ctrl+D) cancels setup without writing config.toml.
 `;
 
 const SETUP_OPTIONS = {
@@ -140,16 +147,43 @@ function isProvider(v: string): v is LlmProviderName {
   return (LLM_PROVIDERS as readonly string[]).includes(v);
 }
 
+const ANTHROPIC_URL = "https://api.anthropic.com";
+
+/** Two spellings of one endpoint compare equal; no base URL means the provider's own API. */
+function endpoint(provider: LlmProviderName, baseUrl: string | undefined): string {
+  const url = baseUrl ?? (provider === "anthropic" ? ANTHROPIC_URL : "");
+  if (!URL.canParse(url)) return url;
+  const { protocol, host, pathname, search } = new URL(url);
+  return `${protocol}//${host}${pathname.replace(/\/+$/, "")}${search}`;
+}
+
+/**
+ * The key variable that may be used for this endpoint without being asked for: the configured one for
+ * the configured endpoint, else a preset's own for the preset's endpoint. `undefined` for any other
+ * host, so that a key never follows a changed base URL to someone else.
+ */
+function keyEnvFor(provider: LlmProviderName, baseUrl: string | undefined, old: LlmConfig | undefined): string | undefined {
+  const target = endpoint(provider, baseUrl);
+  if (old?.provider === provider && endpoint(provider, old.baseUrl) === target) return old.apiKeyEnv;
+  return PRESETS.find((p) => p.provider === provider && endpoint(provider, p.baseUrl) === target)?.apiKeyEnv;
+}
+
 /** What `--yes` cannot fill in, as flag names. Empty means the flags and any existing config are enough. */
 function missingForYes(flags: Flags, existing: Config | undefined): string[] {
   const missing: string[] = [];
   const provider = flags.provider ?? existing?.llm.provider;
   if (provider === undefined) missing.push("--provider <openai-compat|anthropic>");
   if (flags.model === undefined && !(provider !== undefined && existing?.llm.provider === provider)) missing.push("--model <id>");
-  if (provider === "openai-compat") {
-    const sameProvider = existing?.llm.provider === "openai-compat";
-    if (flags.baseUrl === undefined && !(sameProvider && existing?.llm.baseUrl)) missing.push("--base-url <url>");
-    if (flags.keyEnv === undefined && !sameProvider) missing.push('--key-env <NAME> (use "" for a local server without a key)');
+  const sameProvider = existing?.llm.provider === provider;
+  if (provider === "openai-compat" && flags.baseUrl === undefined && !(sameProvider && existing?.llm.baseUrl)) {
+    missing.push("--base-url <url>");
+  }
+  if (flags.keyEnv !== undefined) return missing;
+  if (provider === "openai-compat" && !sameProvider) {
+    missing.push('--key-env <NAME> (use "" for a local server without a key)');
+  } else if (provider !== undefined && flags.baseUrl !== undefined && keyEnvFor(provider as LlmProviderName, flags.baseUrl, existing?.llm) === undefined) {
+    const none = provider === "openai-compat" ? '; use "" for a server without a key' : "";
+    missing.push(`--key-env <NAME> (this base URL has no key variable yet, and another one's is not sent to a new host${none})`);
   }
   return missing;
 }
@@ -207,13 +241,16 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     // Fail before anything with side effects (installing a memory provider) has happened.
     const missing = missingForYes(flags, existing);
     if (missing.length > 0) {
-      throw new CliError(`--yes needs these flags because there is no config to take them from:\n  ${missing.join("\n  ")}`);
+      throw new CliError(`--yes needs these flags (the existing config does not give them):\n  ${missing.join("\n  ")}`);
     }
   }
 
   const color = deps.stdout.isTTY === true && deps.env.NO_COLOR === undefined;
   const s = style(color);
-  const prompter = createPrompter(deps.stdin, deps.stdout, { color });
+  // Ctrl+C at a prompt, SIGINT, SIGTERM and SIGHUP all cancel the run; nothing is written after that.
+  const cancel = new AbortController();
+  const offSignals = deps.interrupts?.(() => cancel.abort());
+  const prompter = createPrompter(deps.stdin, deps.stdout, { color, cancel });
   try {
     if (!yes) {
       out(renderBanner("Karsa Setup", "Keys go to env or ~/.karsa/.env (never config.toml).", color));
@@ -235,8 +272,10 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
         ...(values.semantic === true ? { semantic: true } : {}),
       };
       try {
-        await provider.setup(prompter, { yes, cwd: deps.cwd, options, env: { ...deps.env } });
+        const setupOptions = { yes, cwd: deps.cwd, options, env: { ...deps.env }, folders: serverFolders(deps, home) };
+        await unlessCancelled(provider.setup(prompter, setupOptions), cancel.signal);
       } catch (e) {
+        if (e instanceof PromptCancelledError) throw e;
         throw new CliError(`Memory setup failed: ${errorMessage(e)}\nNo config was written.`);
       }
     } else {
@@ -246,7 +285,7 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     // 2. LLM.
     if (!yes) out(renderStep(2, 3, "LLM provider", color));
     const pendingSecrets: { name: string; value: string }[] = [];
-    const llm = await resolveLlm(flags, existing, yes, prompter, deps, home, pendingSecrets);
+    const llm = await unlessCancelled(resolveLlm(flags, existing, yes, prompter, deps, home, pendingSecrets, warn), cancel.signal);
     const keySet =
       llm.apiKeyEnv === "" ||
       (deps.env[llm.apiKeyEnv] ?? "") !== "" ||
@@ -258,7 +297,9 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
 
     // 3. Write the config.
     if (!yes) out(renderStep(3, 3, "Save config", color));
-    const config = buildConfig(existing, llm, memoryName, memorySettings);
+    const built = buildConfig(existing, llm, memoryName, memorySettings);
+    const { config, pinned } = existing ? pinSections(existing.llm, built) : { config: built, pinned: [] };
+    for (const line of pinned) out(line);
     if (existing !== undefined && existing.llm.provider !== llm.provider && Object.keys(pickExtras(existing.llm)).length > 0) {
       warn(
         `The provider changed from ${existing.llm.provider} to ${llm.provider}: the previous [[llm.fallback]] entries and provider-specific [llm] settings ` +
@@ -277,6 +318,8 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
         return 0;
       }
     }
+    // The last point where a cancel still leaves everything as it was.
+    if (cancel.signal.aborted) throw new PromptCancelledError();
     let backup: string | undefined;
     if (fileExists) {
       // Always keep the file being replaced, valid or not (--yes and --force included).
@@ -318,9 +361,15 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     out("  karsa chat     start chatting");
     return 0;
   } catch (e) {
-    if (e instanceof PromptCancelledError) return 130;
+    if (e instanceof PromptCancelledError) {
+      // The cancel can arrive with the cursor hidden: show it again, on a line of its own.
+      if (deps.stdout.isTTY === true) deps.stdout.write(disableMode(deps.stdout, "hiddenCursor"));
+      out("\nSetup cancelled; config.toml was not written.");
+      return 130;
+    }
     throw e;
   } finally {
+    offSignals?.();
     prompter.close();
   }
 }
@@ -344,8 +393,36 @@ async function chooseMemory(
 
 type Prompter = ReturnType<typeof createPrompter>;
 
+/** `work`, but a cancel ends the wait even when `work` (an installer, a model listing) ignores it. */
+function unlessCancelled<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new PromptCancelledError());
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Asks for the name of the key variable until the answer is one (or empty, for no key). */
+async function askKeyEnv(prompter: Prompter, provider: LlmProviderName, def: string | undefined): Promise<string> {
+  const hint =
+    provider === "openai-compat"
+      ? "Name of the environment variable that holds the API key (empty for a local server without a key)?"
+      : "Name of the environment variable that holds the API key?";
+  for (;;) {
+    const name = await prompter.input(hint, def);
+    if (name === "" || isEnvVarName(name)) return name;
+    prompter.info(KEY_ENV_ERROR);
+  }
+}
+
 /** The typed-everything flow: the "custom" preset, for providers setup does not know. */
-async function resolveLlmManual(flags: Flags, existing: Config | undefined, prompter: Prompter): Promise<LlmAnswers> {
+async function resolveLlmManual(
+  flags: Flags,
+  existing: Config | undefined,
+  prompter: Prompter,
+  warn: (message: string) => void,
+): Promise<LlmAnswers> {
   const old = existing?.llm;
   const providerDefault: LlmProviderName = old?.provider ?? "openai-compat";
   const provider = (
@@ -370,21 +447,9 @@ async function resolveLlmManual(flags: Flags, existing: Config | undefined, prom
     baseUrl = old?.baseUrl;
   }
 
-  const keyDefault = sameProvider ? old?.apiKeyEnv : provider === "anthropic" ? "ANTHROPIC_API_KEY" : undefined;
-  let apiKeyEnv: string;
-  if (flags.keyEnv !== undefined) {
-    apiKeyEnv = flags.keyEnv;
-  } else {
-    const hint =
-      provider === "openai-compat"
-        ? "Name of the environment variable that holds the API key (empty for a local server without a key)?"
-        : "Name of the environment variable that holds the API key?";
-    for (;;) {
-      apiKeyEnv = await prompter.input(hint, keyDefault);
-      if (apiKeyEnv === "" || isEnvVarName(apiKeyEnv)) break;
-      prompter.info(KEY_ENV_ERROR);
-    }
-  }
+  const cleartext = cleartextWarning(baseUrl?.trim());
+  if (cleartext !== undefined) warn(cleartext);
+  const apiKeyEnv = flags.keyEnv ?? (await askKeyEnv(prompter, provider, keyEnvFor(provider, baseUrl, old)));
   if (provider === "anthropic" && apiKeyEnv === "") throw new CliError("The anthropic provider needs --key-env <NAME>.");
   return { provider, model: model.trim(), ...(baseUrl !== undefined ? { baseUrl: baseUrl.trim() } : {}), apiKeyEnv };
 }
@@ -429,6 +494,7 @@ async function pickModelFromProvider(
         prompter.info("The provider returned no models.");
       }
     } catch (e) {
+      if (e instanceof PromptCancelledError) throw e; // Ctrl+C at the picker, not a listing failure.
       prompter.info(`Could not list models (${errorMessage(e)}).`);
     }
   }
@@ -443,13 +509,14 @@ async function resolveLlm(
   deps: CliDeps,
   home: string,
   pendingSecrets: { name: string; value: string }[],
+  warn: (message: string) => void,
 ): Promise<LlmAnswers> {
   const old = existing?.llm;
   // Interactive setup without a provider flag starts from a preset (or the custom flow).
   let preset: ProviderPreset | undefined;
   if (!yes && flags.provider === undefined) {
     preset = (await pickPreset(prompter, existing)) ?? undefined;
-    if (preset === undefined) return resolveLlmManual(flags, existing, prompter);
+    if (preset === undefined) return resolveLlmManual(flags, existing, prompter, warn);
   } else {
     preset = matchPreset(
       (flags.provider as LlmProviderName | undefined) ?? old?.provider ?? "openai-compat",
@@ -467,24 +534,15 @@ async function resolveLlm(
     if (baseUrl === undefined || baseUrl.trim() === "") throw new CliError("A base URL is required for openai-compat (--base-url <url>).");
   }
 
-  const samePreset =
-    sameProvider && (preset === undefined || preset.baseUrl === undefined || old?.baseUrl === preset.baseUrl);
-  let apiKeyEnv = flags.keyEnv ?? (samePreset ? old?.apiKeyEnv : undefined) ?? preset?.apiKeyEnv;
+  // Said before a key is pasted or sent anywhere.
+  const cleartext = cleartextWarning(baseUrl?.trim());
+  if (cleartext !== undefined) warn(cleartext);
+
+  let apiKeyEnv = flags.keyEnv ?? keyEnvFor(provider, baseUrl, old);
   if (apiKeyEnv === undefined) {
-    if (yes) {
-      apiKeyEnv = provider === "anthropic" ? "ANTHROPIC_API_KEY" : "";
-    } else {
-      const hint =
-        provider === "openai-compat"
-          ? "Name of the environment variable that holds the API key (empty for a local server without a key)?"
-          : "Name of the environment variable that holds the API key?";
-      const keyDefault = sameProvider ? old?.apiKeyEnv : provider === "anthropic" ? "ANTHROPIC_API_KEY" : undefined;
-      for (;;) {
-        apiKeyEnv = await prompter.input(hint, keyDefault);
-        if (apiKeyEnv === "" || isEnvVarName(apiKeyEnv)) break;
-        prompter.info(KEY_ENV_ERROR);
-      }
-    }
+    // `missingForYes` normally says this first; no key variable is ever guessed for an unknown host.
+    if (yes) throw new CliError("--yes needs --key-env <NAME> for this base URL.");
+    apiKeyEnv = await askKeyEnv(prompter, provider, undefined);
   }
   if (provider === "anthropic" && apiKeyEnv === "") throw new CliError("The anthropic provider needs --key-env <NAME>.");
 
@@ -492,10 +550,18 @@ async function resolveLlm(
   // manually running `setx`/`export`. It is saved to `<home>/.env` only once Step 3 confirms.
   let modelDeps = deps;
   if (!yes && prompter.interactive && apiKeyEnv !== "") {
-    if ((deps.env[apiKeyEnv] ?? "") !== "") {
+    const isSet = (deps.env[apiKeyEnv] ?? "") !== "";
+    // Set, but not by the shell: it comes from `<home>/.env`, which setup itself can rewrite.
+    const stored = isSet && deps.shellEnv !== undefined && (deps.shellEnv[apiKeyEnv] ?? "") === "";
+    if (isSet && !stored) {
       prompter.info(`${apiKeyEnv} is already set.`);
     } else {
-      const entered = await prompter.secret(`Paste ${apiKeyEnv} (saved to ${envFilePath(home)}, Enter to skip):`);
+      if (stored) prompter.info(`${apiKeyEnv} is saved in ${envFilePath(home)}.`);
+      const entered = await prompter.secret(
+        stored
+          ? `Paste a new ${apiKeyEnv}, or Enter to keep the saved one:`
+          : `Paste ${apiKeyEnv} (saved to ${envFilePath(home)}, Enter to skip):`,
+      );
       if (entered !== "") {
         pendingSecrets.push({ name: apiKeyEnv, value: entered });
         modelDeps = { ...deps, env: { ...deps.env, [apiKeyEnv]: entered } };
@@ -544,6 +610,42 @@ export function buildConfig(
     review: { ...DEFAULT_REVIEW },
   };
   return { ...base, llm, memory: { provider: memoryName, settings: memorySettings } };
+}
+
+/**
+ * `[review]` and `[[llm.fallback]]` entries without a base URL follow `[llm]`. When setup moves that
+ * endpoint, one that names a key variable of its own would hand that key to the new host, so the old
+ * endpoint is written into it (BUG-63). Sections on the primary's key, or on none, follow as before.
+ */
+function pinSections(before: LlmConfig, config: Config): { config: Config; pinned: string[] } {
+  const after = config.llm;
+  const pinned: string[] = [];
+  const pin = <T extends { provider?: LlmProviderName; baseUrl?: string; apiKeyEnv?: string }>(section: T, name: string): T => {
+    const key = section.apiKeyEnv;
+    if (section.baseUrl !== undefined || !key || key === after.apiKeyEnv) return section;
+    const inherited = (llm: LlmConfig) => {
+      const provider = section.provider ?? llm.provider;
+      return { provider, baseUrl: provider === llm.provider ? llm.baseUrl : undefined };
+    };
+    const was = inherited(before);
+    const now = inherited(after);
+    if (was.provider === now.provider && endpoint(was.provider, was.baseUrl) === endpoint(now.provider, now.baseUrl)) return section;
+    const baseUrl = was.baseUrl ?? (was.provider === "anthropic" ? ANTHROPIC_URL : undefined);
+    if (baseUrl === undefined) return section; // It had no endpoint to stay on.
+    pinned.push(`${name} has its own key variable (${key}), so it stays on ${new URL(baseUrl).host}: the old base_url is written into it.`);
+    return { ...section, baseUrl, ...(was.provider !== now.provider ? { provider: was.provider } : {}) };
+  };
+  const review = pin(config.review, "[review]");
+  const fallbacks = after.fallbacks?.map((f, i) => pin(f, `[[llm.fallback]] #${i + 1}`));
+  return {
+    config: {
+      ...config,
+      llm: fallbacks ? { ...after, fallbacks } : after,
+      // A model id belongs to its endpoint: a pinned review keeps the model it ran on.
+      review: review === config.review ? review : { ...review, model: review.model ?? before.model },
+    },
+    pinned,
+  };
 }
 
 /** Optional LLM keys (and the fallback chain) worth keeping when the provider does not change. */

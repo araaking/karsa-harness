@@ -78,6 +78,12 @@ export function createTerminalAsk(opts: TerminalAskOptions): AskPermission {
         if (answer === undefined && !signal.aborted) opts.out.write("\n");
         return { outcome: "cancelled" };
       }
+      const trimmed = answer.trim();
+      const noteMatch = /^(?:n|no|reject)\s+(.+)$/i.exec(trimmed);
+      if (noteMatch) {
+        const rejectOpt = req.options.find((o) => o.kind === "reject_once");
+        if (rejectOpt) return { outcome: "selected", optionId: rejectOpt.id, feedback: noteMatch[1]!.trim() };
+      }
       const chosen = pickOption(answer, req.options);
       if (chosen) return { outcome: "selected", optionId: chosen.id };
       const a = answer.trim().toLowerCase();

@@ -6,12 +6,13 @@ import { parseArgs } from "node:util";
 import { permissionsPath, DEFAULT_NOTIFY } from "../../config";
 import type { AgentEvent, GateDecision, PromptResult, ToolCallInfo } from "../../core";
 import type { Usage } from "../../llm";
-import { createFileRuleStore, explain, policyContext, repoMayRunPrograms } from "../../permissions";
+import { createFileRuleStore, explain, policyContext, repoFacts } from "../../permissions";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { CliError, errorMessage, type CliDeps, type InStream } from "../deps";
 import { createRenderer } from "../ui/render";
 import { loadCliConfig, parseSessionMode } from "../session/config-loader";
 import type { LoadedConfig, Session } from "../session/session";
+import { instructionFileReader } from "../session/session-gate";
 import { createSessionHost } from "../session/session-host";
 import { loadSessionForChat } from "../store/session-store";
 
@@ -27,15 +28,17 @@ terminal (at most 1 MiB). With -p "text", stdin is ignored.
 
 Options:
   -p, --prompt <text>   The prompt to run; \`-\` reads it from stdin
-      --resume <id>     Continue a stored session (\`last\` for the newest one)
+      --resume <id>     Continue a stored session (\`last\`: the newest of this folder, else the
+                        newest of any project, naming its folder on stderr)
       --json            Write every agent event to stdout as one JSON line, then one
                         {"type":"result"} line, and nothing else
       --allow <x>       Allow a tool by name, or a bash command by prefix (repeatable)
       --allow-all       Allow every tool call except those marked irreversible
       --max-cost <usd>  Cost limit of this run (instead of limits.max_cost_usd)
       --max-turns <n>   Model calls of this run (instead of limits.max_turns)
+      --max-time <s>    Wall-clock limit in seconds for this run (pauses during interactive waits)
       --model <id>      Use this model instead of the one in the config
-      --mode <m>        minimal (read-only tools only), standard, or parallel (concurrent tools)
+      --mode <m>        minimal (read-only tools only), standard, parallel (concurrent tools), or a [modes.<name>]
       --show-thinking   Show the model's thinking on stderr (see also [ui] show_thinking)
   -h, --help            Show this help
 
@@ -56,6 +59,7 @@ export const RUN_OPTIONS = {
   "allow-all": { type: "boolean" },
   "max-cost": { type: "string" },
   "max-turns": { type: "string" },
+  "max-time": { type: "string" },
   model: { type: "string" },
   mode: { type: "string" },
   "show-thinking": { type: "boolean" },
@@ -166,9 +170,9 @@ async function explainDenied(
       knownTools: new Set(tools.map((t) => t.name)),
       readOnlyTools: new Set(tools.filter((t) => t.readOnly === true).map((t) => t.name)),
       getPermissionMode: () => session.permissionMode,
+      instructionFiles: instructionFileReader(cwd, session.config.instructions.files, deps.homedir),
     });
-    const unsafeRepo = await repoMayRunPrograms(call, cwd, session.trust.trusted);
-    const { allowWith } = explain(call, unsafeRepo ? { ...policy, repoExecConfig: true } : policy);
+    const { allowWith } = explain(call, { ...policy, ...(await repoFacts(call, cwd, session.trust.trusted)) });
     out.push({
       tool: call.name,
       summary: call.describe?.summary ?? call.name,
@@ -206,13 +210,15 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
   const prompt = await readPrompt(values, deps);
   const json = values.json === true;
   const warn = (m: string) => void deps.stderr.write(`warning: ${m}\n`);
-  const sessionMode = parseSessionMode(values.mode);
   const allow = values.allow ?? [];
   const allowAll = values["allow-all"] === true;
 
   const configured = await loadCliConfig(deps);
+  const sessionMode = parseSessionMode(values.mode, configured.config.modes);
   const resume =
-    values.resume !== undefined ? await loadSessionForChat(configured.home, deps.cwd, values.resume) : undefined;
+    values.resume !== undefined
+      ? await loadSessionForChat(configured.home, deps.cwd, values.resume, (m) => void deps.stderr.write(`${m}\n`))
+      : undefined;
   const loaded = withRunLimits(configured, values, resume?.replay.cost ?? 0);
   if (resume && resume.skippedLines.length > 0) {
     warn(`skipped ${resume.skippedLines.length} corrupt line(s) in the session log; the rest was loaded.`);
@@ -223,6 +229,15 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
   const refused: { call: ToolCallInfo; decision: GateDecision }[] = [];
   let renderer: ReturnType<typeof createRenderer> | undefined;
   const notify = loaded.config.notify ?? DEFAULT_NOTIFY;
+  const maxTimeRaw = values["max-time"];
+  let maxWallS: number | undefined;
+  if (maxTimeRaw !== undefined) {
+    const parsed = Number(maxTimeRaw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new CliError(`--max-time must be a number of seconds above 0 (got "${maxTimeRaw}").`, 2);
+    }
+    maxWallS = parsed;
+  }
   const host = await createSessionHost({
     deps,
     loaded,
@@ -231,6 +246,8 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
       allow,
       allowAll,
       cwd,
+      ...(maxWallS !== undefined ? { maxWallS } : {}),
+      ...(values["max-turns"] !== undefined ? { maxTurns: Number(values["max-turns"]) } : {}),
       ...(resume ? { resume } : {}),
       ...(values.model !== undefined ? { model: values.model } : {}),
       ...(sessionMode !== undefined ? { sessionMode } : {}),
@@ -264,7 +281,7 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
     describe: session.describe,
     costOf: session.costOf,
     ...(session.contextWindow !== undefined ? { contextWindow: session.contextWindow } : {}),
-    maxTurns: loaded.config.limits.maxTurns,
+    maxTurns: () => agent.maxTurns,
     ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
     ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
     showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,

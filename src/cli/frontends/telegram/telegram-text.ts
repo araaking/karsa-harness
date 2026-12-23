@@ -2,6 +2,7 @@
 
 import type { AskUserAnswer, AskUserRequest, PermissionOutcome, PermissionRequest } from "../../../core";
 import { stripTerminalControls, stripTerminalControlsMultiline } from "../../../shared/terminal-text";
+import { parseSlashInput } from "../../session/commands";
 
 /** First `limit` UTF-16 units of `line`, cut on a code-point boundary (never inside a surrogate pair). */
 function takeCodePoints(line: string, limit: number): { head: string; rest: string } {
@@ -48,7 +49,13 @@ export function parseTelegramAnswer(
   text: string,
   options: PermissionRequest["options"],
 ): PermissionOutcome | undefined {
-  const t = text.trim().toLowerCase();
+  const raw = text.trim();
+  const noteMatch = /^(?:n|no|reject)\s+(.+)$/i.exec(raw);
+  if (noteMatch) {
+    const rejectOpt = options.find((o) => o.kind === "reject_once");
+    if (rejectOpt) return { outcome: "selected", optionId: rejectOpt.id, feedback: noteMatch[1]!.trim() };
+  }
+  const t = raw.toLowerCase();
   if (t === "") return undefined;
   if (/^\d+$/.test(t)) {
     const opt = options[Number(t) - 1];
@@ -82,10 +89,18 @@ export function questionMessage(req: AskUserRequest): string {
   return `${question}\n${lines}\nReply with a number${req.allowFreeText !== false ? " or text" : ""}.`;
 }
 
-/** Reads a chat reply as the answer to an `ask_user` question. `undefined` = not an answer. */
-export function parseQuestionReply(text: string, req: AskUserRequest): AskUserAnswer | undefined {
+/**
+ * Reads a chat reply as the answer to an `ask_user` question. `undefined` = not an answer: empty, or
+ * one of the slash `commands` (other text starting with `/`, such as a path, is an answer).
+ */
+export function parseQuestionReply(
+  text: string,
+  req: AskUserRequest,
+  commands: ReadonlySet<string>,
+): AskUserAnswer | undefined {
   const t = text.trim();
-  if (t === "" || t === "/cancel") return undefined;
+  const slash = parseSlashInput(t);
+  if (t === "" || (slash !== undefined && commands.has(slash.name))) return undefined;
   const options = req.options ?? [];
   const picked =
     (/^\d+$/.test(t) ? options[Number(t) - 1] : undefined) ?? options.find((o) => o.id.toLowerCase() === t.toLowerCase());

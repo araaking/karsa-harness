@@ -6,7 +6,7 @@ import { stripImageBlocks } from "./images";
 import { INTERRUPTED_TEXT, textResult, type LoopEnv, type LoopOutcome } from "./loop-env";
 import { createLoopGuard, DEFAULT_EXEMPT_TOOLS, DEFAULT_PROGRESS_TOOLS } from "./loop-guard";
 import { overheadTokens, prunedRequest, streamModel } from "./loop-model";
-import { checkGuards, makeStatusLine } from "./loop-status";
+import { allTokens, checkGuards, makeStatusLine } from "./loop-status";
 import { closeCalls, evaluateCall, processCall, processCallsParallel } from "./loop-tools";
 import type { EntryDataMap } from "./session-log";
 import type { Tool, ToolResult } from "./types";
@@ -25,6 +25,14 @@ export {
 const DEFAULT_OUTPUT_RESERVE_TOKENS = 8_000;
 /** The history must grow by this fraction of the window before another automatic compaction. */
 const RECOMPACT_GROWTH_FRACTION = 0.1;
+
+/** Classifies a `max_tokens` stop into retry tool calls, continue text, or stop outright (F1-04). */
+export function classifyLengthStop(message: AssistantMessage | undefined, calls: number): "continue" | "retry_tools" | "stop" {
+  if (calls > 0) return "retry_tools";
+  if (!message) return "stop";
+  const hasText = message.content.some((c) => c.type === "text" && c.text.trim() !== "");
+  return hasText ? "continue" : "stop";
+}
 
 function toolCallsOf(message: AssistantMessage): ToolCallContent[] {
   return message.content.filter((c): c is ToolCallContent => c.type === "tool_call");
@@ -89,12 +97,30 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
   let lastMessage: AssistantMessage | undefined;
   const finish = (outcome: LoopOutcome): LoopOutcome => (lastMessage ? { ...outcome, message: lastMessage } : outcome);
   const promptStartedAt = env.now();
-  env.loopGuard ??= createLoopGuard({
-    mode: env.limits.loopGuard ?? "advisory",
-    progressTools: DEFAULT_PROGRESS_TOOLS,
-    exempt: DEFAULT_EXEMPT_TOOLS,
-    isElided: (id) => prunedRequest(env, env.messages, specs).elided.has(id),
-  });
+  env.promptStartedAt = promptStartedAt;
+  env.pausedMs ??= 0;
+  env.promptTokensStart ??= allTokens(env.usage.usage);
+  env.stopNudges ??= 0;
+  env.toolCallsSinceNudge ??= 0;
+  env.lengthContinuationsUsed ??= 0;
+  env.streamRulesFired ??= new Set();
+  if (env.loopGuard) env.loopGuard.newPrompt();
+  else {
+    env.loopGuard = createLoopGuard({
+      mode: env.limits.loopGuard ?? "advisory",
+      progressTools: DEFAULT_PROGRESS_TOOLS,
+      exempt: DEFAULT_EXEMPT_TOOLS,
+    });
+  }
+  // A repeated result is only withheld while the model can still read the earlier copy.
+  env.loopGuard.bindElided((id) => prunedRequest(env, env.messages, specs).elided.has(id));
+  const injectUserText = async (text: string): Promise<void> => {
+    const msg: Message = { role: "user", content: [{ type: "text", text }] };
+    env.messages.push(msg);
+    await env.emit({ type: "message_start", message: msg });
+    await env.emit({ type: "message_end", message: msg });
+    await env.log("user/message", { text });
+  };
   for (;;) {
     if (env.signal.aborted) return finish({ stopReason: "cancelled" });
     // Steering texts queued while idle or during the previous turn enter the history here:
@@ -103,13 +129,10 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
       const steering = env.takeSteering();
       // The user steered: whatever looked like a loop before may not be one any more.
       if (steering.length > 0) env.loopGuard.reset();
-      for (const text of steering) {
-        const msg: Message = { role: "user", content: [{ type: "text", text }] };
-        env.messages.push(msg);
-        await env.emit({ type: "message_start", message: msg });
-        await env.emit({ type: "message_end", message: msg });
-        await env.log("user/message", { text });
-      }
+      for (const text of steering) await injectUserText(text);
+    }
+    if (env.streamReminders && env.streamReminders.length > 0) {
+      for (const text of env.streamReminders.splice(0)) await injectUserText(text);
     }
     const guard = checkGuards(env, modelCalls);
     if (guard?.detail === "context_limit" && !compactedSinceLastCall) {
@@ -136,13 +159,51 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
     });
     compactedSinceLastCall = false;
     lastMessage = turn.message ?? lastMessage;
+    if (turn.streamInterrupt !== undefined) {
+      await injectUserText(turn.streamInterrupt);
+      continue;
+    }
+    if (turn.lengthContinue) {
+      env.lengthContinuationsUsed = (env.lengthContinuationsUsed ?? 0) + 1;
+      await injectUserText("Please continue exactly where you stopped.");
+      continue;
+    }
     if (turn.outcome) {
       // A steering text queued during this turn keeps the prompt alive past a normal end:
       // the model gets one more turn with the steering message in its history.
       if (turn.outcome.stopReason === "end_turn" && env.hasSteering?.()) continue;
+      if (turn.outcome.stopReason === "end_turn" && env.hooks.beforeStop && mayNudge(env, modelCalls)) {
+        let nudge: string | undefined;
+        try {
+          nudge = await env.hooks.beforeStop({
+            nudges: env.stopNudges ?? 0,
+            toolCallsSinceNudge: env.toolCallsSinceNudge ?? 0,
+          });
+        } catch (err) {
+          env.internalError(err);
+        }
+        if (nudge !== undefined && nudge.trim() !== "") {
+          env.stopNudges = (env.stopNudges ?? 0) + 1;
+          env.toolCallsSinceNudge = 0;
+          // It quotes check and hook output, which never went through a tool result.
+          await injectUserText(env.redactor?.redact(nudge) ?? nudge);
+          continue;
+        }
+      }
       return finish(turn.outcome);
     }
   }
+}
+
+/**
+ * Whether the stop gate may ask for another turn: not after an abort or a refused call, not while a
+ * follow-up waits, and not when a limit would end the prompt anyway (which would turn a finished answer
+ * into a limit stop). A full context window is no limit here: the loop compacts it.
+ */
+function mayNudge(env: LoopEnv, modelCalls: number): boolean {
+  if (env.signal.aborted || env.userDeclinedInPrompt || env.hasFollowUps?.()) return false;
+  const limit = checkGuards(env, modelCalls);
+  return limit === undefined || limit.detail === "context_limit";
 }
 
 /** `compaction/run` payload (`tailTrimChars` is optional and ignored by older readers). */
@@ -161,9 +222,11 @@ function outputReserve(env: LoopEnv): number {
 async function tryCompact(env: LoopEnv, specs: ToolSpec[]): Promise<boolean> {
   const settings = resolveCompactionSettings(env.limits.compaction);
   if (!settings.enabled) return false;
+  const context = (await env.sessionContext?.()) ?? [];
   const outcome = await executeCompaction({
     messages: env.messages,
     settings,
+    context,
     ...(env.limits.contextWindow !== undefined ? { contextWindow: env.limits.contextWindow } : {}),
     model: env.model,
     signal: env.signal,
@@ -197,6 +260,7 @@ async function tryCompact(env: LoopEnv, specs: ToolSpec[]): Promise<boolean> {
     droppedMessages: outcome.droppedMessages,
     via: outcome.via,
     ...(outcome.tailTrimChars !== undefined ? { tailTrimChars: outcome.tailTrimChars } : {}),
+    ...(outcome.context !== undefined ? { context: outcome.context } : {}),
     ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
     ...(outcome.cost !== undefined ? { cost: outcome.cost } : {}),
   };
@@ -209,6 +273,8 @@ interface TurnResult {
   message?: AssistantMessage;
   toolResults: ToolResult[];
   outcome?: LoopOutcome;
+  lengthContinue?: boolean;
+  streamInterrupt?: string;
 }
 
 async function runTurn(env: LoopEnv, specs: ToolSpec[]): Promise<TurnResult> {
@@ -259,6 +325,11 @@ async function runTurn(env: LoopEnv, specs: ToolSpec[]): Promise<TurnResult> {
       };
     }
   }
+  if (model.interruptedByRule && env.streamInterruptMessage !== undefined) {
+    const msg = env.streamInterruptMessage;
+    env.streamInterruptMessage = undefined;
+    return { message: model.message, toolResults: [], streamInterrupt: msg };
+  }
   const message = model.message;
   const calls = message ? toolCallsOf(message) : [];
 
@@ -268,7 +339,11 @@ async function runTurn(env: LoopEnv, specs: ToolSpec[]): Promise<TurnResult> {
     const outcome: LoopOutcome =
       model.failure.kind === "cancelled"
         ? { stopReason: "cancelled" }
-        : { stopReason: "error", error: model.failure.error };
+        : {
+            stopReason: "error",
+            error: model.failure.error,
+            ...(model.failure.detail !== undefined ? { detail: model.failure.detail } : {}),
+          };
     return { message, toolResults, outcome };
   }
 
@@ -282,19 +357,30 @@ async function runTurn(env: LoopEnv, specs: ToolSpec[]): Promise<TurnResult> {
     return { message, toolResults, outcome: { stopReason: "refusal", ...(detail ? { detail } : {}) } };
   }
   if (stop === "max_tokens") {
+    const kind = classifyLengthStop(message, calls.length);
     const toolResults = await closeCalls(env, calls, () =>
       textResult(
         "Not executed: the response was cut off by the output limit (max_tokens) before the tool call could be completed. Retry with a shorter call, or split the work into smaller steps.",
         true,
       ),
     );
-    if (calls.length === 0) return { message, toolResults, outcome: { stopReason: "max_tokens" } };
+    if (kind === "continue") {
+      const limit = env.limits.lengthContinuations ?? 0;
+      if ((env.lengthContinuationsUsed ?? 0) < limit) {
+        return { message, toolResults, lengthContinue: true };
+      }
+      return { message, toolResults, outcome: { stopReason: "max_tokens" } };
+    }
+    if (kind === "stop") return { message, toolResults, outcome: { stopReason: "max_tokens" } };
     return { message, toolResults };
   }
   if (calls.length === 0) return { message, toolResults: [], outcome: { stopReason: "end_turn" } };
 
-  if (env.limits.parallelTools && calls.length > 1) {
-    const toolResults = await processCallsParallel(env, calls);
+  env.toolCallsSinceNudge = (env.toolCallsSinceNudge ?? 0) + calls.length;
+  env.batch = calls.length > 1 ? {} : undefined; // the calls of this one reply, when there are several
+  const concurrencyMode = env.limits.toolConcurrency ?? (env.limits.parallelTools ? "all" : "serial");
+  if (concurrencyMode !== "serial" && calls.length > 1) {
+    const toolResults = await processCallsParallel(env, calls, concurrencyMode, env.limits.maxParallel ?? 8);
     return loopStopped(env) ? { message, toolResults, outcome: loopStopped(env)! } : { message, toolResults };
   }
   const toolResults: ToolResult[] = [];

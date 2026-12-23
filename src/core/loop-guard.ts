@@ -27,6 +27,13 @@ export type GuardVerdict =
 
 export interface LoopGuard {
   observe(call: { id?: string; name: string; args: unknown }, result: ToolResult): GuardVerdict;
+  /** Halves failure counters across prompt boundaries (never hard-stops on the first call of a new prompt). */
+  newPrompt(): void;
+  /**
+   * Sets how to tell whether the model can still read an earlier result (see `isElided`). The loop sets
+   * it for every prompt: a guard that outlives one prompt cannot know it when it is created.
+   */
+  bindElided(isElided: NonNullable<LoopGuardOptions["isElided"]>): void;
   /** Forgets everything (a steering message from the user, a compaction). */
   reset(): void;
 }
@@ -96,6 +103,26 @@ function normalizeDigits(text: string): string {
   return text.replace(/\d+/g, "#");
 }
 
+/** Arguments that say which file or which page is meant: two values are two different attempts. */
+const PLACE_ARGS: ReadonlySet<string> = new Set(["path", "offset", "limit", "page", "cursor"]);
+
+/** A piece of a command or other string that names a file: it has a letter, and a separator or an extension. */
+function looksLikePath(token: string): boolean {
+  return /[A-Za-z]/.test(token) && /[\\/]|\.[A-Za-z]\w{0,7}$/.test(token);
+}
+
+/** The arguments without their volatile digits; `v1/a.ts` and `v2/a.ts` stay different. */
+function normalizeArgs(value: unknown, key = ""): unknown {
+  if (PLACE_ARGS.has(key)) return value;
+  if (typeof value === "number") return "#";
+  if (typeof value === "string") {
+    return value.replace(/[^\s"'`()[\]{}<>,;|&=?#:]+/g, (t) => (looksLikePath(t) ? t : normalizeDigits(t)));
+  }
+  if (Array.isArray(value)) return value.map((v) => normalizeArgs(v));
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, normalizeArgs(v, k)]));
+}
+
 function resultText(result: ToolResult): string {
   let out = "";
   for (const c of result.content) {
@@ -124,6 +151,7 @@ interface Candidate {
 
 export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
   const strict = opts.mode === "strict";
+  let isElided = opts.isElided;
   let history: Entry[] = [];
   let streakKey = "";
   let streak = 0;
@@ -131,6 +159,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
   let toolFailures = new Map<string, number>();
   let resultSeen = new Map<string, { hash: string; count: number; id: string | undefined }>();
   let unknownStreak = 0;
+  let callsThisPrompt = 0;
 
   const reset = (): void => {
     history = [];
@@ -140,6 +169,28 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     toolFailures = new Map();
     resultSeen = new Map();
     unknownStreak = 0;
+    callsThisPrompt = 0;
+  };
+
+  const newPrompt = (): void => {
+    callsThisPrompt = 0;
+    history = [];
+    streakKey = "";
+    streak = Math.floor(streak / 2);
+    unknownStreak = Math.floor(unknownStreak / 2);
+    const halvedFailures = new Map<string, number>();
+    for (const [k, v] of identicalFailures) {
+      const next = Math.floor(v / 2);
+      if (next > 0) halvedFailures.set(k, next);
+    }
+    identicalFailures = halvedFailures;
+    const halvedTool = new Map<string, number>();
+    for (const [k, v] of toolFailures) {
+      const next = Math.floor(v / 2);
+      if (next > 0) halvedTool.set(k, next);
+    }
+    toolFailures = halvedTool;
+    resultSeen = new Map();
   };
 
   const progressReset = (): void => {
@@ -172,6 +223,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
 
   const observe: LoopGuard["observe"] = (call, result) => {
     if (opts.exempt.has(call.name)) return { kind: "none" };
+    callsThisPrompt++;
     const isError = result.isError === true;
     const argsKey = stableStringify(call.args);
     const key = `${call.name}\n${argsKey}`;
@@ -201,7 +253,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     if (progressed) {
       progressReset();
     } else if (isError) {
-      const sig = `${call.name}\n${normalizeDigits(argsKey)}\n${normalizeDigits(text).slice(0, 200)}`;
+      const sig = `${call.name}\n${stableStringify(normalizeArgs(call.args))}\n${normalizeDigits(text).slice(0, 200)}`;
       const same = (identicalFailures.get(sig) ?? 0) + 1;
       identicalFailures.set(sig, same);
       const perTool = (toolFailures.get(call.name) ?? 0) + 1;
@@ -249,7 +301,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
       // identical-result: the same read call, the same answer, nothing changed in between.
       const seen = resultSeen.get(key);
       // "Use the earlier one" is only honest while the model can still read the earlier one.
-      const gone = text.length >= STUB_MIN_CHARS && seen?.id !== undefined && opts.isElided?.(seen.id) === true;
+      const gone = text.length >= STUB_MIN_CHARS && seen?.id !== undefined && isElided?.(seen.id) === true;
       if (seen !== undefined && seen.hash === hash && !gone) {
         seen.count++;
         if (text.length >= STUB_MIN_CHARS && seen.count >= IDENTICAL_RESULT_WARN) {
@@ -334,8 +386,8 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     let best: Candidate | undefined;
     for (const c of cands) if (best === undefined || c.severity > best.severity) best = c;
     if (best === undefined) return { kind: "none" };
-    // Advisory mode never stops: a stop becomes the strongest reminder.
-    if (best.verdict.kind === "stop" && !strict) {
+    // Advisory mode — and the very first call of a new prompt — never hard-stops.
+    if (best.verdict.kind === "stop" && (!strict || callsThisPrompt <= 1)) {
       return {
         kind: "remind",
         text: `\n[loop-guard: ${best.verdict.reason}. This looks like a loop: stop repeating it, or tell the user what is blocking you.]`,
@@ -344,5 +396,5 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     return best.verdict;
   };
 
-  return { observe, reset };
+  return { observe, newPrompt, reset, bindElided: (fn) => void (isElided = fn) };
 }

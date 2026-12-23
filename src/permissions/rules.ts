@@ -1,5 +1,6 @@
 import path from "node:path";
 import { realExistingSync } from "../core";
+import { compileWildcard } from "../shared/glob";
 import { commandVariants, isCompound } from "./bash-analysis";
 
 /** An explicit rule from config. `resource` supports `*` wildcards. */
@@ -13,16 +14,8 @@ export type Platform = NodeJS.Platform;
 
 const PATH_ACTIONS: ReadonlySet<string> = new Set(["read", "write", "edit"]);
 
-export function globToRegExp(pattern: string, ignoreCase = false): RegExp {
-  const src = pattern
-    .split("*")
-    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  return new RegExp(`^${src}$`, ignoreCase ? "is" : "s");
-}
-
 export function globMatch(pattern: string, text: string, ignoreCase = false): boolean {
-  return globToRegExp(pattern, ignoreCase).test(text);
+  return compileWildcard(pattern, ignoreCase)(text);
 }
 
 function pathApi(platform: Platform): typeof path.posix {

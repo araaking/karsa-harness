@@ -13,9 +13,11 @@
 // `redacted_thinking` and any future block types stay opaque and replay verbatim.
 
 import { errorMessage } from "../shared/errors";
+import { isRecord } from "../shared/is-record";
 import {
   defaultFetch,
   defaultSleep,
+  NO_ERROR_OUTPUT,
   parseToolArgs,
   redact,
   textOf,
@@ -108,6 +110,9 @@ export function toWireMessages(messages: Message[], anchors?: readonly number[])
         block.content = parts;
       } else if (text.trim() !== "") {
         block.content = text;
+      } else if (m.isError) {
+        // The API refuses a failed result without content (a successful one may have none).
+        block.content = NO_ERROR_OUTPUT;
       }
       if (m.isError) block.is_error = true;
       push("user", [block]);
@@ -167,10 +172,6 @@ export function withTrailer(messages: WireMessage[], trailer: string | undefined
   blocks.push({ type: "text", text: `\n${trailer}` });
   out[out.length - 1] = { ...last, content: blocks };
   return out;
-}
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 function userBlocks(content: Content[]): WireBlock[] {
@@ -288,7 +289,8 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
         // Without a system block the tools are the last stable part of the prefix.
         body.tools = toWireTools(request.tools, { eagerInputStreaming: eager, breakpointOnLast: request.system === "" && !autoCache });
       }
-      if (options.effort) body.output_config = { effort: options.effort };
+      const effectiveEffort = request.effort === "off" ? undefined : (request.effort ?? options.effort);
+      if (effectiveEffort) body.output_config = { effort: effectiveEffort };
       const headers: Record<string, string> = {
         "content-type": "application/json",
         accept: "text/event-stream",

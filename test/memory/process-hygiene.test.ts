@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { openStdioMcp } from "../../src/memory/stdio-mcp";
 import { buildChildEnv, MAX_CLI_STREAM_BYTES, runCli } from "../../src/memory/ingatan/cli-runner";
 import { isPidAlive as isAlive, terminateTree } from "../../src/shared/process-tree";
 import { createIngatanProvider } from "../../src/memory/ingatan/provider";
 import type { CliRunner } from "../../src/memory/ingatan/cli-runner";
 import type { McpConnection } from "../../src/memory/ingatan/mcp";
+import { launcherTree, type LauncherTree } from "../support/launcher-tree";
 
 const posix = process.platform !== "win32";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -78,6 +81,39 @@ describe("runCli bounds", () => {
     expect(pid).toBeGreaterThan(1);
     expect(await waitDead(pid)).toBe(true);
   }, 15_000);
+});
+
+describe("openStdioMcp leaves no process behind (BUG-53)", () => {
+  let tree: LauncherTree | undefined;
+  const launch = async (mode: "serves" | "mute", startTimeoutMs: number) => {
+    tree = await launcherTree(join(import.meta.dir, "fixtures", "fake-memory-server.ts"));
+    return openStdioMcp({
+      command: "sh",
+      args: tree.args(mode),
+      cwd: tree.dir,
+      env: { PATH: process.env.PATH! },
+      startTimeoutMs,
+    });
+  };
+  afterEach(async () => {
+    await tree?.cleanup();
+    tree = undefined;
+  });
+
+  test.skipIf(!posix)("close() ends the launcher, its background child and the grandchild", async () => {
+    const mcp = await launch("serves", 15_000);
+    const pids = await tree!.started();
+    expect(pids.filter(isAlive)).toHaveLength(3);
+    await mcp.close();
+    for (const pid of pids) expect(await waitDead(pid, 1000)).toBe(true);
+  }, 20_000);
+
+  test.skipIf(!posix)("a server that never answers the handshake leaves nothing behind either", async () => {
+    // The client gives up and closes the transport by itself.
+    await expect(launch("mute", 1500)).rejects.toThrow();
+    expect(tree!.pids()).toHaveLength(3);
+    for (const pid of tree!.pids()) expect(await waitDead(pid, 1000)).toBe(true);
+  }, 20_000);
 });
 
 describe("terminateTree", () => {

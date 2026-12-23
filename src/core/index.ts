@@ -14,10 +14,11 @@ export type {
   ToolCallInfo,
   TurnSnapshot,
 } from "./hooks";
-export { CONTEXT_LIMIT_FRACTION, estimateToolSpecsTokens, INTERRUPTED_TEXT, minifyToolParameters } from "./loop";
-export { isProtectedPath, isSecretPath, realExistingSync } from "./paths";
+export { classifyLengthStop, CONTEXT_LIMIT_FRACTION, estimateToolSpecsTokens, INTERRUPTED_TEXT, minifyToolParameters } from "./loop";
+export { isProtectedPath, isSecretPath, realExistingSync, segmentKey } from "./paths";
 export {
   conversationItems,
+  createSessionLogParser,
   parseSessionLog,
   repairMessages,
   replayEntries,
@@ -73,6 +74,7 @@ export {
   type EntryDataMap,
   type EntryType,
   type Envelope,
+  type LogDurability,
   type MemorySink,
   type ReviewRunData,
   type SessionEntry,
@@ -86,6 +88,7 @@ export type {
   StopReason,
   Tool,
   ToolDescription,
+  ToolPreview,
   ToolResult,
 } from "./types";
 export type { Content, Message, StreamEvent, Usage } from "../llm/types";
@@ -104,7 +107,7 @@ export {
 } from "./images";
 export { filterSecretEnv, isSecretEnvName, SECRET_ENV_NAME } from "./secret-env";
 export { atomicWriteFile, decodeUtf8Strict, lockKey, withPathLock, type AtomicWriteOptions, type Utf8Result } from "./fs-safe";
-export { createFileStateStore, hashContent, type FileStat, type FileStateStore, type FileStatus } from "./file-state";
+export { createFileStateStore, hashContent, type FileStat, type FileStateStore, type FileStatus, type SeenLines } from "./file-state";
 export {
   createLoopGuard,
   DEFAULT_EXEMPT_TOOLS,
@@ -116,3 +119,18 @@ export {
 } from "./loop-guard";
 export { declaredArgNames, repairArgs, suggestToolName, unknownArgNames, type RepairResult } from "./args-repair";
 export { clearedStub, DEFAULT_PRUNE_SETTINGS, pruneForRequest, type PruneContext, type PruneSettings } from "./prune";
+export {
+  compileStreamRules,
+  createRepetitionDetector,
+  createStreamRuleMatcher,
+  type CompiledStreamRule,
+  type RepetitionDetector,
+  type StreamDeltaKind,
+  type StreamRuleHit,
+  type StreamRuleMatcher,
+  type StreamRuleSpec,
+} from "./repetition";
+export { createStopGateChain, type StopGateChainOptions, type StopGateCheck, type StopGateInfo } from "./stop-gate";
+export { countRedactedPlaceholders, createSecretRedactor, type SecretRedactor } from "./secret-redact";
+export { contextReport, type ContextReport, type ContextReportRow } from "./context-report";
+export { partitionToolBatches } from "./loop-tools";
