@@ -39,6 +39,10 @@ export interface SessionGateInputs {
   /** `[instructions] files`. */
   instructionNames: readonly string[];
   homedir?: string | undefined;
+  diffPreview?: boolean | undefined;
+  checkEstop?: GateOptions["checkEstop"];
+  getCustomMode?: GateOptions["getCustomMode"];
+  preToolHook?: GateOptions["preToolHook"];
   onWarning: (message: string) => void;
 }
 
@@ -59,14 +63,19 @@ export function buildSessionGate(inputs: SessionGateInputs): NonNullable<Hooks["
     defaultAllowTools: new Set([
       ...memoryTools.filter((t) => !t.irreversible).map((t) => t.name),
       ...(inputs.skillsEnabled ? [SKILL_VIEW_TOOL, SKILLS_LIST_TOOL] : []),
-      // In-memory planning / user-question tools only; neither mutates files.
+      // In-memory planning / user-question / read-only project history tools; none mutate files.
       "todo",
       ASK_USER_TOOL,
+      ...(tools.some((t) => t.name === "history" && t.readOnly === true) ? ["history"] : []),
     ]),
     knownTools: new Set(tools.map((t) => t.name)),
     readOnlyTools: new Set(tools.filter((t) => t.readOnly === true).map((t) => t.name)),
     ...(inputs.isPlanMode ? { isPlanMode: inputs.isPlanMode } : {}),
     ...(inputs.getPermissionMode ? { getPermissionMode: inputs.getPermissionMode } : {}),
+    ...(inputs.diffPreview !== undefined ? { diffPreview: inputs.diffPreview } : {}),
+    ...(inputs.checkEstop ? { checkEstop: inputs.checkEstop } : {}),
+    ...(inputs.getCustomMode ? { getCustomMode: inputs.getCustomMode } : {}),
+    ...(inputs.preToolHook ? { preToolHook: inputs.preToolHook } : {}),
     ...(inputs.platform ? { platform: inputs.platform as NodeJS.Platform } : {}),
   });
   const observer = inputs.gateObserver;

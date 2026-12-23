@@ -4,10 +4,12 @@ import type { Tool } from "../core/types";
 import type { LiveGroups } from "../shared/live-groups";
 import { createBashTool } from "./bash";
 import { createEditTool } from "./edit";
+import { createJobTool, type JobManager } from "./jobs";
 import { createReadTool } from "./read";
 import { createGlobTool, createGrepTool, createLsTool } from "./search";
 import { createTodoTool, todoEntriesFromMessages, TodoStore } from "./todo";
 import { createWriteTool } from "./write";
+import type { SandboxKind, SandboxPolicy } from "../shared/sandbox";
 
 export interface CreateToolsOptions {
   cwd: string;
@@ -26,7 +28,19 @@ export interface CreateToolsOptions {
     liveGroups?: LiveGroups;
     /** Fold noisy output before the model sees it. Default true. */
     condense?: boolean;
+    /** Optional background job manager (F2-06). */
+    jobManager?: JobManager;
+    /** Promote timed-out commands into `jobManager` instead of killing them. */
+    promoteOnTimeout?: boolean;
+    /** Optional OS sandbox wrapper (F2-09). */
+    sandbox?: { kind: SandboxKind; policy: SandboxPolicy } | { refused: string };
   };
+  /** Search backend (`builtin` or `auto` with ripgrep). */
+  searchBackend?: "builtin" | "auto";
+  /** Diff preview line limit for permission prompts (F1-01). */
+  diffPreviewLines?: number;
+  /** Enable anchored line edits (F2-13). */
+  editAnchors?: boolean;
   /** Environment the child process starts from. Default `process.env`. */
   baseEnv?: Record<string, string | undefined>;
   /** A resumed history to reseed the todo list from (its last recorded todo state wins). */
@@ -41,7 +55,7 @@ export interface CreateToolsOptions {
   maxImageBytes?: number;
 }
 
-export type FileToolsOptions = Pick<CreateToolsOptions, "cwd" | "outputsDir" | "fileState" | "maxImageBytes">;
+export type FileToolsOptions = Pick<CreateToolsOptions, "cwd" | "outputsDir" | "fileState" | "maxImageBytes" | "diffPreviewLines" | "editAnchors">;
 
 /**
  * `read`, `write` and `edit` over ONE freshness view. Each agent gets its own set and its own
@@ -50,30 +64,42 @@ export type FileToolsOptions = Pick<CreateToolsOptions, "cwd" | "outputsDir" | "
 export function createFileTools(options: FileToolsOptions): Tool[] {
   const { cwd, outputsDir } = options;
   const state = options.fileState ? { fileState: options.fileState } : {};
+  const preview = options.diffPreviewLines !== undefined ? { diffPreviewLines: options.diffPreviewLines } : {};
+  const anchors = options.editAnchors === true ? { anchors: true } : {};
   return [
     createReadTool({
       cwd,
       outputsDir,
       ...state,
+      ...anchors,
       ...(options.maxImageBytes !== undefined ? { maxImageBytes: options.maxImageBytes } : {}),
     }),
-    createWriteTool({ cwd, ...state }),
-    createEditTool({ cwd, ...state }),
+    createWriteTool({ cwd, ...state, ...preview }),
+    createEditTool({ cwd, ...state, ...preview, ...anchors }),
   ];
 }
 
 export function createTools(options: CreateToolsOptions): Tool[] {
   const { cwd, outputsDir } = options;
   const todoSeed = options.resumeMessages ? todoEntriesFromMessages(options.resumeMessages) : undefined;
-  return [
+  const tools: Tool[] = [
     ...createFileTools(options),
     createBashTool({ cwd, outputsDir, ...options.bash, baseEnv: options.baseEnv }),
-    createGrepTool({ cwd }),
+    createGrepTool({ cwd, ...(options.searchBackend ? { backend: options.searchBackend } : {}) }),
     createGlobTool({ cwd }),
     createLsTool({ cwd }),
     createTodoTool({ store: new TodoStore(todoSeed) }),
   ];
+  if (options.bash?.jobManager) tools.push(createJobTool(options.bash.jobManager));
+  return tools;
 }
+
+export { createApplyPatchTool } from "./apply-patch";
+export { createJobManager, createJobTool, type JobManager, type JobStatus } from "./jobs";
+export { createWebFetchTool, type WebFetchOptions } from "./web-fetch";
+export { createWebSearchTool, type WebSearchOptions } from "./web-search";
+export { buildUnifiedDiff, type UnifiedDiffResult } from "./unified-diff";
+export { extractOutline, formatOutlineFooter, type OutlineSymbol } from "./outline";
 
 export { ASK_USER_TOOL, createAskUserTool, MAX_ASK_USER_OPTIONS } from "./ask-user";
 export { isShFallback, resolveShell, SH_FALLBACK_WARNING, ShellNotFoundError } from "./shell";

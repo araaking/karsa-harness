@@ -87,7 +87,7 @@ function toInput(
 }
 
 export interface LoadMcpOptions {
-  config: Pick<Config, "mcp">;
+  config: Pick<Config, "mcp"> & Partial<Pick<Config, "security">>;
   cwd: string;
   /** The Karsa home. Needed to connect (`cwd = "home"`, untrusted folders); listing names works without. */
   home?: string;
@@ -175,5 +175,8 @@ export async function connectConfiguredMcpServers(
     capText: createMcpTextCap(() => opts.outputsDir),
     ...(opts.maxImageBytes !== undefined ? { maxImageBytes: opts.maxImageBytes } : {}),
     ...(opts.takenNames !== undefined ? { takenNames: opts.takenNames } : {}),
+    ...(opts.config.mcp?.deferred !== undefined ? { deferred: opts.config.mcp.deferred } : {}),
+    ...(opts.config.mcp?.deferredThreshold !== undefined ? { deferredThreshold: opts.config.mcp.deferredThreshold } : {}),
+    injectionScan: opts.config.security?.injectionScan === "warn",
   });
 }

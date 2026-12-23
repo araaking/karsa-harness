@@ -1,6 +1,7 @@
 export { buildSystemPrompt } from "./system";
 export { createEnvironmentProvider, findGitRoot, findTrustRoot, type EnvironmentOptions } from "./environment";
 export {
+  createNestedInstructionsHook,
   createProjectInstructionsProvider,
   findProjectInstructions,
   projectInstructionFiles,

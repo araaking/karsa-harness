@@ -1,12 +1,42 @@
 // The tool calls of one turn: validation, the permission gate, execution and the result each call gets.
 
-import type { ToolCallContent, ToolMessage } from "../llm/types";
+import type { Content, ToolCallContent, ToolMessage } from "../llm/types";
 import { errorMessage } from "../shared/errors";
 import { declaredArgNames, repairArgs, suggestToolName, unknownArgNames } from "./args-repair";
-import type { GateDecision } from "./hooks";
+import type { GateDecision, ToolCallInfo } from "./hooks";
 import { ABORTED, INTERRUPTED_TEXT, isPlainObject, textResult, type LoopEnv } from "./loop-env";
 import { UNKNOWN_TOOL_DETAILS } from "./loop-guard";
 import type { Tool, ToolResult } from "./types";
+
+function redactContent(env: LoopEnv, toolName: string, content: Content[]): Content[] {
+  const redactor = env.redactor;
+  if (!redactor) return content;
+  // Patterns are skipped for `read` so the model's subsequent `edit` matches exact file content.
+  const mask = toolName === "read" ? redactor.redactValuesOnly : redactor.redact;
+  return content.map((c) => (c.type === "text" ? { ...c, text: mask(c.text) } : c));
+}
+
+function redactResult(env: LoopEnv, toolName: string, result: ToolResult): ToolResult {
+  if (!env.redactor) return result;
+  return { ...result, content: redactContent(env, toolName, result.content) };
+}
+
+function redactPartial(env: LoopEnv, toolName: string, partial: unknown): unknown {
+  const redactor = env.redactor;
+  if (!redactor || toolName === "read") return partial;
+  if (typeof partial === "string") return redactor.redact(partial);
+  if (isPlainObject(partial) && Array.isArray(partial.content)) {
+    return {
+      ...partial,
+      content: (partial.content as unknown[]).map((c) =>
+        isPlainObject(c) && c.type === "text" && typeof c.text === "string"
+          ? { ...c, text: redactor.redact(c.text) }
+          : c,
+      ),
+    };
+  }
+  return partial;
+}
 
 /**
  * Feeds one finished call to the loop guard and applies its verdict to the result: a reminder is
@@ -160,12 +190,31 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
         describe = undefined;
       }
     }
+    let resources: ReturnType<NonNullable<Tool["resources"]>> | undefined;
+    if (tool.resources) {
+      try {
+        resources = tool.resources(args);
+      } catch {
+        resources = undefined;
+      }
+    }
+    const preview = tool.preview ? (sig?: AbortSignal) => tool.preview!(args, sig) : undefined;
+    const waitStarted = env.now();
     try {
-      const info = { id: call.id, name: call.name, args, ...(describe ? { describe } : {}) };
+      const info: ToolCallInfo = {
+        id: call.id,
+        name: call.name,
+        args,
+        ...(describe ? { describe } : {}),
+        ...(resources && resources.length > 0 ? { resources } : {}),
+        ...(preview ? { preview } : {}),
+      };
       const raced = await Promise.race([gate(info, env.signal), env.aborted]);
+      env.pausedMs = (env.pausedMs ?? 0) + Math.max(0, env.now() - waitStarted);
       if (raced === ABORTED) return { ready: false, result: interrupted() };
       decision = raced;
     } catch (err) {
+      env.pausedMs = (env.pausedMs ?? 0) + Math.max(0, env.now() - waitStarted);
       env.internalError(err);
       decision = {
         decision: "deny",
@@ -184,13 +233,13 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
     ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
   });
   if (decision.decision === "deny") {
-    return {
-      ready: false,
-      result: textResult(
-        `Permission denied: ${decision.reason ?? "no reason given"}. Do not retry the same call; choose a different approach or ask the user.`,
-        true,
-      ),
-    };
+    if (decision.source === "user") env.userDeclinedInPrompt = true;
+    const hasUserNote =
+      typeof decision.reason === "string" && decision.reason.startsWith("the user rejected this call:");
+    const text = hasUserNote
+      ? `Permission denied: ${decision.reason}`
+      : `Permission denied: ${decision.reason ?? "no reason given"}. Do not retry the same call; choose a different approach or ask the user.`;
+    return { ready: false, result: textResult(text, true) };
   }
   if (env.signal.aborted) return { ready: false, result: interrupted() };
   return { ready: true, tool, call: effective, repairs: fixed.repairs, unknownArgs };
@@ -206,8 +255,9 @@ async function executePrepared(env: LoopEnv, call: ToolCallContent, tool: Tool):
   let updates: Promise<void> = Promise.resolve();
   const onUpdate = (partial: unknown): void => {
     if (settled) return;
+    const safePartial = redactPartial(env, call.name, partial);
     updates = updates.then(() =>
-      env.emit({ type: "tool_execution_update", toolCallId: call.id, toolName: call.name, partialResult: partial }),
+      env.emit({ type: "tool_execution_update", toolCallId: call.id, toolName: call.name, partialResult: safePartial }),
     );
   };
   const run = (async () => tool.execute(call.id, call.args, env.signal, onUpdate))().then(
@@ -219,11 +269,12 @@ async function executePrepared(env: LoopEnv, call: ToolCallContent, tool: Tool):
   await updates;
   if (outcome === ABORTED) return interrupted();
   if (outcome.kind === "err") {
-    return env.signal.aborted ? interrupted() : textResult(errorMessage(outcome.error), true);
+    return env.signal.aborted ? interrupted() : redactResult(env, call.name, textResult(errorMessage(outcome.error), true));
   }
   const value = outcome.value;
   if (!isToolResult(value)) return textResult(`Tool ${call.name} returned an invalid result.`, true);
-  return value;
+  // Redact immediately after execution, for BOTH success and error results.
+  return redactResult(env, call.name, value);
 }
 
 /** Content blocks are checked once, here: a malformed one in the history would break every later request. */
@@ -281,39 +332,116 @@ export async function evaluateCall(env: LoopEnv, call: ToolCallContent): Promise
   return applyLoopGuard(env, call, annotateResult(prepared, await applyAfterToolCall(env, prepared.call, executed)));
 }
 
+const EXCLUSIVE_ALWAYS = new Set(["ask_user", "todo"]);
+
+function callConcurrencyOf(tool: Tool | undefined, args: unknown): "shared" | "exclusive" {
+  if (!tool || EXCLUSIVE_ALWAYS.has(tool.name)) return "exclusive";
+  if (tool.concurrency) {
+    try {
+      return tool.concurrency(args);
+    } catch {
+      return "exclusive";
+    }
+  }
+  return tool.readOnly === true ? "shared" : "exclusive";
+}
+
 /**
- * Parallel execution for one turn: gates are asked one by one in call order (the user never
- * sees overlapping questions), then the approved calls run concurrently. Results are returned
- * in call order; their `tool` messages land in history in completion order, which both APIs
- * accept because each result carries its call id.
+ * Splits a turn's prepared calls into execution batches:
+ * - `serial`: one call per batch.
+ * - `all`: parallel chunks up to `maxParallel`.
+ * - `safe`: consecutive `shared` (read-only, non-exclusive) calls run in parallel chunks;
+ *   every other call is a barrier that waits for earlier calls and blocks later ones.
  */
-export async function processCallsParallel(env: LoopEnv, calls: ToolCallContent[]): Promise<ToolResult[]> {
+export function partitionToolBatches<T extends { call: ToolCallContent; prepared: Extract<PreparedCall, { ready: true }> }>(
+  items: readonly T[],
+  mode: "serial" | "safe" | "all",
+  maxParallel = 8,
+): T[][] {
+  const cap = Math.max(1, maxParallel);
+  if (mode === "serial") return items.map((item) => [item]);
+  if (mode === "all") {
+    const chunks: T[][] = [];
+    for (let i = 0; i < items.length; i += cap) chunks.push(items.slice(i, i + cap));
+    return chunks;
+  }
+  const batches: T[][] = [];
+  let current: T[] = [];
+  for (const item of items) {
+    if (callConcurrencyOf(item.prepared.tool, item.prepared.call.args) === "shared") {
+      current.push(item);
+      if (current.length >= cap) {
+        batches.push(current);
+        current = [];
+      }
+    } else {
+      if (current.length > 0) {
+        batches.push(current);
+        current = [];
+      }
+      batches.push([item]);
+    }
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+/**
+ * Barrier-aware parallel execution for one turn: gates are asked sequentially in call order first,
+ * then approved calls execute in barrier batches respecting `mode` and `maxParallel`.
+ * Log entries and returned results preserve call order.
+ */
+export async function processCallsParallel(
+  env: LoopEnv,
+  calls: ToolCallContent[],
+  mode: "serial" | "safe" | "all" = "all",
+  maxParallel = 8,
+): Promise<ToolResult[]> {
   const results: ToolResult[] = new Array(calls.length) as ToolResult[];
+  const deniedByIndex = new Map<number, ToolResult>();
   const pending: { index: number; call: ToolCallContent; prepared: Extract<PreparedCall, { ready: true }> }[] = [];
+
   for (let i = 0; i < calls.length; i++) {
     const call = calls[i]!;
     if (env.signal.aborted) {
-      results[i] = await processCall(env, call, async () => textResult(INTERRUPTED_TEXT, true));
+      deniedByIndex.set(i, textResult(INTERRUPTED_TEXT, true));
       continue;
     }
     const prepared = await prepareCall(env, call);
     if (!prepared.ready) {
-      results[i] = await processCall(env, call, async () => applyLoopGuard(env, call, prepared.result));
+      deniedByIndex.set(i, applyLoopGuard(env, call, prepared.result));
     } else {
       pending.push({ index: i, call, prepared });
     }
   }
-  await Promise.all(
-    pending.map(async (p) => {
-      results[p.index] = await processCall(env, p.call, async () => {
-        const executed = annotateResult(
-          p.prepared,
-          await applyAfterToolCall(env, p.prepared.call, await executePrepared(env, p.prepared.call, p.prepared.tool)),
-        );
-        // Observed as each call finishes (the result must be final before its message is logged).
-        return applyLoopGuard(env, p.call, executed);
-      });
-    }),
-  );
+
+  const executedByIndex = new Map<number, ToolResult>();
+  const batches = partitionToolBatches(pending, mode, maxParallel);
+  for (const batch of batches) {
+    if (batch.length === 1) {
+      const p = batch[0]!;
+      const executed = annotateResult(
+        p.prepared,
+        await applyAfterToolCall(env, p.prepared.call, await executePrepared(env, p.prepared.call, p.prepared.tool)),
+      );
+      executedByIndex.set(p.index, applyLoopGuard(env, p.call, executed));
+    } else {
+      await Promise.all(
+        batch.map(async (p) => {
+          const executed = annotateResult(
+            p.prepared,
+            await applyAfterToolCall(env, p.prepared.call, await executePrepared(env, p.prepared.call, p.prepared.tool)),
+          );
+          executedByIndex.set(p.index, applyLoopGuard(env, p.call, executed));
+        }),
+      );
+    }
+  }
+
+  for (let i = 0; i < calls.length; i++) {
+    const call = calls[i]!;
+    const finalResult = deniedByIndex.get(i) ?? executedByIndex.get(i) ?? textResult(INTERRUPTED_TEXT, true);
+    results[i] = await processCall(env, call, async () => finalResult);
+  }
   return results;
 }

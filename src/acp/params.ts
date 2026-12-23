@@ -2,18 +2,15 @@
 // (-32602) with a clear message, never a crash. Unknown extra fields and `_meta` are ignored.
 
 import { isAbsolute } from "node:path";
+import { isRecord } from "../shared/is-record";
 import { invalidParams } from "./jsonrpc";
 
 export type Params = Record<string, unknown>;
 
-function isObject(v: unknown): v is Params {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 /** `params` of a request: absent or null counts as `{}`; anything but an object is an error. */
 export function asParams(params: unknown): Params {
   if (params === undefined || params === null) return {};
-  if (!isObject(params)) throw invalidParams("params must be a JSON object.");
+  if (!isRecord(params)) throw invalidParams("params must be a JSON object.");
   return params;
 }
 
@@ -65,7 +62,7 @@ function parseEnv(v: unknown, what: string): Record<string, string> {
   if (!Array.isArray(v)) throw invalidParams(`${what} must be an array of {name, value}.`);
   const out: Record<string, string> = {};
   for (const item of v) {
-    if (!isObject(item) || typeof item.name !== "string" || typeof item.value !== "string") {
+    if (!isRecord(item) || typeof item.name !== "string" || typeof item.value !== "string") {
       throw invalidParams(`${what} entries must be objects with string name and value.`);
     }
     out[item.name] = item.value;
@@ -78,7 +75,7 @@ export function parseMcpServers(v: unknown): McpServerSpec[] {
   if (v === undefined || v === null) return [];
   if (!Array.isArray(v)) throw invalidParams("mcpServers must be an array.");
   return v.map((raw, i): McpServerSpec => {
-    if (!isObject(raw)) throw invalidParams(`mcpServers[${i}] must be an object.`);
+    if (!isRecord(raw)) throw invalidParams(`mcpServers[${i}] must be an object.`);
     const name = raw.name;
     if (typeof name !== "string" || name === "") throw invalidParams(`mcpServers[${i}].name is required.`);
     const type = raw.type;
@@ -119,7 +116,7 @@ export function encodeCursor(offset: number): string {
 export function decodeCursor(cursor: string): number {
   try {
     const parsed: unknown = JSON.parse(atob(cursor));
-    const o = isObject(parsed) ? parsed.o : undefined;
+    const o = isRecord(parsed) ? parsed.o : undefined;
     if (typeof o === "number" && Number.isInteger(o) && o >= 0) return o;
   } catch {
     // fall through

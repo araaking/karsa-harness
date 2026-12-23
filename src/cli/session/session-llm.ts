@@ -18,6 +18,9 @@ export function buildVariantLlmConfig(
     baseUrl?: string;
     apiKeyEnv?: string;
     contextWindow?: number;
+    maxTokens?: number;
+    maxTokensParam?: Config["llm"]["maxTokensParam"];
+    effort?: Config["llm"]["effort"];
   },
 ): Config["llm"] {
   const provider = over.provider ?? primary.provider;
@@ -27,6 +30,10 @@ export function buildVariantLlmConfig(
   const baseUrl = over.baseUrl !== undefined ? over.baseUrl : sameProvider ? primary.baseUrl : undefined;
   const contextWindow =
     over.contextWindow !== undefined ? over.contextWindow : sameModel ? primary.contextWindow : undefined;
+  const maxTokens = over.maxTokens !== undefined ? over.maxTokens : sameModel ? primary.maxTokens : undefined;
+  const maxTokensParam =
+    over.maxTokensParam !== undefined ? over.maxTokensParam : sameModel ? primary.maxTokensParam : undefined;
+  const effort = over.effort !== undefined ? over.effort : sameModel ? primary.effort : undefined;
   const out: Config["llm"] = {
     ...primary,
     provider,
@@ -37,6 +44,12 @@ export function buildVariantLlmConfig(
   else delete out.baseUrl;
   if (contextWindow !== undefined) out.contextWindow = contextWindow;
   else delete out.contextWindow;
+  if (maxTokens !== undefined) out.maxTokens = maxTokens;
+  else delete out.maxTokens;
+  if (maxTokensParam !== undefined) out.maxTokensParam = maxTokensParam;
+  else delete out.maxTokensParam;
+  if (effort !== undefined) out.effort = effort;
+  else delete out.effort;
   return out;
 }
 
@@ -46,6 +59,12 @@ export interface LlmChainInputs {
   apiKey: string;
   /** Opaque per-session id sent as `x-session-affinity` to Vercel AI Gateway for cache locality. */
   sessionAffinity?: string;
+  /** Karsa home directory for opt-in HTTP tracing (`<home>/traces/<sessionId>.jsonl`, F1-14). */
+  home?: string;
+  /** Session identifier for opt-in HTTP tracing (F1-14). */
+  sessionId?: string;
+  /** Optional extra redactor chained before built-in secret/value redaction on trace lines. */
+  redact?: (text: string) => string;
   onWarning: (message: string) => void;
 }
 
@@ -63,11 +82,19 @@ export interface LlmChain {
 
 /** The primary client plus configured fallbacks; a fallback whose key variable is unset is skipped with a warning. */
 export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
-  const { config, deps, apiKey, onWarning, sessionAffinity } = inputs;
+  const { config, deps, apiKey, onWarning, sessionAffinity, home, sessionId, redact } = inputs;
+  const trace = config.debug?.trace;
+  const extra = {
+    ...(sessionAffinity ? { sessionAffinity } : {}),
+    ...(trace !== undefined ? { trace } : {}),
+    ...(home !== undefined ? { home } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    env: deps.env,
+    ...(redact ? { redact } : {}),
+  };
   const buildClient =
     deps.createLlmClient ??
-    ((llm: Config["llm"], key: string) =>
-      buildLlmClient(llm, key, undefined, sessionAffinity ? { sessionAffinity } : undefined));
+    ((llm: Config["llm"], key: string) => buildLlmClient(llm, key, undefined, extra));
   const primary: LlmClient = buildClient(config.llm, apiKey);
   const fallbackEntries: FallbackEntry[] = [];
   if (config.llm.fallbacks !== undefined && config.llm.fallbacks.length > 0) {
@@ -85,6 +112,9 @@ export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
             model: fb.model,
             apiKeyEnv: keyEnv,
             ...(fb.baseUrl !== undefined ? { baseUrl: fb.baseUrl } : {}),
+            ...(fb.maxTokens !== undefined ? { maxTokens: fb.maxTokens } : {}),
+            ...(fb.maxTokensParam !== undefined ? { maxTokensParam: fb.maxTokensParam } : {}),
+            ...(fb.effort !== undefined ? { effort: fb.effort } : {}),
           }),
           key,
         ),

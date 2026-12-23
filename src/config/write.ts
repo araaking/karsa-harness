@@ -35,6 +35,9 @@ export function toToml(config: Config): Table {
       const entry: Table = { provider: f.provider, model: f.model };
       if (f.baseUrl !== undefined) entry.base_url = f.baseUrl;
       if (f.apiKeyEnv !== undefined) entry.api_key_env = f.apiKeyEnv;
+      if (f.maxTokens !== undefined) entry.max_tokens = f.maxTokens;
+      if (f.maxTokensParam !== undefined) entry.max_tokens_param = f.maxTokensParam;
+      if (f.effort !== undefined) entry.effort = f.effort;
       return entry;
     });
   }
@@ -44,6 +47,13 @@ export function toToml(config: Config): Table {
   if (config.limits.maxCostUsdPerDay !== undefined) limits.max_cost_usd_per_day = config.limits.maxCostUsdPerDay;
   if (config.limits.maxCostUsdPerMonth !== undefined) limits.max_cost_usd_per_month = config.limits.maxCostUsdPerMonth;
   if (config.limits.parallelTools !== undefined) limits.parallel_tools = config.limits.parallelTools;
+  if (config.limits.toolConcurrency !== undefined) limits.tool_concurrency = config.limits.toolConcurrency;
+  if (config.limits.maxParallel !== undefined) limits.max_parallel = config.limits.maxParallel;
+  if (config.limits.lengthContinuations !== undefined) limits.length_continuations = config.limits.lengthContinuations;
+  if (config.limits.repetitionGuard !== undefined) limits.repetition_guard = config.limits.repetitionGuard;
+  if (config.limits.maxWallS !== undefined) limits.max_wall_s = config.limits.maxWallS;
+  if (config.limits.maxTotalTokens !== undefined) limits.max_total_tokens = config.limits.maxTotalTokens;
+  if (config.limits.wrapUpAt !== undefined) limits.wrap_up_at = config.limits.wrapUpAt;
   if (config.limits.loopGuard !== undefined) limits.loop_guard = config.limits.loopGuard;
 
   const bash: Table = {};
@@ -52,14 +62,21 @@ export function toToml(config: Config): Table {
   bash.max_timeout_s = config.bash.maxTimeoutS;
   bash.env_passthrough = config.bash.envPassthrough;
   if (!config.bash.condense) bash.condense = false;
+  if (config.bash.background !== undefined) bash.background = config.bash.background;
+  if (config.bash.promoteOnTimeout !== undefined) bash.promote_on_timeout = config.bash.promoteOnTimeout;
+  if (config.bash.maxJobs !== undefined) bash.max_jobs = config.bash.maxJobs;
+  if (config.bash.ringKb !== undefined) bash.ring_kb = config.bash.ringKb;
 
   const memory: Table = { provider: config.memory.provider };
+  if (config.memory.upkeep !== undefined) memory.upkeep = config.memory.upkeep;
   for (const [name, settings] of Object.entries(config.memory.settings)) memory[name] = settings;
 
   const out: Table = { llm: llmTable, limits, bash, memory };
   const instructions: Table = {};
   if (config.instructions.files.join("\0") !== DEFAULT_INSTRUCTIONS.files.join("\0")) instructions.files = config.instructions.files;
   if (config.instructions.maxChars !== DEFAULT_INSTRUCTIONS.maxChars) instructions.max_chars = config.instructions.maxChars;
+  if (config.instructions.user !== undefined) instructions.user = config.instructions.user;
+  if (config.instructions.nested !== undefined) instructions.nested = config.instructions.nested;
   if (Object.keys(instructions).length > 0) out.instructions = instructions;
   if (config.notify !== undefined) {
     const n = config.notify;
@@ -70,9 +87,12 @@ export function toToml(config: Config): Table {
     };
   }
   const hasDefaultMode = config.permissions.defaultMode !== undefined && config.permissions.defaultMode !== "ask";
-  if (config.permissions.rules.length > 0 || hasDefaultMode) {
+  const hasPermExtras = config.permissions.diffPreview !== undefined || config.permissions.diffPreviewLines !== undefined;
+  if (config.permissions.rules.length > 0 || hasDefaultMode || hasPermExtras) {
     const perm: Table = {};
     if (hasDefaultMode) perm.default_mode = config.permissions.defaultMode;
+    if (config.permissions.diffPreview !== undefined) perm.diff_preview = config.permissions.diffPreview;
+    if (config.permissions.diffPreviewLines !== undefined) perm.diff_preview_lines = config.permissions.diffPreviewLines;
     if (config.permissions.rules.length > 0) perm.rules = config.permissions.rules.map((r) => ({ ...r }));
     out.permissions = perm;
   }
@@ -103,6 +123,7 @@ export function toToml(config: Config): Table {
   if (r.curatorInterval !== undefined) review.curator_interval = r.curatorInterval;
   if (r.fallback !== undefined) review.fallback = r.fallback;
   if (r.autoAcceptSkills !== d.autoAcceptSkills) review.auto_accept_skills = r.autoAcceptSkills;
+  if (r.memoryFlush !== undefined) review.memory_flush = r.memoryFlush;
   if (Object.keys(review).length > 0) out.review = review;
   // Optional sections: written (possibly empty) whenever the object is present, so a config
   // that carries one round-trips; absent stays absent.
@@ -136,6 +157,17 @@ export function toToml(config: Config): Table {
     if (s.model !== undefined) t.model = s.model;
     if (s.fallback !== undefined) t.fallback = s.fallback;
     if (s.maxTurns !== DEFAULT_SUBAGENT.maxTurns) t.max_turns = s.maxTurns;
+    if (s.denyTools !== undefined && s.denyTools.length > 0) t.deny_tools = s.denyTools;
+    if (s.maxResultChars !== undefined) t.max_result_chars = s.maxResultChars;
+    if (s.persist !== undefined) t.persist = s.persist;
+    if (s.maxResumes !== undefined) t.max_resumes = s.maxResumes;
+    if (s.maxRunning !== undefined) t.max_running = s.maxRunning;
+    if (s.maxQueued !== undefined) t.max_queued = s.maxQueued;
+    if (s.background !== undefined) t.background = s.background;
+    if (s.maxWakes !== undefined) t.max_wakes = s.maxWakes;
+    if (s.stallIdleS !== undefined) t.stall_idle_s = s.stallIdleS;
+    if (s.stallToolS !== undefined) t.stall_tool_s = s.stallToolS;
+    if (s.timeoutS !== undefined) t.timeout_s = s.timeoutS;
     out.subagent = t;
   }
   if (config.telegram !== undefined) {
@@ -146,16 +178,29 @@ export function toToml(config: Config): Table {
       t.allowed_user_ids = config.telegram.allowedUserIds;
     }
     if (config.telegram.cwd !== undefined) t.cwd = config.telegram.cwd;
+    if (config.telegram.pairing !== undefined) t.pairing = config.telegram.pairing;
+    if (config.telegram.acceptMedia !== undefined) t.accept_media = config.telegram.acceptMedia;
+    if (config.telegram.maxFileMb !== undefined) t.max_file_mb = config.telegram.maxFileMb;
     out.telegram = t;
   }
   if (config.verify !== undefined) {
     const t: Table = {};
     if (config.verify.command !== undefined) t.command = config.verify.command;
     if (config.verify.timeoutS !== undefined) t.timeout_s = config.verify.timeoutS;
+    if (config.verify.rules !== undefined && config.verify.rules.length > 0) {
+      t.rules = config.verify.rules.map((vr) => ({
+        glob: vr.glob,
+        command: vr.command,
+        kind: vr.kind,
+        ...(vr.timeoutS !== undefined ? { timeout_s: vr.timeoutS } : {}),
+      }));
+    }
     out.verify = t;
   }
   if (config.mcp !== undefined) {
     const t: Table = { enabled: config.mcp.enabled };
+    if (config.mcp.deferred !== undefined) t.deferred = config.mcp.deferred;
+    if (config.mcp.deferredThreshold !== undefined) t.deferred_threshold = config.mcp.deferredThreshold;
     const servers: Table = {};
     for (const [name, s] of Object.entries(config.mcp.servers)) {
       const entry: Table = {};
@@ -172,6 +217,68 @@ export function toToml(config: Config): Table {
     }
     if (Object.keys(servers).length > 0) t.servers = servers;
     out.mcp = t;
+  }
+  if (config.modes !== undefined && Object.keys(config.modes).length > 0) {
+    const modes: Table = {};
+    for (const [name, m] of Object.entries(config.modes)) {
+      const entry: Table = {};
+      if (m.groups !== undefined) entry.groups = m.groups;
+      if (m.editGlobs !== undefined) entry.edit_globs = m.editGlobs;
+      if (m.model !== undefined) entry.model = m.model;
+      if (m.prompt !== undefined) entry.prompt = m.prompt;
+      if (m.maxTurns !== undefined) entry.max_turns = m.maxTurns;
+      modes[name] = entry;
+    }
+    out.modes = modes;
+  }
+  if (config.models !== undefined) {
+    const t: Table = {};
+    if (config.models.fast !== undefined) t.fast = config.models.fast;
+    if (config.models.strong !== undefined) t.strong = config.models.strong;
+    out.models = t;
+  }
+  if (config.stopGate !== undefined) {
+    out.stop_gate = { todos: config.stopGate.todos, verify: config.stopGate.verify, max_nudges: config.stopGate.maxNudges };
+  }
+  if (config.security !== undefined) {
+    out.security = { redact: config.security.redact, injection_scan: config.security.injectionScan };
+  }
+  if (config.debug !== undefined) out.debug = { trace: config.debug.trace };
+  if (config.search !== undefined) out.search = { backend: config.search.backend };
+  if (config.sessions !== undefined) {
+    out.sessions = { retention_days: config.sessions.retentionDays, max_spill_mb: config.sessions.maxSpillMb };
+  }
+  if (config.checkpoints !== undefined) {
+    out.checkpoints = { surfaces: config.checkpoints.surfaces, max_untracked_mb: config.checkpoints.maxUntrackedMb };
+  }
+  if (config.sandbox !== undefined) {
+    out.sandbox = { mode: config.sandbox.mode, network: config.sandbox.network, extra_writable: config.sandbox.extraWritable };
+  }
+  if (config.web !== undefined) {
+    const t: Table = { enabled: config.web.enabled, max_chars: config.web.maxChars, search: config.web.search };
+    if (config.web.searchUrl !== undefined) t.search_url = config.web.searchUrl;
+    if (config.web.apiKeyEnv !== undefined) t.api_key_env = config.web.apiKeyEnv;
+    out.web = t;
+  }
+  if (config.edit !== undefined) {
+    out.edit = { anchors: config.edit.anchors, patch_models: config.edit.patchModels };
+  }
+  if (config.hooks !== undefined && config.hooks.length > 0) {
+    out.hooks = config.hooks.map((h) => ({
+      event: h.event,
+      ...(h.match !== undefined ? { match: h.match } : {}),
+      command: h.command,
+      timeout_s: h.timeoutS,
+      fail_closed: h.failClosed,
+      rewake: h.rewake,
+    }));
+  }
+  if (config.schedule !== undefined) {
+    out.schedule = {
+      enabled: config.schedule.enabled,
+      max_runs_per_day: config.schedule.maxRunsPerDay,
+      ...(config.schedule.jobs.length > 0 ? { jobs: config.schedule.jobs.map((j) => ({ ...j })) } : {}),
+    };
   }
   return out;
 }

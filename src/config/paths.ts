@@ -26,7 +26,47 @@ export function trustPath(home: string): string {
   return join(home, "trust.json");
 }
 
-/** `<home>/checkpoints/<sessionId>/`: shadow-git checkpoint repos (one per session). */
+export function worktreesDir(home: string): string {
+  return join(home, "worktrees");
+}
+
+export function tracesDir(home: string): string {
+  return join(home, "traces");
+}
+
+export function estopPath(home: string): string {
+  return join(home, "estop.json");
+}
+
+export function pairingPath(home: string): string {
+  return join(home, "telegram-pairing.json");
+}
+
+export function scheduleStatePath(home: string): string {
+  return join(home, "schedule-state.json");
+}
+
+export function heartbeatPath(home: string): string {
+  return join(home, "HEARTBEAT.md");
+}
+
+export function userAgentsDir(home: string): string {
+  return join(home, "agents");
+}
+
+export function userInstructionsPath(home: string): string {
+  return join(home, "AGENTS.md");
+}
+
+export function projectAgentsDir(cwd: string): string {
+  return join(cwd, ".agents", "agents");
+}
+
+export function subagentsDir(dir: string): string {
+  return join(dir, "subagents");
+}
+
+/** `<home>/checkpoints/<sessionId>/`: shadow-git checkpoint repos (or `<hash(worktree)>/` in F2-02). */
 export function checkpointsDir(home: string): string {
   return join(home, "checkpoints");
 }

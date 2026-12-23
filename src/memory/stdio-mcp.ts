@@ -2,10 +2,8 @@
 // the server (or what it started) behind. The SDK is loaded only when a server is really started.
 
 import type { Client } from "@modelcontextprotocol/client";
-import { errorMessage } from "../shared/errors";
-import { treeCloser } from "../shared/process-tree";
+import { DEFAULT_STDIO_SHUTDOWN_GRACE_MS, openManagedMcpClient } from "../shared/stdio-mcp";
 
-const SHUTDOWN_GRACE_MS = 2_000;
 const STDERR_TAIL_CHARS = 2_000;
 
 export interface StdioMcpOptions {
@@ -28,30 +26,23 @@ export interface StdioMcp {
 export async function openStdioMcp(options: StdioMcpOptions): Promise<StdioMcp> {
   const { Client } = await import("@modelcontextprotocol/client");
   const { StdioClientTransport } = await import("@modelcontextprotocol/client/stdio");
-  const transport = new StdioClientTransport({
-    command: options.command,
-    args: options.args,
-    cwd: options.cwd,
-    env: options.env,
-    stderr: "pipe",
-  });
-  let stderrTail = "";
-  transport.stderr?.on("data", (d: Buffer | string) => {
-    stderrTail = (stderrTail + d.toString()).slice(-STDERR_TAIL_CHARS);
-  });
-  const client = new Client({ name: "karsa", version: "0.4.0" });
-
-  const close = treeCloser(transport, () => client.close(), SHUTDOWN_GRACE_MS);
-
-  try {
-    await client.connect(transport, { timeout: options.startTimeoutMs });
+  const result = await openManagedMcpClient({
+    startTimeoutMs: options.startTimeoutMs,
+    shutdownGraceMs: DEFAULT_STDIO_SHUTDOWN_GRACE_MS,
+    stderrTailChars: STDERR_TAIL_CHARS,
+    createTransport: () => {
+      const transport = new StdioClientTransport({
+        command: options.command,
+        args: options.args,
+        cwd: options.cwd,
+        env: options.env,
+        stderr: "pipe",
+      });
+      return { transport, child: transport };
+    },
+    createClient: () => new Client({ name: "karsa", version: "0.4.0" }),
     // No cursor: the client follows `nextCursor` page by page and returns every tool.
-    const listed = await client.listTools(undefined, { timeout: options.startTimeoutMs });
-    return { client, tools: listed.tools, close };
-  } catch (e) {
-    const tail = stderrTail.trim();
-    await close();
-    const msg = errorMessage(e);
-    throw new Error(tail ? `${msg}\n--- server stderr (last ${STDERR_TAIL_CHARS} chars) ---\n${tail}` : msg);
-  }
+    afterConnect: (client) => client.listTools(undefined, { timeout: options.startTimeoutMs }),
+  });
+  return { client: result.client, tools: result.value.tools, close: result.close };
 }

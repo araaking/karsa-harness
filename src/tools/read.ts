@@ -6,6 +6,7 @@ import { hashContent, type FileStateStore } from "../core/file-state";
 import { MAX_IMAGE_BYTES_DEFAULT, sniffImageBytes, sniffImageKind } from "../core/images";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { MAX_BYTES, MAX_LINES, byteLength, sliceBytesStart, splitLines } from "./truncate";
+import { extractOutline, formatOutlineFooter } from "./outline";
 import { errnoCode, errorMessage } from "../shared/errors";
 import { errorResult, looksBinary, resolvePath, safeFileName, textResult, validate } from "./util";
 
@@ -99,6 +100,7 @@ export function createReadTool(options: {
   outputsDir?: string;
   fileState?: FileStateStore;
   maxImageBytes?: number;
+  anchors?: boolean;
 }): Tool {
   const maxImageBytes = options.maxImageBytes ?? MAX_IMAGE_BYTES_DEFAULT;
   return {
@@ -213,7 +215,15 @@ export function createReadTool(options: {
       const last = offset + out.length - 1;
       // A cut line was not shown whole, so it does not count as seen.
       remember(first, cutLine ? first - 1 : last);
-      let text = out.join("\n");
+      let text = options.anchors
+        ? out
+            .map((line, idx) => {
+              const ln = first + idx;
+              const h = createHash("sha1").update(line.replace(/\r$/, "")).digest("hex").slice(0, 4);
+              return `${ln}#${h}| ${line}`;
+            })
+            .join("\n")
+        : out.join("\n");
       const complete = first === 1 && last === total && !cutLine;
       // Cut by the line/byte caps (not by the caller's own limit): keep the whole file reachable, as bash does.
       let spillPath: string | undefined;
@@ -233,6 +243,10 @@ export function createReadTool(options: {
         text += spillPath
           ? `\n[showing lines ${first}-${last} of ${total}; full file: ${spillPath}; use offset/limit to read more]`
           : `\n[showing lines ${first}-${last} of ${total}; use offset/limit to read more]`;
+        if (whole) {
+          const outlineFooter = formatOutlineFooter(extractOutline(abs, whole.toString("utf8")));
+          if (outlineFooter) text += `\n${outlineFooter}`;
+        }
       }
       return textResult(text, {
         path: abs,

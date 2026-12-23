@@ -4,8 +4,9 @@
 // `subagent` tool itself, so delegation is one level deep.
 
 import { Type } from "@sinclair/typebox";
-import type { Tool, ToolDescription, ToolResult } from "../../core";
-import type { StopReason } from "../../core";
+import type { StopReason, Tool, ToolDescription, ToolResult } from "../../core";
+import type { ChildPool, PoolJob } from "./child-pool";
+import type { TaskNode } from "./task-graph";
 
 export const SUBAGENT_TOOL = "subagent";
 
@@ -14,16 +15,73 @@ export interface SubagentOutcome {
   modelCalls: number;
   costUsd: number | undefined;
   stopReason: StopReason;
+  resumeId?: string;
 }
 
-export type RunSubagent = (prompt: string, signal?: AbortSignal) => Promise<SubagentOutcome>;
+export interface SubagentCallOptions {
+  kind?: "general" | "explore";
+  resume?: string;
+  agent?: string;
+  isolation?: "worktree";
+  /** Run under an unattended permission gate (never block on interactive prompts). */
+  background?: boolean;
+  /** Attaches the running child's steer handle to the pool job. */
+  onSteer?: (steer: (text: string) => void) => void;
+}
+
+export interface SubagentToolOptions {
+  pool?: ChildPool;
+  allowBackground?: boolean;
+}
+
+export type RunSubagent = (prompt: string, signal?: AbortSignal, opts?: SubagentCallOptions) => Promise<SubagentOutcome>;
+
+const taskSchema = Type.Object({
+  id: Type.String({ minLength: 1, description: "Unique short identifier for this task within the batch." }),
+  prompt: Type.String({ minLength: 1, description: "Complete self-contained task prompt for this sub-agent." }),
+  after: Type.Optional(
+    Type.Array(Type.String({ minLength: 1 }), { description: "Task ids in this batch that must complete first." }),
+  ),
+  kind: Type.Optional(Type.Union([Type.Literal("general"), Type.Literal("explore")])),
+  agent: Type.Optional(Type.String({ description: "Optional markdown agent profile name." })),
+});
 
 const schema = Type.Object({
-  prompt: Type.String({
-    minLength: 1,
-    description:
-      "The complete task for the sub-agent, written as if to a colleague who sees none of this conversation: goal, relevant files/paths, and what the final answer must contain.",
-  }),
+  prompt: Type.Optional(
+    Type.String({
+      minLength: 1,
+      description:
+        "The complete task for a single sub-agent, written as if to a colleague who sees none of this conversation: goal, relevant files/paths, and what the final answer must contain. Omit when passing `tasks`.",
+    }),
+  ),
+  tasks: Type.Optional(
+    Type.Array(taskSchema, {
+      minItems: 1,
+      maxItems: 8,
+      description:
+        "Optional batch of up to 8 tasks (with optional `after` DAG dependencies) run through the child pool. Omit when passing `prompt`.",
+    }),
+  ),
+  background: Type.Optional(
+    Type.Boolean({
+      description:
+        "Run in the background and return immediately (requires [subagent] background = true). Manage with `subagent_status`.",
+    }),
+  ),
+  kind: Type.Optional(
+    Type.Union([Type.Literal("general"), Type.Literal("explore")], {
+      description: 'Child profile: "general" (default) or "explore" (read-only tools only, no bash/write/edit).',
+    }),
+  ),
+  resume: Type.Optional(
+    Type.String({ description: "Resume a previous persisted sub-agent of this session by its id." }),
+  ),
+  agent: Type.Optional(
+    Type.String({ description: "Optional markdown agent profile name." }),
+  ),
+  isolation: Type.Optional(
+    Type.Literal("worktree", { description: "Run writer child inside an isolated git worktree (returns diff, never auto-merges)." }),
+  ),
 });
 
 function firstLine(text: string, max = 100): string {
@@ -31,28 +89,178 @@ function firstLine(text: string, max = 100): string {
   return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
 }
 
-export function createSubagentTool(run: RunSubagent): Tool {
+function parseTaskNodes(raw: unknown): { ok: true; nodes: TaskNode[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { ok: false, error: "`tasks` must be a non-empty array of { id, prompt, after?, kind?, agent? }." };
+  }
+  const nodes: TaskNode[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      return { ok: false, error: `tasks[${i}] must be an object.` };
+    }
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    const prompt = typeof rec.prompt === "string" ? rec.prompt.trim() : "";
+    if (id === "" || prompt === "") {
+      return { ok: false, error: `tasks[${i}] needs non-empty string id and prompt.` };
+    }
+    let after: string[] | undefined;
+    if (rec.after !== undefined) {
+      if (!Array.isArray(rec.after) || rec.after.some((a) => typeof a !== "string" || a.trim() === "")) {
+        return { ok: false, error: `tasks[${i}].after must be an array of non-empty task ids.` };
+      }
+      after = (rec.after as string[]).map((a) => a.trim());
+    }
+    const kind = rec.kind === "explore" || rec.kind === "general" ? rec.kind : undefined;
+    const agent = typeof rec.agent === "string" && rec.agent.trim() !== "" ? rec.agent.trim() : undefined;
+    nodes.push({
+      id,
+      prompt,
+      ...(after && after.length > 0 ? { after } : {}),
+      ...(kind ? { kind } : {}),
+      ...(agent ? { agent } : {}),
+    });
+  }
+  return { ok: true, nodes };
+}
+
+function formatBatchJobs(jobs: readonly PoolJob[]): ToolResult {
+  const sections = jobs.map((j) => {
+    const body = j.result?.text || j.error || "(no output)";
+    const stop = j.result && j.result.stopReason !== "end_turn" ? `, stopped: ${j.result.stopReason}` : "";
+    return `### ${j.id} [${j.state}${stop}]\n${body}`;
+  });
+  const anyError = jobs.some((j) => j.state !== "completed" || (j.result !== undefined && j.result.stopReason !== "end_turn"));
+  return {
+    content: [{ type: "text", text: sections.join("\n\n") }],
+    details: {
+      jobs: jobs.map((j) => ({
+        id: j.id,
+        state: j.state,
+        costUsd: j.result?.costUsd,
+        stopReason: j.result?.stopReason,
+        ...(j.error ? { error: j.error } : {}),
+      })),
+    },
+    ...(anyError ? { isError: true } : {}),
+  };
+}
+
+export function createSubagentTool(run: RunSubagent, toolOpts: SubagentToolOptions = {}): Tool {
   return {
     name: SUBAGENT_TOOL,
     description:
-      "Delegate one self-contained task to a sub-agent with its own conversation, the same tools, and a bounded number of model calls. " +
-      "Use it for a well-defined chunk of work whose intermediate steps you do not need to watch (research a question, explore a folder, try an approach in isolation). " +
-      "The sub-agent sees only the prompt you give it, so include everything it needs. It returns its final answer as this tool's result.",
+      "Delegate one self-contained task (`prompt`) or a batch/DAG of up to 8 tasks (`tasks`) to sub-agents with their own conversations, isolated tools, and bounded model calls. " +
+      "Set `background: true` (when enabled in config) to launch asynchronously and manage via `subagent_status`. " +
+      "Each sub-agent sees only the prompt you give it, so include everything it needs.",
     parameters: schema,
     describe(params): ToolDescription {
-      const p = (typeof params === "object" && params !== null ? params : {}) as { prompt?: unknown };
+      const p = (typeof params === "object" && params !== null ? params : {}) as {
+        prompt?: unknown;
+        tasks?: unknown;
+        background?: unknown;
+      };
+      const bg = p.background === true ? " (background)" : "";
+      if (Array.isArray(p.tasks) && p.tasks.length > 0) {
+        const ids = p.tasks
+          .map((t) => (typeof t === "object" && t !== null && typeof (t as { id?: unknown }).id === "string" ? (t as { id: string }).id : "?"))
+          .join(", ");
+        return {
+          action: SUBAGENT_TOOL,
+          resource: firstLine(ids, 80),
+          summary: `Subagent batch (${p.tasks.length})${bg}: ${firstLine(ids, 80)}`,
+        };
+      }
       const prompt = typeof p.prompt === "string" ? p.prompt : "";
-      return { action: SUBAGENT_TOOL, resource: firstLine(prompt, 80), summary: `Subagent: ${firstLine(prompt)}` };
+      return { action: SUBAGENT_TOOL, resource: firstLine(prompt, 80), summary: `Subagent${bg}: ${firstLine(prompt)}` };
     },
     async execute(_id, params, signal): Promise<ToolResult> {
       const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, unknown>;
       const prompt = typeof p.prompt === "string" ? p.prompt.trim() : "";
+      const hasTasks = p.tasks !== undefined;
+      const background = p.background === true;
+      const hasResume = typeof p.resume === "string" && p.resume.trim() !== "";
+      const hasIsolation = p.isolation === "worktree";
+
+      if (background && !toolOpts.allowBackground) {
+        return {
+          content: [{ type: "text", text: "Background sub-agents are disabled. Enable `[subagent] background = true` in config." }],
+          isError: true,
+        };
+      }
+
+      if (hasTasks || background) {
+        if (hasTasks && prompt !== "") {
+          return { content: [{ type: "text", text: "Pass either `prompt` or `tasks`, not both." }], isError: true };
+        }
+        if (hasResume || hasIsolation) {
+          return {
+            content: [{ type: "text", text: "`resume` and `isolation` are only supported for single foreground `prompt` calls." }],
+            isError: true,
+          };
+        }
+        if (!toolOpts.pool) {
+          return { content: [{ type: "text", text: "The sub-agent pool is not available in this session." }], isError: true };
+        }
+        let nodes: TaskNode[];
+        if (hasTasks) {
+          const parsed = parseTaskNodes(p.tasks);
+          if (!parsed.ok) return { content: [{ type: "text", text: parsed.error }], isError: true };
+          nodes = parsed.nodes;
+        } else {
+          if (prompt === "") {
+            return { content: [{ type: "text", text: "The subagent needs either a prompt or a tasks array." }], isError: true };
+          }
+          nodes = [
+            {
+              id: "t1",
+              prompt,
+              ...(p.kind === "explore" || p.kind === "general" ? { kind: p.kind } : {}),
+              ...(typeof p.agent === "string" && p.agent.trim() !== "" ? { agent: p.agent.trim() } : {}),
+            },
+          ];
+        }
+        const submitted = toolOpts.pool.submit(nodes, { background });
+        if (!submitted.ok) return { content: [{ type: "text", text: submitted.error }], isError: true };
+        if (background) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Started ${submitted.ids.length} background sub-agent task(s): ${submitted.ids.join(", ")}. Use subagent_status (list/wait/steer/stop) to manage them.`,
+              },
+            ],
+            details: { ids: submitted.ids, background: true },
+          };
+        }
+        const onAbort = () => {
+          for (const id of submitted.ids) toolOpts.pool?.stop(id, { silent: true });
+        };
+        if (signal) {
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        }
+        try {
+          const done = await submitted.wait;
+          return formatBatchJobs(done);
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+        }
+      }
+
       if (prompt === "") {
-        return { content: [{ type: "text", text: "The subagent needs a prompt: the complete task to delegate." }], isError: true };
+        return { content: [{ type: "text", text: "The subagent needs a prompt (or a tasks array): the complete task to delegate." }], isError: true };
       }
       let outcome: SubagentOutcome;
+      const callOpts: SubagentCallOptions = {
+        ...(p.kind === "explore" || p.kind === "general" ? { kind: p.kind } : {}),
+        ...(hasResume ? { resume: (p.resume as string).trim() } : {}),
+        ...(typeof p.agent === "string" && p.agent.trim() !== "" ? { agent: p.agent.trim() } : {}),
+        ...(hasIsolation ? { isolation: "worktree" } : {}),
+      };
       try {
-        outcome = await run(prompt, signal);
+        outcome = await run(prompt, signal, callOpts);
       } catch (e) {
         return {
           content: [{ type: "text", text: `The subagent failed: ${e instanceof Error ? e.message : String(e)}` }],

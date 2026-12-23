@@ -51,6 +51,10 @@ export interface MemorySession {
   tools: Tool[];
   /** Optional hook run before compaction drops older messages (time-bounded by the caller). */
   flush?(dropped: Message[], signal: AbortSignal): Promise<void>;
+  /** Optional non-destructive memory upkeep pass (F2-12). */
+  maintain?(): Promise<string>;
+  /** Optional read-only listing of pending memory proposals for user review (F2-12). */
+  proposals?(): Promise<string>;
   onTurnEnd(snapshot: TurnSnapshot): Promise<void>;
   stop(): Promise<void>;
 }

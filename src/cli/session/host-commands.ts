@@ -1,13 +1,91 @@
 // The slash commands every front-end gets from its session host: nothing in them needs a terminal.
 // `/undo`, `/checkpoints` and `/diff` are registered only where the session takes checkpoints.
 
-import { DEFAULT_COMPACTION } from "../../config";
-import { DEFAULT_COMPACTION_SETTINGS, estimateMessagesChars } from "../../core";
+import { DEFAULT_COMPACTION, MODES, sessionLogPath, type SessionModeName } from "../../config";
+import { contextReport, DEFAULT_COMPACTION_SETTINGS, estimateMessagesChars, minifyToolParameters, replayEntries } from "../../core";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { errorMessage, type CliDeps } from "../deps";
+import { isPromptLabel } from "../store/checkpoints";
+import { readStoredSession } from "../store/session-store";
+import { loadAgentProfiles } from "./agent-profiles";
 import type { LoadedConfig, Session } from "./session";
+import type { UndoOptions, UndoResult } from "./session-checkpoints";
 import { noArgs, type CommandRegistry } from "./session-commands";
 import { workspaceDiffText } from "./workspace-diff";
+
+const MAX_LISTED_FILES = 20;
+
+function formatFileList(files: readonly string[]): string {
+  const shown = files.slice(0, MAX_LISTED_FILES).map(stripTerminalControls);
+  const extra = files.length - shown.length;
+  return `${shown.join(", ")}${extra > 0 ? ` (and ${extra} more)` : ""}`;
+}
+
+function parseUndoArgs(raw: string): { ok: true; opts: UndoOptions } | { ok: false; error: string } {
+  const opts: UndoOptions = { mode: "safe", preview: false };
+  const tokens = raw.trim().split(/\s+/).filter((t) => t !== "");
+  for (const tok of tokens) {
+    const t = tok.toLowerCase();
+    if (t === "--preview" || t === "preview") opts.preview = true;
+    else if (t === "force" || t === "--force") opts.mode = "force";
+    else if (t === "all" || t === "--all") opts.mode = "all";
+    else return { ok: false, error: "Usage: /undo [--preview] [force|all]" };
+  }
+  return { ok: true, opts };
+}
+
+function formatUndoOutput(r: UndoResult, preview: boolean): string {
+  const label = stripTerminalControls(r.label);
+  const shortRef = r.ref.slice(0, 8);
+  const lines: string[] = [];
+  if (preview) {
+    lines.push(`Preview undo to checkpoint "${label}" (${shortRef}, mode: ${r.mode}):`);
+    if (r.restoredFiles.length > 0) lines.push(`  Restore (${r.restoredFiles.length}): ${formatFileList(r.restoredFiles)}`);
+    if (r.removedFiles.length > 0) lines.push(`  Remove (${r.removedFiles.length}): ${formatFileList(r.removedFiles)}`);
+    if (r.conflicts.length > 0) lines.push(`  Conflicts (${r.conflicts.length}): ${formatFileList(r.conflicts)}`);
+    if (r.restoredFiles.length === 0 && r.removedFiles.length === 0 && r.conflicts.length === 0) {
+      lines.push("  No file changes would be applied.");
+    }
+    lines.push("  Note: manual edits made during the turn cannot be separated from agent bash changes.");
+  } else if (!r.applied) {
+    if (r.conflicts.length > 0) {
+      lines.push(
+        `Undo to "${label}" (${shortRef}) skipped ${r.conflicts.length} conflicting file(s): ${formatFileList(r.conflicts)}.`,
+        "Use /undo force to overwrite conflicts or /undo all for a full tree restore.",
+      );
+    } else {
+      lines.push(`No agent-touched files to restore for checkpoint "${label}" (${shortRef}).`);
+    }
+  } else {
+    lines.push(
+      `Undid to checkpoint "${label}" (${shortRef}); removed ${r.removedUntracked} untracked file(s).` +
+        (r.safetyRef ? ` A safety checkpoint of the undone state was kept (${r.safetyRef.slice(0, 8)}).` : ""),
+    );
+    if (r.restoredFiles.length > 0) lines.push(`  Restored (${r.restoredFiles.length}): ${formatFileList(r.restoredFiles)}`);
+    if (r.removedFiles.length > 0) lines.push(`  Removed (${r.removedFiles.length}): ${formatFileList(r.removedFiles)}`);
+    if (r.conflicts.length > 0) {
+      lines.push(
+        `  Skipped ${r.conflicts.length} conflict(s): ${formatFileList(r.conflicts)} (use /undo force to overwrite).`,
+      );
+    }
+  }
+  if (r.headMoved) {
+    lines.push(
+      `Warning: git HEAD moved from ${r.headMoved.from.slice(0, 8)} to ${r.headMoved.to.slice(0, 8)} since this checkpoint was taken.`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function formatRevertedNote(r: UndoResult): string | undefined {
+  if (!r.applied) return undefined;
+  const parts: string[] = [];
+  if (r.restoredFiles.length > 0) parts.push(`restored: ${formatFileList(r.restoredFiles)}`);
+  if (r.removedFiles.length > 0) parts.push(`removed: ${formatFileList(r.removedFiles)}`);
+  if (r.conflicts.length > 0) parts.push(`kept conflicting user edits: ${formatFileList(r.conflicts)}`);
+  if (parts.length === 0) return undefined;
+  return `[Note: workspace files were reverted to checkpoint "${stripTerminalControls(r.label)}" (${r.ref.slice(0, 8)}) — ${parts.join("; ")}. Re-read affected files before editing.]`;
+}
 
 export interface HostCommandInputs {
   registry: CommandRegistry;
@@ -75,23 +153,259 @@ export function registerHostCommands(i: HostCommandInputs): void {
     },
     { description: "Compact the earlier conversation", argumentHint: "[what to keep]", builtin: true },
   );
-  if (!i.checkpoints) return;
   registry.register(
-    "undo",
-    noArgs("undo", async () => {
+    "model",
+    (args) => {
+      const target = args.trim();
+      if (target === "") return { handled: true, output: `Current model: ${agent.model}` };
+      agent.setModel(target, session.windowOf(target));
+      return { handled: true, output: `Model switched to ${target}.` };
+    },
+    { description: "Show or switch the active model", argumentHint: "[model-id]", builtin: true },
+  );
+  registry.register(
+    "mode",
+    (args) => {
+      const target = args.trim().toLowerCase();
+      if (target === "") return { handled: true, output: `Current mode: ${session.mode} (available: ${MODES.join(", ")})` };
+      if (!(MODES as readonly string[]).includes(target)) {
+        return { handled: true, output: `Unknown mode "${target}". Available: ${MODES.join(", ")}` };
+      }
+      session.setMode(target as SessionModeName);
+      return { handled: true, output: `Mode switched to ${target}.` };
+    },
+    { description: "Show or switch session mode", argumentHint: "[minimal|standard|parallel]", builtin: true },
+  );
+  registry.register(
+    "effort",
+    (args) => {
+      const target = args.trim().toLowerCase();
+      const valid = ["low", "medium", "high", "xhigh", "max", "off"];
+      if (target === "") return { handled: true, output: `Current effort: ${agent.effort ?? "default"}` };
+      if (!valid.includes(target)) {
+        return { handled: true, output: `Unknown effort "${target}". Valid: ${valid.join(", ")}` };
+      }
+      agent.setEffort(target as "low" | "medium" | "high" | "xhigh" | "max" | "off");
+      return { handled: true, output: `Reasoning effort set to ${target}.` };
+    },
+    { description: "Show or set reasoning effort", argumentHint: "[low|medium|high|off]", builtin: true },
+  );
+  registry.register(
+    "context",
+    noArgs("context", async () => {
+      const report = contextReport({
+        system: agent.systemPrompt,
+        tools: agent.tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: minifyToolParameters(t.parameters) as Record<string, unknown>,
+        })),
+        messages: agent.messages,
+        ...(agent.lastCallUsage ? { lastUsage: agent.lastCallUsage } : {}),
+        ...(agent.contextWindow !== undefined ? { window: agent.contextWindow } : {}),
+      });
+      const pct = report.window ? ` (${Math.round((report.total / report.window) * 100)}% of ${report.window.toLocaleString("en-US")})` : "";
+      const header = `Context: ~${report.total.toLocaleString("en-US")} tokens${pct}${report.calibrated ? " (calibrated)" : " (estimated)"}`;
+      const lines = report.rows.map((r) => `  ${r.label.padEnd(18)} ${String(r.tokens).padStart(7)} tokens${r.hint ? `  — ${r.hint}` : ""}`);
+      return { handled: true, output: [header, ...lines].join("\n") };
+    }),
+    { description: "Show context window token breakdown", builtin: true },
+  );
+  registry.register(
+    "agent",
+    noArgs("agent", async () => {
+      const profiles = loadAgentProfiles({ home: loaded.home, cwd: i.cwd, trusted: session.trust.trusted });
+      if (profiles.size === 0) return { handled: true, output: "No agent profiles found (add Markdown files under ~/.karsa/agents/ or .agents/agents/)." };
+      const lines = [...profiles.values()].map((p) => `- ${p.name} (${p.source}): ${p.description}`);
+      return { handled: true, output: lines.join("\n") };
+    }),
+    { description: "List available Markdown agent profiles", builtin: true },
+  );
+  registry.register(
+    "btw",
+    async (question) => {
+      const q = question.trim();
+      if (q === "") return { handled: true, output: "Usage: /btw <question>" };
       try {
-        const r = await session.undo();
+        const res = await agent.askAside(q);
+        return { handled: true, output: res.text.trim() || "(no answer)" };
+      } catch (e) {
+        return { handled: true, output: `Side question failed: ${stripTerminalControls(errorMessage(e))}` };
+      }
+    },
+    { description: "Ask a quick side question without polluting conversation history", argumentHint: "<question>", builtin: true },
+  );
+  registry.register(
+    "memory",
+    async (args) => {
+      const sub = args.trim().toLowerCase();
+      if (sub === "proposals") {
+        if (!session.memory.proposals) return { handled: true, output: "The active memory provider does not support proposals." };
+        return { handled: true, output: await session.memory.proposals() };
+      }
+      if (sub === "maintain" || sub === "upkeep") {
+        if (!session.memory.maintain) return { handled: true, output: "The active memory provider does not support upkeep." };
+        return { handled: true, output: await session.memory.maintain() };
+      }
+      return { handled: true, output: "Usage: /memory [proposals|maintain]" };
+    },
+    { description: "Inspect memory proposals or run non-destructive upkeep", argumentHint: "[proposals|maintain]", builtin: true },
+  );
+  for (const promptRef of session.mcpPrompts ?? []) {
+    const cmdName = `${promptRef.server}:${promptRef.name}`;
+    registry.register(
+      cmdName,
+      async (rawArgs) => {
+        try {
+          const text = await promptRef.get(rawArgs.trim() ? { input: rawArgs.trim() } : undefined);
+          return { handled: true, output: `MCP prompt ${cmdName} (untrusted preview — review before sending):\n${text}` };
+        } catch (e) {
+          return { handled: true, output: `Failed loading MCP prompt ${cmdName}: ${stripTerminalControls(errorMessage(e))}` };
+        }
+      },
+      { description: promptRef.description ?? `MCP prompt from ${promptRef.server}`, builtin: false },
+    );
+  }
+  registry.register(
+    "rewind",
+    async (args) => {
+      const tokens = args.trim().split(/\s+/).filter((t) => t !== "");
+      if (tokens.length === 1 && tokens[0]!.toLowerCase() === "redo") {
+        return {
+          handled: true,
+          output: agent.redoRewind() ? "Rewind undone (conversation restored)." : "Nothing to redo.",
+        };
+      }
+      const rawCps = await session.listCheckpoints();
+      const promptCps = rawCps.filter((c) => isPromptLabel(c.label));
+      const cps = promptCps.length > 0 ? promptCps : rawCps;
+      if (tokens.length === 0) {
+        if (cps.length === 0) return { handled: true, output: "No checkpoints available to rewind." };
+        let recorded = new Set<string>();
+        try {
+          const stored = await readStoredSession(session.dir, sessionLogPath(session.dir));
+          recorded = new Set((stored.replay.checkpoints ?? []).map((c) => c.ref));
+        } catch {
+          // no log written yet
+        }
         return {
           handled: true,
           output:
-            `Undid to checkpoint "${stripTerminalControls(r.label)}" (${r.ref.slice(0, 8)}); removed ${r.removedUntracked} untracked file(s).` +
-            (r.safetyRef ? ` A safety checkpoint of the undone state was kept (${r.safetyRef.slice(0, 8)}).` : ""),
+            "Available rewind points (Usage: /rewind <index> [chat|files|both] [--preview] [force] | /rewind redo):\n" +
+            cps
+              .map((c, n) => {
+                const tag = recorded.has(c.ref) ? " [chat+files]" : " [files]";
+                return `${n + 1}. ${c.ref.slice(0, 8)}  ${stripTerminalControls(c.label)}${tag}`;
+              })
+              .join("\n"),
         };
+      }
+      if (agent.running) return { handled: true, output: "Cannot rewind while a turn is running." };
+      let index: number | undefined;
+      let mode: "chat" | "files" | "both" | undefined;
+      let preview = false;
+      let force = false;
+      for (const tok of tokens) {
+        const t = tok.toLowerCase();
+        if (t === "chat" || t === "files" || t === "both") mode = t;
+        else if (t === "--preview" || t === "preview") preview = true;
+        else if (t === "force" || t === "--force") force = true;
+        else if (/^\d+$/.test(t) && index === undefined) index = Number(t);
+        else {
+          return {
+            handled: true,
+            output: "Usage: /rewind <index> [chat|files|both] [--preview] [force] | /rewind redo",
+          };
+        }
+      }
+      if (index === undefined) {
+        return {
+          handled: true,
+          output: "Usage: /rewind <index> [chat|files|both] [--preview] [force] | /rewind redo",
+        };
+      }
+      if (cps.length === 0) return { handled: true, output: "No checkpoints available to rewind." };
+      if (index < 1 || index > cps.length) {
+        return { handled: true, output: `Invalid rewind index ${index}. Choose 1..${cps.length}.` };
+      }
+      const chosen = cps[index - 1]!;
+      const chosenMode = mode ?? (i.checkpoints ? "both" : "chat");
+      if ((chosenMode === "files" || chosenMode === "both") && !i.checkpoints) {
+        return { handled: true, output: "File rewind requires checkpoints to be enabled for this session." };
+      }
+
+      let targetSeq: number | undefined;
+      let stored: Awaited<ReturnType<typeof readStoredSession>> | undefined;
+      if (chosenMode === "chat" || chosenMode === "both") {
+        try {
+          stored = await readStoredSession(session.dir, sessionLogPath(session.dir));
+        } catch (e) {
+          return { handled: true, output: `Cannot read session log for rewind: ${stripTerminalControls(errorMessage(e))}` };
+        }
+        const cp = (stored.replay.checkpoints ?? []).find(
+          (c) => c.ref === chosen.ref || c.ref.startsWith(chosen.ref) || chosen.ref.startsWith(c.ref),
+        );
+        if (!cp) {
+          return {
+            handled: true,
+            output: `No conversation position recorded for checkpoint ${chosen.ref.slice(0, 8)} (try "/rewind ${index} files").`,
+          };
+        }
+        targetSeq = cp.atSeq;
+      }
+
+      const outLines: string[] = [];
+      let fileResult: UndoResult | undefined;
+      if (chosenMode === "files" || chosenMode === "both") {
+        try {
+          fileResult = await (session.undo as (opts?: UndoOptions) => Promise<UndoResult>)({
+            ref: chosen.ref,
+            mode: force ? "force" : "safe",
+            preview,
+          });
+          outLines.push(formatUndoOutput(fileResult, preview));
+        } catch (e) {
+          return { handled: true, output: `Rewind files failed: ${stripTerminalControls(errorMessage(e))}` };
+        }
+      }
+      if (chosenMode === "chat" || chosenMode === "both") {
+        if (preview) {
+          outLines.push(`Preview conversation rewind to checkpoint "${stripTerminalControls(chosen.label)}" (${chosen.ref.slice(0, 8)}, seq ${targetSeq}).`);
+        } else if (stored && targetSeq !== undefined) {
+          const prefix = stored.entries.filter((e) => e.seq <= targetSeq);
+          const targetReplay = replayEntries(stored.replay.header, prefix);
+          await agent.rewindTo(targetSeq, targetReplay.messages);
+          outLines.push(
+            `Conversation rewound to checkpoint "${stripTerminalControls(chosen.label)}" (${chosen.ref.slice(0, 8)}, seq ${targetSeq}). Use /rewind redo to undo.`,
+          );
+        }
+      }
+      if (fileResult && !preview) {
+        const note = formatRevertedNote(fileResult);
+        if (note !== undefined) agent.steer(note);
+      }
+      return { handled: true, output: outLines.join("\n") };
+    },
+    { description: "List or rewind checkpoints (chat, files, or both) or redo", argumentHint: "[<n> [chat|files|both]|redo]", builtin: true },
+  );
+  if (!i.checkpoints) return;
+  registry.register(
+    "undo",
+    async (args) => {
+      const parsed = parseUndoArgs(args);
+      if (!parsed.ok) return { handled: true, output: parsed.error };
+      try {
+        const r = await (session.undo as (opts?: UndoOptions) => Promise<UndoResult>)(parsed.opts);
+        if (!parsed.opts.preview) {
+          const note = formatRevertedNote(r);
+          if (note !== undefined) agent.steer(note);
+        }
+        return { handled: true, output: formatUndoOutput(r, parsed.opts.preview === true) };
       } catch (e) {
         return { handled: true, output: `Undo failed: ${stripTerminalControls(errorMessage(e))}` };
       }
-    }),
-    { description: "Restore workspace to before the last prompt", builtin: true },
+    },
+    { description: "Restore agent-touched files from the last prompt", argumentHint: "[--preview] [force|all]", builtin: true },
   );
   registry.register(
     "checkpoints",

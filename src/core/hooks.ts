@@ -18,6 +18,10 @@ export interface ToolCallInfo {
   args: unknown;
   /** Output of the tool's `describe(params)`; absent when the tool has none or it threw. */
   describe?: ToolDescription;
+  /** Optional multi-target descriptions (e.g. `apply_patch`); policy evaluates every target. */
+  resources?: ToolDescription[];
+  /** Optional preview callback run by the gate ONLY when the policy verdict is `ask`. */
+  preview?: (signal?: AbortSignal) => Promise<{ diff: string; files: string[]; truncated: boolean } | undefined>;
 }
 
 /**
@@ -54,6 +58,11 @@ export interface Hooks {
    * the original result untouched.
    */
   afterToolCall?(call: ToolCallInfo, result: ToolResult, signal?: AbortSignal): Promise<ToolResult>;
+  /**
+   * Optional: called when the model ends a turn with `end_turn` and no tool calls (stop-gate chain).
+   * Returning a non-empty string appends it as a recorded user message and continues the loop.
+   */
+  beforeStop?(info: { nudges: number; toolCallsSinceNudge: number }): Promise<string | undefined>;
   /**
    * Optional: called before compaction drops older messages (e.g. to flush durable facts to memory).
    * Must be time-bounded by the caller; throwing never blocks compaction.
@@ -93,7 +102,9 @@ export interface PermissionRequest {
   options: { id: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" }[];
 }
 
-export type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
+export type PermissionOutcome =
+  | { outcome: "selected"; optionId: string; feedback?: string }
+  | { outcome: "cancelled" };
 
 export type AskPermission = (req: PermissionRequest, signal: AbortSignal) => Promise<PermissionOutcome>;
 

@@ -1,7 +1,6 @@
-// Line input over a stream (node:readline) and the SetupIO built on it.
+// Line input over a stream (node:readline) and the prompt IO built on it.
 
 import { createInterface } from "node:readline";
-import type { SetupIO } from "../../memory";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import type { InStream, OutStream } from "../deps";
 import { interactiveSecret, interactiveSelect, isRawTty, PromptCancelledError, renderDone, style, type SelectItem } from "./prompt-ui";
@@ -111,12 +110,19 @@ export function createLineReader(stdin: InStream, stdout: OutStream, opts: LineR
   };
 }
 
+/** Minimal structural prompt IO (keeps `cli/ui` decoupled from the `memory` module). */
+export interface PromptIO {
+  info(msg: string): void;
+  confirm(question: string, defaultYes: boolean): Promise<boolean>;
+  input(question: string, def?: string): Promise<string>;
+}
+
 /**
  * Prompts for setup. The reader is created on first use, so `--yes` runs never touch stdin.
  * A cancel (Ctrl+C, the abort of `PrompterOptions.cancel`, or end of input on a terminal) rejects the
  * prompt with `PromptCancelledError`.
  */
-export interface Prompter extends SetupIO {
+export interface Prompter extends PromptIO {
   /** Free text; an empty answer gives `def`; end of piped input gives `def` too. */
   input(question: string, def?: string): Promise<string>;
   /** True when interactive raw-mode prompts (arrows, masked secret input) are active. */

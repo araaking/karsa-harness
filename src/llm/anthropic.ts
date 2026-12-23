@@ -13,6 +13,7 @@
 // `redacted_thinking` and any future block types stay opaque and replay verbatim.
 
 import { errorMessage } from "../shared/errors";
+import { isRecord } from "../shared/is-record";
 import {
   defaultFetch,
   defaultSleep,
@@ -173,10 +174,6 @@ export function withTrailer(messages: WireMessage[], trailer: string | undefined
   return out;
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 function userBlocks(content: Content[]): WireBlock[] {
   const blocks: WireBlock[] = [];
   for (const c of content) {
@@ -292,7 +289,8 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
         // Without a system block the tools are the last stable part of the prefix.
         body.tools = toWireTools(request.tools, { eagerInputStreaming: eager, breakpointOnLast: request.system === "" && !autoCache });
       }
-      if (options.effort) body.output_config = { effort: options.effort };
+      const effectiveEffort = request.effort === "off" ? undefined : (request.effort ?? options.effort);
+      if (effectiveEffort) body.output_config = { effort: effectiveEffort };
       const headers: Record<string, string> = {
         "content-type": "application/json",
         accept: "text/event-stream",

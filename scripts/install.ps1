@@ -77,6 +77,7 @@ $cmdNoConfig = $noConfig.Replace("%", $percent)
 $invoke = if ($useCall) { "call `"$cmdBun`"" } else { "`"$cmdBun`"" }
 $shim = @(
   "@echo off"
+  "chcp 65001 >nul"
   "$invoke --no-env-file `"--config=$cmdNoConfig`" run `"$cmdEntry`" %*"
 ) -join "`r`n"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

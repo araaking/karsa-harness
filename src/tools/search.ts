@@ -4,6 +4,7 @@
 // are skipped, glob matching is linear-time (no ReDoS), a regex search runs in a process that abort or
 // a time budget kills, and output is byte-capped.
 
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { open, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -203,9 +204,83 @@ const grepSchema = Type.Object({
   caseSensitive: Type.Optional(Type.Boolean({ description: "Default true." })),
   path: Type.Optional(Type.String({ description: "File or folder to search. Default: working directory." })),
   include: Type.Optional(Type.String({ description: "Glob filter for file paths, e.g. \"*.ts\" or \"src/**\"." })),
+  context: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "Context lines before and after each match (0..5)." })),
+  output: Type.Optional(Type.Union([Type.Literal("content"), Type.Literal("files"), Type.Literal("count")], { description: "Output mode: content (default), files, or count." })),
+  multiline: Type.Optional(Type.Boolean({ description: "Match regex across newlines. Default false." })),
 });
 
-export function createGrepTool(options: { cwd: string; regexBudgetMs?: number }): Tool {
+function windowAroundMatch(line: string, pattern: string, regex: RegExp | undefined, caseSensitive: boolean): string {
+  if (byteLength(line) <= MAX_HIT_LINE_BYTES) return line;
+  let idx = -1;
+  if (regex) {
+    const m = regex.exec(line);
+    if (m) idx = m.index;
+  } else {
+    idx = caseSensitive ? line.indexOf(pattern) : line.toLowerCase().indexOf(pattern.toLowerCase());
+  }
+  if (idx <= MAX_HIT_LINE_BYTES / 2) return `${sliceBytesStart(line, MAX_HIT_LINE_BYTES)}…`;
+  const start = Math.max(0, idx - 120);
+  const slice = line.slice(start, start + MAX_HIT_LINE_BYTES);
+  return `…${slice}${start + MAX_HIT_LINE_BYTES < line.length ? "…" : ""}`;
+}
+
+async function tryRipgrep(opts: {
+  base: string;
+  cwd: string;
+  pattern: string;
+  isRegex: boolean;
+  caseSensitive: boolean;
+  include?: string;
+  context: number;
+  outputMode: "content" | "files" | "count";
+  multiline: boolean;
+  signal?: AbortSignal;
+}): Promise<string | undefined> {
+  const args = ["--no-config", "--no-follow", "--hidden", "--glob", "!.git", "--glob", "!node_modules"];
+  if (!opts.caseSensitive) args.push("-i");
+  if (!opts.isRegex) args.push("-F");
+  if (opts.multiline) args.push("-U");
+  if (opts.include) args.push("--glob", opts.include);
+  if (opts.outputMode === "files") args.push("-l");
+  else if (opts.outputMode === "count") args.push("-c");
+  else if (opts.context > 0) args.push("-C", String(opts.context));
+  else args.push("-n");
+  args.push("--", opts.pattern, opts.base);
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawn("rg", args, { cwd: opts.cwd, stdio: ["ignore", "pipe", "ignore"] });
+    } catch {
+      resolve(undefined);
+      return;
+    }
+    let out = "";
+    const onAbort = () => { try { child.kill("SIGKILL"); } catch {} };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (out.length < MAX_MATCH_BYTES * 2) out += chunk.toString("utf8");
+    });
+    child.on("error", () => {
+      opts.signal?.removeEventListener("abort", onAbort);
+      resolve(undefined);
+    });
+    child.on("close", (code) => {
+      opts.signal?.removeEventListener("abort", onAbort);
+      if (code !== 0 && code !== 1) return resolve(undefined);
+      const filtered = out
+        .split(/\r?\n/)
+        .filter((l) => {
+          if (!l) return false;
+          const filePart = l.split(":")[0] ?? "";
+          return !isSecretPath(resolvePath(opts.base, filePart));
+        })
+        .slice(0, MAX_MATCHES);
+      resolve(filtered.join("\n"));
+    });
+  });
+}
+
+export function createGrepTool(options: { cwd: string; regexBudgetMs?: number; backend?: "builtin" | "auto" }): Tool {
   return {
     name: "grep",
     readOnly: true,
@@ -264,12 +339,36 @@ export function createGrepTool(options: { cwd: string; regexBudgetMs?: number })
         files = included(rel, base) ? [{ abs: base, rel }] : [];
       }
 
+      const context = Math.min(5, Math.max(0, v.value.context ?? 0));
+      const outputMode = v.value.output ?? "content";
+      const multiline = v.value.multiline === true;
+
+      if (options.backend === "auto" && !multiline) {
+        const rgOut = await tryRipgrep({
+          base,
+          cwd: options.cwd,
+          pattern: v.value.pattern,
+          isRegex: v.value.regex === true,
+          caseSensitive,
+          ...(v.value.include !== undefined ? { include: v.value.include } : {}),
+          context,
+          outputMode,
+          multiline,
+          ...(signal ? { signal } : {}),
+        });
+        if (rgOut !== undefined) {
+          if (rgOut === "") return textResult(`No matches for "${v.value.pattern}" in ${base}.`, { path: base, matches: 0, backend: "rg" });
+          const clipped = byteLength(rgOut) > MAX_MATCH_BYTES ? `${sliceBytesStart(rgOut, MAX_MATCH_BYTES)}\n[truncated]` : rgOut;
+          return textResult(clipped, { path: base, backend: "rg" });
+        }
+      }
+
       const lines: string[] = [];
       let bytes = 0;
       let truncated = false;
       let stopped: RegexStop | undefined;
       const search =
-        regex && startRegexSearch(regex.source, regex.flags, options.regexBudgetMs ?? REGEX_BUDGET_MS, signal);
+        regex && !multiline && startRegexSearch(regex.source, regex.flags, options.regexBudgetMs ?? REGEX_BUDGET_MS, signal);
       try {
         outer: for (const f of files) {
           if (signal?.aborted) {
@@ -288,7 +387,22 @@ export function createGrepTool(options: { cwd: string; regexBudgetMs?: number })
             continue;
           }
           const showPath = st.isDir ? f.rel : f.abs;
-          const textLines = splitLines(buf.toString("utf8")).map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+          const rawText = buf.toString("utf8");
+          if (multiline && regex) {
+            const mFlags = regex.flags.includes("m") ? regex.flags : `${regex.flags}m`;
+            const mlRe = new RegExp(regex.source, mFlags);
+            if (mlRe.test(rawText)) {
+              const hit = outputMode === "files" ? showPath : outputMode === "count" ? `${showPath}:1` : `${showPath}:1: [multiline match]`;
+              lines.push(hit);
+              bytes += byteLength(hit) + 1;
+              if (lines.length >= MAX_MATCHES || bytes >= MAX_MATCH_BYTES) {
+                truncated = true;
+                break outer;
+              }
+            }
+            continue;
+          }
+          const textLines = splitLines(rawText).map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
           const found = search
             ? await search.match(textLines.map((l) => (l.length > MAX_REGEX_LINE_CHARS ? l.slice(0, MAX_REGEX_LINE_CHARS) : l)))
             : textLines.flatMap((l, i) => (match(l) ? [i] : []));
@@ -296,11 +410,19 @@ export function createGrepTool(options: { cwd: string; regexBudgetMs?: number })
             stopped = found;
             break;
           }
-          for (const i of found) {
-            const line = textLines[i]!;
-            const displayLine =
-              byteLength(line) > MAX_HIT_LINE_BYTES ? `${sliceBytesStart(line, MAX_HIT_LINE_BYTES)}…` : line;
-            const hit = `${showPath}:${i + 1}: ${displayLine}`;
+          if (found.length === 0) continue;
+          if (outputMode === "files") {
+            const cost = byteLength(showPath) + 1;
+            if (bytes + cost > MAX_MATCH_BYTES || lines.length >= MAX_MATCHES) {
+              truncated = true;
+              break outer;
+            }
+            lines.push(showPath);
+            bytes += cost;
+            continue;
+          }
+          if (outputMode === "count") {
+            const hit = `${showPath}:${found.length}`;
             const cost = byteLength(hit) + 1;
             if (bytes + cost > MAX_MATCH_BYTES || lines.length >= MAX_MATCHES) {
               truncated = true;
@@ -308,10 +430,36 @@ export function createGrepTool(options: { cwd: string; regexBudgetMs?: number })
             }
             lines.push(hit);
             bytes += cost;
+            continue;
+          }
+          const emitted = new Set<number>();
+          for (const i of found) {
+            const lo = Math.max(0, i - context);
+            const hi = Math.min(textLines.length - 1, i + context);
+            for (let ln = lo; ln <= hi; ln++) {
+              if (emitted.has(ln)) continue;
+              emitted.add(ln);
+              const line = textLines[ln]!;
+              const displayLine =
+                ln === i
+                  ? windowAroundMatch(line, v.value.pattern, regex, caseSensitive)
+                  : byteLength(line) > MAX_HIT_LINE_BYTES
+                    ? `${sliceBytesStart(line, MAX_HIT_LINE_BYTES)}…`
+                    : line;
+              const sepChar = ln === i ? ":" : "-";
+              const hit = `${showPath}${sepChar}${ln + 1}${sepChar} ${displayLine}`;
+              const cost = byteLength(hit) + 1;
+              if (bytes + cost > MAX_MATCH_BYTES || lines.length >= MAX_MATCHES) {
+                truncated = true;
+                break outer;
+              }
+              lines.push(hit);
+              bytes += cost;
+            }
           }
         }
       } finally {
-        search?.close();
+        if (search) search.close();
       }
       if (stopped !== undefined) {
         const found = lines.length === 0 ? `Nothing found yet in ${base}.` : lines.join("\n");

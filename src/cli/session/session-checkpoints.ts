@@ -1,36 +1,63 @@
-// Shadow-git workspace checkpoints of a session: one snapshot per prompt start, run CONCURRENTLY
-// with the first model call; the permission gate waits for it before any tool that is not
-// read-only, so no mutation can race the snapshot and a prompt is never blocked by a slow `git add`.
+// Shadow-git workspace checkpoints of a session: one snapshot per prompt start (run CONCURRENTLY
+// with the first model call) and one paired snapshot at the end of the turn so `/undo` uses
+// `planUndo` to restore ONLY agent-touched files and report conflicts. The permission gate waits
+// for the start-of-turn snapshot before any non-read-only tool runs.
 
 import type { Hooks } from "../../core";
 import {
   createCheckpointStore,
+  isRefusedCheckpointCwd,
   lastPromptNumber,
-  repoIdle,
   listCheckpoints as listCheckpointRefs,
-  restoreCheckpoint,
+  repoIdle,
+  restoreCheckpointPlanned,
   takeCheckpoint,
   undoTarget,
+  type UndoMode,
 } from "../store/checkpoints";
 import { pruneCheckpoints } from "../store/checkpoint-retention";
 import { errorMessage, type Env } from "../deps";
 
+export type { UndoMode };
+
+export interface UndoOptions {
+  /** Safe (default): skip conflicts; force: overwrite conflicts; all: legacy full-tree restore. */
+  mode?: UndoMode;
+  /** Dry run: compute plan and report changes without modifying disk. */
+  preview?: boolean;
+  /** Explicit checkpoint ref (or unique prefix) for `/rewind`. */
+  ref?: string;
+}
+
 export interface UndoResult {
   ref: string;
   label: string;
+  /** False for `--preview` or when no files were applied (e.g. all touched files conflicted). */
+  applied: boolean;
+  mode: UndoMode;
   safetyRef?: string;
   removedUntracked: number;
   /** Gitignored/secret paths present in the worktree that /undo cannot restore (bounded count). */
   ignoredNotRestored: number;
+  /** Files restored to their pre-turn state. */
+  restoredFiles: string[];
+  /** Files created during the turn that were removed. */
+  removedFiles: string[];
+  /** Files changed by both the agent turn and later edits (skipped unless `force`). */
+  conflicts: string[];
+  /** Present when the worktree's git HEAD moved since the checkpoint was taken. */
+  headMoved?: { from: string; to: string };
 }
 
 export interface CheckpointController {
   /** `Hooks.onPromptStart`: starts the snapshot, never awaits it. */
   onPromptStart: () => Promise<void>;
+  /** Takes the paired end-of-turn snapshot (`after prompt N`) so `/undo` can plan safely. */
+  onTurnEnd: () => Promise<void>;
   /** Wraps a gate so non-read-only tools wait for the pending snapshot first. */
   wrapGate(gate: NonNullable<Hooks["beforeToolCall"]>, readOnlyToolNames: ReadonlySet<string>): NonNullable<Hooks["beforeToolCall"]>;
-  list(): Promise<{ ref: string; label: string }[]>;
-  undo(): Promise<UndoResult>;
+  list(): Promise<{ ref: string; label: string; time: number }[]>;
+  undo(opts?: UndoOptions): Promise<UndoResult>;
   /** For closing: drops snapshots still queued and waits for the git work that runs, but not long (a huge folder). */
   settle(): Promise<void>;
 }
@@ -41,6 +68,12 @@ export interface CheckpointInputs {
   cwd: string;
   /** Environment git starts from. */
   env?: Env;
+  /** Per-file cap for untracked files (`[checkpoints] max_untracked_mb`; `0` = unlimited). */
+  maxUntrackedMb?: number;
+  /** Called with the committed snapshot ref (and pre-prompt log seq when `getLogSeq` is given). */
+  onCheckpointTaken?: (ref: string, atSeq?: number) => Promise<void> | void;
+  /** Returns the current session log sequence number right before the prompt's `user/message`. */
+  getLogSeq?: () => number;
   onWarning: (message: string) => void;
 }
 
@@ -64,17 +97,31 @@ function untilAborted(work: Promise<void>, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * The first failure (git missing, or the size guard tripping on a huge folder) warns once; the
- * session runs on regardless. Numbering continues from the checkpoints already in the shadow repo
- * (a resumed session).
+ * The first failure (git missing, refused cwd, or the size guard tripping on a huge folder) warns
+ * once; the session runs on regardless. Numbering continues from the checkpoints already in the
+ * shadow repo (a resumed session).
  */
 export function createCheckpointController(inputs: CheckpointInputs): CheckpointController {
-  const store = createCheckpointStore(inputs.home, inputs.sessionId, inputs.cwd);
-  if (inputs.env !== undefined) store.env = inputs.env;
-  // In the background: old shadow repos of other sessions are only disk space.
-  void pruneCheckpoints(inputs.home, store.sessionId).catch((e) => {
-    inputs.onWarning(`old workspace checkpoints could not be removed: ${errorMessage(e)}`);
+  const limits =
+    inputs.maxUntrackedMb !== undefined
+      ? { maxUntrackedBytes: Math.round(inputs.maxUntrackedMb * 1024 * 1024) }
+      : undefined;
+  const store = createCheckpointStore(inputs.home, inputs.sessionId, inputs.cwd, {
+    ...(inputs.env !== undefined ? { env: inputs.env } : {}),
+    ...(limits !== undefined ? { limits } : {}),
   });
+  let warned = false;
+  const refused = isRefusedCheckpointCwd(inputs.cwd, inputs.env);
+  if (refused !== undefined) {
+    store.disabled = refused;
+    warned = true;
+    inputs.onWarning(`workspace checkpoints are unavailable: ${refused}`);
+  } else {
+    // In the background: old shadow repos / stale session refs are only disk space.
+    void pruneCheckpoints(inputs.home, store.sessionId).catch((e) => {
+      inputs.onWarning(`old workspace checkpoints could not be removed: ${errorMessage(e)}`);
+    });
+  }
   let warnedNested = false;
   const warnNested = (): void => {
     if (warnedNested || store.nested.size === 0) return;
@@ -86,19 +133,42 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
     );
   };
   let promptCount: number | undefined;
-  let warned = false;
   let pending: Promise<void> = Promise.resolve();
   let closing = false;
   return {
     onPromptStart: async () => {
+      const atSeq = inputs.getLogSeq?.();
       const previous = pending;
       pending = (async () => {
         await previous;
-        if (closing) return; // its prompt never got to change a file: tools wait for the snapshot
+        if (closing || store.disabled !== undefined) return;
         try {
           promptCount ??= await lastPromptNumber(store);
           promptCount++;
-          await takeCheckpoint(store, `prompt ${promptCount}`);
+          const ref = await takeCheckpoint(store, `prompt ${promptCount}`);
+          warnNested();
+          if (ref !== undefined && inputs.onCheckpointTaken) {
+            try {
+              await inputs.onCheckpointTaken(ref, atSeq);
+            } catch (e) {
+              inputs.onWarning(`could not record checkpoint in session log: ${errorMessage(e)}`);
+            }
+          }
+        } catch (e) {
+          if (!warned) {
+            warned = true;
+            inputs.onWarning(`workspace checkpoints are unavailable: ${errorMessage(e)}`);
+          }
+        }
+      })();
+    },
+    onTurnEnd: async () => {
+      const previous = pending;
+      pending = (async () => {
+        await previous;
+        if (closing || store.disabled !== undefined || promptCount === undefined) return;
+        try {
+          await takeCheckpoint(store, `after prompt ${promptCount}`);
           warnNested();
         } catch (e) {
           if (!warned) {
@@ -121,15 +191,28 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
     },
     async list() {
       await pending;
-      return listCheckpointRefs(store);
+      if (store.disabled !== undefined) return [];
+      return (await listCheckpointRefs(store)).map(({ ref, label, time }) => ({ ref, label, time }));
     },
-    async undo() {
+    async undo(opts: UndoOptions = {}) {
       await pending;
       if (store.disabled !== undefined) throw new Error(store.disabled);
-      const target = await undoTarget(store);
+      let target;
+      if (opts.ref !== undefined) {
+        const all = await listCheckpointRefs(store, 1000);
+        const matches = all.filter((c) => c.ref === opts.ref || c.ref.startsWith(opts.ref!));
+        if (matches.length === 0) throw new Error(`checkpoint "${opts.ref}" not found`);
+        if (matches.length > 1) throw new Error(`checkpoint prefix "${opts.ref}" is ambiguous`);
+        target = matches[0]!;
+      } else {
+        target = await undoTarget(store);
+      }
       if (!target) throw new Error("no earlier checkpoint to undo to");
-      const r = await restoreCheckpoint(store, target);
-      if (r.ignoredNotRestored > 0) {
+      const r = await restoreCheckpointPlanned(store, target, {
+        mode: opts.mode ?? "safe",
+        preview: opts.preview === true,
+      });
+      if (r.applied && r.ignoredNotRestored > 0) {
         inputs.onWarning(
           `/undo: ${r.ignoredNotRestored} gitignored or secret path(s) (for example build output, node_modules, .env) were not restored; checkpoints only cover files that are not ignored.`,
         );
@@ -137,9 +220,15 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
       return {
         ref: target.ref,
         label: target.label,
+        applied: r.applied,
+        mode: r.mode,
         ...(r.safetyRef !== undefined ? { safetyRef: r.safetyRef } : {}),
         removedUntracked: r.removedUntracked,
         ignoredNotRestored: r.ignoredNotRestored,
+        restoredFiles: r.restoredFiles,
+        removedFiles: r.removedFiles,
+        conflicts: r.conflicts,
+        ...(r.headMoved !== undefined ? { headMoved: r.headMoved } : {}),
       };
     },
   };

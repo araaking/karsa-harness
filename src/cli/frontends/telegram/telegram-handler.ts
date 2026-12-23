@@ -8,6 +8,8 @@ import { explainStop } from "../../ui/render";
 import type { Dispatched } from "../../session/session-host";
 import { looksLikePath } from "../../store/session-store";
 import { createAccessControl } from "./telegram-access";
+import { listPairing, requestPairingCode } from "../../store/pairing-store";
+import { writeEstopState } from "../../store/estop-store";
 import { sendTelegramText, sleep, type TelegramApiLike } from "./telegram-api";
 import { startProgress, type ProgressSource } from "./telegram-progress";
 import { createQuestionQueue } from "./telegram-questions";
@@ -57,6 +59,12 @@ export interface TelegramHandlerOptions {
   onError?(message: string): void;
   now?: () => number;
   timers?: Timers;
+  /** Allow unknown private chats to request a pairing code (F2-16). Default false. */
+  pairing?: boolean;
+  /** Accept incoming photos/documents when true (F2-16). Default false. */
+  acceptMedia?: boolean;
+  /** Max downloaded media size in MiB (capped at 20). Default 20. */
+  maxFileMb?: number;
   /** Waits out a 429. */
   wait?: (ms: number) => Promise<void>;
 }
@@ -99,6 +107,7 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
   const access = createAccessControl({
     allowedChatIds: opts.allowedChatIds,
     allowedUserIds: opts.allowedUserIds ?? [],
+    ...(opts.pairing ? { extraAllowedChatIds: () => listPairing(opts.home).approvedChatIds } : {}),
     now: opts.now ?? Date.now,
   });
   const report = (m: string): void => {
@@ -222,6 +231,10 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
       case "/cancel":
         sessions.get(chatId)?.agent.abort();
         return sendText(chatId, "Cancelling…");
+      case "/estop":
+        writeEstopState(opts.home, { all: true, network: true, tools: [], reason: `triggered via Telegram chat ${chatId}`, updatedAt: Date.now() });
+        sessions.get(chatId)?.agent.abort();
+        return sendText(chatId, "Emergency stop engaged. Run `karsa estop resume` locally in a terminal to clear it.");
       case "/compact":
         // Compacting must not be what opens a session.
         if (!sessions.has(chatId)) return sendText(chatId, "No active session to compact.");
@@ -291,21 +304,65 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
     if (message === undefined || chatId === undefined) return;
     const text = typeof message.text === "string" ? message.text.trim() : "";
     const from = asRecord(message.from);
+    const chatType = typeof chat?.type === "string" ? chat.type : "private";
+    const userId = typeof from?.id === "number" ? from.id : undefined;
     // Authorization FIRST, before any shortcut below.
-    const { allowed, reply } = access(
-      {
-        chatId,
-        chatType: typeof chat?.type === "string" ? chat.type : "private",
-        userId: typeof from?.id === "number" ? from.id : undefined,
-      },
-      text !== "",
-    );
+    const { allowed, reply } = access({ chatId, chatType, userId }, text !== "");
     if (!allowed) {
+      if (opts.pairing && chatType === "private" && text !== "") {
+        const pair = requestPairingCode(opts.home, chatId, userId);
+        if (pair.ok) {
+          await say(chatId, `Pairing code: ${pair.code} (valid 10 minutes). Ask the owner to run \`karsa telegram pair approve ${pair.code}\` locally.`);
+        } else {
+          await say(chatId, pair.error);
+        }
+        return;
+      }
       if (reply !== undefined) await say(chatId, reply);
       return;
     }
     if (text === "") {
-      if (message.photo !== undefined || message.caption !== undefined) await say(chatId, NO_MEDIA_TEXT);
+      if (message.photo !== undefined || message.document !== undefined || message.caption !== undefined) {
+        if (!opts.acceptMedia || !opts.api.downloadFile) {
+          await say(chatId, NO_MEDIA_TEXT);
+          return;
+        }
+        const caption = typeof message.caption === "string" ? message.caption.trim() : "";
+        const doc = asRecord(message.document);
+        const photos = Array.isArray(message.photo) ? message.photo : [];
+        const target = doc ?? asRecord(photos[photos.length - 1]);
+        const fileId = typeof target?.file_id === "string" ? target.file_id : undefined;
+        if (!fileId) {
+          await say(chatId, NO_MEDIA_TEXT);
+          return;
+        }
+        try {
+          const info = asRecord(await opts.api.request("getFile", { file_id: fileId }));
+          const filePath = typeof info?.file_path === "string" ? info.file_path : undefined;
+          if (!filePath) throw new Error("missing file_path from Telegram getFile");
+          const maxBytes = Math.min(20, Math.max(1, opts.maxFileMb ?? 20)) * 1024 * 1024;
+          const bytes = await opts.api.downloadFile(filePath, maxBytes);
+          const safeName = (typeof doc?.file_name === "string" ? doc.file_name : filePath.split("/").pop() ?? "media")
+            .replace(/[^A-Za-z0-9._-]/g, "_")
+            .slice(0, 80);
+          const { mkdirSync, writeFileSync } = await import("node:fs");
+          const { join } = await import("node:path");
+          const inboxDir = join(opts.home, "telegram-inbox", String(chatId));
+          mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+          const savedPath = join(inboxDir, `${Date.now()}-${safeName}`);
+          writeFileSync(savedPath, bytes, { mode: 0o600 });
+          const promptText = caption
+            ? `${caption}\n[attached Telegram file saved at ${savedPath}]`
+            : `[attached Telegram file saved at ${savedPath}]`;
+          if (await handleNow(chatId, promptText)) return;
+          const prev = chains.get(chatId) ?? Promise.resolve();
+          const next = prev.then(() => handleQueued(chatId, promptText)).catch((e) => report(`media failed: ${errorMessage(e)}`));
+          chains.set(chatId, next);
+          await next;
+        } catch (e) {
+          await say(chatId, `Could not download media: ${errorMessage(e)}`);
+        }
+      }
       return;
     }
     if (await handleNow(chatId, text)) return;

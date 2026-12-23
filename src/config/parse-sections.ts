@@ -7,19 +7,55 @@ import {
   MODES,
   PERMISSION_MODES,
   LOOP_GUARD_MODES,
+  TOOL_CONCURRENCY_MODES,
+  REPETITION_GUARD_MODES,
+  STOP_GATE_VERIFY_MODES,
+  REDACT_MODES,
+  INJECTION_SCAN_MODES,
+  SEARCH_BACKENDS,
+  SANDBOX_MODES,
+  WEB_SEARCH_PROVIDERS,
+  HOOK_EVENTS,
+  TOOL_GROUPS,
   type ModeConfig,
+  type CustomModeConfig,
+  type ModelsConfig,
   type UiConfig,
   type TelegramConfig,
   type Config,
   type InstructionsConfig,
   type NotifyConfig,
   type VerifyConfig,
+  type VerifyRuleConfig,
   type SkillsConfig,
+  type StopGateConfig,
+  type SecurityConfig,
+  type DebugConfig,
+  type SearchConfig,
+  type SessionsConfig,
+  type CheckpointsConfig,
+  type SandboxConfig,
+  type WebConfig,
+  type EditConfig,
+  type UserHookConfig,
+  type ScheduleConfig,
+  type ScheduleJobConfig,
+  type ToolGroup,
   DEFAULT_SKILLS,
   DEFAULT_MODE,
   DEFAULT_UI,
   DEFAULT_INSTRUCTIONS,
   DEFAULT_NOTIFY,
+  DEFAULT_STOP_GATE,
+  DEFAULT_SECURITY,
+  DEFAULT_DEBUG,
+  DEFAULT_SEARCH,
+  DEFAULT_SESSIONS,
+  DEFAULT_CHECKPOINTS,
+  DEFAULT_SANDBOX,
+  DEFAULT_WEB,
+  DEFAULT_EDIT,
+  DEFAULT_SCHEDULE,
   type SettingType,
   type ParseOptions,
   DEFAULT_MAX_TURNS,
@@ -50,6 +86,13 @@ export function parseLimits(root: Table): Config["limits"] {
     "max_cost_usd_per_day",
     "max_cost_usd_per_month",
     "parallel_tools",
+    "tool_concurrency",
+    "max_parallel",
+    "length_continuations",
+    "repetition_guard",
+    "max_wall_s",
+    "max_total_tokens",
+    "wrap_up_at",
     "loop_guard",
   ]);
   const maxTurns = optNumber(t, "limits", "max_turns", { integer: true, min: 1 }) ?? DEFAULT_MAX_TURNS;
@@ -57,6 +100,14 @@ export function parseLimits(root: Table): Config["limits"] {
   const perDay = positive(t, "limits", "max_cost_usd_per_day");
   const perMonth = positive(t, "limits", "max_cost_usd_per_month");
   const parallelTools = optBool(t, "limits", "parallel_tools");
+  const toolConcurrency = optEnum(t, "limits", "tool_concurrency", TOOL_CONCURRENCY_MODES);
+  const maxParallel = optNumber(t, "limits", "max_parallel", { integer: true, min: 1 });
+  const lengthContinuations = optNumber(t, "limits", "length_continuations", { integer: true, min: 0 });
+  const repetitionGuard = optEnum(t, "limits", "repetition_guard", REPETITION_GUARD_MODES);
+  const maxWallS = positive(t, "limits", "max_wall_s");
+  const maxTotalTokens = optNumber(t, "limits", "max_total_tokens", { integer: true, min: 1 });
+  const wrapUpAt = optNumber(t, "limits", "wrap_up_at", { min: 0, max: 1 });
+  if (wrapUpAt !== undefined && wrapUpAt <= 0) fail("limits.wrap_up_at", "must be greater than 0 and at most 1.");
   const loopGuard = optEnum(t, "limits", "loop_guard", LOOP_GUARD_MODES);
   return {
     maxTurns,
@@ -64,38 +115,67 @@ export function parseLimits(root: Table): Config["limits"] {
     ...(perDay !== undefined ? { maxCostUsdPerDay: perDay } : {}),
     ...(perMonth !== undefined ? { maxCostUsdPerMonth: perMonth } : {}),
     ...(parallelTools !== undefined ? { parallelTools } : {}),
+    ...(toolConcurrency !== undefined ? { toolConcurrency } : {}),
+    ...(maxParallel !== undefined ? { maxParallel } : {}),
+    ...(lengthContinuations !== undefined ? { lengthContinuations } : {}),
+    ...(repetitionGuard !== undefined ? { repetitionGuard } : {}),
+    ...(maxWallS !== undefined ? { maxWallS } : {}),
+    ...(maxTotalTokens !== undefined ? { maxTotalTokens } : {}),
+    ...(wrapUpAt !== undefined ? { wrapUpAt } : {}),
     ...(loopGuard !== undefined ? { loopGuard } : {}),
   };
 }
 
 export function parseBash(root: Table): Config["bash"] {
   const t = section(root, "bash");
-  rejectUnknown(t, "bash", ["shell", "timeout_s", "max_timeout_s", "env_passthrough", "condense"]);
+  rejectUnknown(t, "bash", [
+    "shell",
+    "timeout_s",
+    "max_timeout_s",
+    "env_passthrough",
+    "condense",
+    "background",
+    "promote_on_timeout",
+    "max_jobs",
+    "ring_kb",
+  ]);
   const shell = optString(t, "bash", "shell");
   const timeoutS = optNumber(t, "bash", "timeout_s", { integer: true, min: 1, max: MAX_TIMEOUT_S }) ?? DEFAULT_TIMEOUT_S;
   const maxTimeoutS = optNumber(t, "bash", "max_timeout_s", { integer: true, min: 1, max: MAX_TIMEOUT_S }) ?? DEFAULT_MAX_TIMEOUT_S;
   if (maxTimeoutS < timeoutS) fail("bash.max_timeout_s", "must not be smaller than bash.timeout_s.");
+  const background = optBool(t, "bash", "background");
+  const promoteOnTimeout = optBool(t, "bash", "promote_on_timeout");
+  const maxJobs = optNumber(t, "bash", "max_jobs", { integer: true, min: 1 });
+  const ringKb = optNumber(t, "bash", "ring_kb", { integer: true, min: 16 });
   return {
     ...(shell !== undefined && shell.trim() !== "" ? { shell } : {}),
     timeoutS,
     maxTimeoutS,
     envPassthrough: optStrings(t, "bash", "env_passthrough") ?? [],
     condense: optBool(t, "bash", "condense") ?? true,
+    ...(background !== undefined ? { background } : {}),
+    ...(promoteOnTimeout !== undefined ? { promoteOnTimeout } : {}),
+    ...(maxJobs !== undefined ? { maxJobs } : {}),
+    ...(ringKb !== undefined ? { ringKb } : {}),
   };
 }
 
 export function parseInstructions(root: Table): InstructionsConfig {
   const t = section(root, "instructions");
-  rejectUnknown(t, "instructions", ["files", "max_chars"]);
+  rejectUnknown(t, "instructions", ["files", "max_chars", "user", "nested"]);
   const files = optStrings(t, "instructions", "files");
   for (const f of files ?? []) {
     if (f.trim() === "" || /^([/\\]|[A-Za-z]:)/.test(f) || f.split(/[/\\]/).includes("..")) {
       fail("instructions.files", "must hold file names relative to the project folder.");
     }
   }
+  const user = optBool(t, "instructions", "user");
+  const nested = optBool(t, "instructions", "nested");
   return {
     files: files ?? [...DEFAULT_INSTRUCTIONS.files],
     maxChars: optNumber(t, "instructions", "max_chars", { integer: true, min: 1 }) ?? DEFAULT_INSTRUCTIONS.maxChars,
+    ...(user !== undefined ? { user } : {}),
+    ...(nested !== undefined ? { nested } : {}),
   };
 }
 
@@ -133,10 +213,13 @@ export function parseMemory(root: Table, options: ParseOptions): Config["memory"
   const defaultProvider = options.defaultMemoryProvider;
   const t = section(root, "memory");
   let provider = defaultProvider;
+  let upkeep: boolean | undefined;
   const settings: Record<string, Record<string, unknown>> = {};
   for (const [k, v] of Object.entries(t)) {
     if (k === "provider") {
       provider = reqString(t, "memory", "provider");
+    } else if (k === "upkeep") {
+      upkeep = optBool(t, "memory", "upkeep");
     } else if (isTable(v)) {
       const known = options.memoryKeys !== undefined && Object.hasOwn(options.memoryKeys, k) ? options.memoryKeys[k] : undefined;
       if (known) checkSettings(v, `memory.${k}`, known);
@@ -145,15 +228,22 @@ export function parseMemory(root: Table, options: ParseOptions): Config["memory"
       fail(`memory.${k}`, "is not a known key; provider settings go in a [memory.<name>] table.");
     }
   }
-  return { provider, settings };
+  return { provider, ...(upkeep !== undefined ? { upkeep } : {}), settings };
 }
 
 export function parsePermissions(root: Table): Config["permissions"] {
   const t = section(root, "permissions");
-  rejectUnknown(t, "permissions", ["rules", "default_mode"]);
+  rejectUnknown(t, "permissions", ["rules", "default_mode", "diff_preview", "diff_preview_lines"]);
   const defaultMode = optEnum(t, "permissions", "default_mode", PERMISSION_MODES);
+  const diffPreview = optBool(t, "permissions", "diff_preview");
+  const diffPreviewLines = optNumber(t, "permissions", "diff_preview_lines", { integer: true, min: 10 });
   const raw = t.rules;
-  if (raw === undefined) return { rules: [], ...(defaultMode !== undefined ? { defaultMode } : {}) };
+  const extras = {
+    ...(defaultMode !== undefined ? { defaultMode } : {}),
+    ...(diffPreview !== undefined ? { diffPreview } : {}),
+    ...(diffPreviewLines !== undefined ? { diffPreviewLines } : {}),
+  };
+  if (raw === undefined) return { rules: [], ...extras };
   if (!Array.isArray(raw)) fail("permissions.rules", "must be an array of tables ([[permissions.rules]]).");
   const rules: ConfigRule[] = raw.map((r, i) => {
     const key = `permissions.rules[${i}]`;
@@ -165,7 +255,7 @@ export function parsePermissions(root: Table): Config["permissions"] {
     if (effect === undefined) fail(`${key}.effect`, "is required (allow, deny or ask).");
     return { action, resource, effect };
   });
-  return { rules, ...(defaultMode !== undefined ? { defaultMode } : {}) };
+  return { rules, ...extras };
 }
 
 export function parsePricing(root: Table): Config["pricing"] {
@@ -204,6 +294,51 @@ export function parseMode(root: Table): ModeConfig | undefined {
   return { default: optEnum(t, "mode", "default", MODES) ?? DEFAULT_MODE.default };
 }
 
+export function parseModes(root: Table): Record<string, CustomModeConfig> | undefined {
+  if (root.modes === undefined) return undefined;
+  const t = section(root, "modes");
+  const out: Record<string, CustomModeConfig> = {};
+  for (const [name, v] of Object.entries(t)) {
+    const key = `modes."${name}"`;
+    if (!isTable(v)) fail(key, "must be a table.");
+    rejectUnknown(v, key, ["groups", "edit_globs", "model", "prompt", "max_turns"]);
+    const rawGroups = optStrings(v, key, "groups");
+    let groups: ToolGroup[] | undefined;
+    if (rawGroups !== undefined) {
+      for (const g of rawGroups) {
+        if (!(TOOL_GROUPS as readonly string[]).includes(g)) {
+          fail(`${key}.groups`, `unknown group "${g}" (one of: ${TOOL_GROUPS.join(", ")}).`);
+        }
+      }
+      groups = rawGroups as ToolGroup[];
+    }
+    const editGlobs = optStrings(v, key, "edit_globs");
+    const model = optString(v, key, "model");
+    const prompt = optString(v, key, "prompt");
+    const maxTurns = optNumber(v, key, "max_turns", { integer: true, min: 1 });
+    out[name] = {
+      ...(groups !== undefined ? { groups } : {}),
+      ...(editGlobs !== undefined ? { editGlobs } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(prompt !== undefined ? { prompt } : {}),
+      ...(maxTurns !== undefined ? { maxTurns } : {}),
+    };
+  }
+  return out;
+}
+
+export function parseModels(root: Table): ModelsConfig | undefined {
+  if (root.models === undefined) return undefined;
+  const t = section(root, "models");
+  rejectUnknown(t, "models", ["fast", "strong"]);
+  const fast = optString(t, "models", "fast");
+  const strong = optString(t, "models", "strong");
+  return {
+    ...(fast !== undefined && fast.trim() !== "" ? { fast } : {}),
+    ...(strong !== undefined && strong.trim() !== "" ? { strong } : {}),
+  };
+}
+
 export function parseUi(root: Table): UiConfig | undefined {
   if (root.ui === undefined) return undefined;
   const t = section(root, "ui");
@@ -214,7 +349,7 @@ export function parseUi(root: Table): UiConfig | undefined {
 export function parseTelegram(root: Table): TelegramConfig | undefined {
   if (root.telegram === undefined) return undefined;
   const t = section(root, "telegram");
-  rejectUnknown(t, "telegram", ["token_env", "allowed_chat_ids", "allowed_user_ids", "cwd"]);
+  rejectUnknown(t, "telegram", ["token_env", "allowed_chat_ids", "allowed_user_ids", "cwd", "pairing", "accept_media", "max_file_mb"]);
   const tokenEnv = optString(t, "telegram", "token_env");
   if (tokenEnv !== undefined) {
     if (tokenEnv.trim() === "") fail("telegram.token_env", "must not be empty (omit it to use the default TELEGRAM_BOT_TOKEN).");
@@ -234,24 +369,196 @@ export function parseTelegram(root: Table): TelegramConfig | undefined {
   const allowedUserIds = intList("allowed_user_ids");
   const cwd = optString(t, "telegram", "cwd");
   if (cwd !== undefined && cwd.trim() === "") fail("telegram.cwd", "must not be empty.");
+  const pairing = optBool(t, "telegram", "pairing");
+  const acceptMedia = optBool(t, "telegram", "accept_media");
+  const maxFileMb = optNumber(t, "telegram", "max_file_mb", { min: 1, max: 20 });
   return {
     allowedChatIds,
     ...(allowedUserIds.length > 0 ? { allowedUserIds } : {}),
     ...(tokenEnv !== undefined ? { tokenEnv } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
+    ...(pairing !== undefined ? { pairing } : {}),
+    ...(acceptMedia !== undefined ? { acceptMedia } : {}),
+    ...(maxFileMb !== undefined ? { maxFileMb } : {}),
   };
 }
 
 export function parseVerify(root: Table): VerifyConfig | undefined {
   if (root.verify === undefined) return undefined;
   const t = section(root, "verify");
-  rejectUnknown(t, "verify", ["command", "timeout_s"]);
+  rejectUnknown(t, "verify", ["command", "timeout_s", "rules"]);
   const command = optString(t, "verify", "command");
   if (command !== undefined && command.trim() === "") fail("verify.command", "must not be empty (omit the table to disable).");
   const timeoutS = optNumber(t, "verify", "timeout_s", { min: 0, max: MAX_TIMEOUT_S });
   if (timeoutS !== undefined && timeoutS <= 0) fail("verify.timeout_s", "must be greater than 0.");
+  let rules: VerifyRuleConfig[] | undefined;
+  if (t.rules !== undefined) {
+    if (!Array.isArray(t.rules)) fail("verify.rules", "must be an array of tables ([[verify.rules]]).");
+    rules = t.rules.map((r, i) => {
+      const key = `verify.rules[${i}]`;
+      if (!isTable(r)) fail(key, "must be a table.");
+      rejectUnknown(r, key, ["glob", "command", "kind", "timeout_s"]);
+      const glob = reqString(r, key, "glob");
+      const cmd = optStrings(r, key, "command");
+      if (!cmd || cmd.length === 0) fail(`${key}.command`, "is required (non-empty argv array).");
+      const kind = optEnum(r, key, "kind", ["check", "format"] as const) ?? "check";
+      const rTimeout = optNumber(r, key, "timeout_s", { min: 0, max: MAX_TIMEOUT_S });
+      if (rTimeout !== undefined && rTimeout <= 0) fail(`${key}.timeout_s`, "must be greater than 0.");
+      return { glob, command: cmd, kind, ...(rTimeout !== undefined ? { timeoutS: rTimeout } : {}) };
+    });
+  }
   return {
     ...(command !== undefined ? { command } : {}),
     ...(timeoutS !== undefined ? { timeoutS } : {}),
+    ...(rules !== undefined && rules.length > 0 ? { rules } : {}),
+  };
+}
+
+export function parseStopGate(root: Table): StopGateConfig | undefined {
+  if (root.stop_gate === undefined) return undefined;
+  const t = section(root, "stop_gate");
+  rejectUnknown(t, "stop_gate", ["todos", "verify", "max_nudges"]);
+  return {
+    todos: optBool(t, "stop_gate", "todos") ?? DEFAULT_STOP_GATE.todos,
+    verify: optEnum(t, "stop_gate", "verify", STOP_GATE_VERIFY_MODES) ?? DEFAULT_STOP_GATE.verify,
+    maxNudges: optNumber(t, "stop_gate", "max_nudges", { integer: true, min: 0 }) ?? DEFAULT_STOP_GATE.maxNudges,
+  };
+}
+
+export function parseSecurity(root: Table): SecurityConfig | undefined {
+  if (root.security === undefined) return undefined;
+  const t = section(root, "security");
+  rejectUnknown(t, "security", ["redact", "injection_scan"]);
+  return {
+    redact: optEnum(t, "security", "redact", REDACT_MODES) ?? DEFAULT_SECURITY.redact,
+    injectionScan: optEnum(t, "security", "injection_scan", INJECTION_SCAN_MODES) ?? DEFAULT_SECURITY.injectionScan,
+  };
+}
+
+export function parseDebug(root: Table): DebugConfig | undefined {
+  if (root.debug === undefined) return undefined;
+  const t = section(root, "debug");
+  rejectUnknown(t, "debug", ["trace"]);
+  return { trace: optBool(t, "debug", "trace") ?? DEFAULT_DEBUG.trace };
+}
+
+export function parseSearch(root: Table): SearchConfig | undefined {
+  if (root.search === undefined) return undefined;
+  const t = section(root, "search");
+  rejectUnknown(t, "search", ["backend"]);
+  return { backend: optEnum(t, "search", "backend", SEARCH_BACKENDS) ?? DEFAULT_SEARCH.backend };
+}
+
+export function parseSessions(root: Table): SessionsConfig | undefined {
+  if (root.sessions === undefined) return undefined;
+  const t = section(root, "sessions");
+  rejectUnknown(t, "sessions", ["retention_days", "max_spill_mb"]);
+  return {
+    retentionDays: optNumber(t, "sessions", "retention_days", { integer: true, min: 0 }) ?? DEFAULT_SESSIONS.retentionDays,
+    maxSpillMb: optNumber(t, "sessions", "max_spill_mb", { min: 1 }) ?? DEFAULT_SESSIONS.maxSpillMb,
+  };
+}
+
+export function parseCheckpoints(root: Table): CheckpointsConfig | undefined {
+  if (root.checkpoints === undefined) return undefined;
+  const t = section(root, "checkpoints");
+  rejectUnknown(t, "checkpoints", ["surfaces", "max_untracked_mb"]);
+  return {
+    surfaces: optStrings(t, "checkpoints", "surfaces") ?? [...DEFAULT_CHECKPOINTS.surfaces],
+    maxUntrackedMb: optNumber(t, "checkpoints", "max_untracked_mb", { min: 0 }) ?? DEFAULT_CHECKPOINTS.maxUntrackedMb,
+  };
+}
+
+export function parseSandbox(root: Table): SandboxConfig | undefined {
+  if (root.sandbox === undefined) return undefined;
+  const t = section(root, "sandbox");
+  rejectUnknown(t, "sandbox", ["mode", "network", "extra_writable"]);
+  return {
+    mode: optEnum(t, "sandbox", "mode", SANDBOX_MODES) ?? DEFAULT_SANDBOX.mode,
+    network: optBool(t, "sandbox", "network") ?? DEFAULT_SANDBOX.network,
+    extraWritable: optStrings(t, "sandbox", "extra_writable") ?? [],
+  };
+}
+
+export function parseWeb(root: Table): WebConfig | undefined {
+  if (root.web === undefined) return undefined;
+  const t = section(root, "web");
+  rejectUnknown(t, "web", ["enabled", "max_chars", "search", "search_url", "api_key_env"]);
+  const searchUrl = optString(t, "web", "search_url");
+  if (searchUrl !== undefined && searchUrl.trim() !== "") {
+    if (!URL.canParse(searchUrl)) fail("web.search_url", "must be a valid URL.");
+    const proto = new URL(searchUrl).protocol;
+    if (proto !== "http:" && proto !== "https:") fail("web.search_url", "must be an http:// or https:// URL.");
+  }
+  const apiKeyEnv = optString(t, "web", "api_key_env");
+  if (apiKeyEnv !== undefined && apiKeyEnv !== "" && !isEnvVarName(apiKeyEnv)) {
+    fail("web.api_key_env", "must be the NAME of an environment variable, not the key itself.");
+  }
+  return {
+    enabled: optBool(t, "web", "enabled") ?? DEFAULT_WEB.enabled,
+    maxChars: optNumber(t, "web", "max_chars", { integer: true, min: 500 }) ?? DEFAULT_WEB.maxChars,
+    search: optEnum(t, "web", "search", WEB_SEARCH_PROVIDERS) ?? DEFAULT_WEB.search,
+    ...(searchUrl !== undefined && searchUrl.trim() !== "" ? { searchUrl } : {}),
+    ...(apiKeyEnv !== undefined && apiKeyEnv !== "" ? { apiKeyEnv } : {}),
+  };
+}
+
+export function parseEdit(root: Table): EditConfig | undefined {
+  if (root.edit === undefined) return undefined;
+  const t = section(root, "edit");
+  rejectUnknown(t, "edit", ["anchors", "patch_models"]);
+  return {
+    anchors: optBool(t, "edit", "anchors") ?? DEFAULT_EDIT.anchors,
+    patchModels: optStrings(t, "edit", "patch_models") ?? [],
+  };
+}
+
+export function parseHooks(root: Table): UserHookConfig[] | undefined {
+  const raw = root.hooks;
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) fail("hooks", "must be an array of tables ([[hooks]]).");
+  return raw.map((r, i) => {
+    const key = `hooks[${i}]`;
+    if (!isTable(r)) fail(key, "must be a table.");
+    rejectUnknown(r, key, ["event", "match", "command", "timeout_s", "fail_closed", "rewake"]);
+    const event = optEnum(r, key, "event", HOOK_EVENTS);
+    if (event === undefined) fail(`${key}.event`, `is required (one of: ${HOOK_EVENTS.join(", ")}).`);
+    const match = optString(r, key, "match");
+    const command = optStrings(r, key, "command");
+    if (!command || command.length === 0) fail(`${key}.command`, "is required (non-empty argv array).");
+    const timeoutS = optNumber(r, key, "timeout_s", { min: 1, max: 300 }) ?? 60;
+    return {
+      event,
+      ...(match !== undefined ? { match } : {}),
+      command,
+      timeoutS,
+      failClosed: optBool(r, key, "fail_closed") ?? false,
+      rewake: optBool(r, key, "rewake") ?? false,
+    };
+  });
+}
+
+export function parseSchedule(root: Table): ScheduleConfig | undefined {
+  if (root.schedule === undefined) return undefined;
+  const t = section(root, "schedule");
+  rejectUnknown(t, "schedule", ["enabled", "max_runs_per_day", "jobs"]);
+  let jobs: ScheduleJobConfig[] = [];
+  if (t.jobs !== undefined) {
+    if (!Array.isArray(t.jobs)) fail("schedule.jobs", "must be an array of tables ([[schedule.jobs]]).");
+    jobs = t.jobs.map((r, i) => {
+      const key = `schedule.jobs[${i}]`;
+      if (!isTable(r)) fail(key, "must be a table.");
+      rejectUnknown(r, key, ["id", "when", "prompt"]);
+      return {
+        id: reqString(r, key, "id"),
+        when: reqString(r, key, "when"),
+        prompt: reqString(r, key, "prompt"),
+      };
+    });
+  }
+  return {
+    enabled: optBool(t, "schedule", "enabled") ?? DEFAULT_SCHEDULE.enabled,
+    maxRunsPerDay: optNumber(t, "schedule", "max_runs_per_day", { integer: true, min: 1 }) ?? DEFAULT_SCHEDULE.maxRunsPerDay,
+    jobs,
   };
 }

@@ -49,7 +49,13 @@ export function parseTelegramAnswer(
   text: string,
   options: PermissionRequest["options"],
 ): PermissionOutcome | undefined {
-  const t = text.trim().toLowerCase();
+  const raw = text.trim();
+  const noteMatch = /^(?:n|no|reject)\s+(.+)$/i.exec(raw);
+  if (noteMatch) {
+    const rejectOpt = options.find((o) => o.kind === "reject_once");
+    if (rejectOpt) return { outcome: "selected", optionId: rejectOpt.id, feedback: noteMatch[1]!.trim() };
+  }
+  const t = raw.toLowerCase();
   if (t === "") return undefined;
   if (/^\d+$/.test(t)) {
     const opt = options[Number(t) - 1];

@@ -12,9 +12,18 @@ export const CHECKPOINT_LIMITS = {
   maxFiles: 20_000,
   /** ...nor one whose files add up to more than this many bytes. */
   maxBytes: 512 * 1024 * 1024,
+  /** Individual untracked files larger than this are skipped (not disabling checkpoints). */
+  maxUntrackedBytes: 2 * 1024 * 1024,
   /** An `index.lock` older than this is considered abandoned by a killed git. */
   staleLockMs: 15_000,
 } as const;
+
+export interface GitRunOptions {
+  /** Per-snapshot temp `GIT_INDEX_FILE` so parallel sessions sharing one repo never collide. */
+  indexFile?: string;
+  /** Per-session exclude file passed via `-c core.excludesFile=...` (additive to `info/exclude`). */
+  excludesFile?: string;
+}
 
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
 
@@ -38,7 +47,10 @@ const GIT_FLAGS = [
   "diff.ignoreSubmodules=all",
 ].flatMap((setting) => ["-c", setting]);
 
-function cleanGitEnv(store: CheckpointStore): Record<string, string | undefined> {
+export function cleanGitEnv(
+  store: Pick<CheckpointStore, "env">,
+  opts?: GitRunOptions,
+): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries(store.env ?? process.env)) {
     // Strip caller GIT_* vars (GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE, GIT_OBJECT_DIRECTORY...)
@@ -46,33 +58,41 @@ function cleanGitEnv(store: CheckpointStore): Record<string, string | undefined>
     if (k.toUpperCase().startsWith("GIT_")) continue;
     env[k] = v;
   }
-  return { ...env, ...GIT_ENV };
+  return {
+    ...env,
+    ...GIT_ENV,
+    ...(opts?.indexFile !== undefined ? { GIT_INDEX_FILE: opts.indexFile } : {}),
+  };
 }
 
-/** The git processes running now, by shadow repo. Each entry resolves when its process is gone. */
+/** Key identifying one session inside a (possibly shared) shadow repo. */
+const processKey = (store: CheckpointStore): string => `${store.gitDir}\0${store.ref}`;
+
+/** The git processes running now, by session+shadow repo. Each entry resolves when its process is gone. */
 const running = new Map<string, Set<Promise<void>>>();
 
-/** The git processes still running on this shadow repo. */
+/** The git processes still running for this session's shadow repo operations. */
 export function runningGit(store: CheckpointStore): Promise<void>[] {
-  return [...(running.get(store.gitDir) ?? [])];
+  return [...(running.get(processKey(store)) ?? [])];
 }
 
 function track(store: CheckpointStore, child: ChildProcess): ChildProcess {
-  const mine = running.get(store.gitDir) ?? new Set();
-  running.set(store.gitDir, mine);
+  const key = processKey(store);
+  const mine = running.get(key) ?? new Set();
+  running.set(key, mine);
   const gone = new Promise<void>((resolve) => {
     child.once("close", () => resolve());
     child.once("error", () => resolve());
   }).then(() => {
     mine.delete(gone);
-    if (mine.size === 0 && running.get(store.gitDir) === mine) running.delete(store.gitDir);
+    if (mine.size === 0 && running.get(key) === mine) running.delete(key);
   });
   mine.add(gone);
   return child;
 }
 
-export function removeStaleLock(store: CheckpointStore): void {
-  const lock = join(store.gitDir, "index.lock");
+export function removeStaleLock(store: CheckpointStore, indexFile?: string): void {
+  const lock = indexFile !== undefined ? `${indexFile}.lock` : join(store.gitDir, "index.lock");
   try {
     const age = Date.now() - statSync(lock).mtimeMs;
     if (age > (store.limits?.staleLockMs ?? CHECKPOINT_LIMITS.staleLockMs)) unlinkSync(lock);
@@ -81,8 +101,9 @@ export function removeStaleLock(store: CheckpointStore): void {
   }
 }
 
-const argsFor = (store: CheckpointStore, args: string[]): string[] => [
+const argsFor = (store: CheckpointStore, args: string[], opts?: GitRunOptions): string[] => [
   ...GIT_FLAGS,
+  ...(opts?.excludesFile !== undefined ? ["-c", `core.excludesFile=${opts.excludesFile}`] : []),
   "--git-dir",
   store.gitDir,
   "--work-tree",
@@ -90,25 +111,40 @@ const argsFor = (store: CheckpointStore, args: string[]): string[] => [
   ...args,
 ];
 
-export function runGit(store: CheckpointStore, args: string[], timeoutMs = store.limits?.gitTimeoutMs ?? 120_000): Promise<string> {
+export function runGit(
+  store: CheckpointStore,
+  args: string[],
+  timeoutMs = store.limits?.gitTimeoutMs ?? 120_000,
+  opts?: GitRunOptions,
+): Promise<string> {
+  return runGitBuffer(store, args, timeoutMs, opts).then((buf) => buf.toString("utf8"));
+}
+
+/** Runs git and returns raw stdout bytes (safe for binary blobs from `cat-file`). */
+export function runGitBuffer(
+  store: CheckpointStore,
+  args: string[],
+  timeoutMs = store.limits?.gitTimeoutMs ?? 120_000,
+  opts?: GitRunOptions,
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = track(store, spawn("git", argsFor(store, args), {
+    const child = track(store, spawn("git", argsFor(store, args, opts), {
       cwd: store.cwd,
-      env: cleanGitEnv(store),
+      env: cleanGitEnv(store, opts),
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     }));
-    let out = "";
+    const chunks: Buffer[] = [];
     let err = "";
     const timer = setTimeout(() => {
       child.kill();
       // A killed git can leave `index.lock` behind; once it is older than the stale limit the
       // next checkpoint would fail forever, so clear it (after the child is really gone).
-      child.once("close", () => removeStaleLock(store));
+      child.once("close", () => removeStaleLock(store, opts?.indexFile));
       reject(new Error(`git ${args[0]} timed out`));
     }, timeoutMs);
     child.stdout?.on("data", (c: Buffer) => {
-      out += c.toString("utf8");
+      chunks.push(c);
     });
     child.stderr?.on("data", (c: Buffer) => {
       err += c.toString("utf8");
@@ -119,8 +155,11 @@ export function runGit(store: CheckpointStore, args: string[], timeoutMs = store
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve(out);
-      else reject(new Error(`git ${args.join(" ")} failed (exit ${code}): ${err.trim() || out.trim()}`));
+      if (code === 0) resolve(Buffer.concat(chunks));
+      else {
+        const out = Buffer.concat(chunks).toString("utf8");
+        reject(new Error(`git ${args.join(" ")} failed (exit ${code}): ${err.trim() || out.trim()}`));
+      }
     });
   });
 }
@@ -158,11 +197,12 @@ export function gitBounded(
   args: string[],
   timeoutMs: number,
   onChunk: (chunk: string) => boolean,
+  opts?: GitRunOptions,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = track(store, spawn("git", argsFor(store, args), {
+    const child = track(store, spawn("git", argsFor(store, args, opts), {
       cwd: store.cwd,
-      env: cleanGitEnv(store),
+      env: cleanGitEnv(store, opts),
       windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
     }));

@@ -82,6 +82,15 @@ export function buildReviewPrompt(
   opts: { snapshotTaken?: boolean; fence?: string } = {},
 ): string {
   if (kind === "curate") return buildCuratorPrompt(toolNames, opts.snapshotTaken ?? true, opts.fence);
+  if (kind === "flush") {
+    const body = [
+      "Context compaction is about to drop the messages above. Extract ONLY durable facts worth saving to long-term memory before they disappear.",
+      "",
+      ...MEMORY_RULES,
+      `If nothing is worth saving, reply "${NOTHING_TO_SAVE}" and stop.`,
+    ].join("\n");
+    return `${body}\n\n${closing(toolNames, opts.fence)}`;
+  }
   const body = kind === "memory" ? MEMORY : kind === "skill" ? SKILL : COMBINED;
   return `${body}\n\n${closing(toolNames, opts.fence)}`;
 }

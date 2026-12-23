@@ -10,12 +10,14 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { parseSessionFolder, resolveHome, sessionLogPath, sessionsRoot } from "../../config";
 import { stripTerminalControls } from "../../shared/terminal-text";
+import { parseAgeSpec, pruneSessions } from "../store/session-retention";
 import { formatListedSession, listStoredSessions } from "../store/session-list";
 import { chatCommand } from "../frontends/chat/chat";
 import { CliError, type CliDeps } from "../deps";
 import { branchStoredSession, loadSessionForChat, parseBranchAt } from "../store/session-store";
 
 export const SESSIONS_HELP = `Usage: karsa sessions [options]
+       karsa sessions prune --older-than <age> [--dry-run]
 
 Lists earlier sessions, newest first. With --resume or --branch it drops you into the chat.
 
@@ -301,6 +303,37 @@ export function describeCoverage(c: SearchCoverage): string | undefined {
 }
 
 export async function sessionsCommand(args: string[], deps: CliDeps): Promise<number> {
+  if (args[0] === "prune") {
+    const { values } = parseArgs({
+      args: args.slice(1),
+      options: {
+        "older-than": { type: "string" },
+        "dry-run": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+      allowPositionals: false,
+      strict: true,
+    });
+    if (values.help) {
+      deps.stdout.write(SESSIONS_HELP);
+      return 0;
+    }
+    const ageSpec = values["older-than"] ?? "";
+    const olderThanMs = parseAgeSpec(ageSpec);
+    if (olderThanMs === undefined) {
+      throw new CliError('Usage: karsa sessions prune --older-than <Nd|Nh|Nm> [--dry-run]', 2);
+    }
+    const home = resolveHome(deps.env, deps.homedir ?? homedir());
+    const res = pruneSessions({ home, olderThanMs, dryRun: values["dry-run"] === true, nowMs: deps.now() });
+    const mb = (res.bytes / (1024 * 1024)).toFixed(2);
+    const verb = values["dry-run"] ? "Would remove" : "Removed";
+    deps.stdout.write(
+      `${verb} ${values["dry-run"] ? res.candidates.length : res.removed} session(s) (${mb} MiB)` +
+        (res.skippedLocked > 0 ? `; skipped ${res.skippedLocked} active/locked` : "") +
+        ".\n",
+    );
+    return 0;
+  }
   const { values } = parseArgs({ args, options: SESSIONS_OPTIONS, allowPositionals: false, strict: true });
   if (values.help) {
     deps.stdout.write(SESSIONS_HELP);

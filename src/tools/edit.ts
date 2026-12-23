@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { Type } from "@sinclair/typebox";
 import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe";
 import { hashContent, type FileStateStore } from "../core/file-state";
-import type { Tool, ToolDescription, ToolResult } from "../core/types";
+import type { Tool, ToolDescription, ToolPreview, ToolResult } from "../core/types";
 import { matchEdit, replacementFor, toLF, type Tier } from "./edit-match";
+import { buildUnifiedDiff } from "./unified-diff";
 import { errnoCode, errorMessage } from "../shared/errors";
 import {
   capDiffText,
@@ -38,7 +40,18 @@ const schema = Type.Object({
   replaceAll: Type.Optional(
     Type.Boolean({ description: "Replace every occurrence (exact, line-ending or typographic matches only) instead of requiring one." }),
   ),
+  startAnchor: Type.Optional(Type.String({ description: "Optional anchored start line tag (`<line>#<hash>`) when [edit] anchors is enabled." })),
+  endAnchor: Type.Optional(Type.String({ description: "Optional anchored end line tag (`<line>#<hash>`) when [edit] anchors is enabled." })),
 });
+
+export function lineAnchor(lineNum: number, lineText: string): string {
+  const hash = createHash("sha1").update(lineText.replace(/\r$/, "")).digest("hex").slice(0, 4);
+  return `${lineNum}#${hash}`;
+}
+
+function countRedactedMarkers(text: string): number {
+  return (text.match(/\[REDACTED(?::[A-Z0-9_.-]+)?\]/g) ?? []).length;
+}
 
 interface EditPair {
   oldText: string;
@@ -217,6 +230,9 @@ async function applyEdit(
   for (const r of [...sorted].reverse()) {
     updated = updated.slice(0, r.start) + r.diffNew + updated.slice(r.end);
   }
+  if (countRedactedMarkers(updated) > countRedactedMarkers(content)) {
+    return errorResult(`Refused to write a new [REDACTED:...] placeholder into ${abs}; provide the real content instead.`);
+  }
   const finalText = (bom ? "\uFEFF" : "") + updated;
   try {
     await atomicWriteFile(abs, finalText, fileState ? { beforeRename: staleGuard(abs, fileState, "edit") } : {});
@@ -299,7 +315,7 @@ function withFailureHelp(r: ToolResult, failures: number): ToolResult {
   return { ...r, content: [{ type: "text", text }, ...r.content.slice(1)] };
 }
 
-export function createEditTool(options: { cwd: string; fileState?: FileStateStore }): Tool {
+export function createEditTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number; anchors?: boolean }): Tool {
   const failures = new Map<string, number>();
   return {
     name: "edit",
@@ -321,9 +337,83 @@ export function createEditTool(options: { cwd: string; fileState?: FileStateStor
         ...(detail ? { detail } : {}),
       };
     },
+    async preview(params): Promise<ToolPreview | undefined> {
+      const v = validate("edit", schema, params);
+      if (!v.ok) return undefined;
+      const checked = validatePairs(v.value);
+      if (!checked.ok) return undefined;
+      const abs = resolvePath(options.cwd, v.value.path);
+      let raw: Buffer;
+      try {
+        const s = await stat(abs);
+        if (s.isDirectory() || s.size > MAX_FILE_BYTES) return undefined;
+        raw = await readFile(abs);
+      } catch {
+        return undefined;
+      }
+      if (looksBinary(raw)) return undefined;
+      const dec = decodeUtf8Strict(raw);
+      if (!dec.ok) return undefined;
+      const content = dec.text;
+      const ranges: { start: number; end: number; rep: string }[] = [];
+      for (const pair of checked.pairs) {
+        if (pair.oldText === "") return undefined;
+        const results = matchEdit(content, pair.oldText, { replaceAll: v.value.replaceAll === true });
+        if (!results[0]?.ok) return undefined;
+        for (const m of results) {
+          if (m.ok) ranges.push({ start: m.start, end: m.end, rep: replacementFor(pair.newText, m) });
+        }
+      }
+      const sorted = [...ranges].sort((a, b) => a.start - b.start);
+      for (let i = 1; i < sorted.length; i++) if (sorted[i]!.start < sorted[i - 1]!.end) return undefined;
+      let updated = content;
+      for (const r of [...sorted].reverse()) updated = updated.slice(0, r.start) + r.rep + updated.slice(r.end);
+      const d = buildUnifiedDiff(abs, content, updated, { maxLines: options.diffPreviewLines ?? 200 });
+      return { diff: d.diff, files: [abs], truncated: d.truncated };
+    },
     async execute(_id, params): Promise<ToolResult> {
       const v = validate("edit", schema, params);
       if (!v.ok) return errorResult(v.error);
+      const abs = resolvePath(options.cwd, v.value.path);
+      if (options.anchors && v.value.startAnchor && v.value.newText !== undefined) {
+        const mStart = /^(\d+)#([0-9a-f]{4})$/i.exec(v.value.startAnchor.trim());
+        const mEnd = v.value.endAnchor ? /^(\d+)#([0-9a-f]{4})$/i.exec(v.value.endAnchor.trim()) : mStart;
+        if (!mStart || !mEnd) return errorResult("Invalid anchor format; expected `<line>#<4-hex>`.");
+        const startLine = Number(mStart[1]);
+        const endLine = Number(mEnd[1]);
+        if (startLine < 1 || endLine < startLine) return errorResult("Invalid anchor line range.");
+        return withPathLock(abs, async () => {
+          let raw: Buffer;
+          let st;
+          try {
+            st = await stat(abs);
+            raw = await readFile(abs);
+          } catch (e) {
+            return errorResult(`Cannot read ${abs}: ${errorMessage(e)}`);
+          }
+          const dec = decodeUtf8Strict(raw);
+          if (!dec.ok) return errorResult(`${abs} is not valid UTF-8.`);
+          let partlyRead = false;
+          if (options.fileState) {
+            const status = options.fileState.check(abs, { mtimeMs: st.mtimeMs, size: st.size, hash: hashContent(raw) });
+            const problem = fileStateProblem(status, abs, "edit");
+            if (problem) return errorResult(problem, { reason: "file_state", status });
+            partlyRead = status === "partial";
+          }
+          const lines = dec.text.split("\n");
+          if (endLine > lines.length) return errorResult(`Anchor end line ${endLine} is beyond EOF (${lines.length}).`);
+          if (lineAnchor(startLine, lines[startLine - 1]!) !== `${startLine}#${mStart[2]!.toLowerCase()}`) {
+            return errorResult(`Stale startAnchor ${v.value.startAnchor}; re-read the file.`);
+          }
+          if (lineAnchor(endLine, lines[endLine - 1]!) !== `${endLine}#${mEnd[2]!.toLowerCase()}`) {
+            return errorResult(`Stale endAnchor ${v.value.endAnchor ?? v.value.startAnchor}; re-read the file.`);
+          }
+          const oldSlice = lines.slice(startLine - 1, endLine).join("\n");
+          return applyEdit(abs, [{ oldText: oldSlice, newText: v.value.newText! }], false, false, options.fileState).then((res) =>
+            partlyRead ? res : res,
+          );
+        });
+      }
       const checked = validatePairs(v.value);
       if (!checked.ok) return errorResult(checked.error);
       const pairs = checked.pairs;
@@ -333,7 +423,6 @@ export function createEditTool(options: { cwd: string; fileState?: FileStateStor
           return errorResult(`Edit ${i + 1}: oldText and newText are identical; nothing to change.`);
         }
       }
-      const abs = resolvePath(options.cwd, v.value.path);
 
       const result = await withPathLock(abs, () =>
         applyEdit(abs, pairs, v.value.edits !== undefined, v.value.replaceAll === true, options.fileState),

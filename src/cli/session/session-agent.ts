@@ -1,7 +1,7 @@
 // Builds the main agent of a session from the parts the other session factories produced.
 
 import type { Config, SessionModeName } from "../../config";
-import { Agent, type ContextProvider, type Hooks, type SessionSink, type Tool } from "../../core";
+import { Agent, type CompiledStreamRule, type ContextProvider, type Hooks, type SecretRedactor, type SessionSink, type Tool } from "../../core";
 import { costOf, type LlmClient, type PriceOverrides } from "../../llm";
 import type { MemorySession } from "../../memory";
 import { errorMessage } from "../deps";
@@ -34,6 +34,13 @@ export interface MainAgentInputs {
   onWarning: (message: string) => void;
   resume?: StoredSession | undefined;
   spendCheck?: Hooks["spendCheck"] | undefined;
+  beforeStop?: Hooks["beforeStop"] | undefined;
+  /** Optional extra hook run before compaction drops older messages (e.g. `reviewer.flush`). */
+  beforeCompaction?: Hooks["beforeCompaction"] | undefined;
+  onSessionStart?: Hooks["onSessionStart"] | undefined;
+  redactor?: SecretRedactor | undefined;
+  streamRules?: CompiledStreamRule[] | undefined;
+  maxWallS?: number | undefined;
 }
 
 export function buildMainAgent(i: MainAgentInputs): Agent {
@@ -54,20 +61,46 @@ export function buildMainAgent(i: MainAgentInputs): Agent {
       ...(config.compaction !== undefined ? { compaction: { ...config.compaction } } : {}),
       ...(config.compaction?.prune !== undefined ? { prune: { enabled: config.compaction.prune } } : {}),
       ...(config.limits.loopGuard !== undefined ? { loopGuard: config.limits.loopGuard } : {}),
+      ...(config.limits.toolConcurrency !== undefined ? { toolConcurrency: config.limits.toolConcurrency } : {}),
+      ...(config.limits.maxParallel !== undefined ? { maxParallel: config.limits.maxParallel } : {}),
+      ...(config.limits.lengthContinuations !== undefined ? { lengthContinuations: config.limits.lengthContinuations } : {}),
+      ...(config.limits.repetitionGuard !== undefined ? { repetitionGuard: config.limits.repetitionGuard } : {}),
+      ...(i.maxWallS !== undefined ? { maxWallS: i.maxWallS } : config.limits.maxWallS !== undefined ? { maxWallS: config.limits.maxWallS } : {}),
+      ...(config.limits.maxTotalTokens !== undefined ? { maxTotalTokens: config.limits.maxTotalTokens } : {}),
+      ...(config.limits.wrapUpAt !== undefined ? { wrapUpAt: config.limits.wrapUpAt } : {}),
       // An explicitly chosen mode wins over the config: --mode standard means sequential
       // even when [limits] parallel_tools is on. Only the config default defers to it.
       parallelTools: i.mode === "parallel" ? true : i.explicitMode ? false : (config.limits.parallelTools ?? false),
     },
+    ...(config.llm.effort !== undefined ? { effort: config.llm.effort } : {}),
+    ...(i.redactor ? { redactor: i.redactor } : {}),
+    ...(i.streamRules && i.streamRules.length > 0 ? { streamRules: i.streamRules } : {}),
     hooks: {
+      ...(i.onSessionStart ? { onSessionStart: i.onSessionStart } : {}),
       beforeToolCall: i.gate,
       ...(i.spendCheck ? { spendCheck: i.spendCheck } : {}),
+      ...(i.beforeStop ? { beforeStop: i.beforeStop } : {}),
       ...(i.checkpoints ? { onPromptStart: i.checkpoints.onPromptStart } : {}),
       ...(i.afterToolCall ? { afterToolCall: i.afterToolCall } : {}),
-      ...(i.memory.flush
+      ...(i.memory.flush || i.beforeCompaction
         ? {
             beforeCompaction: async (dropped, signal) => {
-              const bounded = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
-              await i.memory.flush!(dropped, bounded);
+              if (i.memory.flush) {
+                const bounded = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+                try {
+                  await i.memory.flush(dropped, bounded);
+                } catch (err) {
+                  i.onWarning(`memory flush before compaction failed: ${errorMessage(err)}`);
+                }
+              }
+              if (i.beforeCompaction) {
+                const bounded = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+                try {
+                  await i.beforeCompaction(dropped, bounded);
+                } catch (err) {
+                  i.onWarning(`pre-compaction hook failed: ${errorMessage(err)}`);
+                }
+              }
             },
           }
         : {}),

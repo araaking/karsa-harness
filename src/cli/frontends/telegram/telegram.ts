@@ -17,6 +17,7 @@ import { loadCliConfig } from "../../session/config-loader";
 import { createSessionHost } from "../../session/session-host";
 import { loadSessionForChat, looksLikePath } from "../../store/session-store";
 import { createTelegramApi, pollUpdates, retryDelayMs, sleep } from "./telegram-api";
+import { approvePairingCode, listPairing, revokePairedChat } from "../../store/pairing-store";
 import { asRecord, createTelegramHandler, type TelegramHandler, type TelegramSessionLike } from "./telegram-handler";
 
 export {
@@ -54,6 +55,35 @@ Ctrl+C stops the bot.
 const TELEGRAM_OPTIONS = { help: { type: "boolean", short: "h" } } as const;
 
 export async function telegramCommand(args: string[], deps: CliDeps): Promise<number> {
+  if (args[0] === "pair") {
+    const { homedir } = await import("node:os");
+    const { resolveHome } = await import("../../../config");
+    const home = resolveHome(deps.env, deps.homedir ?? homedir());
+    const sub = args[1] ?? "list";
+    if (sub === "list") {
+      const data = listPairing(home, deps.now());
+      deps.stdout.write(`Approved chat ids: ${data.approvedChatIds.join(", ") || "(none)"}\n`);
+      if (data.pending.length === 0) deps.stdout.write("Pending pairing requests: (none)\n");
+      for (const p of data.pending) deps.stdout.write(`  ${p.code}  chat=${p.chatId}  expires=${new Date(p.expiresAt).toISOString()}\n`);
+      return 0;
+    }
+    if (sub === "approve") {
+      const code = args[2];
+      if (!code) throw new CliError("Usage: karsa telegram pair approve <code>", 2);
+      const res = approvePairingCode(home, code, deps.now());
+      if (!res.ok) throw new CliError(res.error, 1);
+      deps.stdout.write(`Approved chat id ${res.chatId}.\n`);
+      return 0;
+    }
+    if (sub === "revoke") {
+      const id = Number(args[2]);
+      if (!Number.isInteger(id)) throw new CliError("Usage: karsa telegram pair revoke <chatId>", 2);
+      const ok = revokePairedChat(home, id, deps.now());
+      deps.stdout.write(ok ? `Revoked paired chat id ${id}.\n` : `Chat id ${id} was not in the paired list.\n`);
+      return 0;
+    }
+    throw new CliError(`Unknown pair subcommand "${sub}".`, 2);
+  }
   const { values } = parseArgs({ args, options: TELEGRAM_OPTIONS, allowPositionals: false, strict: true });
   if (values.help) {
     deps.stdout.write(TELEGRAM_HELP);
@@ -127,6 +157,9 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
     home,
     maxTurns: loaded.config.limits.maxTurns,
     ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
+    ...(cfg.pairing !== undefined ? { pairing: cfg.pairing } : {}),
+    ...(cfg.acceptMedia !== undefined ? { acceptMedia: cfg.acceptMedia } : {}),
+    ...(cfg.maxFileMb !== undefined ? { maxFileMb: cfg.maxFileMb } : {}),
     openSessionFor,
     onError: warn,
   });

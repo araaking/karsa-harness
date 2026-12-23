@@ -8,7 +8,7 @@ import type { MemorySession } from "../../memory";
 import type { Skills } from "../../skills";
 import type { CliDeps } from "../deps";
 import type { ReviewKit } from "./review";
-import type { UndoResult } from "./session-checkpoints";
+import type { UndoOptions, UndoResult } from "./session-checkpoints";
 import type { PlanUpdate } from "./session-subagent";
 import type { SpendSurface } from "../store/spend";
 import type { FolderTrust } from "./session-toolset";
@@ -74,6 +74,8 @@ export interface SessionOptions {
   toolOverrides?: (fileState: FileStateStore) => Tool[];
   /** Take shadow-git workspace checkpoints at each prompt start (true for interactive `chat`). */
   checkpoints?: boolean;
+  /** Optional per-run wall-clock limit in seconds (`karsa run --max-time`). */
+  maxWallS?: number;
   /** True when the ACP client overrides read/write tools (disables local `[verify]` shell checks). */
   clientDelegatedFs?: boolean;
 }
@@ -89,6 +91,8 @@ export interface Session {
   readonly mode: SessionModeName;
   /** Switches the session mode live: filters the agent's tools and its parallel setting. */
   setMode(mode: SessionModeName): void;
+  /** Optional MCP prompt references (`/<server>:<prompt>`, F2-17). */
+  mcpPrompts?: { server: string; name: string; description?: string; get(args?: Record<string, string>, signal?: AbortSignal): Promise<string> }[];
   /** When true, the permission gate refuses all mutating tool calls. */
   readonly planMode: boolean;
   setPlanMode(on: boolean): void;
@@ -118,7 +122,7 @@ export interface Session {
   /** Stops the memory and MCP sessions, then closes the session log. Safe to call more than once; never throws. */
   stop: () => Promise<void>;
   /** Workspace checkpoints taken at each prompt start (shadow git), newest first. */
-  listCheckpoints: () => Promise<{ ref: string; label: string }[]>;
+  listCheckpoints: () => Promise<{ ref: string; label: string; time?: number }[]>;
   /** Restores the workspace to before the last prompt; throws with a clear message when impossible. */
-  undo: () => Promise<UndoResult>;
+  undo: (opts?: UndoOptions) => Promise<UndoResult>;
 }

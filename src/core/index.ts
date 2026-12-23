@@ -14,7 +14,7 @@ export type {
   ToolCallInfo,
   TurnSnapshot,
 } from "./hooks";
-export { CONTEXT_LIMIT_FRACTION, estimateToolSpecsTokens, INTERRUPTED_TEXT, minifyToolParameters } from "./loop";
+export { classifyLengthStop, CONTEXT_LIMIT_FRACTION, estimateToolSpecsTokens, INTERRUPTED_TEXT, minifyToolParameters } from "./loop";
 export { isProtectedPath, isSecretPath, realExistingSync, segmentKey } from "./paths";
 export {
   conversationItems,
@@ -73,6 +73,7 @@ export {
   type EntryDataMap,
   type EntryType,
   type Envelope,
+  type LogDurability,
   type MemorySink,
   type ReviewRunData,
   type SessionEntry,
@@ -86,6 +87,7 @@ export type {
   StopReason,
   Tool,
   ToolDescription,
+  ToolPreview,
   ToolResult,
 } from "./types";
 export type { Content, Message, StreamEvent, Usage } from "../llm/types";
@@ -116,3 +118,18 @@ export {
 } from "./loop-guard";
 export { declaredArgNames, repairArgs, suggestToolName, unknownArgNames, type RepairResult } from "./args-repair";
 export { clearedStub, DEFAULT_PRUNE_SETTINGS, pruneForRequest, type PruneContext, type PruneSettings } from "./prune";
+export {
+  compileStreamRules,
+  createRepetitionDetector,
+  createStreamRuleMatcher,
+  type CompiledStreamRule,
+  type RepetitionDetector,
+  type StreamDeltaKind,
+  type StreamRuleHit,
+  type StreamRuleMatcher,
+  type StreamRuleSpec,
+} from "./repetition";
+export { createStopGateChain, type StopGateChainOptions, type StopGateCheck, type StopGateInfo } from "./stop-gate";
+export { createSecretRedactor, type SecretRedactor } from "./secret-redact";
+export { contextReport, type ContextReport, type ContextReportRow } from "./context-report";
+export { partitionToolBatches } from "./loop-tools";

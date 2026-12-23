@@ -209,6 +209,7 @@ export function createProjectInstructionsProvider({
   files = INSTRUCTION_FILES,
   maxChars = MAX_INSTRUCTIONS_CHARS,
   homedir = osHomedir(),
+  userFile,
 }: {
   cwd: string;
   /** Must be `true` for a project's instructions to load (fail-closed by default). */
@@ -218,22 +219,102 @@ export function createProjectInstructionsProvider({
   maxChars?: number;
   /** A git-managed home folder is not the root of its sub-folders. Default `os.homedir()`. */
   homedir?: string | undefined;
+  /** Optional user-global instruction file (e.g. `<home>/AGENTS.md`), loaded before project instructions regardless of trust (F1-15). */
+  userFile?: string | undefined;
 }): ContextProvider {
   return {
     async blocks() {
-      if (!trusted) return [];
+      const blocks: string[] = [];
+      if (userFile !== undefined && isFile(userFile) && !isSecretPath(userFile)) {
+        try {
+          let userText = readFileSync(userFile, "utf8");
+          if (userText.trim() !== "") {
+            const cap = Math.floor(maxChars / 2);
+            if (userText.length > cap) userText = `${userText.slice(0, cap)}\n[truncated]`;
+            blocks.push(`<project_instructions path="${userFile}" scope="user">\n${userText}\n</project_instructions>`);
+          }
+        } catch {
+          // ignore unreadable user instruction file
+        }
+      }
+      if (!trusted) return blocks;
       const path = findProjectInstructions(cwd, files, homedir);
-      if (path === undefined) return [];
+      if (path === undefined) return blocks;
       const root = findTrustRoot(realExistingSync(cwd)!, homedir);
       let parts: Part[];
       try {
         parts = expand(path, root);
       } catch {
-        return [];
+        return blocks;
       }
       let text = parts.map((p) => p.lines.join("\n")).join("\n");
-      if (text.length > maxChars) text = fit(sections(parts), root, maxChars);
-      return [`<project_instructions path="${path}">\n${text}\n</project_instructions>`];
+      const used = blocks.reduce((s, b) => s + b.length, 0);
+      const remaining = Math.max(2000, maxChars - used);
+      if (text.length > remaining) text = fit(sections(parts), root, remaining);
+      blocks.push(`<project_instructions path="${path}">\n${text}\n</project_instructions>`);
+      return blocks;
     },
   };
+}
+
+/**
+ * Lazy nested `AGENTS.md` hook (F1-15): attaches subfolder instruction files once when a file
+ * beneath them is touched. Trusted folders only; resets after compaction and forks per sub-agent.
+ */
+export function createNestedInstructionsHook({
+  root,
+  cwd = root,
+  trusted,
+  files = INSTRUCTION_FILES,
+  maxChars = MAX_INSTRUCTIONS_CHARS,
+}: {
+  root: string;
+  cwd?: string;
+  trusted: boolean;
+  files?: readonly string[];
+  maxChars?: number;
+}) {
+  const realRoot = realExistingSync(root) ?? root;
+  const rootInstr = findProjectInstructions(cwd, files);
+  const create = () => {
+    const shown = new Set<string>(rootInstr ? [realExistingSync(rootInstr) ?? rootInstr] : []);
+    return {
+      async afterToolCall(
+        call: { id: string; name: string; args: unknown },
+        result: { content: { type: string; text?: string }[]; details?: unknown; isError?: boolean },
+      ) {
+        if (!trusted || !["read", "write", "edit"].includes(call.name)) return result;
+        const targetRaw = (call.args as { path?: unknown } | null)?.path;
+        if (typeof targetRaw !== "string") return result;
+        const real = realExistingSync(resolve(cwd, targetRaw));
+        if (!real || !isInsideRoot(realRoot, real)) return result;
+        const added: string[] = [];
+        let dir = dirname(real);
+        while (isInsideRoot(realRoot, dir) && dir !== realRoot) {
+          for (const name of files) {
+            const candidate = join(dir, name);
+            const cReal = readable(realRoot, candidate);
+            if (!cReal || shown.has(cReal)) continue;
+            shown.add(cReal);
+            try {
+              let body = readFileSync(cReal, "utf8");
+              if (body.length > maxChars) body = `${body.slice(0, maxChars)}\n[truncated]`;
+              const safe = body.replace(/<(?=\s*\/\s*project_instructions)/gi, "&lt;");
+              added.push(`\n<project_instructions path="${candidate}">\n${safe}\n</project_instructions>`);
+            } catch {
+              // skip unreadable nested file
+            }
+          }
+          const parent = dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+        if (added.length === 0) return result;
+        return { ...result, content: [...result.content, ...added.map((text) => ({ type: "text" as const, text }))] };
+      },
+      reset: () => shown.clear(),
+      fork: create,
+    };
+  };
+  return create();
 }

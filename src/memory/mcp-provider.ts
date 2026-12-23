@@ -90,8 +90,12 @@ interface ListedTool {
 
 interface Connection {
   tools: ListedTool[];
-  call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<{ texts: string[]; isError: boolean }>;
+  call(name: string, args: Record<string, unknown>, opts?: { signal?: AbortSignal; readOnly?: boolean }): Promise<{ texts: string[]; isError: boolean }>;
   close(): Promise<void>;
+}
+
+function looksClosedError(err: unknown): boolean {
+  return /not connected|connection closed|closed|eof|broken pipe|epipe|transport/i.test(errorMessage(err));
 }
 
 /**
@@ -106,13 +110,29 @@ async function connect(
   cwd: string,
   baseEnv: Record<string, string | undefined> = process.env,
 ): Promise<Connection> {
-  const server = await openStdioMcp({
-    command: settings.command,
-    args: settings.args,
-    cwd,
-    env: { ...filterSecretEnv(baseEnv), ...settings.env },
-    startTimeoutMs: START_TIMEOUT_MS,
-  });
+  const openOne = () =>
+    openStdioMcp({
+      command: settings.command,
+      args: settings.args,
+      cwd,
+      env: { ...filterSecretEnv(baseEnv), ...settings.env },
+      startTimeoutMs: START_TIMEOUT_MS,
+    });
+  let server = await openOne();
+  let closed = false;
+  let reconnecting: Promise<void> | undefined;
+  const reconnect = async (): Promise<void> => {
+    if (closed) throw new Error("Memory server is closed.");
+    if (!reconnecting) {
+      reconnecting = (async () => {
+        await server.close().catch(() => {});
+        server = await openOne();
+      })().finally(() => {
+        reconnecting = undefined;
+      });
+    }
+    return reconnecting;
+  };
   const tools: ListedTool[] = server.tools.map((t) => {
     const ann = (t.annotations ?? {}) as { readOnlyHint?: unknown; destructiveHint?: unknown };
     const readOnly = ann.readOnlyHint === true;
@@ -121,26 +141,39 @@ async function connect(
       description: t.description ?? "",
       inputSchema: (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
       readOnly,
-      // MCP defaults a tool to destructive unless it says otherwise: only an explicit
-      // `destructiveHint: false` or a read-only claim is not irreversible.
       destructive: ann.destructiveHint === true || (ann.destructiveHint === undefined && !readOnly),
     };
   });
+  const callOnce = async (name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
+    const res = await server.client.callTool({ name, arguments: args }, { timeout: CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
+    const texts: string[] = [];
+    for (const part of Array.isArray(res.content) ? res.content : []) {
+      if (part && typeof part === "object" && (part as { type?: string }).type === "text") {
+        texts.push(String((part as { text?: unknown }).text ?? ""));
+      } else if (part && typeof part === "object" && (part as { type?: string }).type === "image") {
+        texts.push("[image content from the memory server]");
+      }
+    }
+    return { texts, isError: res.isError === true };
+  };
   return {
     tools,
-    async call(name, args, signal) {
-      const res = await server.client.callTool({ name, arguments: args }, { timeout: CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
-      const texts: string[] = [];
-      for (const part of Array.isArray(res.content) ? res.content : []) {
-        if (part && typeof part === "object" && (part as { type?: string }).type === "text") {
-          texts.push(String((part as { text?: unknown }).text ?? ""));
-        } else if (part && typeof part === "object" && (part as { type?: string }).type === "image") {
-          texts.push("[image content from the memory server]");
+    async call(name, args, opts) {
+      try {
+        return await callOnce(name, args, opts?.signal);
+      } catch (err) {
+        if (!closed && looksClosedError(err)) {
+          await reconnect();
+          if (opts?.readOnly) return callOnce(name, args, opts?.signal);
+          throw new Error(`Memory server "${settings.command}" restarted after closing; call was not retried because it is not read-only.`);
         }
+        throw err;
       }
-      return { texts, isError: res.isError === true };
     },
-    close: server.close,
+    async close() {
+      closed = true;
+      await server.close();
+    },
   };
 }
 
@@ -311,7 +344,10 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
                 return { content: [{ type: "text", text: "The arguments must be a JSON object." }], isError: true };
               }
               try {
-                const res = await conn.call(t.name, params as Record<string, unknown>, signal);
+                const res = await conn.call(t.name, params as Record<string, unknown>, {
+                  ...(signal ? { signal } : {}),
+                  readOnly: t.readOnly,
+                });
                 const text = res.texts.join("\n") || "(the memory server returned no content)";
                 return { content: [{ type: "text", text }], ...(res.isError ? { isError: true } : {}) };
               } catch (err) {
@@ -343,7 +379,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
         session.contextProvider = {
           async blocks(_query, signal) {
             try {
-              const res = await conn.call(cfg.contextTool!, {}, signal);
+              const res = await conn.call(cfg.contextTool!, {}, { ...(signal ? { signal } : {}), readOnly: true });
               const text = res.texts.join("\n").trim();
               return text === "" ? [] : [`<memory-context>\n${text}\n</memory-context>`];
             } catch (e) {

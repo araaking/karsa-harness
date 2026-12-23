@@ -102,6 +102,17 @@ export async function runUpdate(opts: {
     );
   }
 
+  const branchRes = exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], repoRoot);
+  if (branchRes.status === 0) {
+    const branch = branchRes.stdout.trim();
+    if (branch !== "main") {
+      throw new CliError(
+        `Refusing to update: currently on branch "${branch}" (not "main"). Switch to \`main\` first (\`git checkout main\`) and re-run \`karsa update\`.`,
+        1,
+      );
+    }
+  }
+
   let pull = exec("git", ["pull", "--ff-only"], repoRoot);
   if (pull.status !== 0 && /no tracking information/i.test(pull.stderr)) {
     pull = exec("git", ["pull", "--ff-only", "origin", "main"], repoRoot);

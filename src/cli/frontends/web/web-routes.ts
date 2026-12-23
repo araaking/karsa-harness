@@ -74,7 +74,8 @@ async function answerPermission(ws: WebSession, req: IncomingMessage, res: Serve
   if (question === undefined) return json(res, 404, { error: `no pending permission request: ${id}` });
   const options = question.payload.options as { id: string }[];
   if (!options.some((o) => o.id === optionId)) return json(res, 400, { error: `unknown optionId: ${optionId}` });
-  question.settle({ outcome: "selected", optionId });
+  const feedback = typeof body.feedback === "string" && body.feedback.trim() !== "" ? body.feedback.trim() : undefined;
+  question.settle({ outcome: "selected", optionId, ...(feedback !== undefined ? { feedback } : {}) });
   json(res, 200, { ok: true });
 }
 

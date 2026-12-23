@@ -6,6 +6,7 @@
 // (https://api-docs.deepseek.com/guides/thinking_mode).
 
 import { errorMessage } from "../shared/errors";
+import { isRecord } from "../shared/is-record";
 import {
   defaultFetch,
   defaultSleep,
@@ -62,10 +63,6 @@ type WireMessage =
   | { role: "user"; content: string | WirePart[] }
   | { role: "assistant"; content: string | null; tool_calls?: WireToolCall[]; reasoning_content?: string }
   | { role: "tool"; tool_call_id: string; content: string | WirePart[] };
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 
 function isDeepSeek(baseUrl: string): boolean {
   try {
@@ -231,6 +228,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
   const maxTokensParam = options.maxTokensParam ?? "max_tokens";
   const secrets = [options.apiKey];
   const deepSeek = isDeepSeek(options.baseUrl);
+  let effortUnsupported = false;
 
   async function* run(request: LlmRequest, signal: AbortSignal, guard: RequestGuard): AsyncGenerator<StreamEvent, void, void> {
     {
@@ -243,15 +241,47 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
       };
       if (request.maxTokens !== undefined) body[maxTokensParam] = request.maxTokens;
       if (request.tools.length > 0) body.tools = toWireTools(request.tools);
+      const sentEffort = !effortUnsupported && request.effort !== undefined && request.effort !== "off";
+      if (sentEffort) {
+        // OpenAI-compatible servers commonly accept low|medium|high; clamp xhigh/max to high.
+        body.reasoning_effort = request.effort === "xhigh" || request.effort === "max" ? "high" : request.effort;
+      }
       const headers: Record<string, string> = {
         "content-type": "application/json",
         accept: "text/event-stream",
         ...(options.apiKey === "" ? {} : { authorization: `Bearer ${options.apiKey}` }),
         ...options.headers,
       };
-      const payload = JSON.stringify(body);
+      let payload = JSON.stringify(body);
 
-      const responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      let responseBody: ReadableStream<Uint8Array> | undefined;
+      let droppedEffort = false;
+      const gen = postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      for (;;) {
+        const next = await gen.next();
+        if (next.done) {
+          responseBody = next.value;
+          break;
+        }
+        const ev = next.value;
+        if (
+          ev.type === "error" &&
+          sentEffort &&
+          !droppedEffort &&
+          ev.status === 400 &&
+          /reasoning_effort|effort|unknown.*param|unrecognized/i.test(ev.error)
+        ) {
+          droppedEffort = true;
+          effortUnsupported = true;
+          delete body.reasoning_effort;
+          payload = JSON.stringify(body);
+          break;
+        }
+        yield ev;
+      }
+      if (droppedEffort) {
+        responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      }
       if (!responseBody) return;
 
       let text = "";

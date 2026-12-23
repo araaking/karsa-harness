@@ -10,6 +10,9 @@ import {
 import type { AgentEvent, AgentListener } from "./events";
 import type { ContextProvider, Hooks } from "./hooks";
 import { ABORTED, createAbortedPromise, estimateToolSpecsTokens, runLoop, type LoopEnv, type LoopOutcome } from "./loop";
+import { createLoopGuard, DEFAULT_EXEMPT_TOOLS, DEFAULT_PROGRESS_TOOLS, type LoopGuard } from "./loop-guard";
+import type { CompiledStreamRule } from "./repetition";
+import type { SecretRedactor } from "./secret-redact";
 import { errorMessage } from "../shared/errors";
 import { SessionLog, type EntryDataMap, type EntryType, type SessionSink } from "./session-log";
 import type { AgentLimits, PromptResult, Tool } from "./types";
@@ -38,6 +41,12 @@ export interface AgentOptions {
    * Absent/throwing/empty = the deterministic summary, exactly as before.
    */
   compactWith?: (prompt: string, signal: AbortSignal) => Promise<CompactionSummaryResult | undefined>;
+  /** Optional secret redactor applied to tool results and live updates (F1-11). */
+  redactor?: SecretRedactor;
+  /** Optional compiled stream rules for TTSR-lite detection (F2-15). */
+  streamRules?: CompiledStreamRule[];
+  /** Optional initial reasoning effort override (`low`..`max` | `off`). */
+  effort?: "low" | "medium" | "high" | "xhigh" | "max" | "off";
   /** Clock in ms; defaults to `Date.now`. */
   now?: () => number;
   onInternalError?: (err: unknown) => void;
@@ -87,11 +96,14 @@ export class Agent {
   private currentModel: string;
   private currentTools: Tool[];
   private currentContextWindow: number | undefined;
+  private currentEffort: "low" | "medium" | "high" | "xhigh" | "max" | "off" | undefined;
   private parallelTools: boolean;
+  private readonly loopGuard: LoopGuard;
   private readonly compactionSettings: CompactionSettings;
   private readonly outputPaths = new Map<string, string>();
   private steeringQueue: string[] = [];
   private followUpQueue: { input: PromptInput; resolve: (r: PromptResult) => void; reject: (e: unknown) => void }[] = [];
+  private undoRewindState: { messages: Message[]; toSeq: number } | undefined;
 
   constructor(options: AgentOptions) {
     this.opts = options;
@@ -99,7 +111,13 @@ export class Agent {
     this.currentModel = options.model;
     this.currentTools = options.tools;
     this.currentContextWindow = options.limits?.contextWindow;
+    this.currentEffort = options.effort;
     this.parallelTools = options.limits?.parallelTools ?? false;
+    this.loopGuard = createLoopGuard({
+      mode: options.limits?.loopGuard ?? "advisory",
+      progressTools: DEFAULT_PROGRESS_TOOLS,
+      exempt: DEFAULT_EXEMPT_TOOLS,
+    });
     this.compactionSettings = resolveCompactionSettings(options.limits?.compaction);
     const resume = options.resume;
     this.log = new SessionLog({
@@ -194,8 +212,95 @@ export class Agent {
     this.currentTools = [...tools];
   }
 
+  get contextWindow(): number | undefined {
+    return this.currentContextWindow;
+  }
+
+  get effort(): "low" | "medium" | "high" | "xhigh" | "max" | "off" | undefined {
+    return this.currentEffort;
+  }
+
+  setEffort(effort: "low" | "medium" | "high" | "xhigh" | "max" | "off" | undefined): void {
+    this.currentEffort = effort;
+  }
+
+  get systemPrompt(): string {
+    return this.opts.system;
+  }
+
+  get logSeq(): number {
+    return this.log.lastSeq;
+  }
+
   setParallelTools(enabled: boolean): void {
     this.parallelTools = enabled;
+  }
+
+  /** Records a checkpoint linked to the given (or current) log sequence number (F2-03). */
+  async recordCheckpoint(ref: string, atSeq?: number): Promise<number> {
+    const seq =
+      atSeq !== undefined && Number.isInteger(atSeq) && atSeq >= 0 && atSeq <= this.log.lastSeq
+        ? atSeq
+        : this.log.lastSeq;
+    await this.append("checkpoint/taken", { ref, atSeq: seq });
+    return seq;
+  }
+
+  /** Rewinds the live history to `messages` at `toSeq` and appends an append-only marker (F2-03). */
+  async rewindTo(toSeq: number, messages: Message[]): Promise<void> {
+    if (this.controller) throw new Error("Cannot rewind while a turn is running.");
+    this.undoRewindState = { messages: this.history.slice(), toSeq };
+    this.history.splice(0, this.history.length, ...messages);
+    this.tracker.clearLastCall();
+    this.loopGuard.reset();
+    await this.append("conversation/rewind", { toSeq });
+  }
+
+  /** Undoes the most recent rewind (single-step redo). Returns false when none is stored. */
+  redoRewind(): boolean {
+    if (!this.undoRewindState || this.controller) return false;
+    this.history.splice(0, this.history.length, ...this.undoRewindState.messages);
+    this.undoRewindState = undefined;
+    this.tracker.clearLastCall();
+    return true;
+  }
+
+  /**
+   * One-shot side question (`/btw`, F2-18): sends the current history plus `question` with no tools,
+   * leaves history and session log untouched, and accounts for usage/cost in the tracker.
+   */
+  async askAside(question: string, signal?: AbortSignal): Promise<{ text: string; usage?: Usage; cost?: number }> {
+    const ctl = signal ? undefined : new AbortController();
+    const useSignal = signal ?? ctl!.signal;
+    const reqMessages: Message[] = [
+      ...this.history,
+      { role: "user", content: [{ type: "text", text: `[Side question — answer briefly without modifying files]: ${question}` }] },
+    ];
+    let text = "";
+    let usage: Usage | undefined;
+    let cost: number | undefined;
+    for await (const ev of this.opts.llm.stream(
+      {
+        model: this.currentModel,
+        system: this.opts.system,
+        messages: reqMessages,
+        tools: [],
+        ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
+        ...(this.currentEffort !== undefined ? { effort: this.currentEffort } : {}),
+      },
+      useSignal,
+    )) {
+      if (ev.type === "text_delta") text += ev.text;
+      else if (ev.type === "error") throw new Error(ev.error);
+      else if (ev.type === "done") {
+        usage = ev.usage;
+        if (!ev.usageMissing) {
+          cost = this.opts.costOf?.(ev.model ?? this.currentModel, ev.usage);
+          this.tracker.addExternal(ev.usage, cost);
+        }
+      }
+    }
+    return { text, ...(usage ? { usage } : {}), ...(cost !== undefined ? { cost } : {}) };
   }
 
   /**
@@ -256,6 +361,7 @@ export class Agent {
       this.history.splice(0, this.history.length, ...outcome.messages);
       if (outcome.context !== undefined) this.sessionContextPending = false;
       this.tracker.clearLastCall();
+      this.loopGuard.reset();
       this.compactionState.mark = estimateMessagesChars(this.history) / 4;
       await this.append("compaction/run", {
         summary: outcome.summary,
@@ -553,6 +659,7 @@ export class Agent {
       model: this.currentModel,
       system: this.opts.system,
       ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
+      ...(this.currentEffort !== undefined ? { effort: this.currentEffort } : {}),
       tools: this.currentTools,
       limits: {
         maxTurns: this.opts.limits?.maxTurns ?? DEFAULT_MAX_TURNS,
@@ -560,15 +667,25 @@ export class Agent {
         ...(this.currentContextWindow !== undefined ? { contextWindow: this.currentContextWindow } : {}),
         compaction: this.compactionSettings,
         parallelTools: this.parallelTools,
+        ...(this.opts.limits?.toolConcurrency !== undefined ? { toolConcurrency: this.opts.limits.toolConcurrency } : {}),
+        ...(this.opts.limits?.maxParallel !== undefined ? { maxParallel: this.opts.limits.maxParallel } : {}),
+        ...(this.opts.limits?.lengthContinuations !== undefined ? { lengthContinuations: this.opts.limits.lengthContinuations } : {}),
+        ...(this.opts.limits?.repetitionGuard !== undefined ? { repetitionGuard: this.opts.limits.repetitionGuard } : {}),
+        ...(this.opts.limits?.maxWallS !== undefined ? { maxWallS: this.opts.limits.maxWallS } : {}),
+        ...(this.opts.limits?.maxTotalTokens !== undefined ? { maxTotalTokens: this.opts.limits.maxTotalTokens } : {}),
+        ...(this.opts.limits?.wrapUpAt !== undefined ? { wrapUpAt: this.opts.limits.wrapUpAt } : {}),
         ...(this.opts.limits?.prune !== undefined ? { prune: this.opts.limits.prune } : {}),
         ...(this.opts.limits?.loopGuard !== undefined ? { loopGuard: this.opts.limits.loopGuard } : {}),
       },
       hooks,
       messages: this.history,
       compaction: this.compactionState,
+      loopGuard: this.loopGuard,
       usage: this.tracker,
       ...(spendCheck ? { spendCheck } : {}),
       ...(this.opts.costOf ? { costOf: this.opts.costOf } : {}),
+      ...(this.opts.redactor ? { redactor: this.opts.redactor } : {}),
+      ...(this.opts.streamRules ? { streamRules: this.opts.streamRules } : {}),
       now: this.now,
       signal,
       aborted,

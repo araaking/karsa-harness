@@ -1,5 +1,6 @@
 // The client's file system and terminal as the session uses them: requests WE send to the client.
 
+import { isRecord } from "../shared/is-record";
 import type { Slot } from "./entry";
 import type { Connection } from "./jsonrpc";
 import type { ClientFs, ClientTerminal, TerminalExitStatus } from "./types";
@@ -11,7 +12,7 @@ export interface ClientLink {
 }
 
 export function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+  return isRecord(v) ? v : undefined;
 }
 
 /** Update kinds an agent may send only when the client advertised them under `session`. */

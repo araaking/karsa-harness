@@ -1,7 +1,8 @@
 import { statSync } from "node:fs";
 import path from "node:path";
-import type { PermissionMode } from "../config";
+import type { PermissionMode, ToolGroup } from "../config";
 import type { ToolCallInfo } from "../core/hooks";
+import { compileGlob } from "../shared/glob";
 import {
   changesNoFile,
   commandHasPrefix,
@@ -73,6 +74,8 @@ export interface PolicyContext {
   gitContentSafe?: boolean;
   /** Instruction files beyond AGENTS.md and CLAUDE.md: the configured names and the files they import. */
   instructionFiles?: readonly string[];
+  /** Optional custom mode / profile restrictions (F2-07): narrows allowed groups and edit paths. */
+  customMode?: { groups?: readonly ToolGroup[]; editGlobs?: readonly string[] };
 }
 
 export type Verdict =
@@ -318,6 +321,35 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
     if (!allowedInPlan) return { step: "plan-mode", verdict: deny(PLAN_MODE_DENY_REASON) };
   }
 
+  // 1c. Custom mode / agent profile restrictions (F2-07): only ever narrows parent permissions.
+  if (ctx.customMode) {
+    const cm = ctx.customMode;
+    if (cm.groups) {
+      const groupOf =
+        action === "read"
+          ? "read"
+          : WRITE_ACTIONS.has(action)
+            ? "edit"
+            : action === "bash"
+              ? "command"
+              : call.name.startsWith("mcp__") || call.name === "mcp_call"
+                ? "mcp"
+                : undefined;
+      if (groupOf && !cm.groups.includes(groupOf)) {
+        return { step: "plan-mode", verdict: deny(`not allowed in the current mode/profile (group "${groupOf}" is disabled)`) };
+      }
+    }
+    if (cm.editGlobs && cm.editGlobs.length > 0 && WRITE_ACTIONS.has(action)) {
+      const real = resolveRealTarget(resource, ctx.cwd, ctx.platform);
+      const api = ctx.platform === "win32" ? path.win32 : path.posix;
+      const rel = real ? api.relative(ctx.cwd, real).replace(/\\/g, "/") : "";
+      const matchers = cm.editGlobs.map(compileGlob);
+      if (!real || rel.startsWith("..") || !matchers.some((m) => m(rel))) {
+        return { step: "plan-mode", verdict: deny(`edit outside allowed edit_globs for the current mode/profile (${resource})`) };
+      }
+    }
+  }
+
   // 2 and 3 (config part). Deny rules first; then the last matching allow/ask rule.
   const configVerdict = resolveConfigRules(
     ctx.rules,
@@ -409,6 +441,17 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
 }
 
 export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
+  // Multi-resource calls (e.g. `apply_patch`): evaluate every target and keep the strictest verdict.
+  if (call.resources && call.resources.length > 0) {
+    let strictest: Verdict = { kind: "allow", step: "builtin" };
+    for (const res of call.resources) {
+      const v = decide({ ...call, describe: res, resources: undefined }, ctx).verdict;
+      if (v.kind === "deny") return v;
+      if (v.kind === "ask") strictest = v;
+      else if (strictest.kind === "allow" && v.step !== "builtin") strictest = v;
+    }
+    return strictest;
+  }
   return decide(call, ctx).verdict;
 }
 

@@ -27,6 +27,8 @@ export type GuardVerdict =
 
 export interface LoopGuard {
   observe(call: { id?: string; name: string; args: unknown }, result: ToolResult): GuardVerdict;
+  /** Halves failure counters across prompt boundaries (never hard-stops on the first call of a new prompt). */
+  newPrompt(): void;
   /** Forgets everything (a steering message from the user, a compaction). */
   reset(): void;
 }
@@ -151,6 +153,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
   let toolFailures = new Map<string, number>();
   let resultSeen = new Map<string, { hash: string; count: number; id: string | undefined }>();
   let unknownStreak = 0;
+  let callsThisPrompt = 0;
 
   const reset = (): void => {
     history = [];
@@ -160,6 +163,28 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     toolFailures = new Map();
     resultSeen = new Map();
     unknownStreak = 0;
+    callsThisPrompt = 0;
+  };
+
+  const newPrompt = (): void => {
+    callsThisPrompt = 0;
+    history = [];
+    streakKey = "";
+    streak = Math.floor(streak / 2);
+    unknownStreak = Math.floor(unknownStreak / 2);
+    const halvedFailures = new Map<string, number>();
+    for (const [k, v] of identicalFailures) {
+      const next = Math.floor(v / 2);
+      if (next > 0) halvedFailures.set(k, next);
+    }
+    identicalFailures = halvedFailures;
+    const halvedTool = new Map<string, number>();
+    for (const [k, v] of toolFailures) {
+      const next = Math.floor(v / 2);
+      if (next > 0) halvedTool.set(k, next);
+    }
+    toolFailures = halvedTool;
+    resultSeen = new Map();
   };
 
   const progressReset = (): void => {
@@ -192,6 +217,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
 
   const observe: LoopGuard["observe"] = (call, result) => {
     if (opts.exempt.has(call.name)) return { kind: "none" };
+    callsThisPrompt++;
     const isError = result.isError === true;
     const argsKey = stableStringify(call.args);
     const key = `${call.name}\n${argsKey}`;
@@ -354,8 +380,8 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     let best: Candidate | undefined;
     for (const c of cands) if (best === undefined || c.severity > best.severity) best = c;
     if (best === undefined) return { kind: "none" };
-    // Advisory mode never stops: a stop becomes the strongest reminder.
-    if (best.verdict.kind === "stop" && !strict) {
+    // Advisory mode — and the very first call of a new prompt — never hard-stops.
+    if (best.verdict.kind === "stop" && (!strict || callsThisPrompt <= 1)) {
       return {
         kind: "remind",
         text: `\n[loop-guard: ${best.verdict.reason}. This looks like a loop: stop repeating it, or tell the user what is blocking you.]`,
@@ -364,5 +390,5 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     return best.verdict;
   };
 
-  return { observe, reset };
+  return { observe, newPrompt, reset };
 }

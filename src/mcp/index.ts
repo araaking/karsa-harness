@@ -2,6 +2,7 @@
 // (ACP `mcpServers`). Imports core only.
 
 export {
+  buildDeferredMcpTools,
   connectMcpServers,
   CALL_TIMEOUT_MS,
   MAX_DESCRIPTION_CHARS,
@@ -14,5 +15,11 @@ export {
   type McpStdioServer,
   type McpTools,
 } from "./client";
+export {
+  createMcpResourceTools,
+  listServerPrompts,
+  type McpPromptRef,
+  type McpResourceServer,
+} from "./resources";
 export { mcpToolName, MCP_NAME_PREFIX, MAX_TOOL_NAME, sanitizePart } from "./names";
 export { mapCallResult } from "./result";

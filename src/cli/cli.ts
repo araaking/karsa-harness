@@ -27,6 +27,9 @@ Commands:
   trust       Trust this folder's AGENTS.md and project skills (karsa trust [--revoke] [folder])
   skills      List, add, remove skills, or undo curator snapshots (karsa skills list|add|remove)
   mcp         Manage MCP servers in config.toml (karsa mcp list|add|remove|enable|disable)
+  eval        Run offline replay or live evaluation cases (karsa eval <dir> --replay|--live)
+  estop       Engage or inspect the emergency stop switch (karsa estop [status|resume])
+  schedule    Run due scheduled jobs or inspect schedule status (karsa schedule tick|status)
   update      Pull the latest Karsa updates and sync dependencies (karsa update [--check])
 
 Options:
@@ -96,6 +99,18 @@ const COMMANDS: Record<string, () => Promise<CommandEntry>> = {
   mcp: async () => {
     const m = await import("./commands/mcp");
     return { run: m.mcpCommand, help: m.MCP_HELP };
+  },
+  eval: async () => {
+    const m = await import("./commands/eval");
+    return { run: m.evalCommand, help: m.EVAL_HELP };
+  },
+  estop: async () => {
+    const m = await import("./commands/estop");
+    return { run: m.estopCommand, help: m.ESTOP_HELP };
+  },
+  schedule: async () => {
+    const m = await import("./commands/schedule");
+    return { run: m.scheduleCommand, help: m.SCHEDULE_HELP };
   },
   update: async () => {
     const m = await import("./commands/update");

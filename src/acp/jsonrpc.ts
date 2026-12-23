@@ -5,6 +5,7 @@
 // or the answer to a request we sent ourselves. Writes are serialised, one whole line at a time.
 
 import { errorMessage } from "../shared/errors";
+import { isRecord } from "../shared/is-record";
 
 export const ErrorCode = {
   ParseError: -32700,
@@ -72,10 +73,6 @@ export interface Connection {
 const LINE_SEPARATOR = String.fromCharCode(0x2028);
 const PARAGRAPH_SEPARATOR = String.fromCharCode(0x2029);
 
-function isObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
 function isId(v: unknown): v is RequestId {
   return typeof v === "string" || (typeof v === "number" && Number.isFinite(v));
 }
@@ -110,7 +107,7 @@ export function createConnection(options: ConnectionOptions): Connection {
       line = JSON.stringify(message).split(LINE_SEPARATOR).join("\\u2028").split(PARAGRAPH_SEPARATOR).join("\\u2029");
     } catch (err) {
       diag(`could not serialise a message: ${errorMessage(err)}`);
-      const id = isObject(message) && isId(message.id) ? message.id : null;
+      const id = isRecord(message) && isId(message.id) ? message.id : null;
       line = JSON.stringify({
         jsonrpc: "2.0",
         id,
@@ -168,7 +165,7 @@ export function createConnection(options: ConnectionOptions): Connection {
 
   function handleNotification(method: string, params: unknown): void {
     if (method === "$/cancel_request") {
-      const target = isObject(params) ? params.requestId : undefined;
+      const target = isRecord(params) ? params.requestId : undefined;
       if (isId(target)) inflight.get(target)?.abort();
       return;
     }
@@ -194,7 +191,7 @@ export function createConnection(options: ConnectionOptions): Connection {
       return;
     }
     pending.delete(id);
-    if (isObject(msg.error)) {
+    if (isRecord(msg.error)) {
       const e = msg.error;
       entry.reject(
         new RpcError(
@@ -221,10 +218,10 @@ export function createConnection(options: ConnectionOptions): Connection {
       track(errorResponse(null, ErrorCode.InvalidRequest, "Invalid request: batches are not supported."));
       return;
     }
-    if (!isObject(msg) || msg.jsonrpc !== "2.0") {
+    if (!isRecord(msg) || msg.jsonrpc !== "2.0") {
       track(
         errorResponse(
-          isObject(msg) && isId(msg.id) ? msg.id : null,
+          isRecord(msg) && isId(msg.id) ? msg.id : null,
           ErrorCode.InvalidRequest,
           'Invalid request: the message must be a JSON object with "jsonrpc": "2.0".',
         ),

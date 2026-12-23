@@ -11,7 +11,8 @@ import {
   type PriceOverrides,
 } from "../../llm";
 import type { Config } from "../../config";
-import { imageByteLimit } from "../../core";
+import { createSecretRedactor, imageByteLimit } from "../../core";
+import { createTracingFetch } from "../store/trace";
 
 /**
  * Largest image (decoded bytes) the configured provider chain accepts: the strictest of the primary
@@ -50,14 +51,44 @@ export function sessionAffinityHeaders(
   return { "x-session-affinity": sessionAffinity };
 }
 
+export interface BuildLlmClientExtra {
+  sessionAffinity?: string;
+  /** Opt-in HTTP trace logging (F1-14): wraps fetch when `trace` is true or `env.KARSA_TRACE === "1"`. */
+  trace?: boolean;
+  /** Karsa home directory where `<home>/traces/<sessionId>.jsonl` is written when tracing is enabled. */
+  home?: string;
+  sessionId?: string;
+  /** Environment map checked for `KARSA_TRACE=1`. */
+  env?: Readonly<Record<string, string | undefined>>;
+  /** Optional extra redactor chained before built-in secret/value redaction. */
+  redact?: (text: string) => string;
+}
+
+/** Opt-in HTTP trace switch: enabled only by `[debug] trace = true` or `KARSA_TRACE=1`. */
+export function isTraceEnabled(trace?: boolean, env?: Readonly<Record<string, string | undefined>>): boolean {
+  return trace === true || env?.KARSA_TRACE === "1";
+}
+
 /** `fetch` is a test seam. */
 export function buildLlmClient(
   llm: LlmConfig,
   apiKey: string,
   fetch?: FetchFn,
-  extra?: { sessionAffinity?: string },
+  extra?: BuildLlmClientExtra,
 ): LlmClient {
   const headers = sessionAffinityHeaders(llm.baseUrl, extra?.sessionAffinity);
+  let effectiveFetch = fetch;
+  if (isTraceEnabled(extra?.trace, extra?.env) && extra?.home && extra?.sessionId) {
+    const redactor = createSecretRedactor({ patterns: true });
+    if (apiKey) redactor.register(llm.apiKeyEnv || "API_KEY", apiKey);
+    const baseRedact = extra.redact;
+    effectiveFetch = createTracingFetch({
+      home: extra.home,
+      sessionId: extra.sessionId,
+      ...(fetch ? { baseFetch: fetch } : {}),
+      redact: (text) => redactor.redact(baseRedact ? baseRedact(text) : text),
+    });
+  }
   if (llm.provider === "anthropic") {
     const options: AnthropicOptions = {
       apiKey,
@@ -68,7 +99,7 @@ export function buildLlmClient(
       ...(llm.effort !== undefined ? { effort: llm.effort } : {}),
       ...(headers ? { headers } : {}),
       ...timeouts(llm),
-      ...(fetch ? { fetch } : {}),
+      ...(effectiveFetch ? { fetch: effectiveFetch } : {}),
     };
     return createAnthropicClient(options);
   }
@@ -78,7 +109,7 @@ export function buildLlmClient(
     ...(llm.maxTokensParam !== undefined ? { maxTokensParam: llm.maxTokensParam } : {}),
     ...(headers ? { headers } : {}),
     ...timeouts(llm),
-    ...(fetch ? { fetch } : {}),
+    ...(effectiveFetch ? { fetch: effectiveFetch } : {}),
   };
   return createOpenAiCompatClient(options);
 }

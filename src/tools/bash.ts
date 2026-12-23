@@ -7,8 +7,10 @@ import { filterSecretEnv } from "../core/secret-env";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { isGroupAlive, liveBashGroups, type LiveGroups } from "../shared/live-groups";
 import { killGroupNow } from "../shared/process-tree";
+import { wrapCommand, type SandboxKind, type SandboxPolicy } from "../shared/sandbox";
 import { stripTerminalControls } from "../shared/terminal-text";
 import { condenseOutput } from "./condense";
+import type { JobManager } from "./jobs";
 import { resolveShell, ShellNotFoundError } from "./shell";
 import { byteLength, MAX_BYTES, MAX_LINES, truncateMiddle, truncateMiddleSampled } from "./truncate";
 import { errorMessage } from "../shared/errors";
@@ -35,6 +37,15 @@ export interface BashToolOptions {
   liveGroups?: LiveGroups;
   /** Fold noisy output (progress rewrites, escape codes, repeated lines) before the model sees it. Default true. */
   condense?: boolean;
+  /** Optional background job manager (F2-06); enables `background: true`. */
+  jobManager?: JobManager;
+  /**
+   * When true (and `jobManager` is set without an OS sandbox), commands run through `jobManager`
+   * and stay alive as a tracked background job if they exceed `timeout_s` instead of being killed.
+   */
+  promoteOnTimeout?: boolean;
+  /** Optional OS sandbox wrapper (F2-09). */
+  sandbox?: { kind: SandboxKind; policy: SandboxPolicy } | { refused: string };
 }
 
 export interface BashDetails {
@@ -43,6 +54,8 @@ export interface BashDetails {
   outputPath: string;
   truncated: boolean;
   timedOut: boolean;
+  jobId?: string;
+  promoted?: boolean;
 }
 
 const schema = Type.Object({
@@ -50,6 +63,7 @@ const schema = Type.Object({
   timeout_s: Type.Optional(
     Type.Integer({ minimum: 1, description: "Timeout in seconds (capped by the configured maximum)." }),
   ),
+  background: Type.Optional(Type.Boolean({ description: "Run as a background job and return job_id immediately (when [bash] background is enabled)." })),
 });
 
 const COMMAND_ENV = "KARSA_BASH_COMMAND";
@@ -180,6 +194,68 @@ export function createBashTool(options: BashToolOptions): Tool {
         return errorResult(e instanceof ShellNotFoundError ? e.message : errorMessage(e));
       }
 
+      if (options.sandbox && "refused" in options.sandbox) {
+        return errorResult(options.sandbox.refused);
+      }
+      if (v.value.background) {
+        if (!options.jobManager) {
+          return errorResult("Background bash jobs are disabled. Enable `[bash] background = true` in config.");
+        }
+        const started = options.jobManager.start(command, {
+          cwd: options.cwd,
+          ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
+          ...(options.envPassthrough ? { envPassthrough: options.envPassthrough } : {}),
+          ...(options.shellPath !== undefined ? { shellPath: options.shellPath } : {}),
+        });
+        if (!started.ok) return errorResult(started.error);
+        return {
+          content: [{ type: "text", text: `Started background job ${started.id}. Use the \`job\` tool (status/output/wait/kill) to manage it.` }],
+          details: { jobId: started.id, background: true },
+        };
+      }
+
+      if (options.promoteOnTimeout && options.jobManager && !options.sandbox && !signal?.aborted) {
+        const started = options.jobManager.start(command, {
+          cwd: options.cwd,
+          ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
+          ...(options.envPassthrough ? { envPassthrough: options.envPassthrough } : {}),
+          ...(options.shellPath !== undefined ? { shellPath: options.shellPath } : {}),
+        });
+        // If `maxJobs` is full, fall back to normal foreground execution with timeout kill.
+        if (started.ok) {
+          const t0 = Date.now();
+          const waited = await options.jobManager.wait(started.id, signal, timeoutS * 1000);
+          const durationS = (Date.now() - t0) / 1000;
+          if (!waited) return errorResult(`Background job ${started.id} disappeared unexpectedly.`);
+          if (!waited.done && signal?.aborted) {
+            await options.jobManager.kill(started.id).catch(() => {});
+            return {
+              content: [{ type: "text", text: "[interrupted]" }],
+              details: { exitCode: null, durationS, outputPath: "", truncated: false, timedOut: false, jobId: started.id } satisfies BashDetails,
+              isError: true,
+            };
+          }
+          const raw = options.jobManager.output(started.id, MAX_BYTES) ?? waited.output;
+          const promoted = !waited.done;
+          const failed = !promoted && waited.exitCode !== 0;
+          const condensedOut = options.condense === false ? { text: raw, folded: false } : condenseOutput(raw, { failed });
+          let text = condensedOut.text;
+          if (text !== "" && !text.endsWith("\n")) text += "\n";
+          text += promoted
+            ? `[timed out after ${timeoutS}s and promoted to background job ${started.id}. Use the \`job\` tool (status/output/wait/kill) to manage it.]`
+            : `[exit ${waited.exitCode ?? "?"}, ${durationS.toFixed(1)}s]`;
+          const details: BashDetails = {
+            exitCode: waited.done ? waited.exitCode : null,
+            durationS,
+            outputPath: "",
+            truncated: false,
+            timedOut: promoted,
+            ...(promoted ? { jobId: started.id, promoted: true } : {}),
+          };
+          return { content: [{ type: "text", text }], details, ...(failed ? { isError: true } : {}) };
+        }
+      }
+
       const outputPath = join(options.outputsDir, `${safeFileName(toolCallId)}.txt`);
       try {
         await mkdir(options.outputsDir, { recursive: true, mode: 0o700 });
@@ -256,7 +332,11 @@ export function createBashTool(options: BashToolOptions): Tool {
         const started = Date.now();
         let child: ChildProcess;
         try {
-          child = spawn(shell!, args, {
+          const spawnArgv =
+            options.sandbox && "kind" in options.sandbox
+              ? wrapCommand(options.sandbox.kind, [shell!, ...args], options.sandbox.policy)
+              : [shell!, ...args];
+          child = spawn(spawnArgv[0]!, spawnArgv.slice(1), {
             cwd: options.cwd,
             env,
             windowsHide: true,

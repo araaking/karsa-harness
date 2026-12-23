@@ -7,6 +7,7 @@
 // Every call that was announced is closed (`failed` if nothing better is known) before a turn ends.
 
 import { contextTokens, type AgentEvent, type Tool, type ToolResult, type Usage } from "../core";
+import { isRecord } from "../shared/is-record";
 import { stripTerminalControlsMultiline } from "../shared/terminal-text";
 import { callLocations, callTitle, describeCall, isReadOnlyTool, toolKind, type ToolKind } from "./tool-meta";
 
@@ -59,10 +60,6 @@ interface CallState extends ToolCallSnapshot {
 
 function textOf(result: ToolResult): string {
   return result.content.map((c) => (c.type === "text" ? c.text : "")).join("");
-}
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** The typed ACP diff item(s) from a tool result's `details.diff`/`details.diffs` (edit/write). */

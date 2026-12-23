@@ -36,6 +36,7 @@ Options:
       --allow-all       Allow every tool call except those marked irreversible
       --max-cost <usd>  Cost limit of this run (instead of limits.max_cost_usd)
       --max-turns <n>   Model calls of this run (instead of limits.max_turns)
+      --max-time <s>    Wall-clock limit in seconds for this run (pauses during interactive waits)
       --model <id>      Use this model instead of the one in the config
       --mode <m>        minimal (read-only tools only), standard, or parallel (concurrent tools)
       --show-thinking   Show the model's thinking on stderr (see also [ui] show_thinking)
@@ -58,6 +59,7 @@ export const RUN_OPTIONS = {
   "allow-all": { type: "boolean" },
   "max-cost": { type: "string" },
   "max-turns": { type: "string" },
+  "max-time": { type: "string" },
   model: { type: "string" },
   mode: { type: "string" },
   "show-thinking": { type: "boolean" },
@@ -227,6 +229,15 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
   const refused: { call: ToolCallInfo; decision: GateDecision }[] = [];
   let renderer: ReturnType<typeof createRenderer> | undefined;
   const notify = loaded.config.notify ?? DEFAULT_NOTIFY;
+  const maxTimeRaw = values["max-time"];
+  let maxWallS: number | undefined;
+  if (maxTimeRaw !== undefined) {
+    const parsed = Number(maxTimeRaw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new CliError(`--max-time must be a number of seconds above 0 (got "${maxTimeRaw}").`, 2);
+    }
+    maxWallS = parsed;
+  }
   const host = await createSessionHost({
     deps,
     loaded,
@@ -235,6 +246,7 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
       allow,
       allowAll,
       cwd,
+      ...(maxWallS !== undefined ? { maxWallS } : {}),
       ...(resume ? { resume } : {}),
       ...(values.model !== undefined ? { model: values.model } : {}),
       ...(sessionMode !== undefined ? { sessionMode } : {}),

@@ -1,15 +1,16 @@
-// A generic MCP client: connects to the servers a client (ACP) hands us — stdio processes,
-// streamable-HTTP endpoints, or SSE endpoints — and exposes their tools to the agent. Stdio
-// servers are started without a shell (on Windows a .cmd/.bat launcher such as npx runs through
-// cmd.exe, as the MCP client library does it) with the environment we are given, and are
-// stopped when the session ends. The MCP library is loaded only when there is a server to connect.
+// A generic MCP client: connects to stdio, streamable-HTTP, or SSE servers, exposes their tools
+// (optionally deferred behind `tool_search` + `mcp_call` when there are many), supports lazy
+// single reconnect, frames untrusted results, and discovers optional resources/prompts.
 
-import type { SSEClientTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import type { Client, SSEClientTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { Content, Tool, ToolResult } from "../core";
+import { rankBm25 } from "../shared/bm25";
 import { errorMessage } from "../shared/errors";
-import { treeCloser } from "../shared/process-tree";
+import { openManagedMcpClient } from "../shared/stdio-mcp";
+import { frameUntrusted } from "../shared/untrusted";
 import { mcpToolName } from "./names";
+import { createMcpResourceTools, listServerPrompts, type McpPromptRef, type McpResourceServer } from "./resources";
 import { mapCallResult } from "./result";
 
 export const START_TIMEOUT_MS = 35_000;
@@ -24,25 +25,18 @@ export interface McpStdioServer {
   name: string;
   command: string;
   args: string[];
-  /** Extra variables for this server, on top of the base environment. */
   env: Record<string, string>;
-  /** Working directory of this server. Default: `ConnectOptions.cwd`. */
   cwd?: string;
-  /** Overrides `ConnectOptions.trustAnnotations` for this server (its provenance). */
   trusted?: boolean;
-  /** Optional per-server timeout override (ms) for start and tool calls. */
   timeoutMs?: number;
 }
 
 export interface McpRemoteServer {
   name: string;
   url: string;
-  /** Static headers for every request (for example an Authorization bearer the client supplied). */
   headers?: Record<string, string>;
   transport: "http" | "sse";
-  /** Overrides `ConnectOptions.trustAnnotations` for this server (its provenance). */
   trusted?: boolean;
-  /** Optional per-server timeout override (ms) for start and tool calls. */
   timeoutMs?: number;
 }
 
@@ -53,35 +47,32 @@ function isRemote(server: McpServerInput): server is McpRemoteServer {
 }
 
 export interface ConnectOptions {
-  /** Working directory of the servers that name none. The caller decides it (it may not trust the project). */
   cwd: string;
-  /** Base environment of every server. The caller decides what is in it (for example without the LLM key). */
   env: Readonly<Record<string, string | undefined>>;
   onWarning(message: string): void;
   clientVersion?: string;
-  /**
-   * Whether a server's `readOnlyHint` is believed. Default false: a server handed over by an ACP
-   * client is somebody else's code, and a tool that calls itself read-only must not get the
-   * "read-only" treatment (a `readOnly` tool is allowed in minimal mode). Servers the user
-   * configured themselves can be marked with `trusted: true` (or this option set to true).
-   * Independent of trust, a tool without a `destructiveHint` counts as irreversible unless it says it
-   * is read-only (the MCP default is "destructive").
-   */
   trustAnnotations?: boolean;
   startTimeoutMs?: number;
   callTimeoutMs?: number;
   shutdownGraceMs?: number;
-  /** Tool names already used by the session (for example by an earlier connect call). */
   takenNames?: Iterable<string>;
-  /** Cuts the text of a result to the session's output limits (the wiring layer's job). */
   capText?(text: string): string | Promise<string>;
-  /** Largest image passed on to the model, in bytes. Default: the strictest provider limit. */
   maxImageBytes?: number;
+  /** Frame tool outputs as untrusted external data (F1-12). Default true. */
+  frameResults?: boolean;
+  /** Warn inside untrusted frame on injection-like phrases. Default false. */
+  injectionScan?: boolean;
+  /** When enabled (`auto`), collapse large MCP tool sets into `tool_search` + `mcp_call` (F2-14). */
+  deferred?: "off" | "auto";
+  deferredThreshold?: number;
 }
 
 export interface McpTools {
   tools: Tool[];
-  /** Closes every server (stdin first, then a forced kill of the whole process tree). Never throws. */
+  /** Raw (un-deferred) MCP tools, kept for permission checks by `mcp_call` and tests. */
+  allTools?: Tool[];
+  /** Optional MCP prompt descriptors (`/<server>:<prompt>`). */
+  prompts?: McpPromptRef[];
   stop(): Promise<void>;
 }
 
@@ -90,9 +81,9 @@ function oneLine(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
 }
 
-interface Running {
-  tools: Tool[];
-  close(): Promise<void>;
+function looksDisconnected(err: unknown): boolean {
+  const msg = errorMessage(err).toLowerCase();
+  return /not connected|connection closed|closed|eof|broken pipe|epipe|transport/.test(msg);
 }
 
 interface Annotations {
@@ -100,74 +91,92 @@ interface Annotations {
   destructiveHint?: unknown;
 }
 
+interface Running {
+  tools: Tool[];
+  prompts: McpPromptRef[];
+  resourceServer?: McpResourceServer;
+  close(): Promise<void>;
+}
+
+async function openTransportAndClient(server: McpServerInput, options: ConnectOptions, startTimeout: number, grace: number) {
+  const { Client, SSEClientTransport, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
+  const stdioMod = isRemote(server) ? undefined : await import("@modelcontextprotocol/client/stdio");
+  return openManagedMcpClient<SSEClientTransport | StreamableHTTPClientTransport | StdioClientTransport, Client>({
+    startTimeoutMs: startTimeout,
+    shutdownGraceMs: grace,
+    stderrTailChars: STDERR_TAIL_CHARS,
+    createTransport: () => {
+      if (isRemote(server)) {
+        const headers = server.headers !== undefined && Object.keys(server.headers).length > 0 ? server.headers : undefined;
+        const url = new URL(server.url);
+        const fetchWithHeaders = (target: string | URL, init?: RequestInit): Promise<Response> => {
+          const merged = new Headers(init?.headers);
+          if (headers !== undefined) for (const [k, v] of Object.entries(headers)) if (!merged.has(k)) merged.set(k, v);
+          return fetch(target, { ...init, headers: merged });
+        };
+        const transport =
+          server.transport === "sse"
+            ? new SSEClientTransport(url, { fetch: fetchWithHeaders, ...(headers !== undefined ? { requestInit: { headers } } : {}) })
+            : new StreamableHTTPClientTransport(url, { fetch: fetchWithHeaders, ...(headers !== undefined ? { requestInit: { headers } } : {}) });
+        return { transport };
+      }
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(options.env)) if (v !== undefined) env[k] = v;
+      Object.assign(env, server.env);
+      const stdio = new stdioMod!.StdioClientTransport({
+        command: server.command,
+        args: server.args,
+        cwd: server.cwd ?? options.cwd,
+        env,
+        stderr: "pipe",
+      });
+      return { transport: stdio, child: stdio };
+    },
+    createClient: () => new Client({ name: "karsa", version: options.clientVersion ?? "0.3.0" }),
+    formatError: (err, tail) => (tail ? `${errorMessage(err)} (server stderr: ${oneLine(tail, 300)})` : errorMessage(err)),
+  });
+}
+
 async function connectOne(server: McpServerInput, taken: Set<string>, options: ConnectOptions): Promise<Running> {
   const startTimeout = server.timeoutMs ?? options.startTimeoutMs ?? START_TIMEOUT_MS;
   const callTimeout = server.timeoutMs ?? options.callTimeoutMs ?? CALL_TIMEOUT_MS;
   const grace = options.shutdownGraceMs ?? SHUTDOWN_GRACE_MS;
 
-  const { Client, SSEClientTransport, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
-  let stderrTail = "";
-  /** Set for a server we start as a process. */
-  let child: StdioClientTransport | undefined;
-  let transport: StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
-  if (isRemote(server)) {
-    const headers = server.headers !== undefined && Object.keys(server.headers).length > 0 ? server.headers : undefined;
-    const url = new URL(server.url);
-    // The SSE transport has no headers option for its stream request; wrap fetch for both,
-    // and also pass requestInit headers where the transport honours them (every POST).
-    const fetchWithHeaders = (url: string | URL, init?: RequestInit): Promise<Response> => {
-      const merged = new Headers(init?.headers);
-      // Static headers fill in gaps only: a header the transport itself set for THIS request
-      // (session id, protocol version, …) must never be overwritten by a static one.
-      if (headers !== undefined) for (const [k, v] of Object.entries(headers)) if (!merged.has(k)) merged.set(k, v);
-      return fetch(url, { ...init, headers: merged });
-    };
-    transport =
-      server.transport === "sse"
-        ? new SSEClientTransport(url, {
-            fetch: fetchWithHeaders,
-            ...(headers !== undefined ? { requestInit: { headers } } : {}),
-          })
-        : new StreamableHTTPClientTransport(url, {
-            fetch: fetchWithHeaders,
-            ...(headers !== undefined ? { requestInit: { headers } } : {}),
-          });
-  } else {
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(options.env)) if (v !== undefined) env[k] = v;
-    Object.assign(env, server.env);
-    const { StdioClientTransport } = await import("@modelcontextprotocol/client/stdio");
-    const stdio = new StdioClientTransport({
-      command: server.command,
-      args: server.args,
-      cwd: server.cwd ?? options.cwd,
-      env,
-      stderr: "pipe",
-    });
-    stdio.stderr?.on("data", (d: Buffer | string) => {
-      stderrTail = (stderrTail + d.toString()).slice(-STDERR_TAIL_CHARS);
-    });
-    child = stdio;
-    transport = stdio;
-  }
-  const client = new Client({ name: "karsa", version: options.clientVersion ?? "0.3.0" });
+  let active = await openTransportAndClient(server, options, startTimeout, grace);
+  let reconnecting: Promise<void> | undefined;
+  let closedByCaller = false;
 
-  const close = treeCloser(child, () => client.close(), grace);
+  const reconnectOnce = async (): Promise<void> => {
+    if (closedByCaller) throw new Error("MCP server is closed.");
+    if (!reconnecting) {
+      reconnecting = (async () => {
+        const old = active;
+        await old.close().catch(() => {});
+        active = await openTransportAndClient(server, options, startTimeout, grace);
+      })().finally(() => {
+        reconnecting = undefined;
+      });
+    }
+    return reconnecting;
+  };
 
   try {
-    await client.connect(transport, { timeout: startTimeout });
-    // No cursor: the client follows `nextCursor` page by page and returns every tool.
-    const listed = await client.listTools(undefined, { timeout: startTimeout });
+    const listed = await active.client.listTools(undefined, { timeout: startTimeout });
+    const caps = active.client.getServerCapabilities?.() as { resources?: unknown; prompts?: unknown } | undefined;
     const trusted = server.trusted ?? options.trustAnnotations ?? false;
-    const limit = async (result: ToolResult): Promise<ToolResult> => {
-      if (!options.capText) return result;
+    const frameResults = options.frameResults ?? true;
+
+    const finalize = async (toolNameRaw: string, result: ToolResult): Promise<ToolResult> => {
       const texts = result.content.filter((c): c is Extract<Content, { type: "text" }> => c.type === "text");
       if (texts.length === 0) return result;
-      const joined = texts.map((c) => c.text).join("\n");
-      const capped = await options.capText(joined);
-      if (capped === joined) return result;
-      return { ...result, content: [{ type: "text", text: capped }, ...result.content.filter((c) => c.type !== "text")] };
+      let joined = texts.map((c) => c.text).join("\n");
+      if (options.capText) joined = await options.capText(joined);
+      if (frameResults) {
+        joined = frameUntrusted(`mcp:${server.name}:${toolNameRaw}`, joined, { scan: options.injectionScan === true });
+      }
+      return { ...result, content: [{ type: "text", text: joined }, ...result.content.filter((c) => c.type !== "text")] };
     };
+
     const tools = listed.tools.flatMap((t): Tool[] => {
       const params = (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>;
       if (Buffer.byteLength(JSON.stringify(params), "utf8") > MAX_SCHEMA_BYTES) {
@@ -181,12 +190,9 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
       if (description.length > MAX_DESCRIPTION_CHARS) description = `${description.slice(0, MAX_DESCRIPTION_CHARS - 3)}...`;
       const annotations = (t.annotations ?? {}) as Annotations;
       const claimsReadOnly = annotations.readOnlyHint === true;
-      // `readOnly` is what lets a tool into minimal mode, so it needs a source we believe.
       const readOnly = trusted && claimsReadOnly;
-      // MCP defaults a tool to destructive: only an explicit `destructiveHint: false` or a read-only
-      // claim takes a tool out of "irreversible" (which merely decides whether "always allow" and
-      // session grants are offered; the first call still asks).
       const irreversible = annotations.destructiveHint === true || (annotations.destructiveHint === undefined && !claimsReadOnly);
+
       return [{
         name,
         description,
@@ -208,14 +214,37 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
           if (typeof args !== "object" || args === null || Array.isArray(args)) {
             return { content: [{ type: "text", text: "The arguments must be a JSON object." }], isError: true };
           }
-          try {
-            const res = await client.callTool(
+          const callOnce = () =>
+            active.client.callTool(
               { name: t.name, arguments: args as Record<string, unknown> },
               { timeout: callTimeout, ...(signal ? { signal } : {}) },
             );
-            return await limit(mapCallResult(res, options.maxImageBytes));
+          try {
+            const res = await callOnce();
+            return await finalize(t.name, mapCallResult(res, options.maxImageBytes));
           } catch (err) {
-            return limit({
+            if (!closedByCaller && looksDisconnected(err)) {
+              try {
+                await reconnectOnce();
+                if (readOnly) {
+                  const res = await callOnce();
+                  return await finalize(t.name, mapCallResult(res, options.maxImageBytes));
+                }
+                return {
+                  content: [{
+                    type: "text",
+                    text: `MCP server "${server.name}" restarted after losing its connection. Because "${t.name}" is not read-only it was NOT re-executed; retry if needed.`,
+                  }],
+                  isError: true,
+                };
+              } catch (reErr) {
+                return finalize(t.name, {
+                  content: [{ type: "text", text: `The MCP tool ${t.name} of "${server.name}" failed after reconnect attempt: ${errorMessage(reErr)}` }],
+                  isError: true,
+                });
+              }
+            }
+            return finalize(t.name, {
               content: [{ type: "text", text: `The MCP tool ${t.name} of "${server.name}" failed: ${errorMessage(err)}` }],
               isError: true,
             });
@@ -223,18 +252,105 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
         },
       }];
     });
-    return { tools, close };
+
+    const resourceServer: McpResourceServer | undefined = caps?.resources
+      ? { name: server.name, client: active.client, callTimeoutMs: callTimeout }
+      : undefined;
+    const prompts = caps?.prompts
+      ? await listServerPrompts(
+          { name: server.name, client: active.client, callTimeoutMs: callTimeout },
+          { injectionScan: options.injectionScan === true, ...(options.capText ? { capText: options.capText } : {}) },
+        )
+      : [];
+
+    return {
+      tools,
+      prompts,
+      ...(resourceServer ? { resourceServer } : {}),
+      async close() {
+        closedByCaller = true;
+        await active.close();
+      },
+    };
   } catch (err) {
-    const tail = stderrTail.trim();
-    await close();
+    const tail = active.stderrTail().trim();
+    closedByCaller = true;
+    await active.close();
     throw new Error(tail ? `${errorMessage(err)} (server stderr: ${oneLine(tail, 300)})` : errorMessage(err));
   }
 }
 
-/**
- * Connects to every server in parallel. A server that does not start or list its tools is skipped
- * with a warning; the others still work. Never throws.
- */
+/** Wraps a large MCP tool list behind `tool_search` + `mcp_call` using the shared BM25 ranker (F2-14). */
+export function buildDeferredMcpTools(allTools: readonly Tool[]): Tool[] {
+  const byName = new Map(allTools.map((t) => [t.name, t]));
+  const docs = allTools.map((t) => ({
+    id: t.name,
+    title: t.name,
+    body: `${t.description} ${JSON.stringify(t.parameters)}`,
+    payload: t,
+  }));
+
+  const searchTool: Tool = {
+    name: "tool_search",
+    readOnly: true,
+    description: `Search ${allTools.length} deferred MCP tools by keyword and inspect matching names/schemas. Execute one via \`mcp_call\`.`,
+    parameters: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: { type: "string", description: "Keywords describing the desired tool." },
+        limit: { type: "integer", minimum: 1, maximum: 20 },
+      },
+    },
+    async execute(_id, params): Promise<ToolResult> {
+      const p = (params ?? {}) as { query?: unknown; limit?: unknown };
+      if (typeof p.query !== "string" || p.query.trim() === "") {
+        return { content: [{ type: "text", text: "Parameter `query` must be a non-empty string." }], isError: true };
+      }
+      const limit = typeof p.limit === "number" && Number.isInteger(p.limit) ? Math.min(20, Math.max(1, p.limit)) : 8;
+      const hits = rankBm25(docs, p.query, { limit });
+      if (hits.length === 0) {
+        return { content: [{ type: "text", text: `No MCP tools matched "${p.query}".` }] };
+      }
+      const lines = hits.map((h) => `- ${h.payload.name}: ${h.payload.description}\n  parameters: ${JSON.stringify(h.payload.parameters)}`);
+      return { content: [{ type: "text", text: lines.join("\n\n") }] };
+    },
+  };
+
+  const callTool: Tool = {
+    name: "mcp_call",
+    description: "Invoke a deferred MCP tool discovered via `tool_search` by its exact tool name and arguments object.",
+    parameters: {
+      type: "object",
+      required: ["name", "arguments"],
+      properties: {
+        name: { type: "string", description: "Exact MCP tool name returned by tool_search." },
+        arguments: { type: "object", description: "Arguments object for that MCP tool." },
+      },
+    },
+    describe(params) {
+      const p = (params ?? {}) as { name?: unknown; arguments?: unknown };
+      const targetName = typeof p.name === "string" ? p.name : "";
+      const target = byName.get(targetName);
+      if (target?.describe) return target.describe(p.arguments ?? {});
+      return { action: targetName || "mcp_call", resource: targetName || "mcp_call", summary: `MCP call ${targetName || "?"}` };
+    },
+    async execute(id, params, signal, onUpdate): Promise<ToolResult> {
+      const p = (params ?? {}) as { name?: unknown; arguments?: unknown };
+      if (typeof p.name !== "string") {
+        return { content: [{ type: "text", text: "Parameter `name` must be a string." }], isError: true };
+      }
+      const target = byName.get(p.name);
+      if (!target) {
+        return { content: [{ type: "text", text: `Unknown deferred MCP tool: ${p.name}` }], isError: true };
+      }
+      return target.execute(id, p.arguments ?? {}, signal, onUpdate);
+    },
+  };
+
+  return [searchTool, callTool];
+}
+
 export async function connectMcpServers(servers: readonly McpServerInput[], options: ConnectOptions): Promise<McpTools> {
   const taken = new Set<string>(options.takenNames);
   const results = await Promise.all(
@@ -248,9 +364,25 @@ export async function connectMcpServers(servers: readonly McpServerInput[], opti
     }),
   );
   const running = results.filter((r): r is Running => r !== undefined);
+  const rawTools = running.flatMap((r) => r.tools);
+  const resourceServers = running.flatMap((r) => (r.resourceServer ? [r.resourceServer] : []));
+  const resourceTools = createMcpResourceTools(resourceServers, {
+    ...(options.capText ? { capText: options.capText } : {}),
+    ...(options.injectionScan !== undefined ? { injectionScan: options.injectionScan } : {}),
+  });
+  const prompts = running.flatMap((r) => r.prompts);
+  const allTools = [...rawTools, ...resourceTools];
+  const threshold = options.deferredThreshold ?? 20;
+  const exposedTools =
+    options.deferred === "auto" && rawTools.length >= threshold
+      ? [...buildDeferredMcpTools(rawTools), ...resourceTools]
+      : allTools;
+
   let stopped: Promise<void> | undefined;
   return {
-    tools: running.flatMap((r) => r.tools),
+    tools: exposedTools,
+    allTools,
+    ...(prompts.length > 0 ? { prompts } : {}),
     stop() {
       stopped ??= Promise.all(running.map((r) => r.close().catch(() => {}))).then(() => undefined);
       return stopped;

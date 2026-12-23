@@ -5,6 +5,7 @@ import { splitTelegramText } from "./telegram-text";
 
 export interface TelegramApiLike {
   request(method: string, payload: unknown, signal?: AbortSignal): Promise<unknown>;
+  downloadFile?(filePath: string, maxBytes: number, signal?: AbortSignal): Promise<Buffer>;
 }
 
 /** Client-side cap on one request: a hung connection must not hold up that chat's queue. */
@@ -54,6 +55,24 @@ export function createTelegramApi(
         throw err;
       }
       return body?.result;
+    },
+    async downloadFile(filePath, maxBytes, signal) {
+      const safeRel = filePath.replace(/^\/+/, "");
+      const limit = AbortSignal.timeout(timeoutMs);
+      const bounded = signal !== undefined ? AbortSignal.any([signal, limit]) : limit;
+      let res: Response;
+      try {
+        res = await fetchFn(`https://api.telegram.org/file/bot${token}/${safeRel}`, { signal: bounded });
+      } catch (e) {
+        const reason = limit.aborted ? `no answer within ${timeoutMs / 1000} s` : errorMessage(e).replaceAll(`bot${token}`, "bot<token>");
+        throw new Error(`Telegram file download failed: ${reason}`);
+      }
+      if (!res.ok) throw new Error(`Telegram file download failed: HTTP ${res.status}`);
+      const len = Number(res.headers.get("content-length") ?? "0");
+      if (len > maxBytes) throw new Error(`Telegram file exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > maxBytes) throw new Error(`Telegram file exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+      return buf;
     },
   };
 }

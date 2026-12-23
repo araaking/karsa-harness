@@ -16,9 +16,22 @@ import {
   parsePricing,
   parseSkills,
   parseMode,
+  parseModes,
+  parseModels,
   parseUi,
   parseTelegram,
   parseVerify,
+  parseStopGate,
+  parseSecurity,
+  parseDebug,
+  parseSearch,
+  parseSessions,
+  parseCheckpoints,
+  parseSandbox,
+  parseWeb,
+  parseEdit,
+  parseHooks,
+  parseSchedule,
 } from "./parse-sections";
 import { parseMcp } from "./parse-mcp";
 
@@ -41,6 +54,8 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     "review",
     "compaction",
     "mode",
+    "modes",
+    "models",
     "ui",
     "subagent",
     "telegram",
@@ -48,15 +63,39 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     "mcp",
     "instructions",
     "notify",
+    "stop_gate",
+    "security",
+    "debug",
+    "search",
+    "sessions",
+    "checkpoints",
+    "sandbox",
+    "web",
+    "edit",
+    "hooks",
+    "schedule",
   ]);
   const notify = parseNotify(root);
   const compaction = parseCompaction(root);
   const mode = parseMode(root);
+  const modes = parseModes(root);
+  const models = parseModels(root);
   const ui = parseUi(root);
   const subagent = parseSubagent(root);
   const telegram = parseTelegram(root);
   const verify = parseVerify(root);
   const mcp = parseMcp(root);
+  const stopGate = parseStopGate(root);
+  const security = parseSecurity(root);
+  const debug = parseDebug(root);
+  const search = parseSearch(root);
+  const sessions = parseSessions(root);
+  const checkpoints = parseCheckpoints(root);
+  const sandbox = parseSandbox(root);
+  const web = parseWeb(root);
+  const edit = parseEdit(root);
+  const hooks = parseHooks(root);
+  const schedule = parseSchedule(root);
   const llm = parseLlm(root);
   return {
     llm,
@@ -70,12 +109,25 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     review: parseReview(root, llm),
     ...(compaction ? { compaction } : {}),
     ...(mode ? { mode } : {}),
+    ...(modes ? { modes } : {}),
+    ...(models ? { models } : {}),
     ...(ui ? { ui } : {}),
     ...(subagent ? { subagent } : {}),
     ...(telegram ? { telegram } : {}),
     ...(verify ? { verify } : {}),
     ...(mcp ? { mcp } : {}),
     ...(notify ? { notify } : {}),
+    ...(stopGate ? { stopGate } : {}),
+    ...(security ? { security } : {}),
+    ...(debug ? { debug } : {}),
+    ...(search ? { search } : {}),
+    ...(sessions ? { sessions } : {}),
+    ...(checkpoints ? { checkpoints } : {}),
+    ...(sandbox ? { sandbox } : {}),
+    ...(web ? { web } : {}),
+    ...(edit ? { edit } : {}),
+    ...(hooks ? { hooks } : {}),
+    ...(schedule ? { schedule } : {}),
   };
 }
 

@@ -52,6 +52,14 @@ export interface GateOptions {
    * prompt if the repository's own config and hooks name no program.
    */
   folderTrusted?: boolean;
+  /** Attach unified diff previews from `call.preview()` when asking (F1-01). Default true. */
+  diffPreview?: boolean;
+  /** Optional emergency-stop check (F2-09). Returns a denial reason when stopped. */
+  checkEstop?: (call: ToolCallInfo) => string | undefined;
+  /** Optional active profile/custom mode restrictions (F2-07). */
+  getCustomMode?: () => PolicyContext["customMode"];
+  /** Optional pre-tool user hook runner (F2-08). May only deny, never allow. */
+  preToolHook?: (call: ToolCallInfo, signal: AbortSignal) => Promise<string | undefined>;
 }
 
 /** A command that points git at another folder or repository than the one the gate can inspect. */
@@ -165,9 +173,40 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     return { decision: "allow", source };
   };
 
-  const context = (): PolicyContext => policyContext(options, sessionGrants, repoConfigTouched);
+  const context = (): PolicyContext => {
+    const customMode = options.getCustomMode?.();
+    return {
+      ...policyContext(options, sessionGrants, repoConfigTouched),
+      ...(customMode ? { customMode } : {}),
+    };
+  };
 
-  return async (call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision> => {
+  let batchRejectionNote: string | undefined;
+  let lastCallIdPrefix = "";
+
+  const sanitizeFeedback = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined;
+    const cleaned = stripTerminalControls(raw).trim().slice(0, 2000);
+    return cleaned === "" ? undefined : cleaned;
+  };
+
+  const gate: Hooks["beforeToolCall"] & { resetBatch?: () => void } = async (call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision> => {
+    // Emergency stop check runs before every allow (F2-09).
+    const estopReason = options.checkEstop?.(call);
+    if (estopReason !== undefined) {
+      return { decision: "deny", source: "rule", reason: estopReason };
+    }
+    // User `pre_tool` hook may only deny (never allow) (F2-08).
+    if (options.preToolHook) {
+      const hookDeny = await options.preToolHook(call, signal);
+      if (hookDeny !== undefined) {
+        return { decision: "deny", source: "rule", reason: hookDeny };
+      }
+    }
+    // Reset batch rejection note when moving outside the same turn's parallel batch.
+    if (lastCallIdPrefix === "" && batchRejectionNote !== undefined) {
+      batchRejectionNote = undefined;
+    }
     // Looked at anew for every call: the repository can change between two of them.
     const facts = await repoFacts(call, options.cwd, options.folderTrusted);
     const ctx: PolicyContext = { ...context(), ...facts };
@@ -179,6 +218,9 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
       const why = verdict.reason !== undefined ? `: ${verdict.reason}` : "";
       return { decision: "deny", source: "unattended", reason: `${UNATTENDED_REASON}${why}` };
     }
+    if (batchRejectionNote !== undefined) {
+      return { decision: "deny", source: "user", reason: `the user rejected this call: ${batchRejectionNote}` };
+    }
 
     const { action, resource } = actionAndResource(call);
     const escape = action === "bash" ? bashEscape(resource, ctx) : undefined;
@@ -187,7 +229,18 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     const fallback = resource ? `${action}: ${resource}` : call.name;
     // Spelled out before the whitespace fold, which would turn a U+FEFF into a plain space.
     const baseSummary = call.describe?.summary ?? stripTerminalControls(revealInvisible(fallback).replace(/\s+/g, " "));
-    const detail = call.describe ? call.describe.detail : revealInvisible(fallback) === baseSummary ? undefined : fallback;
+    let detail = call.describe ? call.describe.detail : revealInvisible(fallback) === baseSummary ? undefined : fallback;
+    // Diff preview (F1-01): computed ONLY when the policy verdict is `ask`.
+    if (options.diffPreview !== false && call.preview) {
+      try {
+        const preview = await call.preview(signal);
+        if (preview && preview.diff.trim() !== "") {
+          detail = detail ? `${detail}\n\n${preview.diff}` : preview.diff;
+        }
+      } catch {
+        // Preview failure must never block the permission prompt.
+      }
+    }
     const scanNote =
       action === "bash"
         ? scanBash(resource)
@@ -226,6 +279,12 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
       return { decision: "deny", source: "user", reason: "the request was cancelled" };
     }
     if (chosen.kind === "reject_once") {
+      const note = sanitizeFeedback(outcome.outcome === "selected" ? outcome.feedback : undefined);
+      if (note !== undefined) {
+        batchRejectionNote = note;
+        lastCallIdPrefix = call.id;
+        return { decision: "deny", source: "user", reason: `the user rejected this call: ${note}` };
+      }
       return { decision: "deny", source: "user", reason: "the user rejected this call" };
     }
     if (chosen.id === "allow_session") {
@@ -241,4 +300,9 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     }
     return allowed(call, "user");
   };
+  gate.resetBatch = () => {
+    batchRejectionNote = undefined;
+    lastCallIdPrefix = "";
+  };
+  return gate;
 }

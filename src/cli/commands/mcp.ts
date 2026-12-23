@@ -2,7 +2,8 @@
 // Project MCP servers live in `<cwd>/.agents/mcp.toml` (loaded only when the folder is trusted).
 // A change keeps the previous file as `config.toml.bak` (comments are not carried over).
 
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, unlink } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   isEnvVarName,
@@ -169,7 +170,23 @@ export function formatMcpEntries(
 async function writeKeepingBackup(path: string, config: Config): Promise<void> {
   const backup = `${path}.bak`;
   try {
-    await writePrivateFile(backup, await readFile(path, "utf8"));
+    const prev = await readFile(path, "utf8");
+    await writePrivateFile(backup, prev);
+    // Preserve up to 5 timestamped backups whenever the file holds comments (which TOML rewrite drops).
+    if (/^\s*#/m.test(prev)) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const dated = `${path}.bak.${stamp}`;
+      await writePrivateFile(dated, prev);
+      const dir = dirname(path);
+      const prefix = `${basename(path)}.bak.`;
+      const existing = (await readdir(dir).catch(() => []))
+        .filter((n) => n.startsWith(prefix))
+        .sort();
+      while (existing.length > 5) {
+        const drop = existing.shift()!;
+        await unlink(join(dir, drop)).catch(() => {});
+      }
+    }
   } catch (e) {
     if (errnoCode(e) !== "ENOENT") {
       throw new CliError(`Could not save the previous config as ${backup}: ${errorMessage(e)}\nThe config was left unchanged.`);

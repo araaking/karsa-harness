@@ -25,6 +25,13 @@ export interface ToolDescription {
   detail?: string;
 }
 
+/** Diff/summary preview computed without touching disk, attached to permission prompts (F1-01). */
+export interface ToolPreview {
+  diff: string;
+  files: string[];
+  truncated: boolean;
+}
+
 /** `content` is visible to the model; `details` is for UIs and logs only. */
 export interface ToolResult {
   content: Content[];
@@ -38,6 +45,12 @@ export interface Tool {
   /** TypeBox schema, or JSON Schema from an MCP server. Core never validates against it. */
   parameters: JsonSchema;
   describe?(params: unknown): ToolDescription;
+  /** Optional multi-target resources (e.g. `apply_patch`), each evaluated by permission policy. */
+  resources?(params: unknown): ToolDescription[];
+  /** Optional side-effect-free preview shown when the gate must ask the user. */
+  preview?(params: unknown, signal?: AbortSignal): Promise<ToolPreview | undefined>;
+  /** Concurrency hint for barrier scheduling (`safe` mode). Default: `"shared"` iff `readOnly`. */
+  concurrency?(params: unknown): "shared" | "exclusive";
   /** Cannot be undone; permission policy treats it more strictly. */
   irreversible?: boolean;
   /** Changes nothing (it only reads); used to tell what a background review actually saved. */
@@ -65,6 +78,20 @@ export interface AgentLimits {
   compaction?: Partial<CompactionSettings>;
   /** Run one turn's tool calls concurrently (asks still stay sequential). Default false. */
   parallelTools?: boolean;
+  /** Barrier scheduling mode (`serial`, `safe`, or `all`). Overrides `parallelTools` when set. */
+  toolConcurrency?: "serial" | "safe" | "all";
+  /** Cap on simultaneous tool calls in `safe`/`all` modes. Default 8. */
+  maxParallel?: number;
+  /** Maximum automatic continuations when the model stops with `max_tokens` on text output. Default 0. */
+  lengthContinuations?: number;
+  /** Degenerate repetition stream guard (`off` | `abort`). Default `off`. */
+  repetitionGuard?: "off" | "abort";
+  /** Optional wall-clock limit per prompt in seconds (pauses during interactive waits). */
+  maxWallS?: number;
+  /** Optional total-token limit per prompt (input + output). */
+  maxTotalTokens?: number;
+  /** Fraction of wall-clock or token budget where a wrap-up trailer is injected once. Default 0.8. */
+  wrapUpAt?: number;
   /**
    * Pruning of old tool output from each outgoing request (the history itself is never changed).
    * Partial settings merge over the defaults (on, protect 3 assistant turns, soft trim 4000 chars,

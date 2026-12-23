@@ -74,8 +74,10 @@ function parseMcpServer(t: Table, sec: string): McpServerConfig {
 export function parseMcp(root: Table): McpConfig | undefined {
   if (root.mcp === undefined) return undefined;
   const t = section(root, "mcp");
-  rejectUnknown(t, "mcp", ["enabled", "servers"]);
+  rejectUnknown(t, "mcp", ["enabled", "servers", "deferred", "deferred_threshold"]);
   const enabled = optBool(t, "mcp", "enabled") ?? true;
+  const deferred = optEnum(t, "mcp", "deferred", ["off", "auto"] as const);
+  const deferredThreshold = optNumber(t, "mcp", "deferred_threshold", { integer: true, min: 1 });
   const servers: Record<string, McpServerConfig> = {};
   if (t.servers !== undefined) {
     if (!isTable(t.servers)) fail("mcp.servers", "must be a table of [mcp.servers.<name>] tables.");
@@ -84,7 +86,12 @@ export function parseMcp(root: Table): McpConfig | undefined {
       servers[name] = parseMcpServer(v, `mcp.servers.${name}`);
     }
   }
-  return { enabled, servers };
+  return {
+    enabled,
+    servers,
+    ...(deferred !== undefined ? { deferred } : {}),
+    ...(deferredThreshold !== undefined ? { deferredThreshold } : {}),
+  };
 }
 
 /** Parses a standalone `.agents/mcp.toml` file (same `[mcp]` / `[mcp.servers.<name>]` shape). */
