@@ -37,6 +37,7 @@ export function createChatRenderer(scope: ChatScope, showThinking: boolean, usag
     maxTurns: () => session.agent.maxTurns,
     ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
     ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
+    ...(session.native ? {} : { engine: { label: session.engine.label, totalCostUsd: () => session.agent.cost } }),
     showThinking,
     typing: (width) => ui.steerView?.(width) ?? "",
     onUsageUpdate: (snap) => {
@@ -109,7 +110,7 @@ export function printChatHeader(scope: ChatScope, resume: StoredSession | undefi
   if (ui.pretty) {
     const facts = sessionFacts(scope);
     printBox(ui, [
-      [session.model, facts.memory, facts.mcp].filter(Boolean).join(" · "),
+      [session.native ? undefined : session.engine.label, session.model, facts.memory, facts.mcp].filter(Boolean).join(" · "),
       facts.flags.join(" · "),
       shortCwd(scope.cwd, ui.deps.homedir),
     ]);
@@ -117,7 +118,8 @@ export function printChatHeader(scope: ChatScope, resume: StoredSession | undefi
     if (resume) printResumed(scope, resume);
     ui.out("");
   } else {
-    ui.out(`Karsa chat. Model: ${session.model}.${session.memory.label ? ` Memory: ${stripTerminalControls(session.memory.label)}.` : ""}`);
+    const engine = session.native ? "" : `${session.engine.label}. `;
+    ui.out(`Karsa chat. ${engine}Model: ${session.model}.${session.memory.label ? ` Memory: ${stripTerminalControls(session.memory.label)}.` : ""}`);
     if (resume) ui.out(`Resumed session ${session.sessionId} (${session.resumedMessages} messages).`);
     ui.out("Type /help for commands, /exit to leave.");
   }
@@ -167,6 +169,8 @@ export interface ComposerView {
   loaded: LoadedConfig;
   cwd: string;
   model: string;
+  /** The label of an external engine: its own settings decide what may run. */
+  engine?: string;
   scope?: ChatScope;
   /** Stands in for the session until then; `chosen` records a Shift+Tab to carry over. */
   starting: { permissionMode: PermissionMode; chosen: boolean; status: string };
@@ -195,7 +199,7 @@ export function readComposerLine(
     signal: extra.signal ? AbortSignal.any([ui.stop.signal, extra.signal]) : ui.stop.signal,
     ...(extra.initial ? { initial: extra.initial } : {}),
     ...(extra.gate ? { gate: extra.gate } : {}),
-    placeholder: "Ask anything · / commands · Ctrl+V image · Shift+Tab mode",
+    placeholder: view.engine !== undefined ? "Ask anything · / commands · Ctrl+V image" : "Ask anything · / commands · Ctrl+V image · Shift+Tab mode",
     getMetaRight: () => {
       const open = session();
       if (!open) return s.dim(starting.status);
@@ -208,6 +212,7 @@ export function readComposerLine(
       return s.dim(`session ${open.sessionId}${open.memory.label ? ` · ${stripTerminalControls(open.memory.label)}` : ""}`);
     },
     getFooterLeft: () => {
+      if (view.engine !== undefined) return s.dim(`${view.engine} · /help`);
       const planTag = session()?.planMode ? `${s.dim(" · ")}${s.yellow("plan")}` : "";
       const mode = permissionMode();
       if (mode === "auto") {
@@ -227,6 +232,7 @@ export function readComposerLine(
       return s.dim(cols >= 100 ? `${shortCwd(view.cwd, ui.deps.homedir)} · ${model}` : model);
     },
     onCyclePermissionMode: () => {
+      if (view.engine !== undefined) return permissionMode();
       const idx = PERMISSION_MODES.indexOf(permissionMode());
       const next = PERMISSION_MODES[(idx + 1) % PERMISSION_MODES.length]!;
       const open = session();

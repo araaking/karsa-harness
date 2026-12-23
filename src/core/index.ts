@@ -1,4 +1,5 @@
 export { Agent, DEFAULT_MAX_TURNS, type AgentOptions } from "./agent";
+export type { AgentLike } from "./agent-like";
 export type { AgentEvent, AgentListener } from "./events";
 export type {
   AskPermission,
@@ -19,6 +20,7 @@ export { isProtectedPath, isSecretPath, realExistingSync, segmentKey } from "./p
 export {
   conversationItems,
   createSessionLogParser,
+  messageFromEntry,
   parseSessionLog,
   repairMessages,
   replayEntries,
@@ -70,6 +72,7 @@ export {
   createFileSink,
   createMemorySink,
   SessionLockedError,
+  SessionLog,
   type FileSink,
   type EntryDataMap,
   type EntryType,
@@ -77,6 +80,7 @@ export {
   type LogDurability,
   type MemorySink,
   type ReviewRunData,
+  type SessionEngineRef,
   type SessionEntry,
   type SessionHeader,
   type SessionSink,

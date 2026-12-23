@@ -25,6 +25,16 @@ export interface SessionHeader {
   parentId?: string;
   /** For a branch: the last copied entry `seq` in the parent session. */
   branchFromSeq?: number;
+  /** Set when an external engine does the session's work; the log then mirrors its conversation. */
+  engine?: SessionEngineRef;
+}
+
+export interface SessionEngineRef {
+  kind: "claude-cli" | "acp";
+  /** The program that is the engine. */
+  agent: string;
+  /** The engine's own id of the conversation (superseded by the latest `engine/rebind`). */
+  externalId: string;
 }
 
 export interface EntryDataMap {
@@ -72,6 +82,10 @@ export interface EntryDataMap {
   "usage/record": { reason: "failed" | "cancelled" | "empty"; usage: Usage; cost?: number; estimated?: boolean };
   /** Records a workspace checkpoint ref linked to the log sequence number (F2-03 `/rewind`). */
   "checkpoint/taken": { ref: string; atSeq: number };
+  /** The external engine continues in another conversation of its own (the old one was lost). */
+  "engine/rebind": { externalId: string; reason: string };
+  /** How a turn of the external engine ended. `costEstimateUsd` is this turn's share of its running total. */
+  "engine/result": { subtype: string; isError: boolean; numTurns?: number; durationMs?: number; costEstimateUsd?: number };
   /** Append-only conversation rewind marker (F2-03 `/rewind`). */
   "conversation/rewind": { toSeq: number };
   /** `/rewind redo`: what the last rewind (to `toSeq`) dropped is back. */

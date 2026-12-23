@@ -162,7 +162,9 @@ function isLlmTypes(target: string): boolean {
 const CLI_AREAS: Record<string, readonly string[]> = {
   ui: [],
   store: [],
-  session: ["store"],
+  /** External engines: only the session builds them, and loads them only when one is chosen. */
+  engine: [],
+  session: ["store", "engine"],
   commands: ["session", "store", "ui"],
   "frontends/chat": ["session", "store", "ui", "commands"],
   "frontends/acp": ["session", "store", "ui"],

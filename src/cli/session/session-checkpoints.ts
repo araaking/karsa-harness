@@ -4,7 +4,7 @@
 // for the start-of-turn snapshot before any non-read-only tool runs.
 
 import type { Config } from "../../config";
-import type { Agent, Hooks } from "../../core";
+import type { AgentLike, Hooks } from "../../core";
 import {
   createCheckpointStore,
   isRefusedCheckpointCwd,
@@ -84,6 +84,8 @@ export interface CheckpointController {
   noteRewind(record: RewindRecord): void;
   /** Takes the last rewind's files back, once; the caller redoes the conversation. `undefined`: nothing to redo. */
   redoRewind(): Promise<RedoneRewind | undefined>;
+  /** Resolves once the queued snapshots are taken (an external engine waits before it is told to work). */
+  ready(signal: AbortSignal): Promise<void>;
   /** For closing: waits for every snapshot taken or queued, but not long (a huge folder). */
   settle(): Promise<void>;
 }
@@ -215,6 +217,7 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
       }
       return gate(call, signal);
     },
+    ready: (signal) => untilAborted(pending, signal),
     settle: () => untilAborted(pending.then(() => repoIdle(store)), AbortSignal.timeout(SETTLE_MS)),
     async list() {
       await pending;
@@ -308,7 +311,7 @@ export interface SessionCheckpointInputs {
   /** The front-end asks for checkpoints whatever the config says (chat). */
   forced: boolean;
   /** The session's agent, once built: its log links each checkpoint to a conversation position. */
-  agent: () => Agent | undefined;
+  agent: () => Pick<AgentLike, "logSeq" | "recordCheckpoint"> | undefined;
   onWarning: (message: string) => void;
 }
 

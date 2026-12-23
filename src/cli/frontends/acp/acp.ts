@@ -12,6 +12,7 @@ import { resolveHome } from "../../../config";
 import { createHost } from "./acp-host";
 import { createLineSource } from "./acp-lines";
 import { loadCliConfig } from "../../session/config-loader";
+import { engineKindFor, parseEngineFlag } from "../../session/engine-select";
 import { errorMessage, type CliDeps } from "../../deps";
 import { imageByteLimitForConfig } from "../../session/llm";
 import { resolveApiKey, secretEnvNames, type LoadedConfig } from "../../session/session";
@@ -23,6 +24,7 @@ per line. Start it from an ACP client (Zed, troupe) instead of typing into it.
 
 Options:
       --model <id>   Use this model instead of the one in the config
+      --engine <e>   Who does the work of new sessions: karsa (default), claude-cli or acp
   -h, --help         Show this help
 
 Permission questions are sent to the client. stdout carries only protocol messages; warnings and
@@ -31,6 +33,7 @@ review notices go to stderr. The agent exits (code 0) when the client closes std
 
 const ACP_OPTIONS = {
   model: { type: "string" },
+  engine: { type: "string" },
   help: { type: "boolean", short: "h" },
 } as const;
 
@@ -40,6 +43,7 @@ export async function acpCommand(args: string[], deps: CliDeps): Promise<number>
     deps.stdout.write(ACP_HELP);
     return 0;
   }
+  const engine = parseEngineFlag(values.engine);
   const stderr = (text: string): void => void deps.stderr.write(text);
   const warn = (m: string): void => stderr(`warning: ${m}\n`);
 
@@ -48,7 +52,8 @@ export async function acpCommand(args: string[], deps: CliDeps): Promise<number>
   let startupError: string | undefined;
   try {
     loaded = await loadCliConfig(deps);
-    resolveApiKey(loaded.config, deps.env);
+    // An external engine logs in by itself; a session that runs Karsa's own agent checks the key then.
+    if (engineKindFor({ flag: engine, config: loaded.config }) === "karsa") resolveApiKey(loaded.config, deps.env);
   } catch (e) {
     startupError = errorMessage(e);
     stderr(`error: ${startupError}\n`);
@@ -90,6 +95,7 @@ export async function acpCommand(args: string[], deps: CliDeps): Promise<number>
     loaded,
     startupError,
     model: values.model,
+    engine,
     warn,
     stderr,
     skip: skipExitReview.signal,

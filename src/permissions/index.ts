@@ -5,7 +5,7 @@ export { PERMISSION_MODES, type PermissionMode } from "../config";
 export { createFileRuleStore, createMemoryRuleStore, type RuleStore, type SavedRule } from "./store";
 export { isInsideCwd, resolveConfigRules, type Rule } from "./rules";
 export { isProtectedTarget } from "./protected";
-export { hardDeny, isCompound, extractPrefix, isReadOnlyCommand } from "./bash-analysis";
+export { clearsEstop, hardDeny, isCompound, extractPrefix, isReadOnlyCommand } from "./bash-analysis";
 export {
   blockingFindings,
   hasScanFindings,

@@ -13,6 +13,7 @@ import { errorMessage, type CliDeps } from "../deps";
 import { loadModelRegistry, pendingRegistryRefresh, registryCacheExists } from "../store/models-cache";
 import { makeMemoryProvider } from "../session/config-loader";
 import { serverFolders } from "../session/session-toolset";
+import { engineChecks } from "../session/engine-doctor";
 
 export const DOCTOR_HELP = `Usage: karsa doctor
 
@@ -89,10 +90,13 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
     const name = config.llm.apiKeyEnv;
     if (name === "") add("api key", "skip", "llm.api_key_env is empty; no key is sent (local server)");
     else if ((deps.env[name] ?? "") !== "") add("api key", "pass", `${name} is set`);
+    else if ((config.engine?.kind ?? "karsa") !== "karsa") add("api key", "skip", `${name} is not set (only Karsa's own engine needs it)`);
     else add("api key", "fail", `${name} is not set`);
   } else {
     add("api key", "skip", "needs a valid config");
   }
+
+  if (config) checks.push(...(await engineChecks(config, deps)));
 
   try {
     const shell = resolveShell({

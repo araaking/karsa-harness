@@ -372,7 +372,33 @@ export interface Config {
   edit?: EditConfig;
   hooks?: UserHookConfig[];
   schedule?: ScheduleConfig;
+  /** Absent unless an `[engine]` table is present; Karsa's own engine then. */
+  engine?: EngineConfig;
 }
+
+/** Who does a session's work: Karsa's own agent, or an external engine (off by default). */
+export const ENGINE_KINDS = ["karsa", "claude-cli", "acp"] as const;
+
+export type EngineKind = (typeof ENGINE_KINDS)[number];
+
+export interface ClaudeCliConfig {
+  /** The `claude` program. It gets no extra arguments from the config, so Claude Code runs unmodified. */
+  command: string;
+  /** `--model`; absent leaves Claude's own choice. */
+  model?: string;
+  /** Hand ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN to `claude` instead of its subscription login. */
+  useApiKey: boolean;
+  envPassthrough: string[];
+}
+
+export interface EngineConfig {
+  kind: EngineKind;
+  claudeCli: ClaudeCliConfig;
+}
+
+export const DEFAULT_CLAUDE_CLI: ClaudeCliConfig = { command: "claude", useApiKey: false, envPassthrough: [] };
+
+export const DEFAULT_ENGINE: EngineConfig = { kind: "karsa", claudeCli: DEFAULT_CLAUDE_CLI };
 
 export interface InstructionsConfig {
   /** File names of project instructions, in order of preference. */

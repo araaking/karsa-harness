@@ -30,6 +30,8 @@ export interface TelegramSessionLike {
     followUp?(text: string): Promise<PromptResult>;
   };
   dispatchLine?(text: string): Promise<Dispatched>;
+  /** An external engine does the work: a `/command` the bot does not know is a prompt for it. */
+  passThrough?: boolean;
   /** Slash commands of the session itself (custom ones included), without the leading `/`. */
   commandNames?(): readonly string[];
   close(): Promise<void>;
@@ -256,6 +258,7 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
       const session = await openFor(chatId);
       const next = await session.dispatchLine?.(text);
       if (next?.kind === "prompt") return runTurn(chatId, session, next.text);
+      if (next?.kind === "unknown" && session.passThrough) return runTurn(chatId, session, text);
       if (next?.kind === "output" || next?.kind === "exit") {
         if (next.output) await say(chatId, next.output);
         return;

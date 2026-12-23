@@ -115,7 +115,7 @@ describe("the spend ledger", () => {
       surface: "web",
       onWarning: () => {},
     });
-    const run = createReviewRun(session.reviewKit, { kind: "skill", index: 1, history: [] });
+    const run = createReviewRun(session.reviewKit!, { kind: "skill", index: 1, history: [] });
     await run.agent.prompt("review");
     await run.agent.close?.();
     await session.stop();

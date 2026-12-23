@@ -24,12 +24,14 @@ import { registerSessionCommands } from "./chat-session-commands";
 import { registerToolCommands } from "./chat-tool-commands";
 import { createFolderTrustPrompt } from "./chat-trust";
 import { createChatUi, type ChatUi } from "./chat-ui";
+import type { EngineKind } from "../../../config";
 import { loadCliConfig, parsePermissionMode, parseSessionMode } from "../../session/config-loader";
 import { CliError, type CliDeps } from "../../deps";
 import { createNotices, EXIT_REVIEW_NOTICE } from "../../ui/notices";
 import type { createRenderer } from "../../ui/render";
 import type { LoadedConfig } from "../../session/session";
 import { createSessionHost, type SessionHost } from "../../session/session-host";
+import { ENGINE_LABELS, engineKindFor, parseEngineFlag } from "../../session/engine-select";
 import { branchStoredSession, loadSessionForChat, parseBranchAt, type StoredSession } from "../../store/session-store";
 
 export { CHAT_COMMAND_NAMES, CHAT_COMMANDS_HELP, CHAT_HELP } from "./chat-help";
@@ -79,6 +81,8 @@ async function runChatSession(
   values: ChatValues,
   loaded: LoadedConfig,
   resume: StoredSession | undefined,
+  /** `--engine`, for a new session and the one `--resume` / `--branch` named. */
+  engine: EngineKind | undefined,
   skippedTrustRoot: string | undefined,
   history: string[],
 ): Promise<{ switchTo: StoredSession | "new" } | undefined> {
@@ -97,11 +101,13 @@ async function runChatSession(
   const sessionMode = parseSessionMode(values.mode, loaded.config.modes);
   // A session resumed from another folder runs in its own folder (tools, memory, rules).
   const cwd = resume?.replay.header.cwd || deps.cwd;
+  const kind = engineKindFor({ flag: engine, stored: resume?.replay.header, config: loaded.config });
   const view: ComposerView = {
     ui,
     loaded,
     cwd,
-    model: values.model ?? loaded.config.llm.model,
+    model: kind === "karsa" ? (values.model ?? loaded.config.llm.model) : ENGINE_LABELS[kind],
+    ...(kind === "karsa" ? {} : { engine: ENGINE_LABELS[kind] }),
     starting: {
       permissionMode: values["allow-all"] ? "auto" : (permissionMode ?? loaded.config.permissions.defaultMode ?? "ask"),
       chosen: false,
@@ -121,6 +127,7 @@ async function runChatSession(
         ...(permissionMode !== undefined ? { permissionMode } : {}),
         ...(values.model !== undefined ? { model: values.model } : {}),
         ...(sessionMode !== undefined ? { sessionMode } : {}),
+        ...(engine !== undefined ? { engine } : {}),
         ...(resume?.replay.header.cwd ? { cwd } : {}),
         ...(resume ? { resume } : {}),
       },
@@ -269,7 +276,10 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     for (const row of page.sessions) ui.out(stripTerminalControls(formatListedSession(row)));
     return 0;
   }
+  const engine = parseEngineFlag(values.engine);
   let resume = await startingSession(values, loaded, ui);
+  /** Applies to new sessions, and to the one asked for on the command line; a later /resume follows its log. */
+  let flag = engine;
   const trust = createFolderTrustPrompt(ui, loaded.home);
   const history: string[] = [];
 
@@ -290,9 +300,10 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
       const skippedTrustRoot = trust.skipped.has(targetRoot) ? targetRoot : undefined;
       ui.suppressUntrustedWarning = skippedTrustRoot !== undefined;
 
-      const next = await runChatSession(ui, values, loaded, resume, skippedTrustRoot, history);
+      const next = await runChatSession(ui, values, loaded, resume, flag, skippedTrustRoot, history);
       if (!next) break;
       resume = next.switchTo === "new" ? undefined : next.switchTo;
+      flag = resume ? undefined : engine;
     }
   } finally {
     ui.releaseReader();

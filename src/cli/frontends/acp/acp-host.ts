@@ -4,7 +4,7 @@
 import { rm, stat } from "node:fs/promises";
 import pkg from "../../../../package.json";
 import { ErrorCode, RpcError, sessionNotFound, type HostSession, type McpServerSpec, type OpenParams, type SessionHost } from "../../../acp";
-import { modeNames } from "../../../config";
+import { modeNames, type EngineKind } from "../../../config";
 import { conversationItems, filterSecretEnv, type FileStateStore, type Tool } from "../../../core";
 import { connectMcpServers, sanitizePart, type McpServerInput } from "../../../mcp";
 import { clientBashTool, clientReadTool, clientWriteTool } from "./acp-client-tools";
@@ -20,6 +20,7 @@ import { secretEnvNames, shellBaseEnv, type LoadedConfig } from "../../session/s
 import { createSessionHost, type SessionHost as KarsaSessionHost } from "../../session/session-host";
 import { loadSessionForResume } from "../../store/session-store";
 import { resolveFolderTrust } from "../../session/session-toolset";
+import { claudeDisplayTools } from "../../session/engine-display";
 
 export interface HostContext {
   deps: CliDeps;
@@ -27,10 +28,19 @@ export interface HostContext {
   loaded: LoadedConfig | undefined;
   startupError: string | undefined;
   model: string | undefined;
+  /** `--engine`, for new sessions (a stored one keeps its own). */
+  engine?: EngineKind | undefined;
   warn(message: string): void;
   stderr(text: string): void;
   skip: AbortSignal;
 }
+
+/** Claude's own commands that work through `claude -p`; they reach it as typed. */
+const CLAUDE_COMMANDS = [
+  { name: "compact", description: "Compact the conversation (Claude)", input: { hint: "[what to keep]" } },
+  { name: "context", description: "Show the context window use (Claude)" },
+  { name: "model", description: "Show or switch Claude's model", input: { hint: "[model]" } },
+];
 
 function mcpServerInputs(specs: McpServerSpec[], warn: (m: string) => void): McpServerInput[] {
   const out: McpServerInput[] = [];
@@ -143,7 +153,7 @@ export function createHost(ctx: HostContext): SessionHost {
           : {}),
         ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
         ...(params.onPlan !== undefined ? { onPlan: params.onPlan } : {}),
-        ...(stored ? { resume: stored } : {}),
+        ...(stored ? { resume: stored } : ctx.engine !== undefined ? { engine: ctx.engine } : {}),
       },
       // The ACP server subscribes to the agent itself, so no `emit`. Review notices never go
       // to the protocol stream.
@@ -159,35 +169,30 @@ export function createHost(ctx: HostContext): SessionHost {
     let currentTitle = stored ? await readStoredTitle(stored.dir) : undefined;
 
     let closed: Promise<void> | undefined;
+    const commands = host.commands.list().map((c) => ({
+      name: c.name,
+      description: c.description || `/${c.name}`,
+      ...(c.argumentHint !== undefined ? { input: { hint: c.argumentHint } } : {}),
+    }));
+    const external = session.native === undefined;
     const hostSession: HostSession = {
       id: session.sessionId,
       agent: session.agent,
-      tools: session.tools,
+      tools: external ? [...claudeDisplayTools(), ...session.tools] : session.tools,
       contextWindow: session.contextWindow,
       showThinking: loaded.config.ui?.showThinking === true,
-      get mode() {
-        return session.mode;
-      },
-      modeIds: modeNames(loaded.config.modes),
       get model() {
         return session.agent.model;
       },
       get title() {
         return currentTitle;
       },
-      availableModels: configuredModels(loaded.config).map((modelId) => ({ modelId })),
-      availableCommands: host.commands.list().map((c) => ({
-        name: c.name,
-        description: c.description || `/${c.name}`,
-        ...(c.argumentHint !== undefined ? { input: { hint: c.argumentHint } } : {}),
-      })),
+      availableCommands: external ? [...commands, ...CLAUDE_COMMANDS] : commands,
       setTitle: async (title) => {
         currentTitle = title;
         await saveStoredTitle(session.dir, title).catch((e) => sessionWarn(`could not save session title: ${errorMessage(e)}`));
       },
       dispatchLine: (text) => host.dispatchLine(text),
-      setMode: (mode) => session.setMode(mode),
-      setModel: (modelId) => session.setModel(modelId),
       setShowThinking: () => {
         // The ACP server owns the translator flag; nothing session-side to flip.
       },
@@ -201,6 +206,14 @@ export function createHost(ctx: HostContext): SessionHost {
         return closed;
       },
     };
+    // Modes and the model list are Karsa's: an external engine's settings decide, so none are offered.
+    if (!external) {
+      Object.defineProperty(hostSession, "mode", { get: () => session.mode, enumerable: true });
+      hostSession.modeIds = modeNames(loaded.config.modes);
+      hostSession.availableModels = configuredModels(loaded.config).map((modelId) => ({ modelId }));
+      hostSession.setMode = (mode) => session.setMode(mode);
+      hostSession.setModel = (modelId) => session.setModel(modelId);
+    }
     return { session: hostSession, stored };
   }
 

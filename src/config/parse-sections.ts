@@ -42,6 +42,9 @@ import {
   type ScheduleConfig,
   type ScheduleJobConfig,
   type ToolGroup,
+  type EngineConfig,
+  ENGINE_KINDS,
+  DEFAULT_CLAUDE_CLI,
   DEFAULT_SKILLS,
   DEFAULT_MODE,
   DEFAULT_UI,
@@ -582,5 +585,28 @@ export function parseSchedule(root: Table): ScheduleConfig | undefined {
     heartbeatEvery,
     ...hours(t, "schedule"),
     jobs,
+  };
+}
+
+export function parseEngine(root: Table): EngineConfig | undefined {
+  if (root.engine === undefined) return undefined;
+  const t = section(root, "engine");
+  rejectUnknown(t, "engine", ["kind", "claude_cli"]);
+  const kind = optEnum(t, "engine", "kind", ENGINE_KINDS) ?? "karsa";
+  const c = t.claude_cli ?? {};
+  if (!isTable(c)) fail("engine.claude_cli", "must be a table.");
+  const prefix = "engine.claude_cli";
+  rejectUnknown(c, prefix, ["command", "model", "use_api_key", "env_passthrough"]);
+  const command = optString(c, prefix, "command") ?? DEFAULT_CLAUDE_CLI.command;
+  if (command.trim() === "") fail(`${prefix}.command`, "must not be empty.");
+  const model = optString(c, prefix, "model");
+  return {
+    kind,
+    claudeCli: {
+      command,
+      ...(model !== undefined && model.trim() !== "" ? { model } : {}),
+      useApiKey: optBool(c, prefix, "use_api_key") ?? DEFAULT_CLAUDE_CLI.useApiKey,
+      envPassthrough: optStrings(c, prefix, "env_passthrough") ?? [],
+    },
   };
 }

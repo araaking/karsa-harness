@@ -1,7 +1,7 @@
 // Types of a wired session (see session.ts `openSession`).
 
-import type { Config, PermissionMode, SessionModeName } from "../../config";
-import type { Agent, AskPermission, AskUser, FileStateStore, GateDecision, Tool, ToolCallInfo } from "../../core";
+import type { Config, EngineKind, PermissionMode, SessionModeName } from "../../config";
+import type { Agent, AgentLike, AskPermission, AskUser, FileStateStore, GateDecision, Tool, ToolCallInfo } from "../../core";
 import type { costOf } from "../../llm";
 import type { McpPromptRef, McpTools } from "../../mcp";
 import type { MemorySession } from "../../memory";
@@ -80,10 +80,26 @@ export interface SessionOptions {
   maxWallS?: number;
   /** True when the ACP client overrides read/write tools (disables local `[verify]` shell checks). */
   clientDelegatedFs?: boolean;
+  /** `--engine`. A resumed session keeps the engine its log names; another one is refused. */
+  engine?: EngineKind;
+  /** Why this front end is shared with other people; an external engine then needs an API key. */
+  shared?: string;
+}
+
+/** Who does the session's work. */
+export interface SessionEngine {
+  kind: EngineKind;
+  /** "Karsa", "Claude (via Claude CLI)", "Claude (ACP)". */
+  label: string;
+  /** The external engine's id of the conversation. */
+  readonly externalId?: string;
 }
 
 export interface Session {
-  agent: Agent;
+  agent: AgentLike;
+  /** Karsa's own agent; `undefined` when an external engine does the work. */
+  native?: Agent | undefined;
+  engine: SessionEngine;
   sessionId: string;
   dir: string;
   /** Whether the session's folder is trusted, decided once when the session opened. */
@@ -113,8 +129,8 @@ export interface Session {
   tools: Tool[];
   /** Skills, or `undefined` when `[skills] enabled = false`. */
   skills: Skills | undefined;
-  /** What a background reviewer builds its agents from. */
-  reviewKit: ReviewKit;
+  /** What a background reviewer builds its agents from; none with an external engine. */
+  reviewKit?: ReviewKit | undefined;
   /** Messages restored from a stored session (0 for a new one). */
   resumedMessages: number;
   /** Cost of one model call with the config's price overrides; `undefined` means unknown. */

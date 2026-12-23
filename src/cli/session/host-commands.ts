@@ -2,7 +2,7 @@
 // `/undo`, `/checkpoints` and `/diff` are registered only where the session takes checkpoints.
 
 import { DEFAULT_COMPACTION, findMode, modeNames, sessionLogPath } from "../../config";
-import { contextReport, DEFAULT_COMPACTION_SETTINGS, estimateMessagesChars, minifyToolParameters, replayEntries } from "../../core";
+import { contextReport, DEFAULT_COMPACTION_SETTINGS, estimateMessagesChars, minifyToolParameters, replayEntries, type Agent } from "../../core";
 import { stripTerminalControls, stripTerminalControlsMultiline } from "../../shared/terminal-text";
 import { errorMessage, type CliDeps } from "../deps";
 import { isPromptLabel } from "../store/checkpoints";
@@ -12,7 +12,7 @@ import { registerMcpPromptCommands } from "./mcp-prompt-command";
 import type { LoadedConfig, Session } from "./session";
 import type { UndoOptions, UndoResult } from "./session-checkpoints";
 import { configuredModels } from "./model-switch";
-import { noArgs, type CommandRegistry } from "./session-commands";
+import { noArgs, registerUnavailable, type CommandRegistry } from "./session-commands";
 import { workspaceDiffText } from "./workspace-diff";
 
 const MAX_LISTED_FILES = 20;
@@ -123,7 +123,7 @@ const pointLine = (c: { ref: string; label: string }, n: number): string =>
 
 /** `/rewind redo`: the last rewind's files and conversation, as far as each can still go back. */
 async function redoLastRewind(session: Session): Promise<string> {
-  const { agent } = session;
+  const { agent, native } = session;
   let last: Awaited<ReturnType<Session["redoRewind"]>>;
   try {
     last = await session.redoRewind();
@@ -132,8 +132,8 @@ async function redoLastRewind(session: Session): Promise<string> {
   }
   if (!last) return "Nothing to redo.";
   const lines = ["Rewind undone."];
-  if (last.chat) {
-    if (await agent.redoRewind()) {
+  if (last.chat && native) {
+    if (await native.redoRewind()) {
       session.historyRewritten();
       lines[0] = "Rewind undone (conversation restored).";
     } else {
@@ -160,7 +160,7 @@ const REWIND_USAGE = "Usage: /rewind <index> [chat|files|both] [--preview] [forc
 /** `/rewind`: the conversation, the files, or both, back to the start of a prompt. */
 async function rewind(i: HostCommandInputs, args: string): Promise<string> {
   const { session } = i;
-  const { agent } = session;
+  const { agent, native } = session;
   const tokens = args.trim().split(/\s+/).filter((t) => t !== "");
   if (tokens.length === 1 && tokens[0]!.toLowerCase() === "redo") {
     if (agent.running) return "Cannot redo while a turn is running.";
@@ -171,6 +171,7 @@ async function rewind(i: HostCommandInputs, args: string): Promise<string> {
     if (cps.length === 0) return "No checkpoints available to rewind.";
     let recorded = new Set<string>();
     try {
+      if (!native) throw new Error("the engine keeps its own history");
       const stored = await readStoredSession(session.dir, sessionLogPath(session.dir));
       recorded = new Set((stored.replay.checkpoints ?? []).map((c) => c.ref));
     } catch {
@@ -197,13 +198,14 @@ async function rewind(i: HostCommandInputs, args: string): Promise<string> {
   if (index === undefined) return REWIND_USAGE;
   if (cps.length === 0) return "No checkpoints available to rewind.";
   if (index < 1 || index > cps.length) return `Invalid rewind index ${index}. Choose 1..${cps.length}.`;
+  if (!native && mode === "chat") return `Not available with ${session.engine.label}: /rewind can only take back files.`;
   const chosen = cps[index - 1]!;
   const short = chosen.ref.slice(0, 8);
   const label = stripTerminalControls(chosen.label);
 
   let targetSeq: number | undefined;
   let stored: Awaited<ReturnType<typeof readStoredSession>> | undefined;
-  if (mode !== "files") {
+  if (mode !== "files" && native) {
     try {
       stored = await readStoredSession(session.dir, sessionLogPath(session.dir));
     } catch (e) {
@@ -216,6 +218,7 @@ async function rewind(i: HostCommandInputs, args: string): Promise<string> {
   }
 
   const outLines: string[] = [];
+  if (!native && mode === "both") outLines.push(`${session.engine.label} keeps its own conversation: only files are taken back.`);
   let chatRewound = false;
   let fileResult: UndoResult | undefined;
   if (mode !== "chat") {
@@ -227,12 +230,12 @@ async function rewind(i: HostCommandInputs, args: string): Promise<string> {
       return `Rewind files failed: ${stripTerminalControls(errorMessage(e))}`;
     }
   }
-  if (stored && targetSeq !== undefined) {
+  if (native && stored && targetSeq !== undefined) {
     if (preview) {
       outLines.push(`Preview conversation rewind to checkpoint "${label}" (${short}, seq ${targetSeq}).`);
     } else {
       const prefix = stored.entries.filter((e) => e.seq <= targetSeq);
-      await agent.rewindTo(targetSeq, replayEntries(stored.replay.header, prefix).messages);
+      await native.rewindTo(targetSeq, replayEntries(stored.replay.header, prefix).messages);
       session.historyRewritten();
       chatRewound = true;
       outLines.push(`Conversation rewound to checkpoint "${label}" (${short}, seq ${targetSeq}). Use /rewind redo to undo.`);
@@ -249,10 +252,10 @@ async function rewind(i: HostCommandInputs, args: string): Promise<string> {
 
 /** `/model [id] [--force]`: an id nobody knows is refused unless forced (a typo, not a new model). */
 function modelCommand(session: Session, config: LoadedConfig["config"], args: string): string {
+  const agent = session.agent;
   const tokens = args.trim().split(/\s+/).filter((t) => t !== "");
   const force = tokens.some((t) => t === "--force" || t === "force");
   const [target, ...extra] = tokens.filter((t) => t !== "--force" && t !== "force");
-  const { agent } = session;
   if (target === undefined) return `Current model: ${agent.model}`;
   if (extra.length > 0) return "Usage: /model [model-id] [--force]";
   if (!force && !session.knowsModel(target)) {
@@ -268,8 +271,7 @@ function modelCommand(session: Session, config: LoadedConfig["config"], args: st
 }
 
 /** `/btw`: one side question that leaves the history alone. */
-function registerBtw(registry: CommandRegistry, session: Session): void {
-  const { agent } = session;
+function registerBtw(registry: CommandRegistry, session: Session, agent: Agent): void {
   registry.register(
     "btw",
     async (question, context) => {
@@ -289,9 +291,9 @@ function registerBtw(registry: CommandRegistry, session: Session): void {
   );
 }
 
-export function registerHostCommands(i: HostCommandInputs): void {
+/** The commands that drive Karsa's own agent. */
+function registerKarsaCommands(i: HostCommandInputs, agent: Agent): void {
   const { registry, session, loaded } = i;
-  const { agent } = session;
   registry.register(
     "plan",
     (args) => {
@@ -410,7 +412,15 @@ export function registerHostCommands(i: HostCommandInputs): void {
     { description: "List available Markdown agent profiles", builtin: true },
   );
   // Off by default (F2-18 deferred, K15).
-  if (loaded.config.subagent?.btw === true) registerBtw(registry, session);
+  if (loaded.config.subagent?.btw === true) registerBtw(registry, session, agent);
+}
+
+export function registerHostCommands(i: HostCommandInputs): void {
+  const { registry, session } = i;
+  const { agent } = session;
+  if (session.native) registerKarsaCommands(i, session.native);
+  // /compact, /context and /model are Claude's own: not registered, so they go to it as typed.
+  else registerUnavailable(registry, session.engine.label, ["plan", "mode", "effort", "btw", "agent"]);
   registry.register(
     "memory",
     async (args) => {

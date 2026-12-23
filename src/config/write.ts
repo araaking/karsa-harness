@@ -13,6 +13,7 @@ import {
   DEFAULT_REVIEW,
   DEFAULT_INSTRUCTIONS,
   DEFAULT_NOTIFY,
+  DEFAULT_CLAUDE_CLI,
 } from "./schema";
 import type { Table } from "./toml";
 
@@ -296,6 +297,15 @@ export function toToml(config: Config): Table {
           }
         : {}),
     };
+  }
+  if (config.engine !== undefined) {
+    const { kind, claudeCli: c } = config.engine;
+    const cli: Table = {};
+    if (c.command !== DEFAULT_CLAUDE_CLI.command) cli.command = c.command;
+    if (c.model !== undefined) cli.model = c.model;
+    if (c.useApiKey !== DEFAULT_CLAUDE_CLI.useApiKey) cli.use_api_key = c.useApiKey;
+    if (c.envPassthrough.length > 0) cli.env_passthrough = c.envPassthrough;
+    out.engine = { ...(kind !== "karsa" ? { kind } : {}), ...(Object.keys(cli).length > 0 ? { claude_cli: cli } : {}) };
   }
   return out;
 }

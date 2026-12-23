@@ -7,6 +7,19 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added — external engine "Claude (via Claude CLI)" (owner request)
+
+- `[engine] kind = "claude-cli"` / `--engine` on `chat`, `run`, `serve`, `telegram` and `acp` (off by default): the
+  user's own, unmodified `claude -p` does a session's work; Karsa keeps the front ends, the session log and resume,
+  file checkpoints, the emergency stop, and lends its memory tools and `[mcp]` servers through its own MCP server,
+  which also answers Claude's permission prompts. README: "Claude engines".
+- Only in trusted folders; no Karsa secrets or Claude credentials in its environment; shared front ends need
+  `use_api_key = true`; a one-time notice, repeated by `doctor`.
+- Session logs gain `engine` in the header and `engine/rebind` and `engine/result` entries; `karsa sessions`
+  marks external sessions. Such sessions cannot be branched.
+- "Claude (ACP)" (`kind = "acp"`) is not available yet.
+- Not yet run against the real `claude`: all tests use a stand-in (live check pending).
+
 ### Fixed & Added — last revision round (F1-13, F1-15, F1-20, F2-01, F2-02, F2-03, F2-14, F2-16)
 
 - **User-global and nested instructions** (F1-15). `<home>/AGENTS.md` is loaded before the project's, in

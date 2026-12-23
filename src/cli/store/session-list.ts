@@ -79,8 +79,9 @@ export function summarizeLogHead(text: string): {
   title?: string;
   parentId?: string;
   branchFromSeq?: number;
+  engine?: string;
 } {
-  const out: { cwd?: string; title?: string; parentId?: string; branchFromSeq?: number } = {};
+  const out: { cwd?: string; title?: string; parentId?: string; branchFromSeq?: number; engine?: string } = {};
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.trim();
@@ -97,6 +98,8 @@ export function summarizeLogHead(text: string): {
       out.cwd = v.cwd;
       if (typeof v.parentId === "string" && v.parentId !== "") out.parentId = v.parentId;
       if (typeof v.branchFromSeq === "number" && Number.isFinite(v.branchFromSeq)) out.branchFromSeq = v.branchFromSeq;
+      const engine = v.engine as { kind?: unknown } | null | undefined;
+      if (engine?.kind === "claude-cli" || engine?.kind === "acp") out.engine = engine.kind;
     }
     else if (v.type === "user/message" && out.title === undefined) {
       const data = v.data as { text?: unknown } | undefined;
@@ -150,7 +153,8 @@ export function formatListedSession(s: ListedSession): string {
     s.parentId !== undefined
       ? `  [branch of ${s.parentId}${s.branchFromSeq !== undefined ? ` @${s.branchFromSeq}` : ""}]`
       : "";
-  return `${s.sessionId}  ${s.updatedAt}  ${s.cwd}${s.title ? `  ${s.title}` : ""}${branch}`;
+  const engine = s.engine !== undefined ? `  [${s.engine}]` : "";
+  return `${s.sessionId}  ${s.updatedAt}  ${s.cwd}${s.title ? `  ${s.title}` : ""}${branch}${engine}`;
 }
 
 export interface ListedSession {
@@ -158,6 +162,8 @@ export interface ListedSession {
   cwd: string;
   title?: string;
   updatedAt: string;
+  /** Set when an external engine ran the session ("claude-cli" or "acp"). */
+  engine?: string;
   /** Present when the session was branched from another one. */
   parentId?: string;
   branchFromSeq?: number;
@@ -199,6 +205,7 @@ export async function listStoredSessions(
       updatedAt: new Date(f.mtimeMs).toISOString(),
       ...(head.parentId !== undefined ? { parentId: head.parentId } : {}),
       ...(head.branchFromSeq !== undefined ? { branchFromSeq: head.branchFromSeq } : {}),
+      ...(head.engine !== undefined ? { engine: head.engine } : {}),
     });
   }
   return { sessions, hasMore: found.length > params.offset + params.limit };

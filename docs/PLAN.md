@@ -896,3 +896,15 @@ Keputusan yang diambil saat merevisi (supaya reviewer bisa membantahnya):
 - **F2-03 AC4:** `/rewind redo` mengembalikan berkas juga (`test/cli/rewind-redo.test.ts`). Desain: redo ditulis sebagai commit `redo of <commit>` di repo shadow; perencana `/undo` mengabaikan pasangan rewind+redo. Keadaan redo hanya di memori (hilang saat resume), mati oleh prompt baru.
 - **F1-20 AC2:** `src/llm/fallback.ts` 156–163 tercakup. `docs/LIVE-CHECKLIST.md` diperbarui; diisi owner (K14: Linux wajib, Windows/macOS sebelum rilis).
 - **Belum:** laporan eval F2-13 (AC5). `karsa eval` memakai tool bawaan tanpa `anchors`/`apply_patch`, jadi perbandingannya harus lewat `karsa run` (langkah di checklist).
+
+## Engine eksternal Claude (permintaan owner, 2026-12-23)
+
+Dua engine opt-in di mana pekerjaan sesi dilakukan Claude Code milik pengguna sendiri, tanpa diubah, dan Karsa menjadi kokpit: `claude-cli` (selesai) dan `acp` (klien ACP di `src/acp` dikerjakan terpisah, lalu `acp-agent.ts` melawan `EngineDriver`; sampai itu, `--engine acp` menjawab "belum tersedia"). Kode: `src/cli/engine/` (driver, penerjemah stream-json murni, `ExternalAgent`, server MCP `karsa`), `cli/session/external-session.ts`, `core/agent-like.ts`. Aturan import baru: `engine` tidak mengimpor folder cli lain; hanya `session` yang membangunnya, dan hanya dimuat saat engine dipilih (dijaga test closure).
+
+Keputusan (supaya reviewer bisa membantahnya):
+
+- **Claude tidak diubah:** tidak ada `--tools`, `--strict-mcp-config`, `--setting-sources`, `--bare`, `--permission-mode`, atau system prompt pengganti; Karsa hanya menambah server MCP dan permission prompt tool. Kredensial Claude tidak pernah dibaca atau diteruskan; marker sesi Claude induk (`CLAUDECODE` dan kawan-kawan) dibuang dari env anak.
+- **Riwayat cermin:** hanya lewat `messageFromEntry` dari data yang dicatat, jadi replay eksak. Urutan per turn: assistant, tool/call, permission, tool/result.
+- **Izin:** hanya "sekali" atau "tolak" (tanpa grant sesi); perintah katastrofik dan `estop resume` ditolak Karsa juga. Tool memori Karsa yang bisa dibatalkan diizinkan tanpa bertanya, seperti di engine Karsa.
+- **Belum diverifikasi terhadap `claude` asli** (semua test memakai tiruan `test/support/fake-claude.ts`): nama field input permission prompt tool (`tool_name`, `input`, `tool_use_id`, diambil dari permintaan `can_use_tool` SDK), bentuk baris stream pada versi terpasang, perilaku SIGINT, dan `claude auth status` pada versi lama. Butuh uji langsung oleh owner sebelum dianggap terbukti.
+

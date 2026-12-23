@@ -162,10 +162,12 @@ export async function createSessionHost(opts: SessionHostOptions): Promise<Sessi
     });
   }
 
-  const reviewer: Reviewer | undefined = features.review
+  // The reviewer reads and prompts Karsa's own agent: none for an external engine.
+  const { native, reviewKit } = session;
+  const reviewer: Reviewer | undefined = features.review && native && reviewKit
     ? await (opts.seams?.startReviewer ?? startReviewer)({
-        agent,
-        kit: session.reviewKit,
+        agent: native,
+        kit: reviewKit,
         config: loaded.config.review,
         notice: (line) => transport.notice(line),
       }).catch((e) => {

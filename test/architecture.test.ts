@@ -80,6 +80,18 @@ describe("scanner: passing samples", () => {
     clean("src/cli/store/env-file.ts", `import type { Env } from "../deps";\nimport { CliError } from "../../shared/errors";`);
     clean("src/cli/session/session.ts", `import { CliError } from "../deps";\nimport { x } from "../../memory";`);
   });
+  test("the engine area imports no other folder of cli; only the session reaches it", () => {
+    clean("src/cli/engine/claude-cli.ts", `import type { Env } from "../deps";\nimport { x } from "./claude-stream";\nimport { SessionLog } from "../../core";`);
+    clean("src/cli/session/external-session.ts", `import { createClaudeCliDriver } from "../engine/claude-cli";`);
+    for (const [path, spec] of [
+      ["src/cli/engine/external-agent.ts", "../session/session-env"],
+      ["src/cli/engine/bridge-server.ts", "../store/estop-store"],
+      ["src/cli/frontends/web/web.ts", "../../engine/engine-types"],
+      ["src/cli/commands/doctor.ts", "../engine/claude-cli"],
+    ] as const) {
+      expect(rulesFor(path, `import { x } from "${spec}";`)).toEqual(["cli-area"]);
+    }
+  });
   test("ingatan is allowed in memory/ingatan and memory/index.ts", () => {
     clean("src/memory/ingatan/mcp.ts", `const n = "ingatan";`);
     clean("src/memory/index.ts", `// Ingatan registry`);
@@ -382,6 +394,12 @@ describe("start-up cost: static import closure", () => {
     test(`karsa ${entry} does not load the MCP SDK at start`, async () => {
       const { packages } = await staticClosure(`src/cli/${file}.ts`);
       expect(mcpSdk(packages)).toEqual([]);
+    });
+  }
+  for (const [entry, file] of Object.entries({ session: "session/session", "session host": "session/session-host", ...entries })) {
+    test(`karsa ${entry} loads no external-engine code until an engine is chosen`, async () => {
+      const { files } = await staticClosure(`src/cli/${file}.ts`);
+      expect([...files].filter((f) => f.startsWith("src/cli/engine/") || f.endsWith("/external-session.ts"))).toEqual([]);
     });
   }
   test("karsa acp does not load the terminal UI", async () => {

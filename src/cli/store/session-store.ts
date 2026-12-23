@@ -227,6 +227,10 @@ export async function branchStoredSession(
   stored: StoredSession,
   opts: BranchOptions,
 ): Promise<StoredSession> {
+  // The engine keeps the conversation itself: a copy of the log would not copy it.
+  if (stored.replay.header.engine) {
+    throw new CliError(`Session ${stored.replay.header.id} ran on an external engine, which keeps its own history: it cannot be branched.`);
+  }
   const atSeq = opts.atSeq;
   const entries = atSeq !== undefined ? stored.entries.filter((e) => e.seq <= atSeq) : stored.entries;
   const lastSeq = entries.length > 0 ? entries[entries.length - 1]!.seq : 0;

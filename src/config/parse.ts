@@ -32,6 +32,7 @@ import {
   parseEdit,
   parseHooks,
   parseSchedule,
+  parseEngine,
 } from "./parse-sections";
 import { parseMcp } from "./parse-mcp";
 
@@ -74,6 +75,7 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     "edit",
     "hooks",
     "schedule",
+    "engine",
   ]);
   const notify = parseNotify(root);
   const compaction = parseCompaction(root);
@@ -96,6 +98,7 @@ export function parseConfig(text: string, options: ParseOptions): Config {
   const edit = parseEdit(root);
   const hooks = parseHooks(root);
   const schedule = parseSchedule(root);
+  const engine = parseEngine(root);
   const llm = parseLlm(root);
   return {
     llm,
@@ -128,6 +131,7 @@ export function parseConfig(text: string, options: ParseOptions): Config {
     ...(edit ? { edit } : {}),
     ...(hooks ? { hooks } : {}),
     ...(schedule ? { schedule } : {}),
+    ...(engine ? { engine } : {}),
   };
 }
 

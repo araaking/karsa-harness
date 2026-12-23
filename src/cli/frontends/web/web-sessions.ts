@@ -2,7 +2,7 @@
 // run at once, closing the ones nobody uses, and closing all of them with the server.
 
 import { stat } from "node:fs/promises";
-import { modeNames, type SessionModeName } from "../../../config";
+import { modeNames, type EngineKind, type SessionModeName } from "../../../config";
 import type { AgentEvent, AskPermission, AskUser, AskUserAnswer, PermissionOutcome } from "../../../core";
 import { stripTerminalControls, stripTerminalControlsMultiline } from "../../../shared/terminal-text";
 import { CliError, errorMessage, type CliDeps } from "../../deps";
@@ -38,6 +38,10 @@ export interface SessionRegistryOptions {
   idleTimeoutMs: number;
   maxSessions: number;
   warn(message: string): void;
+  /** `--engine`, for new sessions (a resumed one keeps its own). */
+  engine?: EngineKind;
+  /** Why this server is shared (a non-loopback address). */
+  shared?: string;
 }
 
 export interface SessionRegistry {
@@ -164,7 +168,8 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
         allow: [],
         allowAll: false,
         ...(mode !== undefined ? { sessionMode: mode } : {}),
-        ...(resume !== undefined ? { resume } : {}),
+        ...(resume !== undefined ? { resume } : opts.engine !== undefined ? { engine: opts.engine } : {}),
+        ...(opts.shared !== undefined ? { shared: opts.shared } : {}),
         cwd,
       },
       transport: {

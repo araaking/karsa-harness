@@ -19,10 +19,18 @@ import {
 } from "../../commands/mcp";
 import { resolveFolderTrust } from "../../session/session-toolset";
 import { formatSkillsList, installSkillSource, listInstalledSkills, removeUserSkill } from "../../commands/skills";
+import { registerUnavailable } from "../../session/session-commands";
 
 export function registerToolCommands(scope: ChatScope): void {
+  const { session } = scope.host;
+  // Claude has its own skills; Karsa's are not offered to it.
+  if (!session.native) registerUnavailable(scope.host.commands, session.engine.label, ["skills"]);
+  else registerSkillsCommand(scope);
+  registerMcpCommand(scope);
+}
+
+function registerSkillsCommand(scope: ChatScope): void {
   const { ui, loaded, host } = scope;
-  const { session } = host;
   host.commands.register(
     "skills",
     async (cmdArgs) => {
@@ -91,6 +99,11 @@ export function registerToolCommands(scope: ChatScope): void {
     },
     { description: "List, add, view, or remove skills", argumentHint: "[subcmd]", builtin: true },
   );
+}
+
+function registerMcpCommand(scope: ChatScope): void {
+  const { ui, host } = scope;
+  const { session } = host;
   host.commands.register(
     "mcp",
     async (cmdArgs) => {

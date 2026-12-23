@@ -6,7 +6,7 @@ import { isRecord } from "../shared/is-record";
 import { applyCompaction } from "./compaction";
 import { stripImageBlocks } from "./images";
 import { INTERRUPTED_TEXT } from "./loop";
-import type { SessionHeader } from "./session-log";
+import type { SessionEngineRef, SessionHeader } from "./session-log";
 import type { StopReason } from "./types";
 import { addUsage, emptyUsage } from "./usage";
 
@@ -47,6 +47,12 @@ function asEnvelope(v: unknown): LogEnvelope | undefined {
   return { type: v.type, seq: v.seq, time: typeof v.time === "number" ? v.time : 0, data: v.data };
 }
 
+function parseEngineRef(v: unknown): SessionEngineRef | undefined {
+  if (!isRecord(v) || (v.kind !== "claude-cli" && v.kind !== "acp")) return undefined;
+  if (typeof v.agent !== "string" || typeof v.externalId !== "string") return undefined;
+  return { kind: v.kind, agent: v.agent, externalId: v.externalId };
+}
+
 function parseHeader(v: Record<string, unknown>): SessionHeader | undefined {
   if (v.type !== "session" || v.version !== SUPPORTED_LOG_VERSION) return undefined;
   if (typeof v.id !== "string" || typeof v.cwd !== "string" || typeof v.model !== "string") return undefined;
@@ -62,6 +68,8 @@ function parseHeader(v: Record<string, unknown>): SessionHeader | undefined {
   if (typeof v.system === "string") header.system = v.system;
   if (typeof v.parentId === "string") header.parentId = v.parentId;
   if (typeof v.branchFromSeq === "number" && Number.isFinite(v.branchFromSeq)) header.branchFromSeq = v.branchFromSeq;
+  const engine = parseEngineRef(v.engine);
+  if (engine) header.engine = engine;
   return header;
 }
 
@@ -349,6 +357,38 @@ function spentIn(entries: readonly LogEnvelope[]): { usage: Usage; cost: number 
   return { usage, cost: costKnown ? costSum : undefined, calls, ...(lastCall ? { lastCall } : {}) };
 }
 
+/**
+ * The message one `user/message`, `assistant/message` or `tool/result` entry adds to the history. Also
+ * the way a mirrored conversation (an external engine's) is added to it, so that replay is exact.
+ */
+export function messageFromEntry(type: string, data: unknown): Message | undefined {
+  if (!isRecord(data)) return undefined;
+  const d = data;
+  switch (type) {
+    case "user/message": {
+      if (typeof d.text !== "string") return undefined;
+      const blocks = Array.isArray(d.contextBlocks)
+        ? d.contextBlocks.filter((b): b is string => typeof b === "string")
+        : [];
+      const parts = Array.isArray(d.parts) ? parseContentArray(d.parts) : undefined;
+      return {
+        role: "user",
+        content: [
+          ...blocks.map((t) => ({ type: "text" as const, text: t })),
+          ...(parts !== undefined ? parts : [{ type: "text" as const, text: d.text }]),
+        ],
+      };
+    }
+    case "assistant/message":
+      return parseAssistantMessage(d.message);
+    case "tool/result":
+      if (typeof d.toolCallId !== "string" || !Array.isArray(d.content)) return undefined;
+      return { role: "tool", toolCallId: d.toolCallId, content: parseContentArray(d.content), isError: d.isError === true };
+    default:
+      return undefined;
+  }
+}
+
 /** Replays parsed envelopes into the history the model saw. */
 export function replayEntries(header: SessionHeader, entries: readonly LogEnvelope[]): ReplayResult {
   const { active, maxSeq } = applyRewinds(entries);
@@ -361,35 +401,17 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
     if (!isRecord(e.data)) continue;
     const d = e.data;
     switch (e.type) {
-      case "user/message": {
-        if (typeof d.text !== "string") break;
-        const blocks = Array.isArray(d.contextBlocks)
-          ? d.contextBlocks.filter((b): b is string => typeof b === "string")
-          : [];
-        const parts = Array.isArray(d.parts) ? parseContentArray(d.parts) : undefined;
-        raw.push({
-          role: "user",
-          content: [
-            ...blocks.map((t) => ({ type: "text" as const, text: t })),
-            ...(parts !== undefined ? parts : [{ type: "text" as const, text: d.text }]),
-          ],
-        });
-        break;
-      }
+      case "user/message":
       case "assistant/message": {
-        const msg = parseAssistantMessage(d.message);
+        const msg = messageFromEntry(e.type, d);
         if (msg) raw.push(msg);
         break;
       }
       case "tool/result": {
-        if (typeof d.toolCallId !== "string" || !Array.isArray(d.content)) break;
-        raw.push({
-          role: "tool",
-          toolCallId: d.toolCallId,
-          content: parseContentArray(d.content),
-          isError: d.isError === true,
-        });
-        if (typeof d.outputPath === "string" && d.outputPath !== "") outputPaths[d.toolCallId] = d.outputPath;
+        const msg = messageFromEntry(e.type, d);
+        if (msg?.role !== "tool") break;
+        raw.push(msg);
+        if (typeof d.outputPath === "string" && d.outputPath !== "") outputPaths[msg.toolCallId] = d.outputPath;
         break;
       }
       case "turn/end": {

@@ -6,7 +6,9 @@
 import { createServer, type Server } from "node:http";
 import { parseArgs } from "node:util";
 import { CliError, errorMessage, type CliDeps } from "../../deps";
+import type { EngineKind } from "../../../config";
 import { loadCliConfig } from "../../session/config-loader";
+import { assertSharedUseAllowed, engineKindFor, parseEngineFlag } from "../../session/engine-select";
 import type { LoadedConfig } from "../../session/session";
 import { realTimers, type Timers } from "../../timers";
 import { isLoopbackHost, json, newToken } from "./web-guard";
@@ -20,6 +22,8 @@ Starts a small web UI for Karsa (sessions, chat, permission questions in the bro
 Options:
       --host <addr>   Address to bind (default 127.0.0.1; a non-loopback address REQUIREs --token)
       --port <n>      Port to bind (default 8787; 0 picks a free one)
+      --engine <e>    Who does the work of new sessions: karsa (default), claude-cli or acp. On a
+                      non-loopback address an external engine needs an API key (use_api_key = true)
       --token <t>     The token the API needs (x-karsa-token header; the page reads it from ?token= and
                       keeps it for the tab). Default: the KARSA_WEB_TOKEN environment variable; without
                       one, a random token is made and printed in the URL
@@ -32,6 +36,7 @@ const SERVE_OPTIONS = {
   host: { type: "string" },
   port: { type: "string" },
   token: { type: "string" },
+  engine: { type: "string" },
   help: { type: "boolean", short: "h" },
 } as const;
 
@@ -64,6 +69,8 @@ export interface CreateWebServerOptions {
   idleTimeoutMs?: number;
   maxSessions?: number;
   timers?: Timers;
+  /** `--engine`, for new sessions. */
+  engine?: EngineKind;
 }
 
 export function createWebServer(opts: CreateWebServerOptions): WebServer {
@@ -76,6 +83,9 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
       2,
     );
   }
+  // Anyone who reaches a non-loopback address would spend the owner's Claude login.
+  const shared = isLoopbackHost(bindHost) ? undefined : `the web UI listens on ${bindHost}`;
+  assertSharedUseAllowed(loaded.config, engineKindFor({ flag: opts.engine, config: loaded.config }), shared);
   const warn = opts.onWarning ?? ((m: string) => void deps.stderr.write(`warning: ${m}\n`));
   const timers = opts.timers ?? realTimers;
   const sessions = createSessionRegistry({
@@ -86,6 +96,8 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
     idleTimeoutMs: opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
     maxSessions: opts.maxSessions ?? MAX_LIVE_SESSIONS,
     warn,
+    ...(opts.engine !== undefined ? { engine: opts.engine } : {}),
+    ...(shared !== undefined ? { shared } : {}),
   });
   const ctx: RouteContext = { loaded, sessions, timers, bindHost, token: opts.token || newToken() };
 
@@ -135,9 +147,11 @@ export async function serveCommand(args: string[], deps: CliDeps): Promise<numbe
   const loaded = await loadCliConfig(deps);
   const token = values.token || deps.env.KARSA_WEB_TOKEN || undefined;
   const host = values.host ?? "127.0.0.1";
+  const engine = parseEngineFlag(values.engine);
   const web = createWebServer({
     deps,
     loaded,
+    ...(engine !== undefined ? { engine } : {}),
     ...(token !== undefined ? { token } : {}),
     host,
     port,

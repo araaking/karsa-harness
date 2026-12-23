@@ -9,7 +9,7 @@ import { formatRegistryHelp } from "../../session/commands";
 import { errorMessage } from "../../deps";
 import { imageByteLimitForConfig } from "../../session/llm";
 import { interactiveSelect, PromptCancelledError } from "../../ui/prompt-ui";
-import { noArgs } from "../../session/session-commands";
+import { noArgs, registerUnavailable } from "../../session/session-commands";
 import { stripTerminalControls, stripTerminalControlsMultiline } from "../../../shared/terminal-text";
 
 export function registerChatBuiltins(scope: ChatScope): void {
@@ -21,6 +21,10 @@ export function registerChatBuiltins(scope: ChatScope): void {
   host.commands.register(
     "help",
     noArgs("help", () => {
+      if (!session.native) {
+        const note = `Other /commands go to ${session.engine.label} as typed, for example /compact, /context and /model.`;
+        return { handled: true, output: stripTerminalControlsMultiline(`Commands:\n${formatRegistryHelp(host.commands.list())}\n${note}`) };
+      }
       const extra = host.commands.list().filter((c) => !CHAT_COMMAND_NAMES.has(c.name));
       if (!ui.pretty) {
         // Names and descriptions of custom commands come from files.
@@ -106,6 +110,8 @@ export function registerChatBuiltins(scope: ChatScope): void {
     },
     { description: "Switch permission mode", argumentHint: "[strict|ask|auto-edit|auto]", builtin: true, midTurn: true },
   );
+  // Modes and the permission posture are Karsa's; Claude's own settings decide what may run.
+  if (!session.native) registerUnavailable(host.commands, session.engine.label, ["perm"]);
   host.commands.register(
     "paste",
     async (cmdArgs) => {

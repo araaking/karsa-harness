@@ -10,6 +10,7 @@ Options:
                         (hard-denied commands are still refused)
       --permission <m>  Permission mode: strict, ask (default), auto-edit, or auto
       --model <id>      Use this model instead of the one in the config
+      --engine <e>      Who does the work: karsa (default), claude-cli or acp (see README "Claude engines")
       --mode <m>        minimal (read-only tools only), standard, parallel (concurrent tools), or a [modes.<name>]
       --show-thinking   Show the model's thinking while it works (see also [ui] show_thinking)
       --resume <id>     Continue an earlier session (a session id, or "last"): looked up in
@@ -81,6 +82,7 @@ export const CHAT_OPTIONS = {
   "allow-all": { type: "boolean" },
   permission: { type: "string" },
   model: { type: "string" },
+  engine: { type: "string" },
   mode: { type: "string" },
   "show-thinking": { type: "boolean" },
   resume: { type: "string" },

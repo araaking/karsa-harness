@@ -15,6 +15,7 @@ import { parseArgs } from "node:util";
 import { CliError, errorMessage, type CliDeps } from "../../deps";
 import { loadCliConfig } from "../../session/config-loader";
 import { createSessionHost } from "../../session/session-host";
+import { assertSharedUseAllowed, engineKindFor, parseEngineFlag, telegramSharedReason } from "../../session/engine-select";
 import { loadSessionForChat, looksLikePath } from "../../store/session-store";
 import { createTelegramApi, pollUpdates, retryDelayMs, sleep } from "./telegram-api";
 import { approvePairingCode, listPairing, revokePairedChat } from "../../store/pairing-store";
@@ -35,7 +36,7 @@ export {
 } from "./telegram-handler";
 export { parseTelegramAnswer, splitTelegramText } from "./telegram-text";
 
-export const TELEGRAM_HELP = `Usage: karsa telegram
+export const TELEGRAM_HELP = `Usage: karsa telegram [--engine karsa|claude-cli|acp]
 
 Runs a Telegram bot for this Karsa (long polling; no public server needed). Configure it in
 ~/.karsa/config.toml:
@@ -49,10 +50,13 @@ Runs a Telegram bot for this Karsa (long polling; no public server needed). Conf
 Commands in the chat: /new, /sessions, /resume <id>, /compact [what to keep], /plan, /cancel, /help.
 Permission questions arrive as messages: reply with a number, or y/a/s/n.
 
+--engine picks who does the work of new sessions. With more than one allowed user, a group or pairing, an
+external engine needs an API key ([engine.claude_cli] use_api_key = true).
+
 Ctrl+C stops the bot.
 `;
 
-const TELEGRAM_OPTIONS = { help: { type: "boolean", short: "h" } } as const;
+const TELEGRAM_OPTIONS = { engine: { type: "string" }, help: { type: "boolean", short: "h" } } as const;
 
 export async function telegramCommand(args: string[], deps: CliDeps): Promise<number> {
   if (args[0] === "pair") {
@@ -109,6 +113,9 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
   if (!cwdOk) throw new CliError(`telegram.cwd is not an existing folder: ${sessionCwd}`);
 
   const home = loaded.home;
+  const engine = parseEngineFlag(values.engine);
+  const sharedNow = () => telegramSharedReason(cfg, cfg.pairing === true ? listPairing(home, deps.now()).approvedChatIds : []);
+  assertSharedUseAllowed(loaded.config, engineKindFor({ flag: engine, config: loaded.config }), sharedNow());
   const abortCtl = new AbortController();
   let handler!: TelegramHandler;
   const openSessionFor = async (chatId: number, resumeRef?: string): Promise<TelegramSessionLike> => {
@@ -130,7 +137,8 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
         allow: [],
         allowAll: false,
         cwd: resume?.replay.header.cwd || sessionCwd,
-        ...(resume !== undefined ? { resume } : {}),
+        ...(resume !== undefined ? { resume } : engine !== undefined ? { engine } : {}),
+        ...(sharedNow() !== undefined ? { shared: sharedNow()! } : {}),
       },
       transport: {
         ask: handler.askFor(chatId),
@@ -143,6 +151,7 @@ export async function telegramCommand(args: string[], deps: CliDeps): Promise<nu
     return {
       sessionId: host.session.sessionId,
       agent: host.session.agent,
+      passThrough: host.session.native === undefined,
       dispatchLine: (line) => host.dispatchLine(line),
       commandNames: () => host.commands.names(),
       close: () => host.close({ skip: abortCtl.signal }),

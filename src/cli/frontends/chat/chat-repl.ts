@@ -83,7 +83,8 @@ async function promptFor(scope: ChatScope, text: string): Promise<string | undef
   const next = await dispatch(scope, text);
   if (next.kind !== "unknown") return answer(next);
   const { slash } = next;
-  if (slash === undefined) return text;
+  // Claude has its own commands and skills: an unknown one is its to answer.
+  if (slash === undefined || !host.session.native) return text;
   if (ui.rawTty && slash.args === "" && host.commands.list().some((c) => c.name.startsWith(slash.name))) return pick(slash.name);
   if (await pathExists(`/${slash.raw}`)) return text;
   ui.out(

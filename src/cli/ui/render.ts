@@ -36,6 +36,11 @@ export interface RenderOptions {
   maxCostUsd?: number;
   /** Shown at the end of the status line, for example "<provider>: acme / karsa". */
   memoryLabel?: string;
+  /**
+   * An external engine does the work: its label, and its own running cost estimate (shown as "est.",
+   * instead of Karsa's prices).
+   */
+  engine?: { label: string; totalCostUsd: () => number | undefined };
   /** What the user is typing on the spinner's row, cut to `width` columns; the spinner keeps it visible. */
   typing?: (width: number) => string;
   /** Stream the model's thinking (dimmed, on the info stream) as it arrives. Default false. */
@@ -135,6 +140,7 @@ export function explainStop(
     case "end_turn":
       return undefined;
     case "max_turn_requests":
+      if (info.detail === "engine_max_turns") return "Stopped: Claude reached its turn limit. Send another message to let it continue.";
       return info.detail === "max_cost"
         ? `Stopped: the cost limit${info.maxCostUsd !== undefined ? ` of $${info.maxCostUsd}` : ""} was reached (limits.max_cost_usd in the config). Raise it or start a new session.`
         : `Stopped: reached the step limit of ${info.maxTurns} model calls for one prompt (limits.max_turns in the config). Send another message to let it continue.`;
@@ -182,8 +188,16 @@ export function createRenderer(opts: RenderOptions): Renderer {
   let usage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   let cost: number | undefined = 0;
   let lastContext: number | undefined;
+  let engineStart = opts.engine?.totalCostUsd();
 
   const line = (s: string) => void opts.info.write(`${s}\n`);
+
+  /** This prompt's cost: the engine's estimate, or what Karsa's prices say. */
+  function promptCost(): number | undefined {
+    if (!opts.engine) return cost;
+    const total = opts.engine.totalCostUsd();
+    return total === undefined || engineStart === undefined ? undefined : Math.max(0, total - engineStart);
+  }
 
   const stopSpinner = (): void => {
     if (spinnerTimer !== undefined) {
@@ -243,6 +257,8 @@ export function createRenderer(opts: RenderOptions): Renderer {
   }
 
   function status(): string {
+    const spent = promptCost();
+    const est = opts.engine ? "est. " : "";
     if (!pretty) {
       const parts: string[] = [`${calls} model call${calls === 1 ? "" : "s"}`];
       const used = lastContext;
@@ -254,9 +270,10 @@ export function createRenderer(opts: RenderOptions): Renderer {
         parts.push("context unknown");
       }
       parts.push(`tokens in ${fmt(usage.input)} / out ${fmt(usage.output)}, cached ${fmt(usage.cacheRead)}`);
-      parts.push(cost === undefined ? "cost unknown" : `cost $${cost.toFixed(4)}`);
+      parts.push(spent === undefined ? "cost unknown" : `${opts.engine ? "est." : "cost"} $${spent.toFixed(4)}`);
       parts.push(formatDuration(opts.now() - startedAt));
       if (opts.memoryLabel) parts.push(oneLine(opts.memoryLabel));
+      if (opts.engine) parts.push(opts.engine.label);
       return `[${parts.join(" | ")}]`;
     }
 
@@ -274,8 +291,9 @@ export function createRenderer(opts: RenderOptions): Renderer {
       const hitPct = Math.round((usage.cacheRead / promptTotal) * 100);
       parts.push(hitPct > 0 ? green(`cache ${hitPct}%`) : dim("cache 0%"));
     }
-    parts.push(cost === undefined ? dim("cost ?") : dim(`$${cost.toFixed(4)}`));
+    parts.push(spent === undefined ? dim("cost ?") : dim(`${est}$${spent.toFixed(4)}`));
     parts.push(dim(formatDuration(opts.now() - startedAt)));
+    if (opts.engine) parts.push(dim(opts.engine.label));
     return `  ${parts.join(dim(" · "))}`;
   }
 
@@ -313,6 +331,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
         calls = 0;
         usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
         cost = 0;
+        engineStart = opts.engine?.totalCostUsd();
         lastContext = undefined;
         activeTools = 0;
         activeToolSummary = new Map();
@@ -362,6 +381,11 @@ export function createRenderer(opts: RenderOptions): Renderer {
       }
       case "compaction": {
         breakLine();
+        // An external engine compacted its own history: it says how.
+        if (event.droppedMessages === 0) {
+          line(dim(oneLine(event.summary)));
+          break;
+        }
         line(pretty ? `${cyan("⟲")} ${dim(`Compacted ${event.droppedMessages} earlier messages.`)}` : dim(`Compacted the earlier conversation (dropped ${event.droppedMessages} messages).`));
         break;
       }
@@ -449,7 +473,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
             calls,
             ...(lastContext !== undefined ? { lastContext } : {}),
             ...(opts.contextWindow !== undefined ? { contextWindow: opts.contextWindow } : {}),
-            ...(cost !== undefined ? { cost } : {}),
+            ...(promptCost() !== undefined ? { cost: promptCost()! } : {}),
             ...(promptTotal > 0 ? { cacheHitPct: Math.round((usage.cacheRead / promptTotal) * 100) } : {}),
           });
         }

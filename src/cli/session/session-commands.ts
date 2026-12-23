@@ -34,6 +34,8 @@ export interface CommandMeta {
   builtin?: boolean;
   /** May run while a turn is running: it only reads, or flips a setting the running loop reads live. */
   midTurn?: boolean;
+  /** Answers when typed, but is not listed (a command that is not available here). */
+  hidden?: boolean;
 }
 
 export interface ListedCommand {
@@ -60,7 +62,7 @@ export interface CommandRegistry {
 }
 
 export function createCommandRegistry(): CommandRegistry {
-  const handlers = new Map<string, { handler: CommandHandler; meta: ListedCommand; midTurn: boolean }>();
+  const handlers = new Map<string, { handler: CommandHandler; meta: ListedCommand; midTurn: boolean; hidden: boolean }>();
   const key = (name: string) => name.replace(/^\//, "").toLowerCase();
   return {
     register(name, handler, meta = {}) {
@@ -70,6 +72,7 @@ export function createCommandRegistry(): CommandRegistry {
       handlers.set(k, {
         handler,
         midTurn: meta.midTurn === true,
+        hidden: meta.hidden === true,
         meta: {
           name: k,
           description: meta.description ?? "",
@@ -82,7 +85,11 @@ export function createCommandRegistry(): CommandRegistry {
     has: (name) => handlers.has(key(name)),
     runsMidTurn: (name) => handlers.get(key(name))?.midTurn === true,
     names: () => [...handlers.keys()].sort(),
-    list: () => [...handlers.values()].map((v) => v.meta).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+    list: () =>
+      [...handlers.values()]
+        .filter((v) => !v.hidden)
+        .map((v) => v.meta)
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
     async run(name, args, context) {
       const entry = handlers.get(key(name));
       if (!entry) return { handled: false };
@@ -114,6 +121,17 @@ export async function dispatchMidTurn(registry: CommandRegistry, text: string): 
   // `/tmp is full` is a remark about a folder, not a command.
   if (existsSync(`/${slash.raw}`)) return { kind: "unknown", slash };
   return { kind: "output", output: `Unknown command /${slash.raw}: it was not sent to the model.` };
+}
+
+/** Commands that need Karsa's own agent: typed with an external engine, they say so. */
+export function registerUnavailable(registry: CommandRegistry, label: string, names: readonly string[]): void {
+  for (const name of names) {
+    registry.register(name, () => ({ handled: true, output: `Not available with ${label}: /${name} is for Karsa's own engine.` }), {
+      builtin: true,
+      hidden: true,
+      midTurn: true,
+    });
+  }
 }
 
 /** A command handler that refuses arguments. */

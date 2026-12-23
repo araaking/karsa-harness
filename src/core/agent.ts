@@ -1,4 +1,5 @@
 import type { Content, LlmClient, Message, Usage } from "../llm/types";
+import type { AgentLike } from "./agent-like";
 import {
   estimateMessagesChars,
   executeCompaction,
@@ -78,7 +79,7 @@ function textOf(message: Message | undefined): string {
   return message.content.map((c) => (c.type === "text" ? c.text : "")).join("");
 }
 
-export class Agent {
+export class Agent implements AgentLike {
   private opts: AgentOptions;
   private readonly history: Message[] = [];
   private readonly tracker = new UsageTracker();

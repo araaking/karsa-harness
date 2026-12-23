@@ -10,10 +10,12 @@ import type { ChatScope } from "./chat-scope";
 import { errorMessage } from "../../deps";
 import { writeHandoffBrief } from "../../session/session-compaction";
 import { createSeededSession, readStoredSession } from "../../store/session-store";
+import { registerUnavailable } from "../../session/session-commands";
 
 export function registerHandoffCommand(scope: ChatScope): void {
   const { ui, loaded, host } = scope;
   const { session } = host;
+  if (!session.native) return registerUnavailable(host.commands, session.engine.label, ["handoff"]);
   const stay = (why: string) => ({ handled: true, output: `No handoff: ${why}. You are still in session ${session.sessionId}.` });
   host.commands.register(
     "handoff",

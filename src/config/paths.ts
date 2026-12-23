@@ -42,6 +42,11 @@ export function pairingPath(home: string): string {
   return join(home, "telegram-pairing.json");
 }
 
+/** Which one-time engine notices the user has been shown. */
+export function engineNoticesPath(home: string): string {
+  return join(home, "engine-notices.json");
+}
+
 export function scheduleStatePath(home: string): string {
   return join(home, "schedule-state.json");
 }

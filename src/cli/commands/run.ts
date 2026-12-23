@@ -13,6 +13,7 @@ import { createRenderer } from "../ui/render";
 import { loadCliConfig, parseSessionMode } from "../session/config-loader";
 import type { LoadedConfig, Session } from "../session/session";
 import { instructionFileReader } from "../session/session-gate";
+import { parseEngineFlag } from "../session/engine-select";
 import { createSessionHost } from "../session/session-host";
 import { loadSessionForChat } from "../store/session-store";
 
@@ -38,6 +39,8 @@ Options:
       --max-turns <n>   Model calls of this run (instead of limits.max_turns)
       --max-time <s>    Wall-clock limit in seconds for this run (pauses during interactive waits)
       --model <id>      Use this model instead of the one in the config
+      --engine <e>      Who does the work: karsa (default), claude-cli or acp. An external engine asks
+                        nobody in \`karsa run\`: what its own settings do not allow is denied
       --mode <m>        minimal (read-only tools only), standard, parallel (concurrent tools), or a [modes.<name>]
       --show-thinking   Show the model's thinking on stderr (see also [ui] show_thinking)
   -h, --help            Show this help
@@ -61,6 +64,7 @@ export const RUN_OPTIONS = {
   "max-turns": { type: "string" },
   "max-time": { type: "string" },
   model: { type: "string" },
+  engine: { type: "string" },
   mode: { type: "string" },
   "show-thinking": { type: "boolean" },
   help: { type: "boolean", short: "h" },
@@ -157,6 +161,13 @@ async function explainDenied(
   const { session, cwd, deps } = ctx;
   const tools = session.tools;
   const out: Denied[] = [];
+  if (!session.native) {
+    // Karsa's rules and flags do not decide for an external engine: there is no `--allow` to suggest.
+    for (const { call, decision } of calls) {
+      out.push({ tool: call.name, summary: call.describe?.summary ?? call.name, reason: decision.reason ?? "" });
+    }
+    return out;
+  }
   for (const { call, decision } of calls) {
     const policy = policyContext({
       cwd,
@@ -207,6 +218,7 @@ function exitCodeOf(result: PromptResult): number {
 }
 
 async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): Promise<void> {
+  const engine = parseEngineFlag(values.engine);
   const prompt = await readPrompt(values, deps);
   const json = values.json === true;
   const warn = (m: string) => void deps.stderr.write(`warning: ${m}\n`);
@@ -251,6 +263,7 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
       ...(resume ? { resume } : {}),
       ...(values.model !== undefined ? { model: values.model } : {}),
       ...(sessionMode !== undefined ? { sessionMode } : {}),
+      ...(engine !== undefined ? { engine } : {}),
       gateObserver: (call, decision) => {
         if (decision.decision === "deny") refused.push({ call, decision });
       },
@@ -284,12 +297,13 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
     maxTurns: () => agent.maxTurns,
     ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
     ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
+    ...(session.native ? {} : { engine: { label: session.engine.label, totalCostUsd: () => agent.cost } }),
     showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,
     now: deps.now,
   });
   if (values["max-cost"] !== undefined && resume && resume.replay.cost === undefined) {
     warn("the cost of the resumed session is partly unknown, so --max-cost cannot be enforced.");
-  } else if (values["max-cost"] !== undefined && session.costOf({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }) === undefined) {
+  } else if (values["max-cost"] !== undefined && session.native && session.costOf({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }) === undefined) {
     warn(`the price of model "${session.model}" is unknown, so --max-cost cannot be enforced. Add [pricing."${session.model}"] to the config.`);
   }
 

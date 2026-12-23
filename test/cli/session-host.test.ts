@@ -131,7 +131,7 @@ describe("createSessionHost", () => {
       features,
     });
     host.steer("also check the tests");
-    expect(host.session.agent.pendingSteering).toBe(1);
+    expect(host.session.native!.pendingSteering).toBe(1);
     await host.close();
 
     const off = await createSessionHost({

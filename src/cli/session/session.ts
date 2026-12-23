@@ -29,6 +29,7 @@ import { buildStopGate } from "./session-stop-gate";
 import { createSessionDelegation } from "./session-delegation";
 import { createSessionModes } from "./session-modes";
 import { createSessionSpend } from "./session-spend";
+import { engineKindFor } from "./engine-select";
 import { startSessionServices, stopMcpServers, type StartedServices } from "./session-startup";
 import { createSessionStop } from "./session-teardown";
 import { buildToolHooks } from "./session-tool-hooks";
@@ -46,6 +47,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   const cwd = opts.cwd ?? deps.cwd;
 
   const resume = opts.resume;
+  const engine = engineKindFor({ flag: opts.engine, stored: resume?.replay.header, config });
+  if (engine !== "karsa") return (await import("./external-session")).openExternalSession(opts, engine);
   const sessionId = resume ? resume.replay.header.id : (deps.newSessionId ?? (() => randomUUID().slice(0, 8)))();
   const dir = resume ? resume.dir : sessionDir(home, cwd, sessionId, deps.now());
   // Opaque, stable affinity key per session so Vercel AI Gateway pins requests to the warm cache worker.
@@ -232,6 +235,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
 
     return {
       agent,
+      native: agent,
+      engine: { kind: "karsa", label: "Karsa" },
       sessionId,
       dir,
       trust,
