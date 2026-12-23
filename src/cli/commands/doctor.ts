@@ -7,6 +7,7 @@ import { delimiter, extname, isAbsolute, join } from "node:path";
 import { configPath, loadConfig, resolveHome, type Config } from "../../config";
 import { estimateToolSpecsTokens } from "../../core";
 import { memoryConfigOptions, type Check } from "../../memory";
+import { detectSandbox, sandboxInstallHint } from "../../shared/sandbox";
 import { createTools, isShFallback, resolveShell, SH_FALLBACK_WARNING } from "../../tools";
 import { errorMessage, type CliDeps } from "../deps";
 import { loadModelRegistry, pendingRegistryRefresh, registryCacheExists } from "../store/models-cache";
@@ -103,6 +104,16 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
     else add("shell", "pass", shell);
   } catch (e) {
     add("shell", "fail", errorMessage(e));
+  }
+
+  const sandboxMode = config?.sandbox?.mode ?? "off";
+  if (sandboxMode !== "off") {
+    const platform = (deps.platform ?? process.platform) as NodeJS.Platform;
+    const launcher = detectSandbox(platform, deps.env.PATH ?? "");
+    const set = `[sandbox] mode = "${sandboxMode}"`;
+    if (launcher) add("sandbox", "pass", `${launcher} is installed (${set}); not tried out here`);
+    else if (sandboxMode === "require") add("sandbox", "fail", `${set} but there is none: bash is refused. ${sandboxInstallHint(platform)}`);
+    else add("sandbox", "warn", `${set} but there is none: bash runs unsandboxed. ${sandboxInstallHint(platform)}`);
   }
 
   try {

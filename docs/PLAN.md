@@ -156,6 +156,8 @@ Sumber: audit referensi (`D:\harnes-references`) gelombang kedua. Diet token sus
 
 **Roadmap audit kedua — revisi izin Phase 1/2: F1-01, F1-02, F2-13 (2026-12-23): selesai, diuji dengan model palsu di Linux.** Temuan review 1, 2, 18, 23, 30 ditutup: catatan tolak hanya berlaku untuk satu balasan model; diff memuat semua hunk dalam satu jatah dan disamarkan; `apply_patch` menilai dan menyebut setiap target (hapus tidak lolos `auto-edit`/“selalu”/grant sesi/aturan `edit`); `mcp_call` dinilai sebagai tool tujuannya; mode tanpa grup `mcp` menolak tool resource. Keputusan owner F2-13: eval-gated, default mati (`anchors = false`, `patchModels = []`); **laporan eval sebelum/sesudah (AC5) belum ada**, butuh model sungguhan. Sisa: `write` delegasi ACP belum punya pratinjau.
 
+**Phase 2, job/hooks/sandbox/estop (F2-06, F2-08, F2-09):** selesai dan teruji, default tetap mati atau perilaku lama. Keputusan yang dipakai: K5 (`[sandbox] mode = "off"`; `auto` memperingatkan sekali; `require` menolak bash). Kontrak hook: exit `2` menolak, kegagalan lain hanya menghalangi bila `fail_closed = true` (default `false`). Belum terverifikasi: isolasi bwrap/Seatbelt sungguhan (bubblewrap tidak terpasang di mesin ini) dan jalur Windows.
+
 ## Ringkasan (bahasa gampang)
 
 Karsa (`karsa`) adalah harness agen AI open source untuk tujuan umum, ditulis dengan TypeScript dan Bun. Modelnya adalah otak. Karsa memberi model tangan (baca, tulis, edit file, jalankan perintah shell), rem (bertanya dulu sebelum aksi berisiko) dan buku catatan (memori). Memori bawaannya adalah `ingatan`, yang dipasang oleh `karsa setup`; lewat config, memori bisa dimatikan atau (nanti) diganti.

@@ -13,3 +13,4 @@ export {
   type ShellFinding,
   type ShellSeverity,
 } from "./shell-scan";
+export { reachesEstopState } from "./estop-guard";

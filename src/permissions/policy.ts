@@ -6,6 +6,7 @@ import type { ToolDescription } from "../core/types";
 import { compileGlob } from "../shared/glob";
 import {
   changesNoFile,
+  clearsEstop,
   commandHasPrefix,
   extractPrefix,
   gitPrintsContent,
@@ -366,6 +367,11 @@ export function decide(original: ToolCallInfo, context: PolicyContext): Decision
   // 1. Hard deny, then the shell scan's blocking findings (download-and-run shapes and
   // redirections onto secret files). A block wins over every allow below, config included.
   if (action === "bash") {
+    // Only the user lifts an emergency stop (F2-09); no rule, flag or mode covers it.
+    if (clearsEstop(resource)) {
+      const why = "only the user may lift an emergency stop, with `karsa estop resume` in their own terminal";
+      return { step: "hard-deny", verdict: deny(why) };
+    }
     const hit = hardDeny(resource);
     if (hit) return { step: "hard-deny", verdict: deny(`this command is blocked as catastrophic (${hit})`) };
     const blocked = blockingFindings(resource);
@@ -379,6 +385,7 @@ export function decide(original: ToolCallInfo, context: PolicyContext): Decision
     const allowedInPlan =
       PLAN_ALLOWED_TOOLS.has(call.name) ||
       ctx.readOnlyTools?.has(call.name) === true ||
+      (action === "job" && resource !== "kill") || // looking at this session's own background jobs
       (action === "bash" && isReadOnlyCommand(resource) && !(ctx.repoExecConfig && runsGit(resource)));
     if (!allowedInPlan) return { step: "plan-mode", verdict: deny(PLAN_MODE_DENY_REASON) };
   }

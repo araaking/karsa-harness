@@ -3,8 +3,6 @@
 // `session-*.ts`; front-ends that need the whole lifecycle (review, close) use `createSessionHost`.
 
 import { createHash, randomUUID } from "node:crypto";
-import { homedir as osHomedir } from "node:os";
-import { join } from "node:path";
 import {
   cleartextWarnings, inheritedKeyWarnings, DEFAULT_MODE, DEFAULT_SUBAGENT, mcpNeutralDir, permissionsPath,
   sessionDir, sessionLogPath, sessionOutputsDir, userInstructionsPath, type PermissionMode, type SessionModeName,
@@ -12,24 +10,22 @@ import {
 } from "../../config";
 import {
   compileStreamRules, createFileSink, createFileStateStore, createSecretRedactor, createStopGateChain,
-  type Agent, type FileSink, type FileStateStore, type Hooks, type Tool, type ToolCallInfo,
+  type Agent, type FileSink, type FileStateStore, type Hooks, type Tool,
 } from "../../core";
 import { costOf } from "../../llm";
 import { startMemory, type MemorySession } from "../../memory";
 import { createNestedInstructionsHook, createPathRules } from "../../prompt";
-import { createLiveGroups, liveBashGroups } from "../../shared/live-groups";
-import { detectSandbox, sandboxInstallHint } from "../../shared/sandbox";
 import {
-  createApplyPatchTool, createAskUserTool, createFileTools, createJobManager,
+  createApplyPatchTool, createAskUserTool, createFileTools,
   createTools, createWebFetchTool, createWebSearchTool, todoEntriesFromMessages,
 } from "../../tools";
 import type { McpTools } from "../../mcp";
-import { estopReasonFor } from "../store/estop-store";
 import { pruneSpillOutputs } from "../store/session-retention";
 import { createCacheMissWatcher } from "../store/trace";
 import { composeAfterToolCall } from "./after-tool";
 import { createChildPool, createSubagentStatusTool, type ChildPool, type PoolRunResult } from "./child-pool";
 import { createUserHooksRunner } from "./user-hooks";
+import { createSessionShell, type SessionShell } from "./session-shell";
 import { makeMemoryProvider } from "./config-loader";
 import { CliError, errorMessage } from "../deps";
 import { imageByteLimitForConfig } from "./llm";
@@ -98,6 +94,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     await Promise.all([configuredMcp?.stop().catch(() => {}), extraMcp?.stop().catch(() => {})]);
   };
   const sink: FileSink = createFileSink(sessionLogPath(dir));
+  let shell: SessionShell | undefined;
   try {
     // A resumed log that another process is writing must be refused now: its entries would be lost.
     if (resume) {
@@ -136,33 +133,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const mcpSession = mcpRes.value;
     const { windowOf, overrides, contextWindow } = modelRes.value;
 
-    // `cmd &` process groups of this session: killed in stop() and, via the parent, at process exit.
-    const bashGroups = createLiveGroups({ parent: liveBashGroups });
-    // Optional background job manager (F2-06); also needed when `promote_on_timeout` is on.
-    const jobManager = config.bash.background || config.bash.promoteOnTimeout
-      ? createJobManager({ cwd, maxJobs: config.bash.maxJobs ?? 4, ringKb: config.bash.ringKb ?? 256 })
-      : undefined;
-    // Optional OS sandbox detection (F2-09).
-    let sandboxOpt: { kind: "bwrap" | "seatbelt"; policy: { writable: string[]; masked: string[]; network: boolean } } | { refused: string } | undefined;
-    const sandboxMode = config.sandbox?.mode ?? "off";
-    if (sandboxMode !== "off") {
-      const kind = detectSandbox(deps.platform as NodeJS.Platform, deps.env.PATH ?? "");
-      if (kind) {
-        const userHome = deps.homedir ?? osHomedir();
-        sandboxOpt = {
-          kind,
-          policy: {
-            writable: [cwd, ...(config.sandbox?.extraWritable ?? [])],
-            masked: [join(userHome, ".ssh"), join(userHome, ".aws"), join(userHome, ".gnupg"), home],
-            network: config.sandbox?.network === true,
-          },
-        };
-      } else if (sandboxMode === "require") {
-        sandboxOpt = { refused: `OS sandbox required ([sandbox] mode = "require") but unavailable. ${sandboxInstallHint(deps.platform as NodeJS.Platform)}` };
-      } else {
-        onWarning(`OS sandbox unavailable ([sandbox] mode = "auto"): running bash unsandboxed. ${sandboxInstallHint(deps.platform as NodeJS.Platform)}`);
-      }
-    }
+    // Process groups, background jobs, OS sandbox and emergency stop.
+    shell = createSessionShell({ config, cwd, home, deps, onWarning });
     // Each agent has its own record of what it has read (edit/write check it): the main one here, and a
     // new one for every other agent, whose history is not the main one's.
     const overridesFor = (fileState: FileStateStore) => new Map((opts.toolOverrides?.(fileState) ?? []).map((t) => [t.name, t]));
@@ -179,10 +151,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         envPassthrough: config.bash.envPassthrough,
         condense: config.bash.condense,
         onWarning,
-        liveGroups: bashGroups,
-        ...(jobManager ? { jobManager } : {}),
-        ...(config.bash.promoteOnTimeout ? { promoteOnTimeout: true } : {}),
-        ...(sandboxOpt ? { sandbox: sandboxOpt } : {}),
+        ...shell.bash,
       },
       baseEnv: shellBaseEnv(deps.env, hiddenEnv),
       ...(resume ? { resumeMessages: resume.replay.messages } : {}),
@@ -339,7 +308,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
 
     // User lifecycle hooks (`[[hooks]]`, strictly user config only, F2-08).
     const userHooks = config.hooks && config.hooks.length > 0
-      ? createUserHooksRunner({ hooks: config.hooks, cwd, baseEnv: shellBaseEnv(deps.env, hiddenEnv), onWarning })
+      ? createUserHooksRunner({ hooks: config.hooks, cwd, baseEnv: shellBaseEnv(deps.env, hiddenEnv), onWarning, halted: shell.halted })
       : undefined;
 
     const getCustomMode = () => {
@@ -359,7 +328,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       getPermissionMode: () => currentPermissionMode, folderTrusted: trust.trusted, onWarning,
       instructionNames: config.instructions.files, homedir: deps.homedir,
       diffPreview: config.permissions.diffPreview ?? true,
-      checkEstop: (call: ToolCallInfo) => estopReasonFor(home, call.name, call.describe?.action),
+      checkEstop: shell.checkEstop,
       ...(userHooks ? { preToolHook: userHooks.preTool } : {}),
     };
     const gate = buildSessionGate({
@@ -407,7 +376,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       currentMode === "parallel" || (opts.sessionMode === undefined && (config.limits.parallelTools ?? false));
     const verifyHooks = buildVerifyHooks({
       config, cwd, deps, hiddenEnv, trust, clientDelegatedFs: opts.clientDelegatedFs === true, fileState, batches,
-      parallel: () => parallelTools, onWarning,
+      parallel: () => parallelTools, onWarning, halted: shell.halted,
     });
     const verifyHook = verifyHooks.afterToolCall;
     const gatedWithVerify: typeof gate = verifyHooks.beforeEdit
@@ -641,8 +610,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
           ]);
           clearTimeout(poolTimer);
         }
-        bashGroups.killAll();
-        await jobManager?.closeAll().catch(() => {});
+        await shell?.close();
         await stopMcp();
         try {
           await memorySession.stop();
@@ -662,6 +630,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     };
   } catch (e) {
     // Do not leave a started memory session (and its child process) behind.
+    await shell?.close();
     await stopMcp();
     if (memory) await memory.stop().catch(() => {});
     await sink.close().catch(() => {});

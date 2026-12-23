@@ -170,6 +170,9 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
   // Set once an allowed call may have changed a `.git` config; switches the git allows off (see PolicyContext).
   let repoConfigTouched = false;
   const allowed = (call: ToolCallInfo, source: "rule" | "user"): GateDecision => {
+    // Asked again: a stop may have been engaged while the question was open (F2-09).
+    const stopped = options.checkEstop?.(call);
+    if (stopped !== undefined) return { decision: "deny", source: "rule", reason: stopped };
     if (!repoConfigTouched && touchesRepoConfig(call, options.cwd, platform)) repoConfigTouched = true;
     return { decision: "allow", source };
   };

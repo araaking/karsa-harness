@@ -810,6 +810,23 @@ export function runsGit(command: string): boolean {
   return reachable(command).argvs.some((argv) => commandBase(argv[0] as string) === "git");
 }
 
+/** `estop resume`, options between the two included. */
+const ESTOP_RESUME = /\bestop(?:\s+-\S+(?:\s+[^\s;&|<>-]\S*)?)*\s+resume\b/;
+
+/**
+ * Would this command lift the emergency stop (`estop resume`), or change its state file? Judged on the
+ * text with quotes and backslashes removed, so a command string handed to `sh -c`, `script -c`, `eval` or
+ * a pipe counts without knowing each wrapper. Words further apart count only where Karsa is named, so
+ * another project's own "estop" stays usable. A command that only reads or prints is not one.
+ */
+export function clearsEstop(command: string): boolean {
+  const flat = joinLines(command).replace(/["'\\]/g, "").toLowerCase();
+  const karsa = flat.includes("karsa") && flat.includes("estop");
+  // `echo resume | xargs karsa estop`, `karsa estop $word`.
+  const lifts = ESTOP_RESUME.test(flat) || (karsa && /\bresume\b|\bestop\b[^\n;&|]*[$`]/.test(flat));
+  return (lifts || (karsa && flat.includes("estop.json"))) && !changesNoFile(command);
+}
+
 /**
  * Secret-looking files, by base name (case-insensitive). They never ride on the built-in allows.
  * Convenience guard only: recursive or glob reads (`grep -r x .`, `cat *`) can still reach them.

@@ -39,6 +39,25 @@ entries are keyed by commit until the first release.
 - With deferred MCP tools, "always allow" on one tool allowed every tool through `mcp_call`, destructive ones
   included. `mcp_call` is now judged as its target (old `mcp_call` answers no longer match).
 - A custom mode without the `mcp` group still allowed `mcp_resource_read`.
+### Added — background jobs, user hooks, OS sandbox and emergency stop (F2-06, F2-08, F2-09)
+
+- **Background bash jobs** (`[bash] background`, `promote_on_timeout`, `max_jobs`, `ring_kb`; all off or
+  unchanged by default). Jobs run under the same sandbox wrapper as foreground bash and are refused under
+  `[sandbox] mode = "require"` without one. They are on the forced-exit kill list; stopping one, or closing
+  the session, ends its whole process tree, `cmd &` leftovers included. A promoted command keeps its
+  full-output file. The `background` parameter is offered only when `background = true`. The `job` tool and
+  `subagent_status` no longer ask for permission (they act on what the session itself started).
+- **User hooks** (`[[hooks]]`, user config only). Exit `0` passes, `2` denies, any other result is a hook
+  failure that blocks only with `fail_closed = true` (default `false`); a timeout kills the whole process
+  group. The payload is complete on stdin; the environment copy is marked when it is cut.
+- **OS sandbox** (`[sandbox] mode`, default `"off"`, owner decision K5: `auto` warns once, `require`
+  refuses bash). Paths that do not exist are left out of the bwrap arguments; the sandbox now has its own
+  PID namespace. `karsa doctor` reports the state. Real isolation has not been run yet (no bubblewrap on
+  the development machine).
+- **Emergency stop** (`karsa estop`). Running sessions kill their background commands; a full stop also
+  keeps verify commands and hooks from starting. `--network` cuts bash off from the network where a sandbox
+  launcher is installed and says so when it cannot. The model cannot lift a stop: such commands are denied
+  whatever the rules say, and `resume` needs a terminal outside any shell Karsa started.
 
 ### Fixed — Telegram replies, commands and timeouts (F0-08: BUG-52, BUG-58, IMP-06)
 

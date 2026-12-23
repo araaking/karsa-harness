@@ -30,10 +30,16 @@ export interface CreateToolsOptions {
     condense?: boolean;
     /** Optional background job manager (F2-06). */
     jobManager?: JobManager;
+    /** Offers `background: true` on the bash tool (`[bash] background`). Default false. */
+    background?: boolean;
     /** Promote timed-out commands into `jobManager` instead of killing them. */
     promoteOnTimeout?: boolean;
     /** Optional OS sandbox wrapper (F2-09). */
     sandbox?: { kind: SandboxKind; policy: SandboxPolicy } | { refused: string };
+    /** The emergency stop, read before every spawn. */
+    estop?: () => { halted?: string | undefined; network: boolean };
+    /** Network-only isolation for a network stop without a sandbox. */
+    netIsolation?: SandboxKind | undefined;
   };
   /** Search backend (`builtin` or `auto` with ripgrep). */
   searchBackend?: "builtin" | "auto";

@@ -3,6 +3,7 @@
 
 import type { Config } from "../../config";
 import type { FileStateStore, Hooks } from "../../core";
+import { AGENT_SHELL_ENV } from "../../shared/env-name";
 import type { CliDeps } from "../deps";
 import { createVerifyHooks, type EditBatches, type VerifyHooks } from "./verify";
 import { shellBaseEnv } from "./session-env";
@@ -19,6 +20,8 @@ export interface BuildVerifyHookOptions {
   batches: EditBatches;
   parallel: () => boolean;
   onWarning: (message: string) => void;
+  /** The reason no program may be started now (emergency stop). */
+  halted?: () => string | undefined;
 }
 
 export function buildVerifyHooks(opts: BuildVerifyHookOptions): Partial<VerifyHooks> {
@@ -40,13 +43,13 @@ export function buildVerifyHooks(opts: BuildVerifyHookOptions): Partial<VerifyHo
     );
     return {};
   }
-  return createVerifyHooks({
+  const hooks = createVerifyHooks({
     ...(hasCommand ? { command: config.verify!.command! } : {}),
     ...(hasRules ? { rules: config.verify!.rules! } : {}),
     ...(opts.fileState ? { fileState: opts.fileState } : {}),
     cwd: opts.cwd,
     ...(config.bash.shell !== undefined ? { shellPath: config.bash.shell } : {}),
-    baseEnv: shellBaseEnv(deps.env, opts.hiddenEnv),
+    baseEnv: { ...shellBaseEnv(deps.env, opts.hiddenEnv), [AGENT_SHELL_ENV]: "1" },
     envPassthrough: config.bash.envPassthrough,
     ...(config.verify?.timeoutS !== undefined ? { timeoutS: config.verify.timeoutS } : {}),
     ...(deps.platform ? { platform: deps.platform } : {}),
@@ -54,6 +57,14 @@ export function buildVerifyHooks(opts: BuildVerifyHookOptions): Partial<VerifyHo
     parallel: opts.parallel,
     onWarning,
   });
+  const stopped = (): boolean => opts.halted?.() !== undefined;
+  return {
+    ...hooks,
+    afterToolCall: async (call, result, signal) => (stopped() ? result : hooks.afterToolCall(call, result, signal)),
+    ...(hooks.beforeEdit
+      ? { beforeEdit: async (call, signal) => (stopped() ? undefined : hooks.beforeEdit!(call, signal)) }
+      : {}),
+  };
 }
 
 export function buildVerifyHook(opts: BuildVerifyHookOptions): Hooks["afterToolCall"] | undefined {

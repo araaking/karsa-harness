@@ -1,18 +1,22 @@
 // Background shell job manager and `job` tool (F2-06).
-// Keeps bounded ring buffers per job and kills every process tree on `closeAll()`.
+// Keeps bounded ring buffers per job. Every job's process group is on the forced-exit kill list, and
+// stopping a job (or `closeAll()`) ends its whole process tree, leftovers of an exited job included.
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { Type } from "@sinclair/typebox";
 import { filterSecretEnv } from "../core/secret-env";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { errorMessage } from "../shared/errors";
-import { killGroupNow } from "../shared/process-tree";
+import { isGroupAlive, liveBashGroups, type LiveGroups } from "../shared/live-groups";
+import { killGroupNow, terminateTree } from "../shared/process-tree";
 import { resolveShell } from "./shell";
 import { errorResult, textResult, validate } from "./util";
 
 const COMMAND_ENV = "KARSA_BASH_COMMAND";
 const DRAIN_GRACE_MS = 150;
 const DRAIN_MAX_MS = 1500;
+/** A stopped job gets this long after SIGTERM before SIGKILL. */
+const KILL_GRACE_MS = 1000;
 
 export type JobStatus = "running" | "exited" | "killed";
 
@@ -28,29 +32,82 @@ interface JobEntry {
   droppedBytes: number;
   child: ChildProcess;
   waiters: (() => void)[];
+  /** A kill is under way: the job ends as "killed", whatever its exit says. */
+  killing: boolean;
+  networkIsolated: boolean;
+  groups: LiveGroups;
+  /** The spill file of a promoted command. */
+  outputPath?: string;
 }
 
+export interface JobStartOptions {
+  cwd?: string;
+  baseEnv?: Record<string, string | undefined>;
+  envPassthrough?: readonly string[];
+  shellPath?: string;
+  /** Turns the shell's argv into what is spawned (the OS sandbox launcher). */
+  wrap?: (argv: string[]) => string[];
+  /** The job cannot reach the network, so a network stop leaves it running. */
+  networkIsolated?: boolean;
+  /** Forced-exit kill list. Default: the manager's. */
+  liveGroups?: LiveGroups;
+}
+
+/** A foreground command that outlived its timeout and goes on as a job. */
+export interface AdoptedProcess {
+  command: string;
+  /** Spawned as its own group leader, with piped stdout and stderr. */
+  child: ChildProcess;
+  /** Output read so far. */
+  output: string;
+  /** The stdout and stderr decoders, which may hold part of a character. */
+  decoders: readonly [TextDecoder, TextDecoder];
+  /** Every further chunk, for the spill file. */
+  onChunk(chunk: Buffer): void;
+  /** No more output is collected. Called once. */
+  onDone(): void;
+  outputPath: string;
+  networkIsolated?: boolean;
+  liveGroups?: LiveGroups;
+}
+
+type Started = { ok: true; id: string } | { ok: false; error: string };
+
 export interface JobManager {
-  start(command: string, opts?: { cwd?: string; baseEnv?: Record<string, string | undefined>; envPassthrough?: readonly string[]; shellPath?: string }): { ok: true; id: string } | { ok: false; error: string };
-  status(id: string): { id: string; command: string; status: JobStatus; exitCode: number | null; startedAt: number; finishedAt?: number; droppedBytes: number } | undefined;
+  start(command: string, opts?: JobStartOptions): Started;
+  adopt(running: AdoptedProcess): Started;
+  status(id: string): { id: string; command: string; status: JobStatus; exitCode: number | null; startedAt: number; finishedAt?: number; droppedBytes: number; outputPath?: string } | undefined;
   output(id: string, maxChars?: number): string | undefined;
   list(): { id: string; command: string; status: JobStatus; exitCode: number | null }[];
   wait(id: string, signal?: AbortSignal, timeoutMs?: number): Promise<{ done: boolean; status: JobStatus; exitCode: number | null; output: string } | undefined>;
   kill(id: string): Promise<boolean>;
+  /** Ends every job (or those `keep` does not spare), noting `note` in the output of the running ones. */
+  killAll(note?: string, keep?: (job: { networkIsolated: boolean }) => boolean): Promise<void>;
+  /** `killAll`, and no job starts afterwards. */
   closeAll(): Promise<void>;
   readonly runningCount: number;
 }
 
-export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd: string }): JobManager {
+export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd: string; liveGroups?: LiveGroups }): JobManager {
   const maxJobs = Math.max(1, opts.maxJobs ?? 4);
   const ringBytes = Math.max(16, opts.ringKb ?? 256) * 1024;
+  const win = process.platform === "win32";
   const jobs = new Map<string, JobEntry>();
   let nextSeq = 0;
+  let closed = false;
+  // Windows has no process groups, so the shared kill list cannot cover it: end the trees at exit here.
+  let exitHook: (() => void) | undefined;
 
   const runningCount = (): number => {
     let n = 0;
     for (const j of jobs.values()) if (j.status === "running") n++;
     return n;
+  };
+
+  const refusal = (): string | undefined => {
+    if (closed) return "The session is closing; no new background job can be started.";
+    if (runningCount() >= maxJobs) return `Maximum background jobs reached (${maxJobs}). Wait for or kill an existing job first.`;
+    return undefined;
   };
 
   const appendRing = (entry: JobEntry, text: string): void => {
@@ -65,23 +122,125 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
 
   const settle = (entry: JobEntry, status: JobStatus, code: number | null): void => {
     if (entry.status !== "running") return;
-    entry.status = status;
-    entry.exitCode = code;
+    entry.status = entry.killing ? "killed" : status;
+    entry.exitCode = entry.killing ? null : code;
     entry.finishedAt = Date.now();
+    // Nothing left in the group: off the kill list, and the id forgotten before it can be reused.
+    if (entry.pid !== undefined && !win && !isGroupAlive(entry.pid)) {
+      entry.groups.remove(entry.pid);
+      entry.pid = undefined;
+    }
     for (const wake of entry.waiters.splice(0)) wake();
   };
 
-  const killJob = async (id: string): Promise<boolean> => {
-    const entry = jobs.get(id);
-    if (!entry) return false;
-    if (entry.status === "running") {
-      if (entry.pid !== undefined) await killGroupNow(entry.pid).catch(() => {});
-      else {
-        try { entry.child.kill("SIGKILL"); } catch {}
-      }
-      settle(entry, "killed", null);
+  /** Follows a started process: its output into the ring, its end into the status. */
+  const track = (entry: JobEntry, decoders: readonly [TextDecoder, TextDecoder], tee?: Pick<AdoptedProcess, "onChunk" | "onDone">): void => {
+    const { child } = entry;
+    jobs.set(entry.id, entry);
+    if (entry.pid !== undefined) entry.groups.add(entry.pid);
+    if (win && !exitHook) {
+      exitHook = () => {
+        for (const j of jobs.values()) {
+          if (j.status === "running" && j.pid !== undefined) spawnSync("taskkill", ["/T", "/F", "/PID", String(j.pid)], { windowsHide: true });
+        }
+      };
+      process.on("exit", exitHook);
     }
-    return true;
+    let exited = false;
+    let exitCode: number | null = null;
+    let exitedAt = 0;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let teed = tee !== undefined;
+
+    const endTee = (): void => {
+      if (!teed) return;
+      teed = false;
+      tee!.onDone();
+    };
+
+    const finish = (code: number | null): void => {
+      clearTimeout(drainTimer);
+      drainTimer = undefined;
+      if (entry.status === "running") {
+        appendRing(entry, decoders[0].decode());
+        appendRing(entry, decoders[1].decode());
+        settle(entry, "exited", code);
+      }
+      endTee();
+    };
+
+    const armDrain = (): void => {
+      clearTimeout(drainTimer);
+      const left = DRAIN_MAX_MS - (Date.now() - exitedAt);
+      drainTimer = setTimeout(() => {
+        for (const stream of [child.stdout, child.stderr]) {
+          if (!stream) continue;
+          stream.resume();
+          (stream as unknown as { unref?: () => void }).unref?.();
+        }
+        finish(exitCode);
+      }, Math.max(0, Math.min(DRAIN_GRACE_MS, left)));
+      (drainTimer as unknown as { unref?: () => void }).unref?.();
+    };
+
+    for (const [i, stream] of [child.stdout, child.stderr].entries()) {
+      stream?.on("data", (chunk: Buffer) => {
+        if (teed) tee!.onChunk(chunk);
+        appendRing(entry, decoders[i]!.decode(chunk, { stream: true }));
+        if (exited && entry.status === "running") armDrain();
+      });
+    }
+    child.on("error", (err) => {
+      appendRing(entry, `\n[job error: ${err.message}]\n`);
+      finish(null);
+    });
+    child.on("exit", (code) => {
+      if (entry.status !== "running") return;
+      exited = true;
+      exitCode = code;
+      exitedAt = Date.now();
+      armDrain();
+    });
+    child.on("close", (code) => finish(code ?? exitCode));
+  };
+
+  const newEntry = (command: string, child: ChildProcess, o: { networkIsolated?: boolean | undefined; liveGroups?: LiveGroups | undefined }): JobEntry => ({
+    id: `job-${++nextSeq}`,
+    command,
+    pid: child.pid,
+    status: "running",
+    exitCode: null,
+    startedAt: Date.now(),
+    finishedAt: undefined,
+    ring: "",
+    droppedBytes: 0,
+    child,
+    waiters: [],
+    killing: false,
+    networkIsolated: o.networkIsolated === true,
+    groups: o.liveGroups ?? opts.liveGroups ?? liveBashGroups,
+  });
+
+  const stop = async (entry: JobEntry): Promise<void> => {
+    const { pid } = entry;
+    const running = entry.status === "running";
+    if (running) entry.killing = true;
+    if (pid === undefined) {
+      if (running) entry.child.kill("SIGKILL");
+    } else if (running || (!win && isGroupAlive(pid))) {
+      // The tree is listed before the first signal, so a child that left the group goes too.
+      await terminateTree(pid, KILL_GRACE_MS);
+      // What the shell left behind has no parent to be found through, only the group.
+      if (!win && isGroupAlive(pid)) await killGroupNow(pid);
+      entry.groups.remove(pid);
+    }
+    settle(entry, "killed", null);
+  };
+
+  const killAll: JobManager["killAll"] = async (note, keep) => {
+    const doomed = [...jobs.values()].filter((j) => !keep?.(j));
+    if (note) for (const j of doomed) if (j.status === "running") appendRing(j, `\n${note}\n`);
+    await Promise.all(doomed.map(stop));
   };
 
   return {
@@ -89,17 +248,14 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
       return runningCount();
     },
     start(command, startOpts = {}) {
-      if (runningCount() >= maxJobs) {
-        return { ok: false, error: `Maximum background jobs reached (${maxJobs}). Wait for or kill an existing job first.` };
-      }
+      const refused = refusal();
+      if (refused) return { ok: false, error: refused };
       let shell: string;
       try {
         shell = resolveShell(startOpts.shellPath !== undefined ? { shellPath: startOpts.shellPath } : {});
       } catch (e) {
         return { ok: false, error: errorMessage(e) };
       }
-      const id = `job-${++nextSeq}`;
-      const win = process.platform === "win32";
       const env = filterSecretEnv(startOpts.baseEnv ?? process.env, startOpts.envPassthrough ?? []);
       const args = win
         ? ["-c", `c="$${COMMAND_ENV}"; unset ${COMMAND_ENV}; eval "$c"`]
@@ -107,7 +263,8 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
       if (win) env[COMMAND_ENV] = command;
       let child: ChildProcess;
       try {
-        child = spawn(shell, args, {
+        const argv = startOpts.wrap ? startOpts.wrap([shell, ...args]) : [shell, ...args];
+        child = spawn(argv[0]!, argv.slice(1), {
           cwd: startOpts.cwd ?? opts.cwd,
           env,
           windowsHide: true,
@@ -117,75 +274,18 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
       } catch (e) {
         return { ok: false, error: `Failed to start job: ${errorMessage(e)}` };
       }
-      const entry: JobEntry = {
-        id,
-        command,
-        pid: child.pid,
-        status: "running",
-        exitCode: null,
-        startedAt: Date.now(),
-        finishedAt: undefined,
-        ring: "",
-        droppedBytes: 0,
-        child,
-        waiters: [],
-      };
-      jobs.set(id, entry);
-      let exited = false;
-      let exitCode: number | null = null;
-      let exitedAt = 0;
-      let drainTimer: ReturnType<typeof setTimeout> | undefined;
-      const decOut = new TextDecoder("utf-8");
-      const decErr = new TextDecoder("utf-8");
-
-      const finish = (code: number | null): void => {
-        clearTimeout(drainTimer);
-        drainTimer = undefined;
-        if (entry.status !== "running") return;
-        appendRing(entry, decOut.decode());
-        appendRing(entry, decErr.decode());
-        settle(entry, "exited", code);
-      };
-
-      const armDrain = (): void => {
-        clearTimeout(drainTimer);
-        const left = DRAIN_MAX_MS - (Date.now() - exitedAt);
-        drainTimer = setTimeout(() => {
-          for (const stream of [child.stdout, child.stderr]) {
-            if (!stream) continue;
-            stream.resume();
-            (stream as unknown as { unref?: () => void }).unref?.();
-          }
-          finish(exitCode);
-        }, Math.max(0, Math.min(DRAIN_GRACE_MS, left)));
-        (drainTimer as unknown as { unref?: () => void }).unref?.();
-      };
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        appendRing(entry, decOut.decode(chunk, { stream: true }));
-        if (exited && entry.status === "running") armDrain();
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        appendRing(entry, decErr.decode(chunk, { stream: true }));
-        if (exited && entry.status === "running") armDrain();
-      });
-      child.on("error", (err) => {
-        clearTimeout(drainTimer);
-        drainTimer = undefined;
-        appendRing(entry, `\n[job error: ${err.message}]\n`);
-        settle(entry, "exited", null);
-      });
-      child.on("exit", (code) => {
-        if (entry.status !== "running") return;
-        exited = true;
-        exitCode = code;
-        exitedAt = Date.now();
-        armDrain();
-      });
-      child.on("close", (code) => {
-        finish(code ?? exitCode);
-      });
-      return { ok: true, id };
+      const entry = newEntry(command, child, startOpts);
+      track(entry, [new TextDecoder("utf-8"), new TextDecoder("utf-8")]);
+      return { ok: true, id: entry.id };
+    },
+    adopt(running) {
+      const refused = refusal();
+      if (refused) return { ok: false, error: refused };
+      const entry = newEntry(running.command, running.child, running);
+      entry.outputPath = running.outputPath;
+      appendRing(entry, running.output);
+      track(entry, running.decoders, running);
+      return { ok: true, id: entry.id };
     },
     status(id) {
       const entry = jobs.get(id);
@@ -198,6 +298,7 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
         startedAt: entry.startedAt,
         ...(entry.finishedAt !== undefined ? { finishedAt: entry.finishedAt } : {}),
         droppedBytes: entry.droppedBytes,
+        ...(entry.outputPath !== undefined ? { outputPath: entry.outputPath } : {}),
       };
     },
     output(id, maxChars = 16_000) {
@@ -233,9 +334,18 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
         output: this.output(id) ?? "",
       };
     },
-    kill: killJob,
+    async kill(id) {
+      const entry = jobs.get(id);
+      if (!entry) return false;
+      await stop(entry);
+      return true;
+    },
+    killAll,
     async closeAll() {
-      await Promise.all([...jobs.keys()].map((id) => killJob(id)));
+      closed = true;
+      await killAll();
+      if (exitHook) process.off("exit", exitHook);
+      exitHook = undefined;
     },
   };
 }
@@ -254,9 +364,11 @@ export function createJobTool(manager: JobManager): Tool {
     parameters: jobSchema,
     describe(params): ToolDescription {
       const v = validate("job", jobSchema, params);
+      // Not `bash`: these act only on jobs this session already started. The resource is the action,
+      // so a rule can name `kill`.
       return {
-        action: "bash",
-        resource: v.ok ? (v.value.id ?? "list") : "job",
+        action: "job",
+        resource: v.ok ? v.value.action : "",
         summary: v.ok ? `Job ${v.value.action}${v.value.id ? ` ${v.value.id}` : ""}` : "Job action",
       };
     },
@@ -273,7 +385,8 @@ export function createJobTool(manager: JobManager): Tool {
       if (action === "status") {
         const st = manager.status(id);
         if (!st) return errorResult(`Unknown job id: ${id}`);
-        return textResult(`${st.id}: ${st.status}${st.exitCode !== null ? ` (exit ${st.exitCode})` : ""} — ${st.command}`, st);
+        const file = st.outputPath !== undefined ? `\nFull output: ${st.outputPath}` : "";
+        return textResult(`${st.id}: ${st.status}${st.exitCode !== null ? ` (exit ${st.exitCode})` : ""} — ${st.command}${file}`, st);
       }
       if (action === "output") {
         const out = manager.output(id);

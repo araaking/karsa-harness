@@ -325,6 +325,57 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[web] enabled` / `max_chars` | `false` / `20000` | Tool `web_fetch` / batas teks per halaman atau hasil cari (min. 500). Lihat [Akses web](#id-web) |
 | `[web] search` / `search_url` / `api_key_env` | `"off"` / — / — | `"searxng"` atau `"brave"` menambah `web_search` / alamat SearXNG / **nama** env var berisi key Brave |
 
+#### Job latar belakang bash, hooks, sandbox, dan stop darurat
+
+**Job latar belakang** (mati secara bawaan):
+
+```toml
+[bash]
+background = true          # menambah parameter `background` pada tool bash
+promote_on_timeout = true  # perintah yang melewati timeout_s diteruskan sebagai job, tidak dimatikan
+max_jobs = 4               # job berjalan sekaligus
+ring_kb = 256              # output terakhir yang disimpan per job (KB)
+```
+
+Tool `job` (`status`/`output`/`wait`/`kill`/`list`) hanya menyentuh job milik sesi itu, jadi tidak bertanya izin; di mode plan `kill` ditolak. Memulai job perlu izin yang sama dengan bash, dan job berjalan di bawah sandbox yang sama. Perintah yang dipromosikan tetap menulis ke file output lengkapnya. Menghentikan job atau menutup sesi mematikan seluruh pohon prosesnya, termasuk sisa `cmd &`. Batasan: di Windows belum diuji, dan sub-agent tidak punya tool `job`.
+
+**Hooks milik user** hanya dibaca dari `config.toml` di home Karsa, tidak pernah dari proyek:
+
+```toml
+[[hooks]]
+event = "pre_tool"         # pre_tool | post_tool | stop | session_start
+match = "bash"             # pola nama tool (opsional)
+command = ["/home/saya/bin/cek.sh"]
+timeout_s = 60             # maks. 300; saat habis, seluruh grup proses hook dimatikan
+fail_closed = false        # true = hook yang gagal juga menolak
+rewake = false             # hanya `stop`: minta model melanjutkan
+```
+
+Jawaban hook adalah exit code: `0` tidak keberatan (tidak pernah memberi izin), `2` menolak (`pre_tool`) atau melaporkan masalah (`post_tool`), selain itu hook **gagal** dan hanya menghalangi bila `fail_closed = true`. Hook `stop` adalah pemeriksaan: exit bukan nol memicu `rewake`, dibatasi `[stop_gate] max_nudges`. Payload JSON lengkap ada di stdin; `KARSA_HOOK_PAYLOAD` dibatasi 8192 karakter dan bila terpotong berisi `"truncated": true` (serta `KARSA_HOOK_PAYLOAD_TRUNCATED=1`). Variabel rahasia disaring. `post_tool` dan `stop` berlaku untuk agen utama saja.
+
+**Sandbox OS** (opsional, mati secara bawaan):
+
+```toml
+[sandbox]
+mode = "off"               # off | auto | require
+network = false            # true = perintah di sandbox boleh memakai jaringan
+extra_writable = []        # folder tambahan yang boleh ditulis
+```
+
+Memakai bubblewrap (Linux) atau `sandbox-exec` (macOS): root hanya-baca, folder kerja dapat ditulis, `~/.ssh`, `~/.aws`, `~/.gnupg`, dan home Karsa disembunyikan. `auto` tanpa launcher memberi satu peringatan lalu menjalankan bash **tanpa sandbox**; `require` menolak bash. `karsa doctor` melaporkan keadaannya. Yang dibungkus hanya tool bash (depan dan latar belakang), bukan verify, hooks, atau server MCP. Argumen bwrap sudah diuji, tetapi isolasi nyata belum dijalankan di mesin pengembangan; di Windows tidak ada sandbox.
+
+**Stop darurat:**
+
+```
+karsa estop                      # hentikan semua tool call, di sesi yang berjalan juga
+karsa estop --network            # blokir tool web dan jaringan bash
+karsa estop --tool write         # bekukan satu tool
+karsa estop status
+karsa estop resume               # hanya dari terminalmu sendiri
+```
+
+Sesi yang berjalan menolak call berikutnya dan mematikan perintah latar belakangnya; saat semua dihentikan, verify dan hooks tidak dijalankan. `--network` memutus jaringan bash **hanya bila** bubblewrap/`sandbox-exec` terpasang (walau `[sandbox]` mati); bila tidak, `karsa estop` mengatakannya terus terang dan `curl` tetap jalan. Model tidak bisa mencabut stop: perintah bash yang mencoba ditolak apa pun aturannya, dan `resume` menolak tanpa TTY atau di bawah shell yang dibuka Karsa. Batasan: tanpa sandbox, program yang sengaja dibuat untuk itu masih bisa menghapus file status (`estop.json`); hanya sandbox yang benar-benar menutupnya.
+
 <a id="id-env-var"></a>
 
 ### Environment variable
@@ -928,6 +979,57 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Telegram bot settings |
 | `[web] enabled` / `max_chars` | `false` / `20000` | The `web_fetch` tool / text limit per page or search result (min. 500). See [Web access](#en-web) |
 | `[web] search` / `search_url` / `api_key_env` | `"off"` / — / — | `"searxng"` or `"brave"` adds `web_search` / the SearXNG address / the **name** of the env var holding the Brave key |
+
+#### Background bash jobs, hooks, sandbox and emergency stop
+
+**Background jobs** (off by default):
+
+```toml
+[bash]
+background = true          # adds the `background` parameter to the bash tool
+promote_on_timeout = true  # a command that exceeds timeout_s goes on as a job instead of being killed
+max_jobs = 4               # jobs running at once
+ring_kb = 256              # last output kept per job (KB)
+```
+
+The `job` tool (`status`/`output`/`wait`/`kill`/`list`) only touches jobs this session started, so it asks no permission; in plan mode `kill` is denied. Starting a job needs the same permission as bash, and a job runs under the same sandbox. A promoted command keeps writing to its full-output file. Stopping a job or closing the session ends its whole process tree, leftovers of `cmd &` included. Limits: not tested on Windows, and sub-agents have no `job` tool.
+
+**User hooks** are read from `config.toml` in the Karsa home only, never from a project:
+
+```toml
+[[hooks]]
+event = "pre_tool"         # pre_tool | post_tool | stop | session_start
+match = "bash"             # tool name pattern (optional)
+command = ["/home/me/bin/check.sh"]
+timeout_s = 60             # max 300; on timeout the hook's whole process group is killed
+fail_closed = false        # true = a failing hook blocks too
+rewake = false             # `stop` only: ask the model to go on
+```
+
+A hook answers with its exit code: `0` has no objection (it never grants a permission), `2` denies (`pre_tool`) or reports a problem (`post_tool`), anything else means the hook **failed** and blocks only with `fail_closed = true`. A `stop` hook is a check: any non-zero exit triggers `rewake`, limited by `[stop_gate] max_nudges`. The complete JSON payload is on stdin; `KARSA_HOOK_PAYLOAD` is capped at 8192 characters and, when cut, holds `"truncated": true` (with `KARSA_HOOK_PAYLOAD_TRUNCATED=1`). Secret variables are filtered out. `post_tool` and `stop` apply to the main agent only.
+
+**OS sandbox** (optional, off by default):
+
+```toml
+[sandbox]
+mode = "off"               # off | auto | require
+network = false            # true = sandboxed commands may use the network
+extra_writable = []        # more folders that may be written
+```
+
+Uses bubblewrap (Linux) or `sandbox-exec` (macOS): read-only root, writable working folder, `~/.ssh`, `~/.aws`, `~/.gnupg` and the Karsa home hidden. `auto` without a launcher warns once and runs bash **unsandboxed**; `require` refuses bash. `karsa doctor` reports the state. Only the bash tool (foreground and background) is wrapped, not verify commands, hooks or MCP servers. The bwrap arguments are tested, but real isolation has not been run on the development machine; Windows has no sandbox.
+
+**Emergency stop:**
+
+```
+karsa estop                      # halt every tool call, in running sessions too
+karsa estop --network            # block the web tools and bash network use
+karsa estop --tool write         # freeze one tool
+karsa estop status
+karsa estop resume               # only from your own terminal
+```
+
+A running session refuses the next call and kills its background commands; while everything is stopped, verify commands and hooks are not started. `--network` cuts bash off from the network **only where** bubblewrap/`sandbox-exec` is installed (even with `[sandbox]` off); elsewhere `karsa estop` says so plainly and `curl` still works. The model cannot lift a stop: bash commands that try are denied whatever the rules say, and `resume` refuses without a TTY or under a shell Karsa started. Limit: without a sandbox, a program written for the purpose can still delete the state file (`estop.json`); only the sandbox truly closes that.
 
 <a id="en-env-vars"></a>
 

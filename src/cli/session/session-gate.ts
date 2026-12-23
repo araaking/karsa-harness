@@ -67,6 +67,9 @@ export function buildSessionGate(inputs: SessionGateInputs): NonNullable<Hooks["
       "todo",
       ASK_USER_TOOL,
       ...(tools.some((t) => t.name === "history" && t.readOnly === true) ? ["history"] : []),
+      // These only look at, or end, the background jobs and sub-agents this session started.
+      "job",
+      "subagent_status",
     ]),
     knownTools: new Set(tools.map((t) => t.name)),
     readOnlyTools: new Set(tools.filter((t) => t.readOnly === true).map((t) => t.name)),

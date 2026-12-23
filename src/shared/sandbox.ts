@@ -1,7 +1,7 @@
 // Optional OS sandbox command wrapper (bubblewrap on Linux, Seatbelt on macOS).
 // Only builds argv and checks availability; never executes commands itself.
 
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
 export type SandboxKind = "bwrap" | "seatbelt";
@@ -58,11 +58,23 @@ function buildSeatbeltProfile(policy: SandboxPolicy): string {
   return lines.join("\n");
 }
 
+/** `path` resolved through links, or undefined when nothing is there: bwrap cannot mount over that. */
+function existing(path: string): { path: string; isDirectory: boolean } | undefined {
+  try {
+    const real = realpathSync(path);
+    return { path: real, isDirectory: statSync(real).isDirectory() };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Wraps `argv` in the selected OS sandbox launcher.
  * - Linux (`bwrap`): read-only `/` bind (keeps system and user runtimes available), private `/tmp`,
- *   writable binds for `policy.writable`, empty tmpfs masks over existing `policy.masked` folders,
- *   optional `--unshare-net`, and `--die-with-parent`.
+ *   writable binds for `policy.writable`, empty masks over `policy.masked` (tmpfs for a folder,
+ *   `/dev/null` for a file), optional `--unshare-net`, and its own PID namespace with
+ *   `--die-with-parent`, so ending bwrap ends everything inside. Paths that do not exist are left out:
+ *   the root is read-only, so bwrap cannot create a mount point there.
  * - macOS (`sandbox-exec`): generated Seatbelt profile enforcing write allow-list, masked denials,
  *   and optional network denial.
  */
@@ -77,6 +89,7 @@ export function wrapCommand(
       "bwrap",
       "--die-with-parent",
       "--new-session",
+      "--unshare-pid",
       "--ro-bind",
       "/",
       "/",
@@ -89,16 +102,28 @@ export function wrapCommand(
     ];
     if (!policy.network) out.push("--unshare-net");
     for (const dir of policy.writable) {
-      out.push("--bind", dir, dir);
+      // By the given path, not the resolved one: the command's cwd is spelled that way.
+      if (existsSync(dir)) out.push("--bind", dir, dir);
     }
     for (const dir of policy.masked) {
-      // Mask directories with empty tmpfs; files with /dev/null when they exist.
-      out.push("--tmpfs", dir);
+      const at = existing(dir);
+      if (!at) continue;
+      if (at.isDirectory) out.push("--tmpfs", at.path);
+      else out.push("--ro-bind", "/dev/null", at.path);
     }
     out.push("--", ...argv);
     return out;
   }
   return ["sandbox-exec", "-p", buildSeatbeltProfile(policy), "--", ...argv];
+}
+
+/**
+ * Wraps `argv` so that it cannot reach the network and changes nothing else: what a network stop uses
+ * when no sandbox is configured but a launcher is installed.
+ */
+export function isolateNetwork(kind: SandboxKind, argv: readonly string[]): string[] {
+  if (kind === "bwrap") return ["bwrap", "--die-with-parent", "--unshare-net", "--dev-bind", "/", "/", "--", ...argv];
+  return ["sandbox-exec", "-p", "(version 1)\n(allow default)\n(deny network*)", "--", ...argv];
 }
 
 export function sandboxInstallHint(platform: NodeJS.Platform): string {
