@@ -3,16 +3,19 @@
 # Usage (from the repo folder):
 #   sh scripts/install.sh             # installs and runs `karsa setup`
 #   sh scripts/install.sh --no-setup  # install only (skip `karsa setup`)
+#   sh scripts/install.sh --shim-only # only rewrite the `karsa` launcher (`karsa update` runs this)
 
 set -eu
 
 RUN_SETUP=1
+SHIM_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --no-setup) RUN_SETUP=0 ;;
     --setup) RUN_SETUP=1 ;;
+    --shim-only) SHIM_ONLY=1 ;;
     *)
-      printf 'Unknown argument: %s\nUsage: sh scripts/install.sh [--no-setup]\n' "$arg" >&2
+      printf 'Unknown argument: %s\nUsage: sh scripts/install.sh [--no-setup|--shim-only]\n' "$arg" >&2
       exit 2
       ;;
   esac
@@ -33,14 +36,16 @@ if ! command -v bun >/dev/null 2>&1; then
   fi
 fi
 
-cd "$REPO_ROOT"
-printf 'Installing dependencies...\n'
-bun install --production --frozen-lockfile
-printf 'To develop Karsa, run `bun install` in %s to get the dev dependencies.\n' "$REPO_ROOT"
-
-printf 'Linking karsa...\n'
 LINKED=1
-bun link || { LINKED=0; printf 'warning: bun link failed; falling back to a wrapper shim.\n' >&2; }
+if [ "$SHIM_ONLY" -eq 0 ]; then
+  cd "$REPO_ROOT"
+  printf 'Installing dependencies...\n'
+  bun install --production --frozen-lockfile
+  printf 'To develop Karsa, run `bun install` in %s to get the dev dependencies.\n' "$REPO_ROOT"
+
+  printf 'Linking karsa...\n'
+  bun link || { LINKED=0; printf 'warning: bun link failed; falling back to a wrapper shim.\n' >&2; }
+fi
 
 # Every way to start Karsa must keep Bun from reading the current folder's bunfig.toml and .env.
 # The link of `bun link` does that through the `env -S` shebang of src/cli/main.ts, which some `env`
@@ -59,8 +64,14 @@ elif [ "$HAS_ENV_S" -eq 0 ] || ! command -v karsa >/dev/null 2>&1; then
   WRITE_SHIM=1
 fi
 
+escaped_entry=$(printf '%s' "$ENTRY" | sed "s/'/'\\\\''/g")
+# `--shim-only` never takes `karsa` away from another checkout. `-ef` sees through symlinks.
+if [ "$SHIM_ONLY" -eq 1 ] && [ -e "$SHIM" ] && ! [ "$SHIM" -ef "$ENTRY" ] && ! grep -qF -- "$escaped_entry" "$SHIM"; then
+  old_entry=$(sed -n "s/.* run '\(.*\)' \"\$@\"\$/\1/p" "$SHIM")
+  [ "$old_entry" -ef "$ENTRY" ] || WRITE_SHIM=0
+fi
+
 if [ "$WRITE_SHIM" -eq 1 ]; then
-  escaped_entry=$(printf '%s' "$ENTRY" | sed "s/'/'\\\\''/g")
   bun_bin_path=$(command -v bun)
   escaped_bun=$(printf '%s' "$bun_bin_path" | sed "s/'/'\\\\''/g")
   # Never write through the link: that would overwrite src/cli/main.ts.
@@ -68,6 +79,10 @@ if [ "$WRITE_SHIM" -eq 1 ]; then
   printf '#!/usr/bin/env sh\nexec '\''%s'\'' --no-env-file --config=/dev/null run '\''%s'\'' "$@"\n' "$escaped_bun" "$escaped_entry" > "$SHIM"
   chmod +x "$SHIM"
   printf 'Created wrapper shim at %s\n' "$SHIM"
+fi
+
+if [ "$SHIM_ONLY" -eq 1 ]; then
+  exit 0
 fi
 
 case ":$PATH:" in

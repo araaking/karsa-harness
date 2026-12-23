@@ -5,11 +5,13 @@ export { costOf, contextWindowOf, PRICES, CONTEXT_WINDOWS, type ModelPrice, type
 export { parseSse, SseParser, SSE_DONE, type SseEvent } from "./sse";
 export { listModelIds, LIST_MODELS_TIMEOUT_MS, type ModelsProvider } from "./models";
 export {
+  parseModelsDevCatalog,
   parseModelsDevRegistry,
   registryContextWindow,
   registryPriceOverrides,
   type ModelRegistry,
   type RegistryModel,
+  type RegistryProviders,
 } from "./registry";
 export { fetchWithRetry, MAX_RETRIES, type RetryOptions } from "./retry";
 export {

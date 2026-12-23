@@ -6,6 +6,7 @@ import { existsSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { CliError, type CliDeps } from "../deps";
+import { shimRefresh, startedWithLauncherFlags } from "../launcher";
 
 const INSTALL_ARGS = ["install", "--production", "--frozen-lockfile"];
 /** Inside `.git`, so it never makes the working tree dirty. */
@@ -14,8 +15,8 @@ const PENDING_INSTALL_MARKER = "karsa-install-pending";
 export const UPDATE_HELP = `Usage: karsa update [options]
 
 Updates a git-cloned Karsa Harness installation in place: checks for uncommitted edits,
-runs \`git pull --ff-only\`, and installs dependencies if new commits arrived or the last
-install failed.
+runs \`git pull --ff-only\`, installs dependencies if new commits arrived or the last
+install failed, and then rewrites the \`karsa\` launcher.
 
 Options:
       --check    Fetch and check whether updates are available without pulling
@@ -48,6 +49,9 @@ export async function runUpdate(opts: {
   checkOnly?: boolean;
   bunPath?: string;
   exec?: ExecFn;
+  platform?: string;
+  /** This process was started without the launcher's flags: repair it even with nothing new. */
+  staleLauncher?: boolean;
   stdout: (line: string) => void;
   stderr: (line: string) => void;
 }): Promise<number> {
@@ -123,6 +127,18 @@ export async function runUpdate(opts: {
     throw new CliError(`git pull failed: ${pull.stderr.trim() || pull.stdout.trim() || "unknown error"}`, 1);
   }
 
+  /** A failure is only said: the update itself is done. */
+  const refreshLauncher = (): void => {
+    const shim = shimRefresh(opts.platform ?? process.platform, repoRoot);
+    const run = exec(shim.cmd, shim.args, repoRoot);
+    if (run.status === 0) {
+      if (run.stdout.trim() !== "") opts.stdout(run.stdout.trim());
+      return;
+    }
+    const why = run.stderr.trim().split(/\r?\n/)[0];
+    opts.stderr(`warning: the karsa launcher was not refreshed${why ? ` (${why})` : ""}. Run it yourself:\n  ${shim.manual}`);
+  };
+
   const headAfter = exec("git", ["rev-parse", "--short", "HEAD"], repoRoot);
   const after = headAfter.status === 0 ? headAfter.stdout.trim() : before;
   // A linked worktree has a `.git` file, not a folder: no marker there, only the moved-HEAD check.
@@ -131,6 +147,7 @@ export async function runUpdate(opts: {
   const pending = marker !== undefined && existsSync(marker);
   if (before === after && !pending) {
     opts.stdout(`Already up to date (${before}).`);
+    if (opts.staleLauncher) refreshLauncher();
     return 0;
   }
 
@@ -145,6 +162,7 @@ export async function runUpdate(opts: {
     return 1;
   }
   if (marker !== undefined) rmSync(marker, { force: true });
+  refreshLauncher();
   opts.stdout(`To develop Karsa, run \`bun install\` in ${repoRoot} to get the dev dependencies.`);
   opts.stdout("Done. Restart any running `karsa chat` session to pick up the changes.");
   return 0;
@@ -167,6 +185,7 @@ export async function updateCommand(args: string[], deps: CliDeps): Promise<numb
   return runUpdate({
     repoRoot: defaultRepoRoot(),
     checkOnly: values.check === true,
+    staleLauncher: !startedWithLauncherFlags(process.execArgv),
     stdout: (line) => void deps.stdout.write(`${line}\n`),
     stderr: (line) => void deps.stderr.write(`${line}\n`),
   });

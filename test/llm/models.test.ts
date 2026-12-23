@@ -26,6 +26,8 @@ describe("listModelIds", () => {
     expect(calls[0]!.init.method).toBe("GET");
     expect(calls[0]!.init.headers.authorization).toBe("Bearer sk-test");
     expect(calls[0]!.init.body).toBeUndefined();
+    // A redirect must not carry the key to another host.
+    expect(calls[0]!.init.redirect).toBe("error");
   });
 
   test("openai-compat without a key sends no authorization header (local servers)", async () => {

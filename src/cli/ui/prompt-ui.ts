@@ -40,6 +40,8 @@ export interface InteractiveSelectOptions {
   framed?: boolean;
   /** Erase the selector without printing a `✓ ...` summary line on finish. Default: false. */
   clearOnDone?: boolean;
+  /** Type-to-filter. Default: only for lists longer than 8. */
+  search?: boolean;
   /** Force numbered options (`1. `, `2. `). Defaults to true for short non-search lists (<= 9). */
   numbered?: boolean;
   /** Show `[default]` tag beside the default item. Default: true when not `clearOnDone`. */
@@ -102,7 +104,7 @@ export function interactiveSelect(
   const rawIn = stdin as RawInStream;
   const ttyOut = stdout as TtyOutStream;
   const s = style(color);
-  const allowSearch = items.length > SEARCH_THRESHOLD;
+  const allowSearch = opts.search ?? items.length > SEARCH_THRESHOLD;
   const allowDigits = !allowSearch && items.length <= 9;
   const numbered = opts.numbered ?? allowDigits;
   const framed = opts.framed ?? true;

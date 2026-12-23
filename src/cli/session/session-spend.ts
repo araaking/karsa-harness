@@ -32,7 +32,8 @@ export function createSessionSpend(i: SessionSpendInputs) {
   const currentModel = (): string => i.agent()?.model ?? i.model;
   return {
     meter,
-    priced: (usage: Parameters<typeof costOf>[1]) => costOf(currentModel(), usage, overrides),
+    /** The price of a call on `model`, by default the current one. */
+    priced: (usage: Parameters<typeof costOf>[1], model: string = currentModel()) => costOf(model, usage, overrides),
     follow(agent: Agent): void {
       ledger = meter.follow(agent, "prompt");
     },

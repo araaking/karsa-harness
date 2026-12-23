@@ -24,11 +24,21 @@ const SLASH_ARGS_REQUIRED = new Set(["queue"]);
 export function buildSlashMenuItems(
   line: string,
   commands: readonly { name: string; description: string; argumentHint?: string }[],
+  /** What the session offers after `/model `. */
+  models?: (partial: string) => readonly { id: string; hint: string }[],
 ): SlashMenuItem[] {
   if (!line.startsWith("/")) return [];
   const subMatch = /^\/([a-z0-9_-]+)\s+(\S*)$/i.exec(line);
   if (subMatch) {
     const cmd = subMatch[1]!.toLowerCase();
+    if (cmd === "model") {
+      return (models?.(subMatch[2]!) ?? []).map(({ id, hint }) => ({
+        name: `model ${id}`,
+        label: `/model ${id}`,
+        ...(hint ? { description: hint } : {}),
+        insertText: `/model ${id}`,
+      }));
+    }
     const partial = subMatch[2]!.toLowerCase();
     const subs = SLASH_SUBCOMMANDS[cmd];
     if (!subs) return [];

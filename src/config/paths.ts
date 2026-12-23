@@ -86,6 +86,11 @@ export function modelRegistryCachePath(home: string): string {
   return join(home, "cache", "models-dev.json");
 }
 
+/** `<home>/cache/provider-models.json`: each configured provider's own model list, with its fetch time. */
+export function providerModelsCachePath(home: string): string {
+  return join(home, "cache", "provider-models.json");
+}
+
 const WINDOWS_DRIVE = /^[a-zA-Z]:[\\/]/;
 const MAX_SLUG = 60;
 

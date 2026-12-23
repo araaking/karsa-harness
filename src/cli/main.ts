@@ -1,9 +1,11 @@
 #!/usr/bin/env -S bun --no-env-file --config=/dev/null
 // Those flags matter: Bun reads `bunfig.toml` (its `preload` runs code) and `.env` of the current folder
 // before this file does. Every launcher must pass them (the shims of scripts/install.* do).
+import { resolve } from "node:path";
 import { runCli } from "./cli";
 import { realDeps } from "./deps";
 import { errorMessage } from "../shared/errors";
+import { shimRefresh, startedWithLauncherFlags } from "./launcher";
 import { restoreTerminal } from "./ui/terminal-state";
 
 // In `karsa acp` stdout belongs to the protocol: one JSON-RPC message per line and nothing else.
@@ -18,10 +20,11 @@ if (process.argv[2] === "acp") {
 }
 
 // An old shim, or `bun run` by hand. Too late to stop what Bun already loaded, but not too late to say.
-if (!process.execArgv.includes("--no-env-file") || !process.execArgv.some((a) => a.startsWith("--config="))) {
+if (!startedWithLauncherFlags(process.execArgv)) {
   process.stderr.write(
     "warning: karsa was started without --no-env-file and --config, so Bun loads the .env and bunfig.toml " +
-      "of the current folder. Run scripts/install.sh (Windows: scripts\\install.ps1) again.\n",
+      "of the current folder. Rewrite the launcher with:\n" +
+      `  ${shimRefresh(process.platform, resolve(import.meta.dir, "..", "..")).manual}\n`,
   );
 }
 

@@ -136,7 +136,7 @@ export interface Session {
   /** Messages restored from a stored session (0 for a new one). */
   resumedMessages: number;
   /** Cost of one model call with the config's price overrides; `undefined` means unknown. */
-  costOf: (usage: Parameters<typeof costOf>[1]) => number | undefined;
+  costOf: (usage: Parameters<typeof costOf>[1], model?: string) => number | undefined;
   /** Why a spend cap (`[limits] max_cost_usd_per_day` / `_per_month`) allows no more model calls now, if it does. */
   overSpendCap: () => Promise<string | undefined>;
   /** Puts a model call made outside the agent (`/handoff`) into the spend ledger. */

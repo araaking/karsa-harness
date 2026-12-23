@@ -241,7 +241,11 @@ export function readComposerLine(
       return next;
     },
     getSlashItems: (input) =>
-      buildSlashMenuItems(input, view.scope?.host.commands.list() ?? [...CHAT_COMMAND_NAMES].sort().map((name) => ({ name, description: "" }))),
+      buildSlashMenuItems(
+        input,
+        view.scope?.host.commands.list() ?? [...CHAT_COMMAND_NAMES].sort().map((name) => ({ name, description: "" })),
+        view.scope?.host.modelCompletions,
+      ),
     onInterrupt: () => ui.onInterrupt(),
     onPasteImage: async () => {
       const open = session();

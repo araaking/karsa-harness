@@ -11,7 +11,8 @@ import { loadAgentProfiles } from "./agent-profiles";
 import { registerMcpPromptCommands } from "./mcp-prompt-command";
 import type { LoadedConfig, Session } from "./session";
 import type { UndoOptions, UndoResult } from "./session-checkpoints";
-import { configuredModels } from "./model-switch";
+import { createModelCatalog } from "./model-catalog";
+import { createModelCommand, type ModelCommand, type ModelCompletion, type ModelPicker } from "./model-command";
 import { noArgs, registerUnavailable, type CommandRegistry } from "./session-commands";
 import { workspaceDiffText } from "./workspace-diff";
 
@@ -106,6 +107,8 @@ export interface HostCommandInputs {
   checkpoints: boolean;
   /** The front-end shows ANSI colour. */
   color: boolean;
+  /** `/model` with no argument asks with this instead of printing the list. */
+  pickModel?: ModelPicker | undefined;
 }
 
 /**
@@ -250,26 +253,6 @@ async function rewind(i: HostCommandInputs, args: string): Promise<string> {
   return outLines.join("\n");
 }
 
-/** `/model [id] [--force]`: an id nobody knows is refused unless forced (a typo, not a new model). */
-function modelCommand(session: Session, config: LoadedConfig["config"], args: string): string {
-  const agent = session.agent;
-  const tokens = args.trim().split(/\s+/).filter((t) => t !== "");
-  const force = tokens.some((t) => t === "--force" || t === "force");
-  const [target, ...extra] = tokens.filter((t) => t !== "--force" && t !== "force");
-  if (target === undefined) return `Current model: ${agent.model}`;
-  if (extra.length > 0) return "Usage: /model [model-id] [--force]";
-  if (!force && !session.knowsModel(target)) {
-    return (
-      `Unknown model "${stripTerminalControls(target)}": neither config.toml nor the model catalog knows it. ` +
-      `Configured: ${configuredModels(config).join(", ")}. Use "/model ${stripTerminalControls(target)} --force" to switch anyway.`
-    );
-  }
-  session.setModel(target);
-  const window = session.windowOf(target);
-  const note = window === undefined ? " Its context window is unknown; the previous limit still applies." : "";
-  return `Model switched to ${stripTerminalControls(target)}.${note}`;
-}
-
 /** `/model` for an engine Karsa switches the model of: the engine says which ones it offers. */
 function registerEngineModel(registry: CommandRegistry, session: Session, setModel: (model: string) => Promise<void>): void {
   registry.register(
@@ -311,7 +294,7 @@ function registerBtw(registry: CommandRegistry, session: Session, agent: Agent):
 }
 
 /** The commands that drive Karsa's own agent. */
-function registerKarsaCommands(i: HostCommandInputs, agent: Agent): void {
+function registerKarsaCommands(i: HostCommandInputs, agent: Agent, models: ModelCommand): void {
   const { registry, session, loaded } = i;
   registry.register(
     "plan",
@@ -367,8 +350,8 @@ function registerKarsaCommands(i: HostCommandInputs, agent: Agent): void {
   );
   registry.register(
     "model",
-    (args) => ({ handled: true, output: modelCommand(session, loaded.config, args) }),
-    { description: "Show or switch the active model", argumentHint: "[model-id] [--force]", builtin: true },
+    async (args, context) => ({ handled: true, output: await models.run(args, context?.signal) }),
+    { description: "Pick or switch the active model", argumentHint: "[id|number|text] [--force]", builtin: true },
   );
   registry.register(
     "mode",
@@ -434,13 +417,24 @@ function registerKarsaCommands(i: HostCommandInputs, agent: Agent): void {
   if (loaded.config.subagent?.btw === true) registerBtw(registry, session, agent);
 }
 
-export function registerHostCommands(i: HostCommandInputs): void {
-  const { registry, session } = i;
+export interface HostCommands {
+  /** What the composer offers after `/model `; nothing for an external engine. */
+  modelCompletions: (partial: string) => ModelCompletion[];
+}
+
+export function registerHostCommands(i: HostCommandInputs): HostCommands {
+  const { registry, session, loaded, deps, pickModel } = i;
   const { agent } = session;
-  if (session.native) registerKarsaCommands(i, session.native);
+  let models: ModelCommand | undefined;
+  if (session.native) {
+    const catalog = createModelCatalog({ config: loaded.config, home: loaded.home, deps, current: () => agent.model });
+    models = createModelCommand({ session, config: loaded.config, catalog, ...(pickModel ? { pick: pickModel } : {}) });
+    registerKarsaCommands(i, session.native, models);
+  }
   // /compact, /context and /model are the engine's own: not registered, so they go to it as typed.
   else registerUnavailable(registry, session.engine.label, ["plan", "mode", "effort", "btw", "agent"]);
   if (session.setEngineModel) registerEngineModel(registry, session, session.setEngineModel);
+  const host: HostCommands = { modelCompletions: (partial) => models?.completions(partial) ?? [] };
   registry.register(
     "memory",
     async (args) => {
@@ -460,7 +454,7 @@ export function registerHostCommands(i: HostCommandInputs): void {
     { description: "Inspect memory proposals or run non-destructive upkeep", argumentHint: "[proposals|maintain]", builtin: true },
   );
   registerMcpPromptCommands(registry, session.mcpPrompts ?? []);
-  if (!i.checkpoints) return;
+  if (!i.checkpoints) return host;
   registry.register(
     "rewind",
     async (args) => ({ handled: true, output: await rewind(i, args) }),
@@ -502,4 +496,5 @@ export function registerHostCommands(i: HostCommandInputs): void {
     },
     { description: "Show what changed in the workspace", argumentHint: "[all]", builtin: true },
   );
+  return host;
 }

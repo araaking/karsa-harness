@@ -74,6 +74,8 @@ type RunValues = ReturnType<typeof parseArgs<{ options: typeof RUN_OPTIONS }>>["
 
 const MAX_STDIN_PROMPT_BYTES = 1024 * 1024;
 const MAX_DENIED_LINES = 5;
+/** `/model`, alone or with one word. */
+const MODEL_LINE = /^\/model([ \t]+\S+)?$/i;
 
 interface Denied {
   tool: string;
@@ -310,10 +312,18 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
   const before = { usage: agent.usage, cost: agent.knownCost, unpriced: agent.unpricedCalls };
   const unsubscribe = deps.interrupts?.(() => agent.abort());
   try {
-    const result = await agent.prompt(prompt);
-    report.stopReason = result.stopReason;
-    report.exitCode = exitCodeOf(result);
-    if (result.error !== undefined) report.error = result.error;
+    // `/model` is the session's to answer; an external engine gets the line as typed.
+    const asked = session.native && MODEL_LINE.test(prompt.trim()) ? await host.dispatchLine(prompt.trim()) : undefined;
+    if (asked?.kind === "output") {
+      // A switch ends with this run.
+      const text = `${asked.output}\nWith \`karsa run\`, choose the model with --model <id>.`;
+      Object.assign(report, { text, stopReason: "end_turn", exitCode: 0 });
+    } else {
+      const result = await agent.prompt(prompt);
+      report.stopReason = result.stopReason;
+      report.exitCode = exitCodeOf(result);
+      if (result.error !== undefined) report.error = result.error;
+    }
   } catch (e) {
     throw new CliError(errorMessage(e));
   } finally {

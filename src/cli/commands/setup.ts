@@ -25,7 +25,6 @@ import {
   type LlmProviderName,
 } from "../../config";
 import { writePrivateFile } from "../../shared/atomic-file";
-import { listModelIds } from "../../llm";
 import {
   createMemoryProvider,
   defaultMemoryProviderName,
@@ -35,6 +34,7 @@ import {
   type MemoryProvider,
 } from "../../memory";
 import { CliError, errorMessage, type CliDeps } from "../deps";
+import { fetchProviderModels } from "../session/model-catalog";
 import { serverFolders } from "../session/session-toolset";
 import { envFilePath, saveEnvVar } from "../store/env-file";
 import { createPrompter } from "../ui/io";
@@ -482,9 +482,7 @@ async function pickModelFromProvider(
     prompter.info(`The environment variable ${apiKeyEnv} is not set, so the model list cannot be fetched.`);
   } else {
     try {
-      const ids = deps.listModels
-        ? await deps.listModels({ provider, baseUrl, apiKey })
-        : await listModelIds(provider, baseUrl, apiKey);
+      const ids = await fetchProviderModels(deps, { provider, baseUrl, apiKey });
       if (ids.length > 0) {
         const ordered = defModel !== undefined && ids.includes(defModel) ? [defModel, ...ids.filter((id) => id !== defModel)] : ids;
         const customLabel = "custom (type the model id yourself)";

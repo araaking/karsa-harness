@@ -11,6 +11,8 @@ export interface FetchInit {
   /** Absent on GET requests. */
   body?: string;
   signal: AbortSignal;
+  /** `error`: a redirect fails the request instead of taking its headers elsewhere. */
+  redirect?: "error";
 }
 
 /** Subset of the global `fetch` the adapters need; tests inject a fake. */

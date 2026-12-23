@@ -11,6 +11,7 @@ export const VERSION: string = pkg.version;
 export const MAIN_HELP = `karsa ${VERSION}: a small, general-purpose AI agent for your terminal.
 
 Usage: karsa <command> [options]
+       \`karsa\` alone, on a terminal, starts the chat (same as \`karsa chat\`).
 
 Commands:
   setup       Choose the memory provider and model, and write the config
@@ -120,7 +121,9 @@ const COMMANDS: Record<string, () => Promise<CommandEntry>> = {
 };
 
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
-  const [first, ...rest] = argv;
+  // `karsa` alone on a terminal starts the chat; with either end piped it prints the help.
+  const bare = argv.length === 0 && deps.stdin.isTTY === true && deps.stdout.isTTY === true;
+  const [first, ...rest] = bare ? ["chat"] : argv;
   if (first === undefined || first === "--help" || first === "-h" || first === "help") {
     if (first === "help" && rest[0] !== undefined && Object.hasOwn(COMMANDS, rest[0])) {
       const entry = await COMMANDS[rest[0]]!();

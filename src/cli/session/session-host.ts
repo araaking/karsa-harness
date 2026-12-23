@@ -7,7 +7,8 @@ import type { AgentEvent, AskPermission, AskUser, PromptResult } from "../../cor
 import type { Reviewer } from "../../review";
 import { registerMarkdownCommands } from "./commands";
 import { errorMessage, type CliDeps } from "../deps";
-import { registerHostCommands } from "./host-commands";
+import { registerHostCommands, type HostCommands } from "./host-commands";
+import type { ModelPicker } from "./model-command";
 import { startReviewer } from "./review";
 import { createCommandRegistry, dispatchLine, dispatchMidTurn, type CommandContext, type CommandRegistry, type CommandResult, type Dispatched } from "./session-commands";
 import { openSession, secretEnvNames, shellBaseEnv, type LoadedConfig, type Session, type SessionOptions } from "./session";
@@ -27,6 +28,8 @@ export interface HostTransport {
   emit?(event: AgentEvent): void | Promise<void>;
   /** The front-end shows ANSI colour (`/diff`). */
   color?: boolean;
+  /** An interactive choice for `/model` with no argument. Omit where the list is printed. */
+  pickModel?: ModelPicker;
 }
 
 export interface HostFeatures {
@@ -57,6 +60,7 @@ export interface SessionHost {
   /** The background reviewer; `undefined` when off or not available. */
   reviewer: Reviewer | undefined;
   commands: CommandRegistry;
+  modelCompletions: HostCommands["modelCompletions"];
   prompt(text: string): Promise<PromptResult>;
   /** Queues text that enters the history after the current turn's tool results (Agent.steer). */
   steer(text: string): void;
@@ -177,7 +181,7 @@ export async function createSessionHost(opts: SessionHostOptions): Promise<Sessi
     : undefined;
 
   const commands = createCommandRegistry();
-  registerHostCommands({
+  const { modelCompletions } = registerHostCommands({
     registry: commands,
     session,
     loaded,
@@ -186,6 +190,7 @@ export async function createSessionHost(opts: SessionHostOptions): Promise<Sessi
     // Any front end whose session takes checkpoints gets /undo, /rewind, /checkpoints and /diff.
     checkpoints: features.checkpoints || session.checkpointing,
     color: transport.color === true,
+    pickModel: transport.pickModel,
   });
   registerMarkdownCommands(commands, {
     home: loaded.home,
@@ -198,6 +203,7 @@ export async function createSessionHost(opts: SessionHostOptions): Promise<Sessi
     session,
     reviewer,
     commands,
+    modelCompletions,
     prompt: (text) => agent.prompt(text),
     steer(text) {
       if (!features.steering) throw new Error("steering is not enabled for this session");

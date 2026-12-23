@@ -9,6 +9,7 @@ import { createChatAsk } from "./chat-ask";
 import { registerChatBuiltins } from "./chat-builtins";
 import { CHAT_COMMAND_NAMES, CHAT_HELP, CHAT_OPTIONS } from "./chat-help";
 import { registerHandoffCommand } from "./chat-handoff";
+import { createModelPicker } from "./chat-model";
 import { promptLabel, runChatLoop } from "./chat-repl";
 import type { ChatScope } from "./chat-scope";
 import {
@@ -139,6 +140,7 @@ async function runChatSession(
         warn,
         emit: (event) => renderer?.listener(event),
         color: ui.color,
+        ...(ui.rawTty ? { pickModel: createModelPicker(ui) } : {}),
       },
       features: { checkpoints: true, review: true, steering: true, notify: "terminal" },
     });

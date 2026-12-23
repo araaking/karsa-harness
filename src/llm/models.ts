@@ -55,7 +55,8 @@ export async function listModelIds(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res: Response;
   try {
-    res = await fetchFn(modelsUrl(provider, baseUrl), { method: "GET", headers, signal: controller.signal });
+    // Never follow a redirect: it could carry the key to another host.
+    res = await fetchFn(modelsUrl(provider, baseUrl), { method: "GET", headers, signal: controller.signal, redirect: "error" });
   } catch (e) {
     throw new Error(`Could not list models: ${errorMessage(e)}`);
   } finally {

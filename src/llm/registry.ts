@@ -72,34 +72,51 @@ function parseModel(raw: unknown): RegistryModel | undefined {
   return out.contextWindow !== undefined || out.price !== undefined ? out : undefined;
 }
 
+/** Which models each catalog provider offers, and the endpoint it names (many providers name none). */
+export type RegistryProviders = Readonly<Record<string, { api?: string; models: string[] }>>;
+
+const UNSAFE_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
 /**
- * Parses a models.dev catalog body into modelId -> {contextWindow, price}.
- * Accepts `{provider: {models: {id: model}}}` (the api.json shape) and a bare
- * `{models: {...}}`. First provider wins for a given id (providers repeat models).
+ * Parses a models.dev catalog body into modelId -> {contextWindow, price}, and provider -> model ids
+ * (without the models that cannot call tools). Accepts `{provider: {models: {id: model}}}` (the
+ * api.json shape) and a bare `{models: {...}}`. First provider wins for a given id (providers repeat
+ * models).
  */
-export function parseModelsDevRegistry(text: string): Map<string, RegistryModel> {
+export function parseModelsDevCatalog(text: string): { models: Map<string, RegistryModel>; providers: RegistryProviders } {
   const out = new Map<string, RegistryModel>();
+  const providers: Record<string, { api?: string; models: string[] }> = {};
   let root: unknown;
   try {
     root = JSON.parse(text);
   } catch {
-    return out;
+    return { models: out, providers };
   }
-  if (!isRecord(root)) return out;
+  if (!isRecord(root)) return { models: out, providers };
   const addModels = (models: unknown): void => {
     if (!isRecord(models)) return;
     for (const [id, raw] of Object.entries(models)) {
-      if (id === "__proto__" || id === "constructor" || id === "prototype") continue;
-      if (out.has(id)) continue;
+      if (UNSAFE_KEYS.has(id) || out.has(id)) continue;
       const parsed = parseModel(raw);
       if (parsed) out.set(id, parsed);
     }
   };
   if (isRecord(root.models)) addModels(root.models);
-  for (const provider of Object.values(root)) {
-    if (isRecord(provider) && isRecord(provider.models)) addModels(provider.models);
+  for (const [name, provider] of Object.entries(root)) {
+    if (!isRecord(provider) || !isRecord(provider.models)) continue;
+    addModels(provider.models);
+    if (UNSAFE_KEYS.has(name)) continue;
+    const ids = Object.entries(provider.models)
+      .filter(([, raw]) => !isRecord(raw) || raw.tool_call !== false)
+      .map(([id]) => id);
+    if (ids.length > 0) providers[name] = { ...(typeof provider.api === "string" ? { api: provider.api } : {}), models: ids };
   }
-  return out;
+  return { models: out, providers };
+}
+
+/** The models.dev catalog as modelId -> {contextWindow, price}. */
+export function parseModelsDevRegistry(text: string): Map<string, RegistryModel> {
+  return parseModelsDevCatalog(text).models;
 }
 
 export function registryContextWindow(registry: ModelRegistry, model: string): number | undefined {

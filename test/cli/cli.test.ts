@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { runCli, VERSION } from "../../src/cli";
-import { makeHarness, makeSandbox, type Sandbox } from "./helpers";
+import { makeHarness, makeSandbox, waitFor, writeTestConfig, type Sandbox } from "./helpers";
+import { fakeTty } from "./tty";
 
 let sb: Sandbox;
 beforeEach(async () => {
@@ -25,6 +26,40 @@ describe("runCli: version and help", () => {
       expect(await runCli(argv, h.deps)).toBe(0);
       for (const word of ["setup", "doctor", "chat", "run", "--version"]) expect(h.out.text()).toContain(word);
     }
+  });
+
+  test("alone on a terminal it starts the chat; with either end piped it prints the help", async () => {
+    for (const [inTty, outTty] of [[true, false], [false, true], [false, false]] as const) {
+      const h = makeHarness(sb);
+      Object.assign(h.deps.stdin, { isTTY: inTty });
+      h.deps.stdout.isTTY = outTty;
+      expect(await runCli([], h.deps)).toBe(0);
+      expect(h.out.text()).toContain("Usage: karsa");
+    }
+    await writeTestConfig(sb);
+    const tty = fakeTty();
+    const chat = makeHarness(sb, { stdin: tty.stdin });
+    chat.deps.stdout = tty.stdout;
+    const done = runCli([], chat.deps);
+    await waitFor(() => tty.text().includes("sess0001"), "the open chat");
+    tty.stdin.write("/exit\r");
+    expect(await done, chat.err.text()).toBe(0);
+    expect(tty.text()).toContain("Karsa Chat");
+    expect(tty.text()).not.toContain("Usage: karsa");
+
+    for (const argv of [["--help"], ["-h"], ["help"]]) {
+      const h = makeHarness(sb);
+      Object.assign(h.deps.stdin, { isTTY: true });
+      h.deps.stdout.isTTY = true;
+      expect(await runCli(argv, h.deps)).toBe(0);
+      expect(h.out.text()).toContain("Usage: karsa");
+    }
+  });
+
+  test("the help says that karsa alone starts the chat", async () => {
+    const h = makeHarness(sb);
+    await runCli(["--help"], h.deps);
+    expect(h.out.text()).toMatch(/`karsa` alone.*chat/);
   });
 
   test("each command has --help that exits 0 and touches nothing", async () => {

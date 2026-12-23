@@ -7,7 +7,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { modelRegistryCachePath } from "../../config";
-import { parseModelsDevRegistry, type ModelRegistry, type RegistryModel } from "../../llm";
+import { parseModelsDevCatalog, type ModelRegistry, type RegistryModel, type RegistryProviders } from "../../llm";
 import { atomicWriteFileSync } from "../../shared/atomic-file";
 
 export const REGISTRY_FRESH_MS = 24 * 60 * 60 * 1000;
@@ -17,6 +17,8 @@ interface CompactCacheFile {
   version: 1;
   fetchedAt: number;
   models: Record<string, RegistryModel>;
+  /** Provider -> its model ids; absent in caches written before the model picker. */
+  providers?: RegistryProviders;
   /** Set when there has never been a successful fetch. */
   failedAt?: number;
 }
@@ -30,6 +32,7 @@ interface Cache {
   fetchedAt: number;
   failedAt?: number;
   registry: ModelRegistry;
+  providers?: RegistryProviders;
 }
 
 function readCache(home: string): Cache | undefined {
@@ -52,11 +55,13 @@ function readCache(home: string): Cache | undefined {
       return {
         fetchedAt: parsed.fetchedAt,
         ...(typeof parsed.failedAt === "number" ? { failedAt: parsed.failedAt } : {}),
+        ...(typeof parsed.providers === "object" && parsed.providers !== null ? { providers: parsed.providers } : {}),
         registry: map,
       };
     }
     if ("body" in parsed && typeof parsed.body === "string") {
-      return { fetchedAt: parsed.fetchedAt, registry: parseModelsDevRegistry(parsed.body) };
+      const catalog = parseModelsDevCatalog(parsed.body);
+      return { fetchedAt: parsed.fetchedAt, registry: catalog.models, providers: catalog.providers };
     }
     return undefined;
   } catch {
@@ -88,16 +93,17 @@ function startBackgroundRefresh(
   const cachePath = modelRegistryCachePath(home);
   if (inFlightRefreshes.has(cachePath)) return;
   const task = (async () => {
-    let parsed: ModelRegistry | undefined;
+    let parsed: ReturnType<typeof parseModelsDevCatalog> | undefined;
     try {
-      parsed = parseModelsDevRegistry(await fetcher());
+      parsed = parseModelsDevCatalog(await fetcher());
     } catch {
       // keep what is there
     }
     // A home folder removed in the meantime must not come back.
     if (!existsSync(home)) return;
-    if (parsed !== undefined && parsed.size > 0) {
-      writeCache(cachePath, { version: 1, fetchedAt: now(), models: Object.fromEntries(parsed) });
+    if (parsed !== undefined && parsed.models.size > 0) {
+      const { models, providers } = parsed;
+      writeCache(cachePath, { version: 1, fetchedAt: now(), models: Object.fromEntries(models), providers });
     } else if (!hasCatalog) {
       writeCache(cachePath, { version: 1, fetchedAt: 0, failedAt: now(), models: {} });
     }
@@ -105,6 +111,11 @@ function startBackgroundRefresh(
     inFlightRefreshes.delete(cachePath);
   });
   inFlightRefreshes.set(cachePath, task);
+}
+
+/** The cached catalog's providers and their models; empty when there is none. */
+export function readRegistryProviders(home: string): RegistryProviders {
+  return readCache(home)?.providers ?? {};
 }
 
 export function registryCacheExists(home: string): boolean {

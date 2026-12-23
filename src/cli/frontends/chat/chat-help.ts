@@ -38,7 +38,8 @@ In the chat:
                         further back (gitignored and secret files are not restored)
   /rewind [n] [chat|files|both]
                         Go back to the start of prompt n (/rewind redo returns)
-  /model, /mode, /effort  Show or switch the model, the session mode, the reasoning effort
+  /model [id|n|text]    Pick a model (type to filter on a terminal), or switch by id, number or text
+  /mode, /effort        Show or switch the session mode, the reasoning effort
   /plan [on|off]        Toggle read-only plan mode (mutating tools are blocked)
   /perm [mode]          Set permission mode: strict | ask | auto-edit | auto
   /queue <text>         Queue a follow-up prompt (or /dequeue to cancel queued follow-ups)
@@ -66,7 +67,8 @@ export const CHAT_COMMANDS_HELP = `Commands:
   /undo [force|all]     Take back the agent's changes of the last prompt (repeat to go further
                         back; --preview only shows; gitignored and secret files are not restored)
   /rewind [n]           Go back to the start of prompt n: conversation and files (/rewind redo)
-  /model /mode /effort  Show or switch the model, the session mode, the reasoning effort
+  /model [id|n|text]    Pick a model from a list, or switch by id, number or text
+  /mode /effort         Show or switch the session mode, the reasoning effort
   /plan                 Toggle read-only plan mode (/plan on|off|status)
   /perm [mode]          Set permission mode: strict | ask | auto-edit | auto
   /queue <msg>          Queue a follow-up prompt (/dequeue clears queued follow-ups)

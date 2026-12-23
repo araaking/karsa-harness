@@ -202,7 +202,9 @@ bun link                            # Linux/macOS; di Windows pakai install.ps1
 karsa <command>
 ```
 
-Memperbarui instalasi hasil clone: `karsa update` (`--check` hanya memeriksa). Perintah ini menolak bila ada perubahan yang belum di-commit atau bila clone-mu tidak di branch `main`, hanya melakukan fast-forward, lalu memasang dependency.
+Memperbarui instalasi hasil clone: `karsa update` (`--check` hanya memeriksa). Perintah ini menolak bila ada perubahan yang belum di-commit atau bila clone-mu tidak di branch `main`, hanya melakukan fast-forward, lalu memasang dependency dan menulis ulang launcher `karsa`. Bila launcher gagal ditulis ulang, update tetap berhasil dan perintah manualnya dicetak.
+
+Bila muncul `warning: karsa was started without --no-env-file and --config`, launcher-mu dari versi lama. Jalankan perintah yang tercetak di peringatan itu (`sh scripts/install.sh --shim-only`, di Windows `scripts\install.ps1 -ShimOnly`), atau `karsa update` sekali lagi. Keduanya hanya menyentuh launcher milik clone ini.
 
 Contoh di dokumen ini memakai `karsa`.
 
@@ -452,6 +454,7 @@ Key tidak pernah ikut ke host lain: bila base URL berubah, `--yes` mewajibkan `-
 #### Chat & run
 
 ```
+karsa                                   # di terminal: sama dengan karsa chat
 karsa chat                              # interaktif
 karsa chat --resume last                # sesi terbaru (folder ini dulu, lalu semua proyek)
 karsa chat --resume <session-id>
@@ -474,7 +477,7 @@ Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer fu
 | `/diff [all]` | Perubahan berkas sejak prompt terakhir, atau sejak awal sesi |
 | `/undo [--preview] [force\|all]`, `/checkpoints` | Batalkan perubahan agent dari prompt terakhir; daftar checkpoint |
 | `/rewind [n] [chat\|files\|both]`, `/rewind redo` | Kembali ke awal prompt ke-n (percakapan, berkas, atau keduanya) |
-| `/model [id]`, `/mode [nama]`, `/effort [level]` | Ganti model, mode, atau effort tanpa restart |
+| `/model`, `/mode [nama]`, `/effort [level]` | Pilih model dari daftar; ganti mode atau effort tanpa restart |
 | `/compact [yang dijaga]` | Ringkas percakapan sekarang |
 | `/context` | Apa yang mengisi jendela konteks, per kategori |
 | `/handoff [fokus]` | Sesi baru yang dimulai dari ringkasan sesi ini; sesi lama tetap utuh |
@@ -661,7 +664,16 @@ Sesi yang mengambil checkpoint (termasuk web, Telegram, dan ACP) punya `/undo`, 
 
 #### Ganti model, mode, effort
 
-`/model <id>`, `/mode minimal|standard|parallel` (atau nama [custom mode](#id-mode)), dan `/effort low|medium|high|xhigh|max|off` berlaku untuk permintaan berikutnya di chat, web, Telegram, dan ACP. `/model` menolak id yang tidak dikenal config maupun katalog model (`/model <id> --force` untuk memaksa). Setiap model memakai batasnya sendiri: `max_tokens` dan `effort` dari `[llm]` hanya untuk model utama, dari `[[llm.fallback]]` untuk model cadangan itu; model lain tidak membawa keduanya. Server `openai-compat` yang menolak `reasoning_effort` membuatnya tidak dikirim lagi, dengan satu peringatan.
+`/model <id>`, `/mode minimal|standard|parallel` (atau nama [custom mode](#id-mode)), dan `/effort low|medium|high|xhigh|max|off` berlaku untuk permintaan berikutnya di chat, web, Telegram, dan ACP.
+
+**Memilih model.** `/model` tanpa argumen:
+
+- **Di chat pada terminal:** membuka picker. Ketik untuk menyaring, ↑/↓ memilih, Enter mengganti, Esc batal. Model yang dipakai ditandai `current`; jendela konteks dan harga per juta token ditampilkan bila diketahui. Mengetik `/model ` juga memunculkan pelengkapan di dropdown.
+- **Di luar terminal (pipe, web, Telegram, ACP, `karsa run -p /model`):** daftar bernomor, paling banyak 30. `/model <nomor>` memilih dari daftar itu, `/model <teks>` memilih satu-satunya yang cocok atau menampilkan semua yang cocok. `karsa run` berakhir setelah satu prompt, jadi di sana pakai `--model <id>`.
+
+Isi daftar, berurutan tanpa duplikat: model sekarang, model di config (`[models]`, fallback, mode, `[pricing]`, dst.), model yang dipakai 30 hari terakhir, lalu daftar dari provider (`GET …/models`, seperti `karsa setup`). Daftar provider di-cache 24 jam di `cache/provider-models.json` dan ditunggu paling lama ±3 detik; bila gagal dipakai katalog `models.dev` untuk provider itu, dan bila itu pun kosong hanya model config dan yang baru dipakai. API key hanya dikirim ke provider yang dikonfigurasi (redirect ditolak). Engine eksternal memakai perilaku `/model`-nya sendiri.
+
+`/model` menolak id yang tidak dikenal config, katalog model, maupun daftar provider (`/model <id> --force` untuk memaksa). Setiap model memakai batasnya sendiri: `max_tokens` dan `effort` dari `[llm]` hanya untuk model utama, dari `[[llm.fallback]]` untuk model cadangan itu; model lain tidak membawa keduanya. Server `openai-compat` yang menolak `reasoning_effort` membuatnya tidak dikirim lagi, dengan satu peringatan.
 
 <a id="id-retensi"></a>
 
@@ -842,6 +854,7 @@ Aturan di atas berlaku sama (folder tepercaya, pemakaian bersama, stop darurat, 
 | `mcp-cwd/` | Folder kosong tempat server MCP dijalankan bila folder kerja tidak dipercaya |
 | `commands/<nama>.md` | Perintah slash buatanmu |
 | `cache/models-dev.json` | Cache harga & jendela konteks dari `models.dev` (segar 24 jam) |
+| `cache/provider-models.json` | Daftar model dari provider untuk `/model` (segar 24 jam; tanpa key atau URL) |
 | `checkpoints/<hash folder kerja>/` | Repo shadow-git untuk `/undo`, satu per folder kerja, satu ref per sesi; ref dihapus setelah 14 hari atau di luar 20 sesi terbaru, lalu objeknya dibersihkan (`git gc`) |
 | `skills/<name>/SKILL.md` | Skill milikmu |
 | `skills-pending/` | Perubahan skill dari review yang menunggu persetujuanmu |
@@ -1084,7 +1097,9 @@ bun link                            # Linux/macOS; on Windows use install.ps1
 karsa <command>
 ```
 
-To update a cloned install: `karsa update` (`--check` only looks). It refuses when there are uncommitted edits or when the clone is not on `main`, only fast-forwards, and then installs the dependencies.
+To update a cloned install: `karsa update` (`--check` only looks). It refuses when there are uncommitted edits or when the clone is not on `main`, only fast-forwards, then installs the dependencies and rewrites the `karsa` launcher. If the launcher cannot be rewritten, the update still succeeds and prints the command to run by hand.
+
+If you see `warning: karsa was started without --no-env-file and --config`, your launcher is from an older version. Run the command the warning prints (`sh scripts/install.sh --shim-only`, on Windows `scripts\install.ps1 -ShimOnly`), or `karsa update` once more. Both only touch a launcher of this clone.
 
 Examples below use `karsa`.
 
@@ -1334,6 +1349,7 @@ A key is never carried to another host: when the base URL changes, `--yes` requi
 #### Chat & run
 
 ```
+karsa                                   # on a terminal: the same as karsa chat
 karsa chat                              # interactive
 karsa chat --resume last                # newest session (this folder first, then all projects)
 karsa chat --resume <session-id>
@@ -1356,7 +1372,7 @@ On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-wi
 | `/diff [all]` | File changes since the last prompt, or since the session started |
 | `/undo [--preview] [force\|all]`, `/checkpoints` | Take back what the agent changed in the last prompt; list the checkpoints |
 | `/rewind [n] [chat\|files\|both]`, `/rewind redo` | Go back to the start of prompt n (conversation, files, or both) |
-| `/model [id]`, `/mode [name]`, `/effort [level]` | Switch model, mode or effort without restarting |
+| `/model`, `/mode [name]`, `/effort [level]` | Pick a model from a list; switch mode or effort without restarting |
 | `/compact [what to keep]` | Summarise the conversation now |
 | `/context` | What fills the context window, by category |
 | `/handoff [focus]` | A new session that starts from a brief of this one; the old one is untouched |
@@ -1543,7 +1559,16 @@ A session that takes checkpoints (web, Telegram and ACP included) has `/undo`, `
 
 #### Switching model, mode and effort
 
-`/model <id>`, `/mode minimal|standard|parallel` (or a [custom mode](#en-modes) name) and `/effort low|medium|high|xhigh|max|off` apply to the next request in chat, web, Telegram and ACP. `/model` refuses an id neither the config nor the model catalog knows (`/model <id> --force` switches anyway). Each model gets its own limits: `[llm]` `max_tokens` and `effort` belong to the main model, a `[[llm.fallback]]` entry's to that model; another model gets neither. An `openai-compat` server that refuses `reasoning_effort` is not sent it again, with one warning.
+`/model <id>`, `/mode minimal|standard|parallel` (or a [custom mode](#en-modes) name) and `/effort low|medium|high|xhigh|max|off` apply to the next request in chat, web, Telegram and ACP.
+
+**Choosing a model.** `/model` with no argument:
+
+- **In chat on a terminal:** opens a picker. Type to filter, ↑/↓ to move, Enter to switch, Esc to cancel. The model in use is marked `current`; the context window and the price per million tokens are shown when known. Typing `/model ` also offers completions in the dropdown.
+- **Without a terminal (pipes, web, Telegram, ACP, `karsa run -p /model`):** a numbered list of at most 30. `/model <n>` picks from that list, `/model <text>` picks the only match or lists all of them. `karsa run` ends after one prompt, so use `--model <id>` there.
+
+The list holds, in this order and without duplicates: the current model, the configured ones (`[models]`, fallbacks, modes, `[pricing]` and so on), those used in the last 30 days, then the provider's own list (`GET …/models`, as `karsa setup` asks for it). The provider's list is cached for 24 hours in `cache/provider-models.json` and waited for at most about 3 seconds; when it cannot be fetched, the `models.dev` entries of that provider are used, and when there are none, only the configured and recently used models. The API key only goes to the configured provider (redirects are refused). External engines keep their own `/model`.
+
+`/model` refuses an id that neither the config, the model catalog nor the provider's list knows (`/model <id> --force` switches anyway). Each model gets its own limits: `[llm]` `max_tokens` and `effort` belong to the main model, a `[[llm.fallback]]` entry's to that model; another model gets neither. An `openai-compat` server that refuses `reasoning_effort` is not sent it again, with one warning.
 
 <a id="en-retention"></a>
 
@@ -1724,6 +1749,7 @@ The rules above apply alike (trusted folders, shared use, emergency stop, what i
 | `mcp-cwd/` | Empty folder where MCP servers start when the working folder is not trusted |
 | `commands/<name>.md` | Your own slash commands |
 | `cache/models-dev.json` | Cached pricing & context windows from `models.dev` (24h fresh) |
+| `cache/provider-models.json` | The provider's model list for `/model` (24h fresh; no key, no URL) |
 | `checkpoints/<worktree hash>/` | Shadow-git repo for `/undo`, one per working folder with one ref per session; refs go after 14 days or beyond the newest 20 sessions, and their objects are then freed (`git gc`) |
 | `skills/<name>/SKILL.md` | Your skills |
 | `skills-pending/` | Skill changes from a review, waiting for you |

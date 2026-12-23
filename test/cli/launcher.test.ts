@@ -75,6 +75,12 @@ describe("the launcher ignores the folder's bunfig.toml and .env", () => {
     expect(r.code, r.stderr).toBe(0);
     expect(existsSync(marker)).toBe(true);
     expect(r.stderr).toContain("--no-env-file");
+    // The command that repairs the launcher, for this OS and this checkout.
+    expect(r.stderr).toContain(
+      WINDOWS
+        ? `powershell -NoProfile -ExecutionPolicy Bypass -File "${INSTALL_PS1}" -ShimOnly`
+        : `sh '${INSTALL_SH}' --shim-only`,
+    );
   });
 
   test.skipIf(WINDOWS)("running src/cli/main.ts itself (the shebang) runs nothing of the folder", async () => {
@@ -145,6 +151,18 @@ describe("every launcher line carries the flags", () => {
     const restored = at("chcp %KARSA_CP%");
     const exit = at("exit /b %KARSA_EXIT%");
     expect([saved, utf8, run, restored, exit]).toEqual([saved, utf8, run, restored, exit].sort((a, b) => a - b));
+  });
+
+  test("install.ps1 -ShimOnly installs nothing and stops before PATH and setup", () => {
+    // Read as text: there is no Windows here.
+    const ps1 = readFileSync(INSTALL_PS1, "utf8");
+    expect(ps1).toContain("[switch]$ShimOnly");
+    const install = ps1.indexOf("install --production");
+    expect(ps1.lastIndexOf("if (-not $ShimOnly)", install)).toBeGreaterThan(0);
+    const stop = ps1.indexOf("if ($ShimOnly) { exit 0 }");
+    expect(stop).toBeGreaterThan(ps1.indexOf("WriteAllText($shShimPath"));
+    expect(stop).toBeLessThan(ps1.indexOf("OpenSubKey"));
+    expect(stop).toBeLessThan(ps1.indexOf("& karsa setup"));
   });
 
   test("the empty bunfig of the Windows shims configures nothing", () => {
@@ -255,6 +273,58 @@ esac
     expect(readFileSync(karsa, "utf8")).toContain("--no-env-file --config=/dev/null run");
     untouched();
     await expectSafeKarsa();
+  });
+
+  /** `--shim-only` with a `bun` that would fail if it were asked to install or link. */
+  async function shimOnly() {
+    await script(join(stubs, "bun"), `case "$1" in install|link) echo "must not $1" >&2; exit 1 ;; *) exec '${process.execPath}' "$@" ;; esac\n`);
+    const r = await run(["/bin/sh", join(checkout, "scripts", "install.sh"), "--shim-only"], checkout, shellEnv());
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.stdout).not.toContain("Installing");
+    expect(r.stdout).not.toContain("karsa setup");
+    return r;
+  }
+
+  test("--shim-only rewrites this checkout's old shim and nothing else", async () => {
+    await writeFile(karsa, oldShim(), { mode: 0o755 });
+    expect((await shimOnly()).stdout).toContain("Created wrapper shim");
+    expect(readFileSync(karsa, "utf8")).toContain("--no-env-file --config=/dev/null run");
+    await expectSafeKarsa();
+  });
+
+  test("--shim-only writes a shim where there is none", async () => {
+    await shimOnly();
+    await expectSafeKarsa();
+  });
+
+  test("--shim-only keeps the link of `bun link` to this checkout", async () => {
+    await symlink(entry, karsa);
+    await shimOnly();
+    expect(lstatSync(karsa).isSymbolicLink()).toBe(true);
+    untouched();
+  });
+
+  test("--shim-only leaves another checkout's `karsa` alone", async () => {
+    const other = join(root, "other", "src", "cli", "main.ts");
+    await mkdir(join(root, "other", "src", "cli"), { recursive: true });
+    await writeFile(other, "// another checkout\n");
+    const theirs = `#!/usr/bin/env sh\nexec bun run '${other}' "$@"\n`;
+    await writeFile(karsa, theirs, { mode: 0o755 });
+    await shimOnly();
+    expect(readFileSync(karsa, "utf8")).toBe(theirs);
+    await rm(karsa);
+    await symlink(other, karsa);
+    await shimOnly();
+    expect(lstatSync(karsa).isSymbolicLink()).toBe(true);
+    expect(readFileSync(other, "utf8")).toBe("// another checkout\n");
+  });
+
+  test("--shim-only knows its own checkout through a symlinked folder", async () => {
+    const alias = join(root, "alias");
+    await symlink(checkout, alias);
+    await writeFile(karsa, `#!/usr/bin/env sh\nexec bun run '${join(alias, "src", "cli", "main.ts")}' "$@"\n`, { mode: 0o755 });
+    await shimOnly();
+    expect(readFileSync(karsa, "utf8")).toContain("--no-env-file");
   });
 
   test("somebody else's `karsa` file is left alone", async () => {

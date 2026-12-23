@@ -911,3 +911,14 @@ Keputusan (supaya reviewer bisa membantahnya):
 - **Belum diverifikasi terhadap adapter asli** (semua test memakai `test/support/fake-acp-agent.ts`): nama tool di `_meta.claudeCode.toolName`, bentuk `auth/status`, resume/load, opsi model, `usage_update`/cost, MCP HTTP, dan apa yang adapter lakukan pada `session/cancel`.
 - **Belum diverifikasi terhadap `claude` asli** (semua test memakai tiruan `test/support/fake-claude.ts`): nama field input permission prompt tool (`tool_name`, `input`, `tool_use_id`, diambil dari permintaan `can_use_tool` SDK), bentuk baris stream pada versi terpasang, perilaku SIGINT, dan `claude auth status` pada versi lama. Butuh uji langsung oleh owner sebelum dianggap terbukti.
 
+## Pemilih model, `karsa` polos, dan penyegaran launcher (permintaan owner, 2026-12-23)
+
+**Selesai, diuji di Linux dengan model dan provider palsu.** `/model` memberi daftar (picker di TTY chat, daftar bernomor di tempat lain), `karsa` tanpa argumen membuka chat di terminal, dan `karsa update` menulis ulang launcher. Kode: `cli/session/model-catalog.ts`, `cli/session/model-command.ts`, `cli/frontends/chat/chat-model.ts`, `cli/store/provider-models.ts`, `cli/launcher.ts`. Test: `test/cli/model-picker.test.ts`, `launcher.test.ts`, `update.test.ts`, `cli.test.ts`.
+
+Keputusan (supaya reviewer bisa membantahnya):
+
+- Model yang baru dipakai (dari ledger biaya) hanya ditawarkan bila daftar provider tidak diketahui atau memuatnya, supaya model milik provider lama tidak muncul.
+- Model yang ada di daftar boleh dipilih tanpa `--force` walau katalog tidak mengenalnya.
+- `--shim-only` / `-ShimOnly` tidak pernah mengambil alih `karsa` milik clone lain.
+- **Belum diverifikasi:** `install.ps1 -ShimOnly` di Windows (termasuk penulisan ulang `karsa.cmd` yang sedang berjalan), dan daftar model dari provider sungguhan.
+

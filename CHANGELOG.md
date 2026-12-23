@@ -7,6 +7,25 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added — model picker, plain `karsa`, launcher refresh (owner request)
+
+- `/model` with no argument chooses from a list: a type-to-filter picker in chat on a terminal (and completions
+  after `/model `), a numbered list of at most 30 elsewhere (pipes, web, Telegram, ACP, `karsa run`). `/model <n>`
+  picks by number, `/model <text>` picks the only match or lists the matches; `/model <id>` and `--force` are as
+  before. External engines are unchanged.
+- The list: current, configured, used in the last 30 days, then the provider's `GET …/models` (cached 24h in
+  `<home>/cache/provider-models.json`, waited for ~3s, then the models.dev entries of that provider, then only
+  configured and recent). The cached models.dev catalog now keeps which provider offers what.
+- Model listing (also in `karsa setup`) no longer follows redirects, so a key cannot travel to another host.
+- `karsa` with no arguments starts the chat when stdin and stdout are terminals; piped, it prints the help.
+- `karsa update` rewrites the launcher afterwards (`install.sh --shim-only`, `install.ps1 -ShimOnly`), and when
+  there is nothing new but it was started without the launcher's flags. It only touches a launcher of the same
+  checkout. The startup warning prints the exact command for the OS.
+- An update that brings in this change is still run by the old code: run `karsa update` once more, or the printed
+  command, to get the new launcher.
+- Not tested on Windows: `install.ps1 -ShimOnly`, including the blank lines it puts in `karsa.cmd` so that
+  rewriting the running shim is harmless.
+
 ### Added — external engine "Claude (via Claude CLI)" (owner request)
 
 - `[engine] kind = "claude-cli"` / `--engine` on `chat`, `run`, `serve`, `telegram` and `acp` (off by default): the
