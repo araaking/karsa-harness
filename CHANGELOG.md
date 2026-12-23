@@ -15,6 +15,9 @@ entries are keyed by commit until the first release.
 - **HTML pages are converted in linear time** (200 KB of `<` took 13 s), and one fetch now has a total
   deadline (60 s, search 30 s), not only an idle timeout.
 - **A redirect to another host is no longer followed**, so it cannot reach a host nobody was asked about.
+- **“Allow for this session” and “Always allow” on a web call covered every host.** Both are now tied to the
+  host (`web_search`: the provider). A saved whole-tool allow for `web_fetch` or `web_search` no longer
+  applies, so it is asked again.
 - **The search key (`web.api_key_env`) no longer reaches `bash`** and other child processes.
 ### Added — diff preview, reject with a note, `apply_patch` and anchored edits (F1-01, F1-02, F2-13)
 

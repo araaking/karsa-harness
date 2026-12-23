@@ -55,7 +55,7 @@ export interface PolicyContext {
   planMode?: boolean;
   /** Approval posture: `strict`, `ask` (default), `auto-edit`, or `auto` (same as allowAll). */
   permissionMode?: PermissionMode;
-  /** Tool names granted "for this session" (in memory only). Optional: none when absent. */
+  /** What was granted "for this session" (in memory only; see `grantKey`). Optional: none when absent. */
   sessionGrants?: ReadonlySet<string>;
   /**
    * Set by the gate once this session let something write into a `.git` folder (or run `git config`).
@@ -116,6 +116,15 @@ const GIT_CONTENT_REASON = "this prints file contents and the repository tracks 
 /** `action` is the tool name when the tool gave no description; `resource` is then empty. */
 export function actionAndResource(call: ToolCallInfo): { action: string; resource: string } {
   return { action: call.describe?.action ?? call.name, resource: call.describe?.resource ?? "" };
+}
+
+/**
+ * What a "for this session" answer covers: for a web call its resource (`web_fetch`: the host), so a yes
+ * for one site never covers another; for every other tool, the tool.
+ */
+export function grantKey(call: ToolCallInfo): string {
+  const { action, resource } = actionAndResource(call);
+  return action === "web" ? `${call.name} ${resource}` : call.name;
 }
 
 /**
@@ -277,7 +286,10 @@ function matchesSaved(rule: SavedRule, call: ToolCallInfo, action: string, resou
       return !gitAllowWithheld(resource, ctx) && secretReach(resource, ctx) === undefined;
     case "tool":
       // A saved whole-tool allow must never cover bash (it would allow compound commands) or irreversible tools.
-      return rule.tool === call.name && action !== "bash" && !ctx.irreversibleTools.has(call.name);
+      // Nor a web call: its answers are kept per host (`tool_resource`).
+      return rule.tool === call.name && action !== "bash" && action !== "web" && !ctx.irreversibleTools.has(call.name);
+    case "tool_resource":
+      return rule.tool === call.name && action === "web" && rule.resource === resource && !ctx.irreversibleTools.has(call.name);
     case "tool_in_cwd": {
       // `apply_patch` judges each of its targets as a `write` or an `edit`, never a secret one.
       const patched = call.name === APPLY_PATCH && WRITE_ACTIONS.has(action);
@@ -475,7 +487,7 @@ export function decide(original: ToolCallInfo, context: PolicyContext): Decision
   }
 
   // 5. Session grants ("allow this tool for the rest of this session"). Skipped in `strict` mode.
-  if (!isStrict && ctx.sessionGrants?.has(call.name) && sessionGrantApplies(call, ctx)) {
+  if (!isStrict && ctx.sessionGrants?.has(grantKey(call)) && sessionGrantApplies(call, ctx)) {
     return { step: "session-grant", verdict: allow("session") };
   }
 
@@ -601,6 +613,7 @@ export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule 
     return prefix ? { kind: "bash_prefix", prefix: prefix.join(" ") } : null;
   }
   if (action === "read") return null;
+  if (action === "web") return resource ? { kind: "tool_resource", tool: call.name, resource } : null;
   if (call.name === APPLY_PATCH && targetIsSecret(resource, ctx.cwd, ctx.platform)) return null;
   if (action === "write" || action === "edit") return { kind: "tool_in_cwd", tool: call.name, cwd: ctx.cwd };
   return { kind: "tool", tool: call.name };

@@ -8,7 +8,7 @@ import { runCli } from "../../src/cli";
 import { secretEnvNames } from "../../src/cli/session/session-env";
 import { parseConfig } from "../../src/config";
 import type { ToolCallInfo } from "../../src/core";
-import { createGate, createMemoryRuleStore, type GateOptions } from "../../src/permissions";
+import { createFileRuleStore, createGate, createMemoryRuleStore, type GateOptions } from "../../src/permissions";
 import { createWebFetchTool } from "../../src/tools";
 import { textReply, toolCallTurn } from "../support/fake-llm";
 import { configToml, makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
@@ -111,6 +111,47 @@ describe("a host is asked about before it is fetched", () => {
     expect((await check(call("https://a.example/page"), signal)).decision).toBe("allow");
     expect((await check(call("https://b.example/page"), signal)).decision).toBe("deny");
     expect((await check(call("https://a.example.evil.test/"), signal)).decision).toBe("deny");
+  });
+
+  /** Answers every question with `answer` and records what was asked and what that answer was called. */
+  const answering = (answer: string, store = createMemoryRuleStore()) => {
+    const asked: string[] = [];
+    const check = gate({
+      mode: "interactive",
+      store,
+      ask: async (request) => {
+        asked.push(`${request.summary} -> ${request.options.find((o) => o.id === answer)?.name}`);
+        return { outcome: "selected", optionId: answer };
+      },
+    });
+    return { check, asked };
+  };
+
+  test("a session grant for one host never covers another", async () => {
+    const { check, asked } = answering("allow_session");
+    for (const url of ["https://a.example/1", "https://a.example/2", "https://b.example/", "http://a.example:8080/", "https://a.example/3"]) {
+      expect((await check(call(url), signal)).decision).toBe("allow");
+    }
+    expect(asked).toEqual([
+      "Fetch a.example -> Allow web_fetch for a.example for this session",
+      "Fetch b.example -> Allow web_fetch for b.example for this session",
+      "Fetch a.example:8080 -> Allow web_fetch for a.example:8080 for this session",
+    ]);
+  });
+
+  test("an \"always\" answer is saved for its host only, and an old whole-tool rule covers no fetch", async () => {
+    const file = join(sb.home, "permissions.json");
+    const first = answering("allow_always", createFileRuleStore(file));
+    await first.check(call("https://a.example/1"), signal);
+    expect(first.asked).toEqual(["Fetch a.example -> Always allow web_fetch for a.example in this project"]);
+
+    // A later session reads the rule back from the file.
+    const later = gate({ store: createFileRuleStore(file) });
+    expect((await later(call("https://a.example/2"), signal)).decision).toBe("allow");
+    expect((await later(call("https://b.example/"), signal)).decision).toBe("deny");
+
+    const old = gate({ store: createMemoryRuleStore([{ kind: "tool", tool: "web_fetch" }]) });
+    expect((await old(call("https://c.example/"), signal)).decision).toBe("deny");
   });
 
   test("each new host is a new question that shows the full URL", async () => {

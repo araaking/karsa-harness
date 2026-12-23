@@ -538,7 +538,7 @@ search_url = "http://localhost:8888"  # untuk searxng
 ```
 
 - `web_fetch` mengambil URL `http(s)` publik; HTML diubah jadi teks. Alamat loopback, privat, link-local, dan metadata cloud (juga bentuk IPv6, IPv4-mapped, NAT64, 6to4) ditolak setelah DNS, di setiap redirect, dan lagi saat koneksi dibuat.
-- Pengambilan halaman bertanya dan menampilkan URL penuh (periksa query-nya: URL bisa membawa data keluar). `karsa run` menolaknya tanpa `--allow web_fetch` atau aturan `[[permissions.rules]]` dengan `action = "web"`, `resource = "docs.example.com"`, `effect = "allow"` (aturan ini per host). **Batasan saat ini:** jawaban “untuk sesi ini” atau “selalu” untuk `web_fetch` berlaku untuk semua host.
+- Pengambilan halaman bertanya dan menampilkan URL penuh (periksa query-nya: URL bisa membawa data keluar). `karsa run` menolaknya tanpa `--allow web_fetch` atau aturan `[[permissions.rules]]` dengan `action = "web"`, `resource = "docs.example.com"`, `effect = "allow"` (aturan ini per host). Jawaban “untuk sesi ini” atau “selalu” juga hanya berlaku untuk host yang ditanyakan (`web_search`: untuk penyedia pencariannya).
 - Redirect ke host (atau port) lain tidak diikuti: model harus memanggil `web_fetch` lagi dengan URL baru, yang diperiksa izinnya untuk host itu.
 - Batas: isi 2 MB (hasil cari 1 MB), total 60 detik per fetch (cari 30 detik), maks. 5 redirect. Halaman yang dibentuk JavaScript hanya memberi HTML awalnya.
 - `search_url` boleh loopback atau LAN karena alamat itu dari config-mu, bukan dari model. SearXNG harus mengizinkan format `json` (`search.formats` di `settings.yml`), dan permintaan dikirim ke `/search` di akar server (SearXNG di subpath belum didukung).
@@ -1331,7 +1331,7 @@ search_url = "http://localhost:8888"  # for searxng
 ```
 
 - `web_fetch` gets a public `http(s)` URL; HTML is turned into text. Loopback, private, link-local and cloud-metadata addresses (IPv6, IPv4-mapped, NAT64 and 6to4 forms too) are refused after DNS, on every redirect and again when the connection is made.
-- A fetch asks and shows the full URL (check the query: a URL can carry data out). `karsa run` denies it without `--allow web_fetch` or a `[[permissions.rules]]` entry with `action = "web"`, `resource = "docs.example.com"`, `effect = "allow"` (such a rule is per host). **Current limit:** a “for this session” or “always” answer for `web_fetch` covers every host.
+- A fetch asks and shows the full URL (check the query: a URL can carry data out). `karsa run` denies it without `--allow web_fetch` or a `[[permissions.rules]]` entry with `action = "web"`, `resource = "docs.example.com"`, `effect = "allow"` (such a rule is per host). A “for this session” or “always” answer also covers only the host that was asked about (`web_search`: its search provider).
 - A redirect to another host (or port) is not followed: the model has to call `web_fetch` again with the new URL, which is checked for that host.
 - Limits: 2 MB per page (1 MB of search results), 60 s in total per fetch (30 s per search), at most 5 redirects. A page built by JavaScript gives only its initial HTML.
 - `search_url` may be loopback or on your LAN, because it comes from your config, not from the model. SearXNG must allow the `json` format (`search.formats` in `settings.yml`), and the request goes to `/search` at the server's root (a SearXNG under a subpath is not supported yet).

@@ -9,6 +9,7 @@ import {
   actionAndResource,
   bashEscape,
   evaluate,
+  grantKey,
   guardedWrite,
   judge,
   savedRuleFor,
@@ -74,11 +75,15 @@ function alwaysName(rule: SavedRule): string {
       return `Always allow ${rule.tool} inside this project`;
     case "tool":
       return `Always allow the tool \`${rule.tool}\` in this project`;
+    case "tool_resource":
+      return `Always allow ${rule.tool} for ${rule.resource} in this project`;
   }
 }
 
-function sessionName(tool: string): string {
-  return tool === "bash" ? "Allow all bash commands for this session" : `Allow ${tool} for this session`;
+function sessionName(call: ToolCallInfo): string {
+  if (call.name === "bash") return "Allow all bash commands for this session";
+  const { action, resource } = actionAndResource(call);
+  return action === "web" ? `Allow ${call.name} for ${resource} for this session` : `Allow ${call.name} for this session`;
 }
 
 const UNATTENDED_REASON = "needs approval, and nobody is present to give it";
@@ -271,7 +276,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     const offered: PermissionRequest["options"] = [
       { id: "allow_once", name: "Allow once", kind: "allow_once" },
       ...(toSave ? [{ id: "allow_always", name: alwaysName(toSave), kind: "allow_always" as const }] : []),
-      ...(grantable ? [{ id: "allow_session", name: sessionName(judged.call.name), kind: "allow_always" as const }] : []),
+      ...(grantable ? [{ id: "allow_session", name: sessionName(judged.call), kind: "allow_always" as const }] : []),
       { id: "reject_once", name: "Reject", kind: "reject_once" },
     ];
     // Every front end shows this request, so invisible and reordering characters are spelled out here.
@@ -298,7 +303,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
       return { decision: "deny", source: "user", reason: "the user rejected this call" };
     }
     if (chosen.id === "allow_session") {
-      if (grantable) sessionGrants.add(judged.call.name);
+      if (grantable) sessionGrants.add(grantKey(judged.call));
       return allowed(call, "user");
     }
     if (chosen.kind === "allow_always" && toSave) {
