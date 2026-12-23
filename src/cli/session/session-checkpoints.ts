@@ -3,7 +3,8 @@
 // `planUndo` to restore ONLY agent-touched files and report conflicts. The permission gate waits
 // for the start-of-turn snapshot before any non-read-only tool runs.
 
-import type { Hooks } from "../../core";
+import type { Config } from "../../config";
+import type { Agent, Hooks } from "../../core";
 import {
   createCheckpointStore,
   isRefusedCheckpointCwd,
@@ -27,6 +28,8 @@ export interface UndoOptions {
   preview?: boolean;
   /** Explicit checkpoint ref (or unique prefix) for `/rewind`. */
   ref?: string;
+  /** `turn` (default): that prompt's changes. `since`: every turn from it on (`/rewind files`). */
+  scope?: "turn" | "since";
 }
 
 export interface UndoResult {
@@ -45,6 +48,8 @@ export interface UndoResult {
   removedFiles: string[];
   /** Files changed by both the agent turn and later edits (skipped unless `force`). */
   conflicts: string[];
+  /** Files that existed before the turn without being stored (too large, ignored): left as they are. */
+  keptFiles: string[];
   /** Present when the worktree's git HEAD moved since the checkpoint was taken. */
   headMoved?: { from: string; to: string };
 }
@@ -58,7 +63,7 @@ export interface CheckpointController {
   wrapGate(gate: NonNullable<Hooks["beforeToolCall"]>, readOnlyToolNames: ReadonlySet<string>): NonNullable<Hooks["beforeToolCall"]>;
   list(): Promise<{ ref: string; label: string; time: number }[]>;
   undo(opts?: UndoOptions): Promise<UndoResult>;
-  /** For closing: drops snapshots still queued and waits for the git work that runs, but not long (a huge folder). */
+  /** For closing: waits for every snapshot taken or queued, but not long (a huge folder). */
   settle(): Promise<void>;
 }
 
@@ -133,50 +138,51 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
     );
   };
   let promptCount: number | undefined;
+  /** A start snapshot was queued and its turn has no end snapshot yet. */
+  let turnOpen = false;
   let pending: Promise<void> = Promise.resolve();
-  let closing = false;
+  /** Snapshots run one after the other. A failure warns once and never stops the session. */
+  const enqueue = (work: () => Promise<void>): void => {
+    const previous = pending;
+    pending = (async () => {
+      await previous;
+      if (store.disabled !== undefined) return;
+      try {
+        await work();
+        warnNested();
+      } catch (e) {
+        if (!warned) {
+          warned = true;
+          inputs.onWarning(`workspace checkpoints are unavailable: ${errorMessage(e)}`);
+        }
+      }
+    })();
+  };
   return {
     onPromptStart: async () => {
       const atSeq = inputs.getLogSeq?.();
-      const previous = pending;
-      pending = (async () => {
-        await previous;
-        if (closing || store.disabled !== undefined) return;
+      turnOpen = true;
+      enqueue(async () => {
+        promptCount ??= await lastPromptNumber(store);
+        promptCount++;
+        const ref = await takeCheckpoint(store, `prompt ${promptCount}`);
+        if (ref === undefined || !inputs.onCheckpointTaken) return;
         try {
-          promptCount ??= await lastPromptNumber(store);
-          promptCount++;
-          const ref = await takeCheckpoint(store, `prompt ${promptCount}`);
-          warnNested();
-          if (ref !== undefined && inputs.onCheckpointTaken) {
-            try {
-              await inputs.onCheckpointTaken(ref, atSeq);
-            } catch (e) {
-              inputs.onWarning(`could not record checkpoint in session log: ${errorMessage(e)}`);
-            }
-          }
+          await inputs.onCheckpointTaken(ref, atSeq);
         } catch (e) {
-          if (!warned) {
-            warned = true;
-            inputs.onWarning(`workspace checkpoints are unavailable: ${errorMessage(e)}`);
-          }
+          inputs.onWarning(`could not record checkpoint in session log: ${errorMessage(e)}`);
         }
-      })();
+      });
     },
     onTurnEnd: async () => {
-      const previous = pending;
-      pending = (async () => {
-        await previous;
-        if (closing || store.disabled !== undefined || promptCount === undefined) return;
-        try {
-          await takeCheckpoint(store, `after prompt ${promptCount}`);
-          warnNested();
-        } catch (e) {
-          if (!warned) {
-            warned = true;
-            inputs.onWarning(`workspace checkpoints are unavailable: ${errorMessage(e)}`);
-          }
-        }
-      })();
+      // A prompt refused before its start snapshot (spend cap) has no end to take either.
+      if (!turnOpen) return;
+      turnOpen = false;
+      // What is written after this moment may be the user's, whenever the snapshot reads it.
+      const endedAt = Date.now();
+      enqueue(async () => {
+        if (promptCount !== undefined) await takeCheckpoint(store, `after prompt ${promptCount}`, { cutoffMs: endedAt });
+      });
     },
     wrapGate: (gate, readOnlyToolNames) => async (call, signal) => {
       if (!readOnlyToolNames.has(call.name)) {
@@ -185,10 +191,7 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
       }
       return gate(call, signal);
     },
-    settle: () => {
-      closing = true;
-      return untilAborted(pending.then(() => repoIdle(store)), AbortSignal.timeout(SETTLE_MS));
-    },
+    settle: () => untilAborted(pending.then(() => repoIdle(store)), AbortSignal.timeout(SETTLE_MS)),
     async list() {
       await pending;
       if (store.disabled !== undefined) return [];
@@ -205,12 +208,13 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
         if (matches.length > 1) throw new Error(`checkpoint prefix "${opts.ref}" is ambiguous`);
         target = matches[0]!;
       } else {
-        target = await undoTarget(store);
+        target = await undoTarget(store, { mode: opts.mode ?? "safe" });
       }
       if (!target) throw new Error("no earlier checkpoint to undo to");
       const r = await restoreCheckpointPlanned(store, target, {
         mode: opts.mode ?? "safe",
         preview: opts.preview === true,
+        ...(opts.scope !== undefined ? { scope: opts.scope } : {}),
       });
       if (r.applied && r.ignoredNotRestored > 0) {
         inputs.onWarning(
@@ -228,6 +232,7 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
         restoredFiles: r.restoredFiles,
         removedFiles: r.removedFiles,
         conflicts: r.conflicts,
+        keptFiles: r.keptFiles,
         ...(r.headMoved !== undefined ? { headMoved: r.headMoved } : {}),
       };
     },
@@ -241,4 +246,38 @@ export function checkpointsOffError(disabledByEnv: boolean): Error {
       ? "workspace checkpoints are disabled (KARSA_NO_CHECKPOINTS=1)"
       : "workspace checkpoints are not enabled for this session",
   );
+}
+
+export interface SessionCheckpointInputs {
+  config: Pick<Config, "checkpoints">;
+  env: Env;
+  home: string;
+  sessionId: string;
+  cwd: string;
+  /** Front-end of the session (`chat`, `run`, `web`, `telegram`, `acp`), checked against `[checkpoints] surfaces`. */
+  surface: string;
+  /** The front-end asks for checkpoints whatever the config says (chat). */
+  forced: boolean;
+  /** The session's agent, once built: its log links each checkpoint to a conversation position. */
+  agent: () => Agent | undefined;
+  onWarning: (message: string) => void;
+}
+
+/** The checkpoint controller of a session, or `undefined` when this surface takes none. */
+export function createSessionCheckpoints(i: SessionCheckpointInputs): CheckpointController | undefined {
+  const enabled = i.forced || i.config.checkpoints?.surfaces.includes(i.surface) === true;
+  if (!enabled || i.env.KARSA_NO_CHECKPOINTS === "1") return undefined;
+  const maxUntrackedMb = i.config.checkpoints?.maxUntrackedMb;
+  return createCheckpointController({
+    home: i.home,
+    sessionId: i.sessionId,
+    cwd: i.cwd,
+    env: i.env,
+    onWarning: i.onWarning,
+    ...(maxUntrackedMb !== undefined ? { maxUntrackedMb } : {}),
+    getLogSeq: () => i.agent()?.logSeq ?? 0,
+    onCheckpointTaken: async (ref, atSeq) => {
+      await i.agent()?.recordCheckpoint(ref, atSeq);
+    },
+  });
 }

@@ -40,7 +40,7 @@ exec "${Bun.which("git")}" "$@"
 }
 
 /** `karsa chat` on a fake raw terminal, with signals the test can send. */
-async function startChat(turns: Parameters<typeof makeHarness>[1] & object) {
+async function startChat(turns: Parameters<typeof makeHarness>[1] & object, args: string[] = []) {
   const tty = fakeTty(100);
   const h = makeHarness(sb, { ...turns, stdin: tty.stdin });
   h.deps.stdout = tty.stdout;
@@ -49,7 +49,7 @@ async function startChat(turns: Parameters<typeof makeHarness>[1] & object) {
     handlers.add(handler);
     return () => handlers.delete(handler);
   };
-  const done = runCli(["chat"], h.deps);
+  const done = runCli(["chat", ...args], h.deps);
   const seen = (text: string) => waitFor(() => tty.text().includes(text), text);
   const signal = (name: NodeJS.Signals) => [...handlers].forEach((handler) => handler(name));
   return { tty, h, done, seen, signal, handlers };
@@ -166,19 +166,40 @@ describe.skipIf(process.platform === "win32")("karsa chat: Ctrl+C during a slash
   }, 20_000);
 
   test("/undo is not left half-done, and Ctrl+C does not leave the chat", async () => {
-    const git = await slowGit("read-tree");
-    const chat = await afterOnePrompt(git.env);
-    // The snapshot of the prompt runs in the background: wait for it before changing the folder.
-    chat.tty.stdin.write("/checkpoints\r");
-    await composerAfter(chat, "prompt 1");
+    // Only the restore step of /undo reads a blob from the shadow repo: hold it there.
+    const git = await slowGit("cat-file blob");
+    await Bun.write(join(sb.cwd, "base.txt"), "before\n");
+    const call = (id: string, name: string, args: unknown) => toolCallTurn([{ id, name, args }]);
+    const chat = await startChat(
+      {
+        turns: [
+          call("r1", "read", { path: "base.txt" }),
+          call("w1", "write", { path: "base.txt", content: "changed by the agent\n" }),
+          call("w2", "write", { path: "added.txt", content: "made by the agent\n" }),
+          textReply("first-reply"),
+        ],
+        env: git.env,
+      },
+      ["--allow", "write"],
+    );
+    await chat.seen("Ask anything");
     chat.tty.clear();
-    await Bun.write(join(sb.cwd, "added.txt"), "after the prompt");
+    chat.tty.stdin.write("hello\r");
+    await waitFor(() => chat.tty.text().split("first-reply")[1]?.includes("Ask anything") === true, "the next composer");
+    const composerAfter = (mark: string) =>
+      waitFor(() => chat.tty.text().split(mark)[1]?.includes("Ask anything") === true, `the composer after ${mark}`);
+    chat.tty.clear();
+    // The snapshots of the prompt run in the background: wait for them.
+    chat.tty.stdin.write("/checkpoints\r");
+    await composerAfter("prompt 1");
+    chat.tty.clear();
     chat.tty.stdin.write("/undo\r");
-    await waitFor(git.waiting, "git read-tree");
+    await waitFor(git.waiting, "git cat-file");
     chat.signal("SIGINT");
     await git.release();
-    await composerAfter(chat, "Undid to checkpoint");
+    await composerAfter("Undid to checkpoint");
     expect(existsSync(join(sb.cwd, "added.txt"))).toBe(false);
+    expect(await Bun.file(join(sb.cwd, "base.txt")).text()).toBe("before\n");
     chat.tty.stdin.write("/exit\r");
     expect(await chat.done).toBe(0);
   }, 20_000);

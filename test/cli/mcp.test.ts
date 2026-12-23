@@ -1,7 +1,7 @@
 // `karsa mcp`: the backup before a change, secrets on the command line, and `env:NAME` values.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../../src/cli/cli";
 import { loadConfiguredMcpServers } from "../../src/cli/session/mcp-config";
@@ -116,5 +116,19 @@ describe("karsa mcp add never drops an option or a server silently (BUG-70)", ()
     expect(h.out.text()).toContain('MCP server "docs" already exists');
     expect(h.out.text()).toContain("/mcp add takes no options");
     expect(text()).toBe(before);
+  });
+});
+
+describe("comments in config.toml (F1-21)", () => {
+  test("two edits in a row keep the original comments in a dated backup, and say where", async () => {
+    const original = `# my own notes, keep me\n${readFileSync(configFile(), "utf8")}`;
+    writeFileSync(configFile(), original);
+    const first = await mcp("add", "docs", "--", "docs-server");
+    expect(first.code).toBe(0);
+    const [, backup] = /saved as (\S+\.bak\.\S+) /.exec(first.err) ?? [];
+    expect(backup).toBeDefined();
+    const second = await mcp("remove", "docs");
+    expect(second.err).not.toContain("saved as"); // the rewritten file has no comments left to lose
+    expect(readFileSync(backup!, "utf8")).toBe(original);
   });
 });

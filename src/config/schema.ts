@@ -1,5 +1,7 @@
 // The shape of `config.toml`, its allowed values and its defaults.
 
+import type { ActiveHours } from "../shared/schedule";
+
 export type LlmProviderName = "openai-compat" | "anthropic";
 
 export const LLM_PROVIDERS: readonly LlmProviderName[] = ["openai-compat", "anthropic"];
@@ -277,11 +279,17 @@ export interface ScheduleJobConfig {
   id: string;
   when: string;
   prompt: string;
+  /** Local hours the job may run in; absent uses `[schedule] active_hours`. */
+  activeHours?: ActiveHours;
 }
 
 export interface ScheduleConfig {
   enabled: boolean;
   maxRunsPerDay: number;
+  /** How often `<home>/HEARTBEAT.md` runs (`30m`, `2h`; `off` never). */
+  heartbeatEvery: string;
+  /** Local hours the heartbeat and jobs may run in; absent: any time. */
+  activeHours?: ActiveHours;
   jobs: ScheduleJobConfig[];
 }
 
@@ -506,7 +514,7 @@ export const DEFAULT_WEB: WebConfig = { enabled: false, maxChars: 20_000, search
 
 export const DEFAULT_EDIT: EditConfig = { anchors: false, patchModels: [] };
 
-export const DEFAULT_SCHEDULE: ScheduleConfig = { enabled: false, maxRunsPerDay: 24, jobs: [] };
+export const DEFAULT_SCHEDULE: ScheduleConfig = { enabled: false, maxRunsPerDay: 24, heartbeatEvery: "30m", jobs: [] };
 
 export type SettingType = "string" | "boolean" | "number" | "strings" | "table" | "cwd";
 

@@ -75,10 +75,17 @@ $cmdBun = $bunPath.Replace("%", $percent)
 $cmdEntry = $entry.Replace("%", $percent)
 $cmdNoConfig = $noConfig.Replace("%", $percent)
 $invoke = if ($useCall) { "call `"$cmdBun`"" } else { "`"$cmdBun`"" }
+# The shim switches the console to UTF-8 (paths may hold non-ASCII characters) and puts the user's
+# code page back afterwards, keeping karsa's exit code.
 $shim = @(
   "@echo off"
+  "setlocal"
+  "for /f `"tokens=2 delims=:.`" %%a in ('chcp') do for %%b in (%%a) do set `"KARSA_CP=%%b`""
   "chcp 65001 >nul"
   "$invoke --no-env-file `"--config=$cmdNoConfig`" run `"$cmdEntry`" %*"
+  "set `"KARSA_EXIT=%ERRORLEVEL%`""
+  "if defined KARSA_CP chcp %KARSA_CP% >nul"
+  "exit /b %KARSA_EXIT%"
 ) -join "`r`n"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($shimPath, $shim + "`r`n", $utf8NoBom)

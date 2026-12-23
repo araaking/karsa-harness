@@ -1,14 +1,18 @@
-// Offline replay and live evaluation runner (F2-01 / E6.2).
-// Runs every eval case inside an isolated temporary copy of its fixture with a temporary home.
+// Offline replay and live evaluation runner (F2-01 / E6.2). Every case runs in a temporary copy of its
+// fixture, with a temporary HOME, a filtered environment and the permission gate: only reads, edits
+// inside that copy, and what the case's `allow` list names. An eval folder is code: run only your own.
 
 import { execFile } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
-import { Agent, createMemorySink, replaySession, type StreamEvent } from "../../core";
-import type { LlmClient } from "../../llm";
+import { Agent, createMemorySink, replaySession, type Hooks, type StreamEvent, type Tool } from "../../core";
+import { costOf as builtInCostOf, type LlmClient } from "../../llm";
+import { createGate, createMemoryRuleStore } from "../../permissions";
 import { createTools } from "../../tools";
+import type { Usage } from "../../llm";
+import type { SpendMeter } from "../store/spend";
 
 const exec = promisify(execFile);
 
@@ -25,6 +29,8 @@ export interface EvalCase {
   fixture?: string;
   /** Session JSONL recording replayed as scripted assistant turns when running `--replay`. */
   recording?: string;
+  /** Extra tool names or bash command prefixes allowed for this case, as `--allow` takes them. */
+  allow?: string[];
   checks: EvalCheck[];
 }
 
@@ -38,13 +44,13 @@ export interface EvalCaseResult {
 }
 
 /** Builds a deterministic offline `LlmClient` from assistant messages inside a recorded session JSONL. */
-function makeReplayClient(recordingPath: string): LlmClient {
+function makeReplayClient(recordingPath: string): { llm: LlmClient; model: string } {
   const raw = readFileSync(recordingPath, "utf8");
   const parsed = replaySession(raw);
   if (!parsed.ok) throw new Error(`Invalid recording ${recordingPath}: ${parsed.error}`);
   const turns = parsed.replay.messages.filter((m) => m.role === "assistant");
   let idx = 0;
-  return {
+  const llm: LlmClient = {
     async *stream(): AsyncIterable<StreamEvent> {
       const msg = turns[idx++];
       if (!msg || msg.role !== "assistant") {
@@ -73,6 +79,50 @@ function makeReplayClient(recordingPath: string): LlmClient {
       };
     },
   };
+  return { llm, model: parsed.replay.header.model };
+}
+
+/** The only variables a case's commands inherit: enough to find programs, nothing that holds a key. */
+const INHERITED_ENV = new Set(["PATH", "PATHEXT", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "SHELL", "COMSPEC", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"]);
+
+function isolatedEnv(env: Readonly<Record<string, string | undefined>>, home: string, temp: string): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [name, value] of Object.entries(env)) if (INHERITED_ENV.has(name.toUpperCase())) out[name] = value;
+  return {
+    ...out,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: join(home, ".config"),
+    KARSA_HOME: join(home, ".karsa"),
+    TMPDIR: temp,
+    TMP: temp,
+    TEMP: temp,
+  };
+}
+
+/** The normal gate, unattended: reads and edits inside the copy, plus the case's own `allow`. */
+function evalGate(
+  cwd: string,
+  tools: readonly Tool[],
+  allow: readonly string[],
+  checkEstop: EvalSuiteOptions["checkEstop"],
+): NonNullable<Hooks["beforeToolCall"]> {
+  return createGate({
+    cwd,
+    mode: "unattended",
+    rules: [],
+    allow: [...allow],
+    allowAll: false,
+    store: createMemoryRuleStore(),
+    irreversibleTools: new Set(tools.filter((t) => t.irreversible).map((t) => t.name)),
+    defaultAllowTools: new Set(["todo"]),
+    knownTools: new Set(tools.map((t) => t.name)),
+    readOnlyTools: new Set(tools.filter((t) => t.readOnly === true).map((t) => t.name)),
+    getPermissionMode: () => "auto-edit",
+    folderTrusted: false,
+    diffPreview: false,
+    ...(checkEstop ? { checkEstop } : {}),
+  }) as NonNullable<Hooks["beforeToolCall"]>;
 }
 
 export function loadEvalCases(dir: string): EvalCase[] {
@@ -82,6 +132,9 @@ export function loadEvalCases(dir: string): EvalCase[] {
     if (!raw.id || !raw.prompt || !Array.isArray(raw.checks)) {
       throw new Error(`Invalid eval case file ${name}: requires id, prompt, and checks[].`);
     }
+    if (raw.allow !== undefined && !(Array.isArray(raw.allow) && raw.allow.every((a) => typeof a === "string"))) {
+      throw new Error(`Invalid eval case file ${name}: "allow" must be a list of tool names or bash prefixes.`);
+    }
     return {
       ...raw,
       ...(raw.fixture ? { fixture: resolve(dir, raw.fixture) } : {}),
@@ -90,12 +143,21 @@ export function loadEvalCases(dir: string): EvalCase[] {
   });
 }
 
-async function runChecks(checks: readonly EvalCheck[], workDir: string, calledTools: ReadonlySet<string>, turns: number, costUsd: number | undefined): Promise<string[]> {
+async function runChecks(
+  checks: readonly EvalCheck[],
+  workDir: string,
+  env: Record<string, string | undefined>,
+  calledTools: ReadonlySet<string>,
+  turns: number,
+  costUsd: number | undefined,
+): Promise<string[]> {
   const failed: string[] = [];
   for (const check of checks) {
     if (check.kind === "file_contains") {
-      const target = join(workDir, check.path);
-      if (!existsSync(target) || !readFileSync(target, "utf8").includes(check.text)) {
+      const target = resolve(workDir, check.path);
+      const rel = relative(workDir, target);
+      const inside = rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+      if (!inside || !existsSync(target) || !readFileSync(target, "utf8").includes(check.text)) {
         failed.push(`file_contains failed: ${check.path} does not contain "${check.text}"`);
       }
     } else if (check.kind === "command_exit") {
@@ -105,7 +167,7 @@ async function runChecks(checks: readonly EvalCheck[], workDir: string, calledTo
         continue;
       }
       try {
-        await exec(cmd, check.argv.slice(1), { cwd: workDir, timeout: 30_000 });
+        await exec(cmd, check.argv.slice(1), { cwd: workDir, env, timeout: 30_000 });
         if (check.code !== 0) failed.push(`command_exit failed: expected ${check.code}, got 0`);
       } catch (e) {
         const code = (e as { code?: number }).code ?? 1;
@@ -116,66 +178,96 @@ async function runChecks(checks: readonly EvalCheck[], workDir: string, calledTo
     } else if (check.kind === "max_turns") {
       if (turns > check.n) failed.push(`max_turns failed: ${turns} > ${check.n}`);
     } else if (check.kind === "max_cost_usd") {
-      if (costUsd !== undefined && costUsd > check.n) failed.push(`max_cost_usd failed: ${costUsd} > ${check.n}`);
+      if (costUsd === undefined) failed.push("max_cost_usd failed: the cost of this run is unknown");
+      else if (costUsd > check.n) failed.push(`max_cost_usd failed: ${costUsd} > ${check.n}`);
     }
   }
   return failed;
 }
 
-export async function runEvalSuite(opts: {
+export interface EvalSuiteOptions {
   dir: string;
   mode: "replay" | "live";
   liveClient?: LlmClient;
   model?: string;
+  /** Per trial: the run stops at the first model call that would follow it. */
   maxCostUsd?: number;
   trials?: number;
-}): Promise<EvalCaseResult[]> {
+  /** Prices a call (config `[pricing]` and the built-in tables). Default: the built-in tables. */
+  costOf?: (model: string, usage: Usage) => number | undefined;
+  /** The environment the cases' commands start from (only a few variables are passed on). */
+  env?: Readonly<Record<string, string | undefined>>;
+  /** The user's emergency stop. */
+  checkEstop?: (call: { name: string; describe?: { action?: string } }) => string | undefined;
+  /** Spend caps and ledger around the model calls (`--live`). */
+  spend?: SpendMeter;
+}
+
+export async function runEvalSuite(opts: EvalSuiteOptions): Promise<EvalCaseResult[]> {
   if (opts.mode === "live" && (opts.maxCostUsd === undefined || opts.maxCostUsd <= 0)) {
     throw new Error("--live eval requires a positive cost cap (--max-cost-usd or [limits] max_cost_usd).");
   }
+  const costOf = opts.costOf ?? ((model: string, usage: Usage) => builtInCostOf(model, usage));
   const cases = loadEvalCases(opts.dir);
   const trials = opts.mode === "live" ? Math.max(1, opts.trials ?? 1) : 1;
   const results: EvalCaseResult[] = [];
 
   for (const c of cases) {
     for (let t = 0; t < trials; t++) {
-      const workDir = mkdtempSync(join(tmpdir(), `karsa-eval-${c.id}-`));
-      const outputsDir = join(workDir, ".karsa-eval-outputs");
+      const base = mkdtempSync(join(tmpdir(), `karsa-eval-${c.id.replace(/[^A-Za-z0-9_-]/g, "_")}-`));
       try {
-        if (c.fixture && existsSync(c.fixture)) {
-          cpSync(c.fixture, workDir, { recursive: true });
+        const workDir = join(base, "work");
+        const home = join(base, "home");
+        const temp = join(base, "tmp");
+        for (const dir of [workDir, home, temp]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+        if (c.fixture && existsSync(c.fixture)) cpSync(c.fixture, workDir, { recursive: true });
+        let llm: LlmClient;
+        let model = opts.model;
+        if (opts.mode === "replay") {
+          if (!c.recording) throw new Error(`Eval case "${c.id}" has no recording for --replay mode.`);
+          const replay = makeReplayClient(c.recording);
+          llm = replay.llm;
+          model ??= replay.model;
+        } else {
+          llm = opts.liveClient!;
         }
-        const llm =
-          opts.mode === "replay"
-            ? c.recording
-              ? makeReplayClient(c.recording)
-              : (() => {
-                  throw new Error(`Eval case "${c.id}" has no recording for --replay mode.`);
-                })()
-            : opts.liveClient!;
-        const tools = createTools({ cwd: workDir, outputsDir });
+        model ??= "eval-model";
+        const env = isolatedEnv(opts.env ?? process.env, home, temp);
+        const tools = createTools({ cwd: workDir, outputsDir: join(base, "outputs"), baseEnv: env });
         const called = new Set<string>();
         let turns = 0;
+        let ledger: ReturnType<SpendMeter["follow"]> | undefined;
         const agent = new Agent({
           llm,
-          model: opts.model ?? "eval-model",
+          model,
           system: "Complete the task using the available tools.",
           tools,
           sessionId: `eval-${c.id}-${t}`,
           cwd: workDir,
           sink: createMemorySink(),
+          costOf,
           limits: { maxTurns: 20, ...(opts.maxCostUsd !== undefined ? { maxCostUsd: opts.maxCostUsd } : {}) },
           hooks: {
-            beforeToolCall: async () => ({ decision: "allow", source: "rule" }),
+            beforeToolCall: evalGate(workDir, tools, c.allow ?? [], opts.checkEstop),
+            ...(opts.spend
+              ? {
+                  spendCheck: async () => {
+                    const check = await opts.spend!.load(model);
+                    return check && (() => check(ledger?.pending() ?? 0));
+                  },
+                }
+              : {}),
           },
         });
+        ledger = opts.spend?.follow(agent, "prompt");
         agent.subscribe((ev) => {
           if (ev.type === "turn_start") turns++;
           if (ev.type === "tool_execution_start") called.add(ev.toolName);
         });
         const res = await agent.prompt(c.prompt);
+        await ledger?.flush();
         await agent.close();
-        const failedChecks = await runChecks(c.checks, workDir, called, turns, agent.cost);
+        const failedChecks = await runChecks(c.checks, workDir, env, called, turns, agent.cost);
         results.push({
           id: trials > 1 ? `${c.id}#${t + 1}` : c.id,
           passed: failedChecks.length === 0 && res.stopReason !== "error",
@@ -185,7 +277,7 @@ export async function runEvalSuite(opts: {
           failedChecks,
         });
       } finally {
-        rmSync(workDir, { recursive: true, force: true });
+        rmSync(base, { recursive: true, force: true });
       }
     }
   }

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, stat, truncate, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { pruneSpillOutputs } from "../../src/cli/store/session-retention";
 import { sessionDir, sessionLogPath } from "../../src/config";
 import { describeCoverage, searchStoredSessionsDetailed } from "../../src/cli/commands/sessions";
 import { join } from "node:path";
@@ -321,5 +323,102 @@ describe("sessions output is cleaned (BUG-65)", () => {
       expect(out).toContain("title");
       expect(out.replaceAll("\n", "")).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
     }
+  });
+});
+
+describe("session retention and spill cap (F1-18)", () => {
+  const DAY = 86_400_000;
+
+  /** A stored session folder whose log is `daysOld` days old. */
+  async function stored(id: string, daysOld: number, opts: { lockedBy?: number } = {}): Promise<string> {
+    const dir = sessionDir(sb.home, sb.cwd, id, Date.UTC(2026, 11, 9) - daysOld * DAY);
+    await mkdir(dir, { recursive: true });
+    await writeFile(sessionLogPath(dir), "{}\n");
+    if (opts.lockedBy !== undefined) await writeFile(`${sessionLogPath(dir)}.lock`, `${opts.lockedBy}\n`);
+    const when = new Date(Date.UTC(2026, 11, 9) - daysOld * DAY);
+    await utimes(sessionLogPath(dir), when, when);
+    return dir;
+  }
+
+  async function prune(...args: string[]): Promise<string> {
+    const h = makeHarness(sb, {});
+    h.deps.now = () => Date.UTC(2026, 11, 9);
+    expect(await runCli(["sessions", "prune", ...args], h.deps)).toBe(0);
+    return h.out.text();
+  }
+
+  test("prune: --dry-run removes nothing; then only old, unlocked sessions go, and no symlink is followed", async () => {
+    const old = await stored("old00001", 40);
+    const fresh = await stored("new00001", 2);
+    const locked = await stored("lock0001", 40, { lockedBy: process.pid });
+    const outside = join(sb.root, "outside");
+    await mkdir(outside);
+    await writeFile(join(outside, "keep.txt"), "keep");
+    await symlink(outside, join(old, "outputs"));
+    expect(await prune("--older-than", "30d", "--dry-run")).toContain("Would remove 1 session(s)");
+    expect(existsSync(old)).toBe(true);
+    const out = await prune("--older-than", "30d");
+    expect(out).toContain("Removed 1 session(s)");
+    expect(out).toContain("skipped 1 active/locked");
+    expect([old, fresh, locked].map((d) => existsSync(d))).toEqual([false, true, true]);
+    expect(await readFile(join(outside, "keep.txt"), "utf8")).toBe("keep");
+  });
+
+  test.each([
+    ["0 (the default)", "", true],
+    ["30", "[sessions]\nretention_days = 30\n", false],
+  ])("[sessions] retention_days = %s", async (_name, extra, kept) => {
+    await writeTestConfig(sb, { extra });
+    const old = await stored("old00001", 40);
+    const locked = await stored("lock0001", 40, { lockedBy: process.pid });
+    const h = makeHarness(sb, { turns: [textReply("hi")], stdin: scriptedStdin(["hello", "/exit"]) });
+    h.deps.now = () => Date.UTC(2026, 11, 9);
+    expect(await runCli(["chat"], h.deps)).toBe(0);
+    expect(existsSync(old)).toBe(kept);
+    expect(existsSync(locked)).toBe(true);
+    if (!kept) expect(h.err.text()).toMatch(/removed 1 session.*older than 30 days/i);
+  });
+
+  test("the spill cap is applied during the session, keeping the newest output", async () => {
+    await writeTestConfig(sb, { extra: "[sessions]\nmax_spill_mb = 1\n" });
+    const chunk = (id: string, n: number) => toolCallTurn([{ id, name: "bash", args: { command: `head -c ${n} /dev/zero | tr '\\0' ${id}` } }]);
+    let seen: string[] = [];
+    const outputs = async () => {
+      const root = join(sb.home, "sessions");
+      const [project] = await readdir(root);
+      const [session] = await readdir(join(root, project!));
+      return (await readdir(join(root, project!, session!, "outputs"))).sort();
+    };
+    const h = makeHarness(sb, {
+      turns: [
+        chunk("a", 600_000),
+        chunk("b", 600_000),
+        async function* () {
+          seen = await outputs();
+          yield* textReply("done");
+        },
+      ],
+      stdin: scriptedStdin(["go", "/exit"]),
+    });
+    expect(await runCli(["chat", "--allow", "bash"], h.deps)).toBe(0);
+    expect(seen).toEqual(["b.txt"]);
+  });
+
+  test("a symlinked outputs/ folder is never pruned, and the newest file is kept even over the cap", async () => {
+    const outside = join(sb.root, "precious");
+    await mkdir(outside);
+    await writeFile(join(outside, "x.txt"), "x".repeat(100));
+    const link = join(sb.root, "outputs-link");
+    await symlink(outside, link);
+    expect(pruneSpillOutputs(link, 1).removed).toBe(0);
+    expect(existsSync(join(outside, "x.txt"))).toBe(true);
+
+    const dir = join(sb.root, "outputs");
+    await mkdir(dir);
+    await writeFile(join(dir, "older.txt"), "o".repeat(100));
+    await utimes(join(dir, "older.txt"), new Date(1000), new Date(1000));
+    await writeFile(join(dir, "newest.txt"), "n".repeat(100));
+    expect(pruneSpillOutputs(dir, 10).removed).toBe(1);
+    expect(await readdir(dir)).toEqual(["newest.txt"]);
   });
 });

@@ -8,7 +8,7 @@ import { explainStop } from "../../ui/render";
 import type { Dispatched } from "../../session/session-host";
 import { looksLikePath } from "../../store/session-store";
 import { createAccessControl } from "./telegram-access";
-import { listPairing, requestPairingCode } from "../../store/pairing-store";
+import { listPairing, PAIRING_TTL_MS, requestPairingCode } from "../../store/pairing-store";
 import { writeEstopState } from "../../store/estop-store";
 import { sendTelegramText, sleep, type TelegramApiLike } from "./telegram-api";
 import { startProgress, type ProgressSource } from "./telegram-progress";
@@ -110,6 +110,17 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
     ...(opts.pairing ? { extraAllowedChatIds: () => listPairing(opts.home).approvedChatIds } : {}),
     now: opts.now ?? Date.now,
   });
+  /** When each chat was last answered about pairing: at most once per code lifetime. */
+  const pairingTold = new Map<number, number>();
+  const pairingDue = (chatId: number): boolean => {
+    const now = (opts.now ?? Date.now)();
+    const last = pairingTold.get(chatId);
+    if (last !== undefined && now - last < PAIRING_TTL_MS) return false;
+    pairingTold.delete(chatId);
+    pairingTold.set(chatId, now);
+    if (pairingTold.size > 1000) pairingTold.delete(pairingTold.keys().next().value!);
+    return true;
+  };
   const report = (m: string): void => {
     try {
       opts.onError?.(m);
@@ -310,7 +321,8 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
     const { allowed, reply } = access({ chatId, chatType, userId }, text !== "");
     if (!allowed) {
       if (opts.pairing && chatType === "private" && text !== "") {
-        const pair = requestPairingCode(opts.home, chatId, userId);
+        if (!pairingDue(chatId)) return;
+        const pair = requestPairingCode(opts.home, chatId, userId, (opts.now ?? Date.now)());
         if (pair.ok) {
           await say(chatId, `Pairing code: ${pair.code} (valid 10 minutes). Ask the owner to run \`karsa telegram pair approve ${pair.code}\` locally.`);
         } else {

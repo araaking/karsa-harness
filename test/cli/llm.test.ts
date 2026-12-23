@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { buildLlmClient, priceOverrides } from "../../src/cli/session/llm";
-import type { LlmConfig } from "../../src/config";
+import { buildLlmChain } from "../../src/cli/session/session-llm";
+import type { Config, LlmConfig } from "../../src/config";
 import { costOf } from "../../src/llm";
+import type { LlmRequest } from "../../src/llm/types";
+import { textReply } from "../support/fake-llm";
 import { REQUEST, collect, fakeFetch, fixtureResponse } from "../llm/helpers";
 
 describe("buildLlmClient: option mapping", () => {
@@ -74,5 +77,42 @@ describe("priceOverrides", () => {
     expect(costOf("my-local", { ...u, cacheRead: 0 })).toBeUndefined();
     expect(costOf("my-local", { ...u, cacheRead: 0 }, overrides)).toBe(6);
     expect(costOf("claude-sonnet-5-5", u, overrides)).toBe(201);
+  });
+});
+
+describe("fallback entries keep their own limits (F1-13 / IMP-07)", () => {
+  test("a fallback on another model never gets the primary's max_tokens or effort", async () => {
+    const config = {
+      llm: {
+        provider: "openai-compat",
+        model: "primary",
+        baseUrl: "http://localhost:1/v1",
+        apiKeyEnv: "",
+        maxTokens: 5000,
+        effort: "high",
+        fallbacks: [{ provider: "openai-compat", model: "backup", baseUrl: "http://localhost:1/v1", maxTokens: 300 }],
+      },
+    } as unknown as Config;
+    const seen: LlmRequest[] = [];
+    const chain = buildLlmChain({
+      config,
+      apiKey: "",
+      onWarning: () => {},
+      deps: {
+        env: {},
+        createLlmClient: (llm) => ({
+          async *stream(request) {
+            seen.push(request);
+            if (llm.model === "primary") yield { type: "error" as const, error: "overloaded", kind: "overloaded" as const };
+            else yield* textReply("from backup");
+          },
+        }),
+      },
+    });
+    await collect(chain.llm, { ...REQUEST, model: "primary", maxTokens: 5000, effort: "high" });
+    expect(seen.map((r) => [r.model, r.maxTokens, r.effort])).toEqual([
+      ["primary", 5000, "high"],
+      ["backup", 300, undefined],
+    ]);
   });
 });

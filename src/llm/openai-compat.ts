@@ -42,6 +42,8 @@ export interface OpenAiCompatOptions extends TimeoutOptions {
   sleep?: SleepFn;
   /** Extra request headers; they win over the defaults. */
   headers?: Record<string, string>;
+  /** Told once when the server refused a parameter and it was dropped. */
+  onNotice?: (message: string) => void;
   /** Name of the output-limit field. Default `max_tokens` (most compatible servers); OpenAI's newer models want `max_completion_tokens`. */
   maxTokensParam?: "max_tokens" | "max_completion_tokens";
 }
@@ -273,6 +275,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
         ) {
           droppedEffort = true;
           effortUnsupported = true;
+          options.onNotice?.(`The server refused reasoning_effort for model ${request.model}; it is left out for the rest of this session.`);
           delete body.reasoning_effort;
           payload = JSON.stringify(body);
           break;

@@ -74,6 +74,8 @@ export interface EntryDataMap {
   "checkpoint/taken": { ref: string; atSeq: number };
   /** Append-only conversation rewind marker (F2-03 `/rewind`). */
   "conversation/rewind": { toSeq: number };
+  /** `/rewind redo`: what the last rewind (to `toSeq`) dropped is back. */
+  "conversation/redo": { toSeq: number };
 }
 
 /** Outcome of one background review run. */

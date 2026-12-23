@@ -53,6 +53,23 @@ export function buildVariantLlmConfig(
   return out;
 }
 
+/** The request carries the main model's max_tokens and effort: another model gets its own, or none. */
+function withOwnLimits(client: LlmClient, llm: Config["llm"]): LlmClient {
+  return {
+    stream(request, signal) {
+      const { maxTokens: _maxTokens, effort: _effort, ...rest } = request;
+      return client.stream(
+        {
+          ...rest,
+          ...(llm.maxTokens !== undefined ? { maxTokens: llm.maxTokens } : {}),
+          ...(llm.effort !== undefined ? { effort: llm.effort } : {}),
+        },
+        signal,
+      );
+    },
+  };
+}
+
 export interface LlmChainInputs {
   config: Config;
   deps: Pick<CliDeps, "env" | "createLlmClient">;
@@ -91,6 +108,7 @@ export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
     ...(sessionId !== undefined ? { sessionId } : {}),
     env: deps.env,
     ...(redact ? { redact } : {}),
+    onNotice: onWarning,
   };
   const buildClient =
     deps.createLlmClient ??
@@ -105,21 +123,18 @@ export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
         onWarning(`fallback ${fb.provider}/${fb.model} skipped: environment variable ${keyEnv} is not set`);
         continue;
       }
-      fallbackEntries.push({
-        client: buildClient(
-          buildVariantLlmConfig(config.llm, {
-            provider: fb.provider,
-            model: fb.model,
-            apiKeyEnv: keyEnv,
-            ...(fb.baseUrl !== undefined ? { baseUrl: fb.baseUrl } : {}),
-            ...(fb.maxTokens !== undefined ? { maxTokens: fb.maxTokens } : {}),
-            ...(fb.maxTokensParam !== undefined ? { maxTokensParam: fb.maxTokensParam } : {}),
-            ...(fb.effort !== undefined ? { effort: fb.effort } : {}),
-          }),
-          key,
-        ),
+      const variant = buildVariantLlmConfig(config.llm, {
+        provider: fb.provider,
         model: fb.model,
+        apiKeyEnv: keyEnv,
+        ...(fb.baseUrl !== undefined ? { baseUrl: fb.baseUrl } : {}),
+        ...(fb.maxTokens !== undefined ? { maxTokens: fb.maxTokens } : {}),
+        ...(fb.maxTokensParam !== undefined ? { maxTokensParam: fb.maxTokensParam } : {}),
+        ...(fb.effort !== undefined ? { effort: fb.effort } : {}),
       });
+      const client = buildClient(variant, key);
+      const sameModel = variant.provider === config.llm.provider && variant.model === config.llm.model;
+      fallbackEntries.push({ client: sameModel ? client : withOwnLimits(client, variant), model: fb.model });
     }
   }
   const wrapFallbacks = (client: LlmClient, policy?: FallbackPolicy): LlmClient =>

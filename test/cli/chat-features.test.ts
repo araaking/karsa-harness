@@ -422,7 +422,10 @@ describe("one slash pipeline", () => {
       transport: { notice: () => {} },
       features: { checkpoints: false, review: false, steering: false },
     });
-    expect(host.commands.names()).toEqual(["compact", "plan"]);
+    // Every front end shares the other host commands; the checkpoint ones are missing.
+    const names = host.commands.names();
+    expect(names).toEqual(expect.arrayContaining(["compact", "context", "effort", "mode", "model", "plan"]));
+    for (const name of ["undo", "checkpoints", "diff", "rewind"]) expect(names).not.toContain(name);
     expect(await host.dispatchLine("/plan on")).toEqual({ kind: "output", output: expect.stringContaining("enabled") });
     expect(await host.dispatchLine("/diff")).toEqual({ kind: "unknown", slash: { name: "diff", raw: "diff", args: "" } });
     expect(await host.dispatchLine("/etc/hosts is odd")).toEqual({ kind: "unknown" });

@@ -11,6 +11,7 @@ import { loadAgentProfiles } from "./agent-profiles";
 import { registerMcpPromptCommands } from "./mcp-prompt-command";
 import type { LoadedConfig, Session } from "./session";
 import type { UndoOptions, UndoResult } from "./session-checkpoints";
+import { configuredModels } from "./model-switch";
 import { noArgs, type CommandRegistry } from "./session-commands";
 import { workspaceDiffText } from "./workspace-diff";
 
@@ -44,6 +45,7 @@ function formatUndoOutput(r: UndoResult, preview: boolean): string {
     if (r.restoredFiles.length > 0) lines.push(`  Restore (${r.restoredFiles.length}): ${formatFileList(r.restoredFiles)}`);
     if (r.removedFiles.length > 0) lines.push(`  Remove (${r.removedFiles.length}): ${formatFileList(r.removedFiles)}`);
     if (r.conflicts.length > 0) lines.push(`  Conflicts (${r.conflicts.length}): ${formatFileList(r.conflicts)}`);
+    if (r.keptFiles.length > 0) lines.push(`  ${keptLine(r.keptFiles)}`);
     if (r.restoredFiles.length === 0 && r.removedFiles.length === 0 && r.conflicts.length === 0) {
       lines.push("  No file changes would be applied.");
     }
@@ -54,8 +56,10 @@ function formatUndoOutput(r: UndoResult, preview: boolean): string {
         `Undo to "${label}" (${shortRef}) skipped ${r.conflicts.length} conflicting file(s): ${formatFileList(r.conflicts)}.`,
         "Use /undo force to overwrite conflicts or /undo all for a full tree restore.",
       );
+      if (r.keptFiles.length > 0) lines.push(keptLine(r.keptFiles));
     } else {
       lines.push(`No agent-touched files to restore for checkpoint "${label}" (${shortRef}).`);
+      if (r.keptFiles.length > 0) lines.push(keptLine(r.keptFiles));
     }
   } else {
     lines.push(
@@ -69,6 +73,7 @@ function formatUndoOutput(r: UndoResult, preview: boolean): string {
         `  Skipped ${r.conflicts.length} conflict(s): ${formatFileList(r.conflicts)} (use /undo force to overwrite).`,
       );
     }
+    if (r.keptFiles.length > 0) lines.push(`  ${keptLine(r.keptFiles)}`);
   }
   if (r.headMoved) {
     lines.push(
@@ -77,6 +82,10 @@ function formatUndoOutput(r: UndoResult, preview: boolean): string {
   }
   return lines.join("\n");
 }
+
+/** Files left as they are because no snapshot holds what they were. */
+const keptLine = (files: readonly string[]): string =>
+  `Left as they are (${files.length}), they existed before but were not stored (too large or ignored): ${formatFileList(files)}`;
 
 function formatRevertedNote(r: UndoResult): string | undefined {
   if (!r.applied) return undefined;
@@ -97,6 +106,129 @@ export interface HostCommandInputs {
   checkpoints: boolean;
   /** The front-end shows ANSI colour. */
   color: boolean;
+}
+
+/**
+ * The points `/rewind` offers, newest first: the start of each prompt. `/checkpoints` lists the same
+ * ones with the same numbers.
+ */
+async function rewindPoints(session: Session): Promise<{ ref: string; label: string }[]> {
+  const all = await session.listCheckpoints();
+  const prompts = all.filter((c) => isPromptLabel(c.label));
+  return prompts.length > 0 ? prompts : all;
+}
+
+const pointLine = (c: { ref: string; label: string }, n: number): string =>
+  `${n + 1}. ${c.ref.slice(0, 8)}  ${stripTerminalControls(c.label)}`;
+
+const REWIND_USAGE = "Usage: /rewind <index> [chat|files|both] [--preview] [force] | /rewind redo";
+
+/** `/rewind`: the conversation, the files, or both, back to the start of a prompt. */
+async function rewind(i: HostCommandInputs, args: string): Promise<string> {
+  const { session } = i;
+  const { agent } = session;
+  const tokens = args.trim().split(/\s+/).filter((t) => t !== "");
+  if (tokens.length === 1 && tokens[0]!.toLowerCase() === "redo") {
+    if (agent.running) return "Cannot redo while a turn is running.";
+    if (!(await agent.redoRewind())) return "Nothing to redo.";
+    session.historyRewritten();
+    return "Rewind undone (conversation restored).";
+  }
+  const cps = await rewindPoints(session);
+  if (tokens.length === 0) {
+    if (cps.length === 0) return "No checkpoints available to rewind.";
+    let recorded = new Set<string>();
+    try {
+      const stored = await readStoredSession(session.dir, sessionLogPath(session.dir));
+      recorded = new Set((stored.replay.checkpoints ?? []).map((c) => c.ref));
+    } catch {
+      // no log written yet
+    }
+    return [
+      "Available rewind points (Usage: /rewind <index> [chat|files|both] [--preview] [force] | /rewind redo):",
+      ...cps.map((c, n) => `${pointLine(c, n)} ${recorded.has(c.ref) ? "[chat+files]" : "[files]"}`),
+    ].join("\n");
+  }
+  if (agent.running) return "Cannot rewind while a turn is running.";
+  let index: number | undefined;
+  let mode: "chat" | "files" | "both" = "both";
+  let preview = false;
+  let force = false;
+  for (const tok of tokens) {
+    const t = tok.toLowerCase();
+    if (t === "chat" || t === "files" || t === "both") mode = t;
+    else if (t === "--preview" || t === "preview") preview = true;
+    else if (t === "force" || t === "--force") force = true;
+    else if (/^\d+$/.test(t) && index === undefined) index = Number(t);
+    else return REWIND_USAGE;
+  }
+  if (index === undefined) return REWIND_USAGE;
+  if (cps.length === 0) return "No checkpoints available to rewind.";
+  if (index < 1 || index > cps.length) return `Invalid rewind index ${index}. Choose 1..${cps.length}.`;
+  const chosen = cps[index - 1]!;
+  const short = chosen.ref.slice(0, 8);
+  const label = stripTerminalControls(chosen.label);
+
+  let targetSeq: number | undefined;
+  let stored: Awaited<ReturnType<typeof readStoredSession>> | undefined;
+  if (mode !== "files") {
+    try {
+      stored = await readStoredSession(session.dir, sessionLogPath(session.dir));
+    } catch (e) {
+      return `Cannot read session log for rewind: ${stripTerminalControls(errorMessage(e))}`;
+    }
+    targetSeq = (stored.replay.checkpoints ?? []).find((c) => c.ref === chosen.ref)?.atSeq;
+    if (targetSeq === undefined) {
+      return `No conversation position recorded for checkpoint ${short} (try "/rewind ${index} files").`;
+    }
+  }
+
+  const outLines: string[] = [];
+  let fileResult: UndoResult | undefined;
+  if (mode !== "chat") {
+    try {
+      // Every turn from the chosen point on, not only that one.
+      fileResult = await session.undo({ ref: chosen.ref, scope: "since", mode: force ? "force" : "safe", preview });
+      outLines.push(formatUndoOutput(fileResult, preview));
+    } catch (e) {
+      return `Rewind files failed: ${stripTerminalControls(errorMessage(e))}`;
+    }
+  }
+  if (stored && targetSeq !== undefined) {
+    if (preview) {
+      outLines.push(`Preview conversation rewind to checkpoint "${label}" (${short}, seq ${targetSeq}).`);
+    } else {
+      const prefix = stored.entries.filter((e) => e.seq <= targetSeq);
+      await agent.rewindTo(targetSeq, replayEntries(stored.replay.header, prefix).messages);
+      session.historyRewritten();
+      outLines.push(`Conversation rewound to checkpoint "${label}" (${short}, seq ${targetSeq}). Use /rewind redo to undo.`);
+    }
+  }
+  if (fileResult && !preview) {
+    const note = formatRevertedNote(fileResult);
+    if (note !== undefined) agent.steer(note);
+  }
+  return outLines.join("\n");
+}
+
+/** `/model [id] [--force]`: an id nobody knows is refused unless forced (a typo, not a new model). */
+function modelCommand(session: Session, config: LoadedConfig["config"], args: string): string {
+  const tokens = args.trim().split(/\s+/).filter((t) => t !== "");
+  const force = tokens.some((t) => t === "--force" || t === "force");
+  const [target, ...extra] = tokens.filter((t) => t !== "--force" && t !== "force");
+  const { agent } = session;
+  if (target === undefined) return `Current model: ${agent.model}`;
+  if (extra.length > 0) return "Usage: /model [model-id] [--force]";
+  if (!force && !session.knowsModel(target)) {
+    return (
+      `Unknown model "${stripTerminalControls(target)}": neither config.toml nor the model catalog knows it. ` +
+      `Configured: ${configuredModels(config).join(", ")}. Use "/model ${stripTerminalControls(target)} --force" to switch anyway.`
+    );
+  }
+  session.setModel(target);
+  const window = session.windowOf(target);
+  const note = window === undefined ? " Its context window is unknown; the previous limit still applies." : "";
+  return `Model switched to ${stripTerminalControls(target)}.${note}`;
 }
 
 export function registerHostCommands(i: HostCommandInputs): void {
@@ -156,13 +288,8 @@ export function registerHostCommands(i: HostCommandInputs): void {
   );
   registry.register(
     "model",
-    (args) => {
-      const target = args.trim();
-      if (target === "") return { handled: true, output: `Current model: ${agent.model}` };
-      agent.setModel(target, session.windowOf(target));
-      return { handled: true, output: `Model switched to ${target}.` };
-    },
-    { description: "Show or switch the active model", argumentHint: "[model-id]", builtin: true },
+    (args) => ({ handled: true, output: modelCommand(session, loaded.config, args) }),
+    { description: "Show or switch the active model", argumentHint: "[model-id] [--force]", builtin: true },
   );
   registry.register(
     "mode",
@@ -260,136 +387,19 @@ export function registerHostCommands(i: HostCommandInputs): void {
     { description: "Inspect memory proposals or run non-destructive upkeep", argumentHint: "[proposals|maintain]", builtin: true },
   );
   registerMcpPromptCommands(registry, session.mcpPrompts ?? []);
+  if (!i.checkpoints) return;
   registry.register(
     "rewind",
-    async (args) => {
-      const tokens = args.trim().split(/\s+/).filter((t) => t !== "");
-      if (tokens.length === 1 && tokens[0]!.toLowerCase() === "redo") {
-        return {
-          handled: true,
-          output: agent.redoRewind() ? "Rewind undone (conversation restored)." : "Nothing to redo.",
-        };
-      }
-      const rawCps = await session.listCheckpoints();
-      const promptCps = rawCps.filter((c) => isPromptLabel(c.label));
-      const cps = promptCps.length > 0 ? promptCps : rawCps;
-      if (tokens.length === 0) {
-        if (cps.length === 0) return { handled: true, output: "No checkpoints available to rewind." };
-        let recorded = new Set<string>();
-        try {
-          const stored = await readStoredSession(session.dir, sessionLogPath(session.dir));
-          recorded = new Set((stored.replay.checkpoints ?? []).map((c) => c.ref));
-        } catch {
-          // no log written yet
-        }
-        return {
-          handled: true,
-          output:
-            "Available rewind points (Usage: /rewind <index> [chat|files|both] [--preview] [force] | /rewind redo):\n" +
-            cps
-              .map((c, n) => {
-                const tag = recorded.has(c.ref) ? " [chat+files]" : " [files]";
-                return `${n + 1}. ${c.ref.slice(0, 8)}  ${stripTerminalControls(c.label)}${tag}`;
-              })
-              .join("\n"),
-        };
-      }
-      if (agent.running) return { handled: true, output: "Cannot rewind while a turn is running." };
-      let index: number | undefined;
-      let mode: "chat" | "files" | "both" | undefined;
-      let preview = false;
-      let force = false;
-      for (const tok of tokens) {
-        const t = tok.toLowerCase();
-        if (t === "chat" || t === "files" || t === "both") mode = t;
-        else if (t === "--preview" || t === "preview") preview = true;
-        else if (t === "force" || t === "--force") force = true;
-        else if (/^\d+$/.test(t) && index === undefined) index = Number(t);
-        else {
-          return {
-            handled: true,
-            output: "Usage: /rewind <index> [chat|files|both] [--preview] [force] | /rewind redo",
-          };
-        }
-      }
-      if (index === undefined) {
-        return {
-          handled: true,
-          output: "Usage: /rewind <index> [chat|files|both] [--preview] [force] | /rewind redo",
-        };
-      }
-      if (cps.length === 0) return { handled: true, output: "No checkpoints available to rewind." };
-      if (index < 1 || index > cps.length) {
-        return { handled: true, output: `Invalid rewind index ${index}. Choose 1..${cps.length}.` };
-      }
-      const chosen = cps[index - 1]!;
-      const chosenMode = mode ?? (i.checkpoints ? "both" : "chat");
-      if ((chosenMode === "files" || chosenMode === "both") && !i.checkpoints) {
-        return { handled: true, output: "File rewind requires checkpoints to be enabled for this session." };
-      }
-
-      let targetSeq: number | undefined;
-      let stored: Awaited<ReturnType<typeof readStoredSession>> | undefined;
-      if (chosenMode === "chat" || chosenMode === "both") {
-        try {
-          stored = await readStoredSession(session.dir, sessionLogPath(session.dir));
-        } catch (e) {
-          return { handled: true, output: `Cannot read session log for rewind: ${stripTerminalControls(errorMessage(e))}` };
-        }
-        const cp = (stored.replay.checkpoints ?? []).find(
-          (c) => c.ref === chosen.ref || c.ref.startsWith(chosen.ref) || chosen.ref.startsWith(c.ref),
-        );
-        if (!cp) {
-          return {
-            handled: true,
-            output: `No conversation position recorded for checkpoint ${chosen.ref.slice(0, 8)} (try "/rewind ${index} files").`,
-          };
-        }
-        targetSeq = cp.atSeq;
-      }
-
-      const outLines: string[] = [];
-      let fileResult: UndoResult | undefined;
-      if (chosenMode === "files" || chosenMode === "both") {
-        try {
-          fileResult = await (session.undo as (opts?: UndoOptions) => Promise<UndoResult>)({
-            ref: chosen.ref,
-            mode: force ? "force" : "safe",
-            preview,
-          });
-          outLines.push(formatUndoOutput(fileResult, preview));
-        } catch (e) {
-          return { handled: true, output: `Rewind files failed: ${stripTerminalControls(errorMessage(e))}` };
-        }
-      }
-      if (chosenMode === "chat" || chosenMode === "both") {
-        if (preview) {
-          outLines.push(`Preview conversation rewind to checkpoint "${stripTerminalControls(chosen.label)}" (${chosen.ref.slice(0, 8)}, seq ${targetSeq}).`);
-        } else if (stored && targetSeq !== undefined) {
-          const prefix = stored.entries.filter((e) => e.seq <= targetSeq);
-          const targetReplay = replayEntries(stored.replay.header, prefix);
-          await agent.rewindTo(targetSeq, targetReplay.messages);
-          outLines.push(
-            `Conversation rewound to checkpoint "${stripTerminalControls(chosen.label)}" (${chosen.ref.slice(0, 8)}, seq ${targetSeq}). Use /rewind redo to undo.`,
-          );
-        }
-      }
-      if (fileResult && !preview) {
-        const note = formatRevertedNote(fileResult);
-        if (note !== undefined) agent.steer(note);
-      }
-      return { handled: true, output: outLines.join("\n") };
-    },
+    async (args) => ({ handled: true, output: await rewind(i, args) }),
     { description: "List or rewind checkpoints (chat, files, or both) or redo", argumentHint: "[<n> [chat|files|both]|redo]", builtin: true },
   );
-  if (!i.checkpoints) return;
   registry.register(
     "undo",
     async (args) => {
       const parsed = parseUndoArgs(args);
       if (!parsed.ok) return { handled: true, output: parsed.error };
       try {
-        const r = await (session.undo as (opts?: UndoOptions) => Promise<UndoResult>)(parsed.opts);
+        const r = await session.undo(parsed.opts);
         if (!parsed.opts.preview) {
           const note = formatRevertedNote(r);
           if (note !== undefined) agent.steer(note);
@@ -404,9 +414,9 @@ export function registerHostCommands(i: HostCommandInputs): void {
   registry.register(
     "checkpoints",
     noArgs("checkpoints", async () => {
-      const list = await session.listCheckpoints();
+      const list = await rewindPoints(session);
       if (list.length === 0) return { handled: true, output: "No checkpoints yet for this session." };
-      return { handled: true, output: list.map((c, n) => `${n + 1}. ${c.ref.slice(0, 8)}  ${stripTerminalControls(c.label)}`).join("\n") };
+      return { handled: true, output: list.map(pointLine).join("\n") };
     }),
     { description: "List workspace checkpoints", builtin: true },
   );

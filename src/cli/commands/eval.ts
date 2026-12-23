@@ -1,16 +1,24 @@
 // `karsa eval`: offline replay or live evaluation runner (F2-01).
 
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { resolveHome } from "../../config";
+import { costOf } from "../../llm";
 import { CliError, type CliDeps } from "../deps";
 import { loadCliConfig } from "../session/config-loader";
-import { runEvalSuite } from "../session/eval-runner";
+import { runEvalSuite, type EvalSuiteOptions } from "../session/eval-runner";
 import { resolveApiKey } from "../session/session-env";
 import { buildLlmChain } from "../session/session-llm";
+import { resolveModelInfo } from "../session/session-models";
+import { estopReasonFor } from "../store/estop-store";
+import { createSpendMeter } from "../store/spend";
 
 export const EVAL_HELP = `Usage: karsa eval <dir> --replay | --live [options]
 
-Runs evaluation cases (*.json) inside isolated temporary copies of their fixtures.
+Runs evaluation cases (*.json) inside isolated temporary copies of their fixtures, with a temporary HOME
+and only basic environment variables. Calls pass the permission gate: reads, and edits inside the copy,
+plus what a case lists in "allow" (tool names or bash command prefixes). Run only your own eval folders.
 
 Options:
       --replay            Replay recorded session JSONL turns offline (no network)
@@ -48,29 +56,47 @@ export async function evalCommand(args: string[], deps: CliDeps): Promise<number
   const trials = values.trials ? Number.parseInt(values.trials, 10) : 1;
   if (!Number.isInteger(trials) || trials < 1) throw new CliError("--trials must be a positive integer.", 2);
 
-  let liveClient;
-  let model: string | undefined;
-  let maxCostUsd: number | undefined;
+  const home = resolveHome(deps.env, deps.homedir ?? homedir());
+  const warn = (m: string): void => void deps.stderr.write(`warning: ${m}\n`);
+  let live: Partial<EvalSuiteOptions> = {};
   if (mode === "live") {
     const loaded = await loadCliConfig(deps);
-    const parsedMax = values["max-cost"] !== undefined ? Number(values["max-cost"]) : loaded.config.limits.maxCostUsd;
+    const { config } = loaded;
+    const parsedMax = values["max-cost"] !== undefined ? Number(values["max-cost"]) : config.limits.maxCostUsd;
     if (parsedMax === undefined || !(parsedMax > 0) || !Number.isFinite(parsedMax)) {
       throw new CliError("--live eval requires a cost cap (--max-cost <usd> or [limits] max_cost_usd).", 2);
     }
-    maxCostUsd = parsedMax;
-    const apiKey = resolveApiKey(loaded.config, deps.env);
-    const chain = buildLlmChain({ config: loaded.config, deps, apiKey, onWarning: (m) => void deps.stderr.write(`warning: ${m}\n`) });
-    liveClient = chain.llm;
-    model = loaded.config.llm.model;
+    const model = config.llm.model;
+    const { overrides } = await resolveModelInfo({ config, home, deps: { now: deps.now }, model, onWarning: warn });
+    const price = (m: string, usage: Parameters<typeof costOf>[1]) => costOf(m, usage, overrides);
+    const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    if (price(model, zero) === undefined) {
+      throw new CliError(
+        `The price of model "${model}" is unknown, so the cost cap cannot be enforced. Add [pricing."${model}"] to config.toml.`,
+        2,
+      );
+    }
+    const apiKey = resolveApiKey(config, deps.env);
+    const chain = buildLlmChain({ config, deps, apiKey, onWarning: warn });
+    const spend = createSpendMeter({
+      home,
+      sessionId: "eval",
+      now: deps.now,
+      onWarning: warn,
+      surface: "run",
+      caps: { day: config.limits.maxCostUsdPerDay, month: config.limits.maxCostUsdPerMonth },
+      priced: (m) => price(m, zero) !== undefined,
+    });
+    live = { liveClient: chain.llm, model, maxCostUsd: parsedMax, costOf: price, spend };
   }
 
   const results = await runEvalSuite({
+    ...live,
     dir: resolve(deps.cwd, dir),
     mode,
-    ...(liveClient ? { liveClient } : {}),
-    ...(model ? { model } : {}),
-    ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
     trials,
+    env: deps.env,
+    checkEstop: (call) => estopReasonFor(home, call.name, call.describe?.action),
   });
 
   if (values.json) {

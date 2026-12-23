@@ -529,3 +529,32 @@ describe("openai-compat: blank text on the wire", () => {
     ]);
   });
 });
+
+describe("reasoning_effort (F1-13)", () => {
+  test("is sent only when set; a 400 naming it is retried once without it, with one notice", async () => {
+    const notices: string[] = [];
+    const ok = () => sseResponse(['data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']);
+    const { client: c, calls } = client(
+      [ok, () => jsonResponse(400, { error: { message: "Unrecognized request argument: reasoning_effort" } }), ok, ok],
+      { onNotice: (m) => notices.push(m) },
+    );
+    await collect(c, REQUEST);
+    expect(calls[0]!.body).not.toHaveProperty("reasoning_effort");
+    const events = await collect(c, { ...REQUEST, effort: "max" });
+    expect(calls[1]!.body.reasoning_effort).toBe("high");
+    expect(calls[2]!.body).not.toHaveProperty("reasoning_effort");
+    expect(events.some((e) => e.type === "done")).toBe(true);
+    await collect(c, { ...REQUEST, effort: "low" });
+    expect(calls[3]!.body).not.toHaveProperty("reasoning_effort");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("reasoning_effort");
+  });
+});
+
+describe("a stream with broken JSON (F1-20)", () => {
+  test("ends with an error event instead of a silent success", async () => {
+    const { client: c } = client([() => sseResponse(["data: {not json}\n\n"])]);
+    const events = await collect(c, REQUEST);
+    expect(events.at(-1)).toEqual({ type: "error", error: "Malformed JSON in stream" });
+  });
+});

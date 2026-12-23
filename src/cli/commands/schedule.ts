@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { DEFAULT_SCHEDULE, heartbeatPath } from "../../config";
 import { isScheduleDue } from "../../shared/schedule";
-import { CliError, type CliDeps } from "../deps";
+import { CliError, errorMessage, type CliDeps } from "../deps";
 import { loadCliConfig } from "../session/config-loader";
 import { estopReasonFor } from "../store/estop-store";
 import { acquireScheduleLock, readScheduleState, writeScheduleState } from "../store/schedule-store";
@@ -54,28 +54,32 @@ export async function scheduleCommand(args: string[], deps: CliDeps): Promise<nu
   try {
     const nowMs = deps.now();
     const state = readScheduleState(loaded.home, nowMs);
-    const due: { id: string; prompt: string }[] = [];
-    for (const job of cfg.jobs) {
-      if (isScheduleDue(job, nowMs, state.lastRun[job.id])) {
-        due.push({ id: job.id, prompt: job.prompt });
-      }
-    }
+    const jobs = cfg.jobs.map((job) => ({ ...job, activeHours: job.activeHours ?? cfg.activeHours }));
+    const due = jobs.filter((job) => isScheduleDue(job, nowMs, state.lastRun[job.id])).map(({ id, prompt }) => ({ id, prompt }));
     const hb = heartbeatPath(loaded.home);
-    if (due.length === 0 && existsSync(hb)) {
-      const text = readFileSync(hb, "utf8").trim();
-      if (text !== "") due.push({ id: "heartbeat", prompt: text });
-    }
+    const text = cfg.heartbeatEvery !== "off" && existsSync(hb) ? readFileSync(hb, "utf8").trim() : "";
+    const beat = { id: "heartbeat", when: `every:${cfg.heartbeatEvery}`, prompt: text, activeHours: cfg.activeHours };
+    // An empty task file calls no model.
+    if (text !== "" && isScheduleDue(beat, nowMs, state.lastRun.heartbeat)) due.push({ id: beat.id, prompt: text });
+    let failed = false;
     for (const item of due) {
       if (state.runsToday >= cfg.maxRunsPerDay) {
         deps.stderr.write(`Daily schedule cap reached (${cfg.maxRunsPerDay}); stopping.\n`);
         break;
       }
+      // Recorded before the run: a tick that dies mid-run does not repeat it.
       state.runsToday++;
       state.lastRun[item.id] = nowMs;
       writeScheduleState(loaded.home, state);
-      await runCommand(["-p", item.prompt], deps);
+      try {
+        // `--prompt=` form: a task that starts with "-" (a markdown list) is not read as an option.
+        if ((await runCommand([`--prompt=${item.prompt}`], deps)) !== 0) failed = true;
+      } catch (e) {
+        failed = true;
+        deps.stderr.write(`schedule job "${item.id}" failed: ${errorMessage(e)}\n`);
+      }
     }
-    return 0;
+    return failed ? 1 : 0;
   } finally {
     release();
   }

@@ -144,6 +144,35 @@ Everything here is off unless a config key turns it on; `grep` modes and `/conte
   session log in pieces instead of as one string.
 - Cleanup: one glob compiler and one `.gitignore` reader in `shared`; `commands` no longer import a front
   end; `store` and `ui` take only types from the CLI's shared files.
+### Fixed & Added — review of Phase 1/2: undo, rewind, checkpoints, models, eval, schedule (F1-13, F1-17, F1-18, F1-20, F1-21, F2-01, F2-02, F2-03, F2-16)
+
+- **`/undo` could revert your edits or delete your files** (BUG-28). It now refuses when a turn has no end
+  snapshot (Karsa killed or crashed) and points at `/undo all`; a close no longer drops a queued snapshot; edits
+  made while the end snapshot runs are conflicts; a file that existed before the turn without being stored (over
+  `max_untracked_mb`, gitignored, a nested repository) is never removed and is listed instead; `--preview`, also
+  `/undo all --preview`, lists exactly what would change. `/undo force` after a partial undo goes to the same prompt.
+- **`/rewind files` several turns back restored nothing.** It now takes back the agent's changes of every turn
+  from that point, keeping your edits made between turns. `/rewind redo` is written to the session log and a new
+  prompt disarms it; rewinding to the first prompt sends the session context again; a resumed session keeps the
+  cost of the rewound calls; `/checkpoints` uses the numbers of `/rewind`.
+- **`/model` accepted any id and kept the old limits.** An unknown id is refused (`--force` overrides); each
+  model gets only its own `max_tokens` and effort, also for fallback models; ACP's picker lists every configured
+  model. A server that refuses `reasoning_effort` now gets one warning.
+- Web, Telegram and ACP sessions that take checkpoints have `/undo`, `/checkpoints`, `/diff` and `/rewind`.
+- The shared shadow repo is `git gc`'d after old session refs go, so their space is freed. A lock left by a
+  killed git no longer stops checkpoints.
+- `[sessions] retention_days` is applied (0, the default, is off: K10); `max_spill_mb` (256) applies while a
+  session runs; spill pruning never follows a symlinked `outputs/`.
+- `karsa eval` ran replayed tools with no gate, the real HOME and environment, and `--live` never hit its cost
+  cap. Tools now pass the unattended gate inside a temporary HOME and a filtered environment; a case can list
+  `allow`; `--live` needs a priced model, stops at the cap and counts against the daily/monthly caps.
+- `karsa schedule tick` ran `HEARTBEAT.md` on every tick. New `[schedule] heartbeat_every` (default `30m`) and
+  `active_hours`, also per job. A task starting with `-` no longer fails to run. Pairing replies are limited to
+  one per 10 minutes per chat; reading the pairing file no longer writes it; a revoke cannot be undone by a
+  write from another process (pairing stays off by default: K11).
+- `karsa update` also refuses when the branch cannot be read (K12: `main` only). `karsa mcp` says where the copy
+  of a commented `config.toml` went. The Windows `karsa.cmd` restores the console code page (not run on Windows:
+  see docs/LIVE-CHECKLIST.md).
 
 ### Fixed — Telegram replies, commands and timeouts (F0-08: BUG-52, BUG-58, IMP-06)
 

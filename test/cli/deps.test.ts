@@ -95,3 +95,32 @@ describe("createInterrupts", () => {
     expect(log).toEqual([]);
   });
 });
+
+describe("realDeps().fetchModelsDev (F1-20)", () => {
+  const realFetch = globalThis.fetch;
+  const answer = (make: () => Response) => {
+    globalThis.fetch = (async () => make()) as unknown as typeof fetch;
+    return realDeps().fetchModelsDev!();
+  };
+  const restore = () => void (globalThis.fetch = realFetch);
+
+  test("returns the catalog, and refuses an error status or an oversized body", async () => {
+    try {
+      expect(await answer(() => new Response('{"a":1}'))).toBe('{"a":1}');
+      await expect(answer(() => new Response("", { status: 503 }))).rejects.toThrow("503");
+      await expect(answer(() => new Response("x", { headers: { "content-length": String(20 * 1024 * 1024) } }))).rejects.toThrow("too large");
+      const chunk = new Uint8Array(9 * 1024 * 1024);
+      const stream = () =>
+        new ReadableStream({
+          start(c) {
+            c.enqueue(chunk);
+            c.enqueue(chunk);
+            c.close();
+          },
+        });
+      await expect(answer(() => new Response(stream()))).rejects.toThrow("exceeded");
+    } finally {
+      restore();
+    }
+  });
+});

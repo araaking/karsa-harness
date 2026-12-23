@@ -10,6 +10,7 @@ import { connectMcpServers, sanitizePart, type McpServerInput } from "../../../m
 import { clientBashTool, clientReadTool, clientWriteTool } from "./acp-client-tools";
 import { findSessionFolder, findStoredSessionDirAnywhere, listStoredSessions, readStoredConversation, readStoredTitle, saveStoredTitle } from "../../store/session-list";
 import { deleteCheckpoints } from "../../store/checkpoints";
+import { configuredModels } from "../../session/model-switch";
 import { errorMessage, type CliDeps } from "../../deps";
 import { imageByteLimitForConfig } from "../../session/llm";
 import { loadConfiguredMcpServers, mcpExposeOptions, mcpStartDir } from "../../session/mcp-config";
@@ -170,12 +171,7 @@ export function createHost(ctx: HostContext): SessionHost {
       get title() {
         return currentTitle;
       },
-      availableModels: [
-        { modelId: loaded.config.llm.model },
-        ...Object.keys(loaded.config.pricing)
-          .filter((m) => m !== loaded.config.llm.model)
-          .map((modelId) => ({ modelId })),
-      ],
+      availableModels: configuredModels(loaded.config).map((modelId) => ({ modelId })),
       availableCommands: host.commands.list().map((c) => ({
         name: c.name,
         description: c.description || `/${c.name}`,
@@ -187,9 +183,7 @@ export function createHost(ctx: HostContext): SessionHost {
       },
       dispatchLine: (text) => host.dispatchLine(text),
       setMode: (mode) => session.setMode(mode as SessionModeName),
-      setModel: (modelId) => {
-        session.agent.setModel(modelId, session.windowOf(modelId));
-      },
+      setModel: (modelId) => session.setModel(modelId),
       setShowThinking: () => {
         // The ACP server owns the translator flag; nothing session-side to flip.
       },

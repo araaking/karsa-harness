@@ -1,7 +1,8 @@
 // Deletes old shadow checkpoint repos (legacy per-session folders) and old per-session refs
-// inside shared per-worktree repos (`<home>/checkpoints/<worktreeHash>/.git`, `refs/karsa/s/<id>`).
+// inside shared per-worktree repos (`<home>/checkpoints/<worktreeHash>/.git`, `refs/karsa/s/<id>`),
+// then runs `git gc` there so the objects only those refs held are freed.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { checkpointsDir, parseSessionFolder, sessionLogPath } from "../../config";
@@ -15,6 +16,14 @@ export const CHECKPOINT_RETENTION = {
 const SESSION_REF_PREFIX = "refs/karsa/s/";
 const UNDO_CURSOR_PREFIX = "refs/karsa/undo-cursor/";
 const WORKTREE_META_FILE = "karsa-worktree";
+/** Left by `deleteCheckpoints`: refs are gone, their objects are not freed yet. */
+export const GC_NEEDED_FILE = "karsa-gc-needed";
+/** Per-snapshot files `checkpoints.ts` keeps next to the commits. */
+const META_DIR = "karsa-meta";
+/** Younger objects and snapshot files may belong to a snapshot another session is still writing. */
+const GC_PRUNE = "1.hour.ago";
+const GC_TIMEOUT_MS = 5 * 60_000;
+const UNREACHABLE_META_AGE_MS = 60 * 60_000;
 
 function sanitizeId(sessionId: string): string {
   return sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "session";
@@ -123,13 +132,53 @@ function deleteRef(gitDir: string, ref: string, packed: boolean): boolean {
   return false;
 }
 
+function git(gitDir: string, args: string[]): Promise<{ ok: boolean; out: string }> {
+  return new Promise((resolve) => {
+    const child = spawn("git", ["-c", "core.hooksPath=", "-c", "gc.auto=0", "--git-dir", gitDir, ...args], {
+      env: cleanGitEnv(),
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => child.kill(), GC_TIMEOUT_MS);
+    child.stdout?.on("data", (c: Buffer) => chunks.push(c));
+    const done = (ok: boolean): void => {
+      clearTimeout(timer);
+      resolve({ ok, out: Buffer.concat(chunks).toString("utf8") });
+    };
+    child.on("error", () => done(false));
+    child.on("close", (code) => done(code === 0));
+  });
+}
+
+/** Frees what no ref reaches any more, and the snapshot files of commits that are gone. */
+async function gcRepo(gitDir: string, prune: string): Promise<void> {
+  if (!(await git(gitDir, ["gc", "--quiet", `--prune=${prune}`])).ok) return; // the marker stays: tried again
+  await rm(join(gitDir, GC_NEEDED_FILE), { force: true }).catch(() => {});
+  const reachable = await git(gitDir, ["rev-list", "--all"]);
+  if (!reachable.ok) return;
+  const commits = new Set(reachable.out.split("\n"));
+  const dir = join(gitDir, META_DIR);
+  for (const name of await readdir(dir).catch(() => [])) {
+    if (commits.has(name.replace(/\.json$/, ""))) continue;
+    const path = join(dir, name);
+    const age = await stat(path).then((s) => Date.now() - s.mtimeMs, () => 0);
+    if (prune === "now" || age > UNREACHABLE_META_AGE_MS) await rm(path, { force: true }).catch(() => {});
+  }
+}
+
 /**
  * Removes legacy shadow repos and per-session refs in shared worktree repos older than
  * {@link CHECKPOINT_RETENTION.maxAgeMs} and all but the newest `keep`, never the running
  * session's and never one of a live session. Empty shared repos older than `maxAgeMs` are removed.
  * Returns the removed legacy folder names / session ref ids.
  */
-export async function pruneCheckpoints(home: string, currentId: string, now = Date.now()): Promise<string[]> {
+export async function pruneCheckpoints(
+  home: string,
+  currentId: string,
+  now = Date.now(),
+  opts: { gcPrune?: string } = {},
+): Promise<string[]> {
   let base: string;
   try {
     base = await realpath(checkpointsDir(home));
@@ -172,7 +221,13 @@ export async function pruneCheckpoints(home: string, currentId: string, now = Da
       }
     }
   }
-  if (staleLegacy.length === 0 && staleSharedRefs.length === 0 && emptySharedRepos.length === 0) return [];
+  const needGc = new Set<string>();
+  for (const repo of shared) {
+    if (await stat(join(repo.dir, ".git", GC_NEEDED_FILE)).then(() => true, () => false)) needGc.add(repo.dir);
+  }
+  if (staleLegacy.length === 0 && staleSharedRefs.length === 0 && emptySharedRepos.length === 0 && needGc.size === 0) {
+    return [];
+  }
 
   const live = await liveSessions(home);
   const removed: string[] = [];
@@ -206,6 +261,7 @@ export async function pruneCheckpoints(home: string, currentId: string, now = Da
       await rm(join(gitDir, "logs", sessionRef), { force: true }).catch(() => {});
       await rm(join(gitDir, "logs", cursorRef), { force: true }).catch(() => {});
       removed.push(ref.id);
+      needGc.add(repoDir);
     }
   }
   for (const name of emptySharedRepos) {
@@ -213,6 +269,8 @@ export async function pruneCheckpoints(home: string, currentId: string, now = Da
       () => removed.push(name),
       () => {},
     );
+    needGc.delete(join(base, name));
   }
+  for (const repoDir of needGc) await gcRepo(join(repoDir, ".git"), opts.gcPrune ?? GC_PRUNE);
   return removed;
 }

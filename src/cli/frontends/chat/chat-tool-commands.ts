@@ -103,6 +103,11 @@ export function registerToolCommands(scope: ChatScope): void {
         const info = await collectMcpEntries({ config: current.config, cwd: scope.cwd, trusted: trust.trusted });
         return { handled: true, output: stripTerminalControlsMultiline(formatMcpEntries(info, activeMcpTools)) };
       }
+      /** Appended to the reply when the rewrite dropped the config's comments. */
+      let note = "";
+      const notice = (message: string): void => {
+        note = `\n${stripTerminalControls(message)}`;
+      };
       if (sub === "add") {
         const name = tokens[1];
         const rest = tokens.slice(2);
@@ -120,10 +125,10 @@ export function registerToolCommands(scope: ChatScope): void {
           if (Object.hasOwn(current.config.mcp?.servers ?? {}, name)) {
             throw new Error(`MCP server "${name}" already exists. Remove it first with /mcp remove ${name}.`);
           }
-          await upsertMcpServer(current.path, current.config, name, spec);
+          await upsertMcpServer(current.path, current.config, name, spec, notice);
           return {
             handled: true,
-            output: `Added MCP server "${name}" (${describeMcpServer(spec)}). Run /resume or restart chat to connect it.`,
+            output: `Added MCP server "${name}" (${describeMcpServer(spec)}). Run /resume or restart chat to connect it.${note}`,
           };
         } catch (e) {
           return { handled: true, output: stripTerminalControls(`Could not add MCP server: ${errorMessage(e)}`) };
@@ -132,11 +137,11 @@ export function registerToolCommands(scope: ChatScope): void {
       if (sub === "remove") {
         const name = tokens[1];
         if (!name) return { handled: true, output: "Usage: /mcp remove <name>" };
-        const res = await removeMcpServer(current.path, current.config, name);
+        const res = await removeMcpServer(current.path, current.config, name, notice);
         return {
           handled: true,
           output: res.removed
-            ? `Removed MCP server "${name}". Restart or /resume to disconnect its tools.`
+            ? `Removed MCP server "${name}". Restart or /resume to disconnect its tools.${note}`
             : `MCP server "${name}" not found.`,
         };
       }
@@ -144,11 +149,11 @@ export function registerToolCommands(scope: ChatScope): void {
         const name = tokens[1];
         if (!name) return { handled: true, output: `Usage: /mcp ${sub} <name>` };
         const enabled = sub === "enable";
-        const res = await setMcpServerEnabled(current.path, current.config, name, enabled);
+        const res = await setMcpServerEnabled(current.path, current.config, name, enabled, notice);
         return {
           handled: true,
           output: res.found
-            ? `${enabled ? "Enabled" : "Disabled"} MCP server "${name}". Restart or /resume to apply.`
+            ? `${enabled ? "Enabled" : "Disabled"} MCP server "${name}". Restart or /resume to apply.${note}`
             : `MCP server "${name}" not found.`,
         };
       }

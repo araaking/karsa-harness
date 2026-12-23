@@ -182,6 +182,17 @@ describe("generic MCP memory provider", () => {
     expect(infos.join("\n")).toContain("4 tool(s)");
   });
 
+  test("setup without a command asks for one, shows the config to keep, and refuses an empty answer", async () => {
+    const infos: string[] = [];
+    const io = (answer: string) => ({ info: (m: string) => void infos.push(m), confirm: async () => true, input: async () => answer });
+    const provider = createGenericMcpMemoryProvider({});
+    await provider.setup(io(`bun run ${JSON.stringify(FIXTURE)}`), { yes: false, cwd: await tempCwd(), options: {} });
+    expect(infos.join("\n")).toContain('command = "bun"');
+    expect(infos.join("\n")).toContain("tool(s)");
+    await expect(createGenericMcpMemoryProvider({}).setup(io("  "), { yes: false, cwd: await tempCwd(), options: {} })).rejects.toThrow("No command given");
+    await expect(createGenericMcpMemoryProvider({}).setup(io("x"), { yes: true, cwd: await tempCwd(), options: {} })).rejects.toThrow("No command given");
+  });
+
   test("splitCommandLine handles quoting", () => {
     expect(splitCommandLine(`my server --token "a b" 'c d'`)).toEqual(["my", "server", "--token", "a b", "c d"]);
     expect(splitCommandLine("")).toEqual([]);

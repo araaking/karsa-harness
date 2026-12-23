@@ -1006,3 +1006,40 @@ describe("acp: very long input lines", () => {
     expect(dropped).toBe(1);
   });
 });
+
+describe("acp: model switching and /undo (F1-13 / F2-02)", () => {
+  const llmExtra = `max_tokens = 1234
+
+[[llm.fallback]]
+provider = "openai-compat"
+model = "small-model"
+base_url = "http://localhost:1/v1"
+max_tokens = 77
+`;
+
+  test("the picker and /model give a model its own limits; an unknown id is refused", async () => {
+    const { peer, h } = await start({ config: { llmExtra }, turns: [textReply("a"), textReply("b")] });
+    const { sessionId } = await sessionNew(peer);
+    await peer.call("session/set_config_option", { sessionId, configId: "model", value: "small-model" });
+    await prompt(peer, sessionId);
+    await prompt(peer, sessionId, "/model no-such-model");
+    expect(JSON.stringify(peer.messages)).toContain("Unknown model");
+    await prompt(peer, sessionId, "/model fake-model");
+    await prompt(peer, sessionId);
+    expect(h.llm.requests.map((r) => [r.model, r.maxTokens])).toEqual([
+      ["small-model", 77],
+      ["fake-model", 1234],
+    ]);
+  });
+
+  test("with acp in [checkpoints] surfaces, /undo takes the agent's file back", async () => {
+    const { peer } = await start({ config: { extra: '[checkpoints]\nsurfaces = ["acp"]\n' }, turns: [writeCall(), textReply("done")] });
+    peer.handlers["session/request_permission"] = allow;
+    const { sessionId } = await sessionNew(peer);
+    await prompt(peer, sessionId);
+    expect(existsSync(join(sb.cwd, "out.txt"))).toBe(true);
+    await prompt(peer, sessionId, "/undo");
+    expect(JSON.stringify(peer.messages)).toContain("Undid to checkpoint");
+    expect(existsSync(join(sb.cwd, "out.txt"))).toBe(false);
+  });
+});

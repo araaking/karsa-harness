@@ -8,6 +8,17 @@ export interface ActiveHours {
   endHour: number;
 }
 
+/** `"8-22"` (local hours, end exclusive; `"22-6"` wraps over midnight). */
+export function parseActiveHours(spec: string): ActiveHours | undefined {
+  const m = /^\s*(\d{1,2})\s*-\s*(\d{1,2})\s*$/.exec(spec);
+  if (!m) return undefined;
+  const startHour = Number(m[1]);
+  const endHour = Number(m[2]);
+  return startHour <= 23 && endHour <= 24 ? { startHour, endHour } : undefined;
+}
+
+export const formatActiveHours = (w: ActiveHours): string => `${w.startHour}-${w.endHour}`;
+
 export function isWithinActiveHours(ms: number, window?: ActiveHours): boolean {
   if (!window) return true;
   const hour = new Date(ms).getHours();
@@ -102,7 +113,9 @@ export function isScheduleDue(spec: ScheduleSpec, nowMs: number, lastRunMs?: num
     const interval = parseIntervalMs(when.slice(6).trim());
     if (interval === undefined) return false;
     if (lastRunMs === undefined) return true;
-    return nowMs - lastRunMs >= interval;
+    // Counted in whole minutes (from one minute up): a cron tick a second early is not a missed run.
+    if (interval < 60_000) return nowMs - lastRunMs >= interval;
+    return Math.floor(nowMs / 60_000) - Math.floor(lastRunMs / 60_000) >= Math.floor(interval / 60_000);
   }
   // 5-field cron: run at most once per minute bucket.
   const minuteBucket = Math.floor(nowMs / 60_000);

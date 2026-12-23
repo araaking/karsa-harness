@@ -274,31 +274,85 @@ export interface ReplayResult {
   checkpoints?: { ref: string; atSeq: number }[];
 }
 
-/** Resolves append-only `conversation/rewind` markers into the active entry slice. */
+/**
+ * Resolves the append-only `conversation/rewind` and `conversation/redo` markers into the entries
+ * whose effect is still in the history. A redo brings back what the last rewind dropped; like the
+ * live agent, a new prompt or a compaction after the rewind rules that out.
+ */
 function applyRewinds(entries: readonly LogEnvelope[]): { active: LogEnvelope[]; maxSeq: number } {
   let maxSeq = 0;
   let active: LogEnvelope[] = [];
+  let undone: { entries: LogEnvelope[]; at: number } | undefined;
   for (const e of entries) {
     if (e.seq > maxSeq) maxSeq = e.seq;
     if (e.type === "conversation/rewind" && isRecord(e.data) && typeof e.data.toSeq === "number" && Number.isFinite(e.data.toSeq)) {
       const toSeq = e.data.toSeq;
+      undone = { entries: active, at: e.seq };
       active = active.filter((item) => item.seq <= toSeq);
       continue;
     }
+    if (e.type === "conversation/redo") {
+      if (undone) {
+        const since = undone.at;
+        active = [...undone.entries, ...active.filter((item) => item.seq > since)];
+        undone = undefined;
+      }
+      continue;
+    }
+    if (e.type === "user/message" || e.type === "compaction/run") undone = undefined;
     active.push(e);
   }
   return { active, maxSeq };
+}
+
+/**
+ * What the model calls of the log spent. A rewind drops messages, not money: every call counts,
+ * whichever history it is part of now, so a resumed session's spend limits are not loosened.
+ */
+function spentIn(entries: readonly LogEnvelope[]): { usage: Usage; cost: number | undefined; calls: number; lastCall?: Usage } {
+  let usage = emptyUsage();
+  let costSum = 0;
+  let costKnown = true;
+  let calls = 0;
+  /** The last call says how full the window is: meaningless once the history was rewritten. */
+  let lastCall: Usage | undefined;
+  const add = (u: Usage, cost: unknown): void => {
+    usage = addUsage(usage, u);
+    if (typeof cost === "number" && Number.isFinite(cost)) costSum += cost;
+    else costKnown = false;
+  };
+  for (const e of entries) {
+    if (e.type === "conversation/rewind" || e.type === "conversation/redo") lastCall = undefined;
+    if (!isRecord(e.data)) continue;
+    const d = e.data;
+    if (e.type === "assistant/message") {
+      const msg = parseAssistantMessage(d.message);
+      if (!msg) continue;
+      const u = parseUsage(d.usage) ?? emptyUsage();
+      // A partial message (stream failed or was cancelled) has no stop reason and cost nothing.
+      if (msg.stopReason === undefined) {
+        usage = addUsage(usage, u);
+        continue;
+      }
+      calls++;
+      lastCall = { ...u };
+      add(u, d.cost);
+    } else if (e.type === "compaction/run" && typeof d.summary === "string") {
+      lastCall = undefined;
+      const u = parseUsage(d.usage);
+      if (u) add(u, d.cost);
+    } else if (e.type === "usage/record") {
+      const u = parseUsage(d.usage);
+      if (u) add(u, d.cost);
+    }
+  }
+  return { usage, cost: costKnown ? costSum : undefined, calls, ...(lastCall ? { lastCall } : {}) };
 }
 
 /** Replays parsed envelopes into the history the model saw. */
 export function replayEntries(header: SessionHeader, entries: readonly LogEnvelope[]): ReplayResult {
   const { active, maxSeq } = applyRewinds(entries);
   const raw: Message[] = [];
-  let usage = emptyUsage();
-  let costSum = 0;
-  let costKnown = true;
-  let lastCall: Usage | undefined;
-  let calls = 0;
   let lastReason: StopReason | undefined;
   const outputPaths: Record<string, string> = {};
   const checkpoints: { ref: string; atSeq: number }[] = [];
@@ -324,16 +378,7 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
       }
       case "assistant/message": {
         const msg = parseAssistantMessage(d.message);
-        if (!msg) break;
-        raw.push(msg);
-        const u = parseUsage(d.usage) ?? emptyUsage();
-        usage = addUsage(usage, u);
-        if (msg.stopReason !== undefined) {
-          calls++;
-          lastCall = { ...u };
-          if (typeof d.cost === "number" && Number.isFinite(d.cost)) costSum += d.cost;
-          else costKnown = false;
-        }
+        if (msg) raw.push(msg);
         break;
       }
       case "tool/result": {
@@ -368,22 +413,7 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
             : [];
           const compacted = applyCompaction(raw, d.summary, keep, tailTrim, context);
           raw.splice(0, raw.length, ...compacted);
-          lastCall = undefined;
-          const cu = parseUsage(d.usage);
-          if (cu) {
-            usage = addUsage(usage, cu);
-            if (typeof d.cost === "number" && Number.isFinite(d.cost)) costSum += d.cost;
-            else costKnown = false;
-          }
         }
-        break;
-      }
-      case "usage/record": {
-        const u = parseUsage(d.usage);
-        if (!u) break;
-        usage = addUsage(usage, u);
-        if (typeof d.cost === "number" && Number.isFinite(d.cost)) costSum += d.cost;
-        else costKnown = false;
         break;
       }
       case "history/strip-images": {
@@ -407,10 +437,7 @@ export function replayEntries(header: SessionHeader, entries: readonly LogEnvelo
     header,
     messages: fixed.messages,
     lastSeq: maxSeq,
-    usage,
-    cost: costKnown ? costSum : undefined,
-    ...(lastCall ? { lastCall } : {}),
-    calls,
+    ...spentIn(entries),
     ...(lastReason !== undefined ? { lastReason } : {}),
     repaired: fixed.repaired,
     ...(Object.keys(outputPaths).length > 0 ? { outputPaths } : {}),

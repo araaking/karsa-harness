@@ -7,6 +7,7 @@ import type { MemorySession } from "../../memory";
 import { errorMessage } from "../deps";
 import type { CheckpointController } from "./session-checkpoints";
 import type { CompactWith } from "./session-compaction";
+import { modelLimits } from "./model-switch";
 import type { StoredSession } from "../store/session-store";
 
 export interface MainAgentInputs {
@@ -49,6 +50,8 @@ const FLUSH_TIMEOUT_MS = 20_000;
 
 export function buildMainAgent(i: MainAgentInputs): Agent {
   const { config, resume } = i;
+  // The limits of the model this session runs on, which `--model` may make another than the main one.
+  const limits = modelLimits(config, i.model);
   return new Agent({
     llm: i.llm,
     model: i.model,
@@ -57,7 +60,7 @@ export function buildMainAgent(i: MainAgentInputs): Agent {
     tools: i.tools,
     sessionId: i.sessionId,
     cwd: i.cwd,
-    ...(config.llm.maxTokens !== undefined ? { maxTokens: config.llm.maxTokens } : {}),
+    ...(limits.maxTokens !== undefined ? { maxTokens: limits.maxTokens } : {}),
     limits: {
       maxTurns: config.limits.maxTurns,
       ...(config.limits.maxCostUsd !== undefined ? { maxCostUsd: config.limits.maxCostUsd } : {}),
@@ -76,7 +79,7 @@ export function buildMainAgent(i: MainAgentInputs): Agent {
       // even when [limits] parallel_tools is on. Only the config default defers to it.
       parallelTools: i.mode === "parallel" ? true : i.explicitMode ? false : (config.limits.parallelTools ?? false),
     },
-    ...(config.llm.effort !== undefined ? { effort: config.llm.effort } : {}),
+    ...(limits.effort !== undefined ? { effort: limits.effort } : {}),
     ...(i.redactor ? { redactor: i.redactor } : {}),
     ...(i.streamRules && i.streamRules.length > 0 ? { streamRules: i.streamRules } : {}),
     hooks: {

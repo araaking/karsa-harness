@@ -167,7 +167,11 @@ export function formatMcpEntries(
   return lines.join("\n");
 }
 
-async function writeKeepingBackup(path: string, config: Config): Promise<void> {
+/** Told when the rewrite dropped comments, with where the file that had them is kept. */
+export type ConfigNotice = (message: string) => void;
+
+async function writeKeepingBackup(path: string, config: Config, onNotice?: ConfigNotice): Promise<void> {
+  let commented: string | undefined;
   const backup = `${path}.bak`;
   try {
     const prev = await readFile(path, "utf8");
@@ -177,6 +181,7 @@ async function writeKeepingBackup(path: string, config: Config): Promise<void> {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const dated = `${path}.bak.${stamp}`;
       await writePrivateFile(dated, prev);
+      commented = dated;
       const dir = dirname(path);
       const prefix = `${basename(path)}.bak.`;
       const existing = (await readdir(dir).catch(() => []))
@@ -193,9 +198,20 @@ async function writeKeepingBackup(path: string, config: Config): Promise<void> {
     }
   }
   await writeConfig(path, config);
+  if (commented !== undefined) {
+    onNotice?.(
+      `The comments in ${path} are not carried over by this rewrite; the file as it was is saved as ${commented} (the newest 5 such copies are kept).`,
+    );
+  }
 }
 
-export async function upsertMcpServer(path: string, config: Config, name: string, server: McpServerConfig): Promise<Config> {
+export async function upsertMcpServer(
+  path: string,
+  config: Config,
+  name: string,
+  server: McpServerConfig,
+  onNotice?: ConfigNotice,
+): Promise<Config> {
   validateMcpServerName(name);
   const existing = config.mcp ?? { enabled: true, servers: {} };
   const next: Config = {
@@ -205,17 +221,22 @@ export async function upsertMcpServer(path: string, config: Config, name: string
       servers: { ...existing.servers, [name]: server },
     },
   };
-  await writeKeepingBackup(path, next);
+  await writeKeepingBackup(path, next, onNotice);
   return next;
 }
 
-export async function removeMcpServer(path: string, config: Config, name: string): Promise<{ next: Config; removed: boolean }> {
+export async function removeMcpServer(
+  path: string,
+  config: Config,
+  name: string,
+  onNotice?: ConfigNotice,
+): Promise<{ next: Config; removed: boolean }> {
   const existing = config.mcp;
   if (!existing || !Object.hasOwn(existing.servers, name)) return { next: config, removed: false };
   const servers = { ...existing.servers };
   delete servers[name];
   const next: Config = { ...config, mcp: { enabled: existing.enabled, servers } };
-  await writeKeepingBackup(path, next);
+  await writeKeepingBackup(path, next, onNotice);
   return { next, removed: true };
 }
 
@@ -224,6 +245,7 @@ export async function setMcpServerEnabled(
   config: Config,
   name: string,
   enabled: boolean,
+  onNotice?: ConfigNotice,
 ): Promise<{ next: Config; found: boolean }> {
   const existing = config.mcp;
   if (!existing || !Object.hasOwn(existing.servers, name)) return { next: config, found: false };
@@ -235,7 +257,7 @@ export async function setMcpServerEnabled(
       servers: { ...existing.servers, [name]: { ...current, enabled } },
     },
   };
-  await writeKeepingBackup(path, next);
+  await writeKeepingBackup(path, next, onNotice);
   return { next, found: true };
 }
 
@@ -300,6 +322,7 @@ export async function mcpCommand(args: string[], deps: CliDeps): Promise<number>
   const sub = args[0] ?? "list";
   const rest = args.slice(1);
   const out = (s: string) => void deps.stdout.write(`${s}\n`);
+  const notice: ConfigNotice = (message) => void deps.stderr.write(`note: ${message}\n`);
   const loaded = await loadCliConfig(deps);
 
   if (sub === "list") {
@@ -351,7 +374,7 @@ export async function mcpCommand(args: string[], deps: CliDeps): Promise<number>
     if (values.force !== true && Object.hasOwn(loaded.config.mcp?.servers ?? {}, name)) {
       throw new CliError(`MCP server "${name}" already exists in ${loaded.path}. Pass --force to replace it.`);
     }
-    await upsertMcpServer(loaded.path, loaded.config, name, server);
+    await upsertMcpServer(loaded.path, loaded.config, name, server, notice);
     for (const key of secretEnvEntries(server.env ?? {})) {
       deps.stderr.write(
         `warning: ${key} looks like a secret and is stored as plain text in ${loaded.path} (and in its .bak after the next change). ` +
@@ -367,7 +390,7 @@ export async function mcpCommand(args: string[], deps: CliDeps): Promise<number>
     const { positionals } = parseArgs({ args: rest, options: {}, allowPositionals: true, strict: true });
     const name = positionals[0];
     if (!name || positionals.length !== 1) throw new CliError("Usage: karsa mcp remove <name>", 2);
-    const res = await removeMcpServer(loaded.path, loaded.config, name);
+    const res = await removeMcpServer(loaded.path, loaded.config, name, notice);
     if (!res.removed) throw new CliError(`MCP server "${name}" not found in ${loaded.path}.`, 1);
     out(`Removed MCP server "${name}" from ${loaded.path}.`);
     return 0;
@@ -378,7 +401,7 @@ export async function mcpCommand(args: string[], deps: CliDeps): Promise<number>
     const name = positionals[0];
     if (!name || positionals.length !== 1) throw new CliError(`Usage: karsa mcp ${sub} <name>`, 2);
     const enabled = sub === "enable";
-    const res = await setMcpServerEnabled(loaded.path, loaded.config, name, enabled);
+    const res = await setMcpServerEnabled(loaded.path, loaded.config, name, enabled, notice);
     if (!res.found) throw new CliError(`MCP server "${name}" not found in ${loaded.path}.`, 1);
     out(`${enabled ? "Enabled" : "Disabled"} MCP server "${name}" in ${loaded.path}.`);
     return 0;

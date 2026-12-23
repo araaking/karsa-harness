@@ -62,6 +62,8 @@ export interface BuildLlmClientExtra {
   env?: Readonly<Record<string, string | undefined>>;
   /** Optional extra redactor chained before built-in secret/value redaction. */
   redact?: (text: string) => string;
+  /** One-off notices from the adapter (a parameter the server refused). */
+  onNotice?: (message: string) => void;
 }
 
 /** Opt-in HTTP trace switch: enabled only by `[debug] trace = true` or `KARSA_TRACE=1`. */
@@ -107,6 +109,7 @@ export function buildLlmClient(
     baseUrl: llm.baseUrl ?? "",
     apiKey,
     ...(llm.maxTokensParam !== undefined ? { maxTokensParam: llm.maxTokensParam } : {}),
+    ...(extra?.onNotice ? { onNotice: extra.onNotice } : {}),
     ...(headers ? { headers } : {}),
     ...timeouts(llm),
     ...(effectiveFetch ? { fetch: effectiveFetch } : {}),

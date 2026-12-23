@@ -30,7 +30,7 @@ export interface HostTransport {
 }
 
 export interface HostFeatures {
-  /** Shadow-git checkpoints at each prompt start (`/undo`). */
+  /** Shadow-git checkpoints at each prompt start, whatever `[checkpoints] surfaces` says (chat). */
   checkpoints: boolean;
   /** The background reviewer (still subject to `[review] enabled`). */
   review: boolean;
@@ -181,7 +181,8 @@ export async function createSessionHost(opts: SessionHostOptions): Promise<Sessi
     loaded,
     deps,
     cwd: opts.session.cwd ?? deps.cwd,
-    checkpoints: features.checkpoints,
+    // Any front end whose session takes checkpoints gets /undo, /rewind, /checkpoints and /diff.
+    checkpoints: features.checkpoints || session.checkpointing,
     color: transport.color === true,
   });
   registerMarkdownCommands(commands, {

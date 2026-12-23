@@ -1,6 +1,7 @@
 // Parses every other table of `config.toml`, one function each.
 
 import { isEnvVarName } from "../shared/env-name";
+import { parseActiveHours, parseIntervalMs, type ActiveHours } from "../shared/schedule";
 import {
   type ConfigRule,
   MCP_CWDS,
@@ -543,24 +544,43 @@ export function parseHooks(root: Table): UserHookConfig[] | undefined {
 export function parseSchedule(root: Table): ScheduleConfig | undefined {
   if (root.schedule === undefined) return undefined;
   const t = section(root, "schedule");
-  rejectUnknown(t, "schedule", ["enabled", "max_runs_per_day", "jobs"]);
+  rejectUnknown(t, "schedule", ["enabled", "max_runs_per_day", "heartbeat_every", "active_hours", "jobs"]);
+  const hours = (table: Table, key: string): { activeHours?: ActiveHours } => {
+    const spec = optString(table, key, "active_hours");
+    if (spec === undefined) return {};
+    const window = parseActiveHours(spec);
+    if (!window) fail(`${key}.active_hours`, 'must be "<from>-<to>" in local hours, such as "8-22".');
+    return { activeHours: window };
+  };
+  const heartbeatEvery = optString(t, "schedule", "heartbeat_every") ?? DEFAULT_SCHEDULE.heartbeatEvery;
+  if (heartbeatEvery !== "off" && parseIntervalMs(heartbeatEvery) === undefined) {
+    fail("schedule.heartbeat_every", 'must be an interval such as "30m" or "2h", or "off".');
+  }
   let jobs: ScheduleJobConfig[] = [];
   if (t.jobs !== undefined) {
     if (!Array.isArray(t.jobs)) fail("schedule.jobs", "must be an array of tables ([[schedule.jobs]]).");
     jobs = t.jobs.map((r, i) => {
       const key = `schedule.jobs[${i}]`;
       if (!isTable(r)) fail(key, "must be a table.");
-      rejectUnknown(r, key, ["id", "when", "prompt"]);
+      rejectUnknown(r, key, ["id", "when", "prompt", "active_hours"]);
       return {
         id: reqString(r, key, "id"),
         when: reqString(r, key, "when"),
         prompt: reqString(r, key, "prompt"),
+        ...hours(r, key),
       };
     });
+  }
+  const ids = jobs.map((j) => j.id);
+  // `heartbeat` names the last-run time of HEARTBEAT.md.
+  if (ids.includes("heartbeat") || new Set(ids).size !== ids.length) {
+    fail("schedule.jobs", 'need distinct ids, and "heartbeat" is taken.');
   }
   return {
     enabled: optBool(t, "schedule", "enabled") ?? DEFAULT_SCHEDULE.enabled,
     maxRunsPerDay: optNumber(t, "schedule", "max_runs_per_day", { integer: true, min: 1 }) ?? DEFAULT_SCHEDULE.maxRunsPerDay,
+    heartbeatEvery,
+    ...hours(t, "schedule"),
     jobs,
   };
 }

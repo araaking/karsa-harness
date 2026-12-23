@@ -202,7 +202,7 @@ bun link                            # Linux/macOS; di Windows pakai install.ps1
 karsa <command>
 ```
 
-Memperbarui instalasi hasil clone: `karsa update` (`--check` hanya memeriksa). Perintah ini menolak bila ada perubahan yang belum di-commit, hanya melakukan fast-forward, lalu memasang dependency.
+Memperbarui instalasi hasil clone: `karsa update` (`--check` hanya memeriksa). Perintah ini menolak bila ada perubahan yang belum di-commit atau bila clone-mu tidak di branch `main`, hanya melakukan fast-forward, lalu memasang dependency.
 
 Contoh di dokumen ini memakai `karsa`.
 
@@ -407,7 +407,7 @@ Sesi yang berjalan menolak call berikutnya dan mematikan perintah latar belakang
 | `KARSA_WEB_TOKEN` | Token Web UI bila `--token` tidak diberikan (tanpa keduanya, token acak dibuat dan dicetak di URL) |
 | `KARSA_TRUST_PROJECT` | `1` mengizinkan instruksi, rules, skills, perintah, dan server MCP proyek, serta `[verify]`, di folder saat ini |
 | `NO_COLOR` | Diisi apa saja: keluaran tanpa warna |
-| `KARSA_NO_CHECKPOINTS` | `1` mematikan checkpoint shadow-git & `/undo` di `chat` |
+| `KARSA_NO_CHECKPOINTS` | `1` mematikan checkpoint shadow-git & `/undo` di semua permukaan |
 | `KARSA_BASH_COMMAND` | Internal: transport perintah ke Git Bash di Windows (dihapus sebelum perintah jalan) |
 
 Shell yang dijalankan model tidak pernah menerima API key: env yang namanya tampak rahasia (`*KEY*`, `*SECRET*`, `*TOKEN*`, dst.) dibuang, dan variabel `api_key_env` selalu dibuang apa pun namanya.
@@ -462,7 +462,9 @@ Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer fu
 | Perintah di chat | Guna |
 |---|---|
 | `/diff [all]` | Perubahan berkas sejak prompt terakhir, atau sejak awal sesi |
-| `/undo`, `/checkpoints` | Kembalikan folder ke sebelum prompt terakhir; daftar checkpoint |
+| `/undo [--preview] [force\|all]`, `/checkpoints` | Batalkan perubahan agent dari prompt terakhir; daftar checkpoint |
+| `/rewind [n] [chat\|files\|both]`, `/rewind redo` | Kembali ke awal prompt ke-n (percakapan, berkas, atau keduanya) |
+| `/model [id]`, `/mode [nama]`, `/effort [level]` | Ganti model, mode, atau effort tanpa restart |
 | `/compact [yang dijaga]` | Ringkas percakapan sekarang |
 | `/context` | Apa yang mengisi jendela konteks, per kategori |
 | `/handoff [fokus]` | Sesi baru yang dimulai dari ringkasan sesi ini; sesi lama tetap utuh |
@@ -472,7 +474,7 @@ Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer fu
 | `/new`, `/resume [id\|last]`, `/sessions` | Sesi baru, lanjutkan sesi, daftar sesi |
 | `/skills`, `/mcp`, `/paste`, `/help`, `/exit` | Skill, server MCP, gambar dari clipboard, bantuan, keluar |
 
-Alt+Enter atau Ctrl+J membuat baris baru, dan teks multi-baris yang di-paste tetap satu pesan. Yang kamu ketik saat model bekerja mengarahkan turn itu; yang belum dikirim muncul lagi di composer berikutnya. `/undo` yang diulang mundur satu checkpoint lagi; file yang di-gitignore dan file rahasia tidak ikut dipulihkan. Semua `image:<path>` di satu baris (termasuk hasil Ctrl+V di tengah kalimat) dikirim sebagai gambar, sesuai urutannya; yang di tengah baris dan file-nya tidak ada tetap dikirim sebagai teks, dengan pemberitahuan. Sebelum dikirim, tiap file yang dilampirkan disebut (`Attaching image: <path>`). File yang isinya bukan png/jpg/gif/webp, file rahasia, yang ada di `.git` atau folder data Karsa (kecuali tempel clipboard), atau yang ditolak aturan `read` tidak pernah dilampirkan, dan pesannya tidak dikirim. Hanya `karsa chat` yang mengambil file dari teks: Web, Telegram, dan `karsa run` mengirim teks apa adanya, dan ACP hanya melampirkan gambar yang dikirim klien. Ctrl+C selama perintah `/…` berjalan tidak keluar dari chat: `/diff`, `/checkpoints`, `/sessions`, `/paste`, dan `/skills add <url>` dibatalkan, sedangkan yang mengubah berkas seperti `/undo` ditunggu sampai selesai. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
+Alt+Enter atau Ctrl+J membuat baris baru, dan teks multi-baris yang di-paste tetap satu pesan. Yang kamu ketik saat model bekerja mengarahkan turn itu; yang belum dikirim muncul lagi di composer berikutnya. `/undo` yang diulang mundur satu checkpoint lagi; file yang di-gitignore dan file rahasia tidak ikut dipulihkan (rinciannya di [Undo dan rewind](#id-undo)). Semua `image:<path>` di satu baris (termasuk hasil Ctrl+V di tengah kalimat) dikirim sebagai gambar, sesuai urutannya; yang di tengah baris dan file-nya tidak ada tetap dikirim sebagai teks, dengan pemberitahuan. Sebelum dikirim, tiap file yang dilampirkan disebut (`Attaching image: <path>`). File yang isinya bukan png/jpg/gif/webp, file rahasia, yang ada di `.git` atau folder data Karsa (kecuali tempel clipboard), atau yang ditolak aturan `read` tidak pernah dilampirkan, dan pesannya tidak dikirim. Hanya `karsa chat` yang mengambil file dari teks: Web, Telegram, dan `karsa run` mengirim teks apa adanya, dan ACP hanya melampirkan gambar yang dikirim klien. Ctrl+C selama perintah `/…` berjalan tidak keluar dari chat: `/diff`, `/checkpoints`, `/sessions`, `/paste`, dan `/skills add <url>` dibatalkan, sedangkan yang mengubah berkas seperti `/undo` ditunggu sampai selesai. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
 
 Perintah slash saat turn berjalan: `/plan`, `/perm`, `/queue`, `/dequeue`, dan `/help` langsung berlaku (di web hanya `/plan`; `/perm` tanpa argumen menampilkan daftar, bukan picker). Perintah lain dijawab dengan pesan dan tidak dikirim ke model; hanya teks biasa yang mengarahkan turn.
 
@@ -591,6 +593,8 @@ karsa mcp list | enable <nama> | disable <nama> | remove <nama>
 
 `mcp add` menolak nama yang sudah ada (pakai `--force` untuk menggantinya) dan opsi yang tidak berlaku (`--env` dengan `--url`, `--transport` tanpa `--url`). Tool-nya muncul sebagai `mcp__<server>__<tool>` di sesi berikutnya dan bertanya izin seperti tool lain. Proyek terpercaya boleh membawa `.agents/mcp.toml` dengan bentuk yang sama, tetapi nilai `env:NAMA` di berkas itu tidak dibaca. Hasil di atas 2.000 baris atau 50 KB dipotong untuk model; teks lengkapnya tersimpan di folder sesi.
 
+Setiap perubahan `karsa mcp` / `/mcp` menyimpan file lama sebagai `config.toml.bak`. Komentar di `config.toml` tidak ikut ditulis ulang: bila ada, salinan bertanggal `config.toml.bak.<waktu>` disimpan (5 terbaru) dan lokasinya diberitahukan.
+
 Di folder yang **tidak** dipercaya, server stdio (juga server dari klien ACP dan server memori `provider = "mcp"`) tidak dijalankan di folder kerja melainkan di `<home>/mcp-cwd`, karena server berbasis Bun atau dotenv akan memuat `bunfig.toml`/`.env` folder itu. Server yang butuh path relatif terhadap proyek (seperti `.` pada contoh di atas): `karsa trust <folder>`, atau set `cwd = "project"` di tabel server itu.
 
 **Server yang mati.** Koneksi yang putus dipasang ulang saat dibutuhkan, paling banyak 5 kali per server per sesi (yang pertama langsung, berikutnya menunggu 0,5 dtk, 1 dtk, 2 dtk, 4 dtk). Panggilan yang belum sempat terkirim dijalankan sekali di proses baru. Panggilan yang terputus di tengah jalan hanya diulang bila tool-nya read-only (`readOnlyHint` dari server di configmu); selain itu model diberi tahu bahwa panggilan itu tidak diulang. Server memori `provider = "mcp"` mengikuti aturan yang sama.
@@ -615,6 +619,88 @@ karsa trajectory export <id> --format messages --out t.jsonl
 ```
 
 Resume membangun ulang percakapan dari log (perbaikan otomatis untuk log terpotong di tengah tool call), melanjutkan usage/biaya, dan tidak menambahkan blok konteks dua kali. Sesi yang masih terbuka di proses lain ditolak. Ekspor trajectory menyamarkan rahasia secara default, termasuk di dalam JSON argumen dan hasil tool (`--no-redact` untuk melewatinya), dan tidak mengubah log; file `--out` hanya bisa dibaca pemiliknya (POSIX). Log dengan baris rusak di tengah tetap bisa di-resume: baris itu dilewati dengan peringatan.
+
+<a id="id-undo"></a>
+
+#### Undo dan rewind
+
+Checkpoint adalah snapshot folder kerja di repo shadow-git milik Karsa (`.git` proyekmu tidak disentuh), diambil di awal dan di akhir setiap prompt. Diambil di `chat` selalu; di permukaan lain hanya bila didaftarkan:
+
+```toml
+[checkpoints]
+surfaces = ["chat"]        # tambahkan "run", "web", "telegram", "acp"
+max_untracked_mb = 2       # file untracked yang lebih besar tidak disimpan (0 = tanpa batas)
+```
+
+Sesi yang mengambil checkpoint (termasuk web, Telegram, dan ACP) punya `/undo`, `/checkpoints`, `/diff`, dan `/rewind`. Checkpoint dimatikan bila folder kerja adalah `$HOME` atau `/`.
+
+- `/undo` hanya membatalkan yang **diubah agent** di prompt itu. Berkas yang juga kamu ubah sesudahnya (atau selagi snapshot akhir diambil) adalah **konflik** dan dibiarkan; `/undo force` menimpanya, `/undo all` mengembalikan seluruh folder ke sebelum prompt itu (editmu ikut dibatalkan). `--preview` menampilkan persis apa yang akan diubah, tanpa menulis apa pun.
+- Berkas yang sudah ada sebelum turn tetapi tidak disimpan (terlalu besar, di-gitignore, repo git di dalam proyek) **tidak pernah dihapus**.
+- Bila Karsa ditutup paksa atau crash sebelum snapshot akhir, `/undo` menolak (perubahan agent tidak bisa dibedakan dari milikmu) dan menyarankan `/undo all`.
+- Edit yang kamu lakukan **selama** turn berjalan tidak bisa dibedakan dari perubahan lewat `bash` oleh agent.
+- `/rewind` menampilkan titik yang sama (nomor sama) dengan `/checkpoints`. `/rewind 2` kembali ke awal prompt ke-2 dari yang terbaru: percakapan dan semua perubahan agent sejak saat itu (`chat`, `files`, atau `both`; `--preview`, `force`). `/rewind redo` mengembalikan percakapan satu langkah, sampai ada prompt baru. Keduanya dicatat di log sesi, jadi resume memberi riwayat yang sama, dan biaya panggilan yang di-rewind tetap dihitung.
+
+<a id="id-model"></a>
+
+#### Ganti model, mode, effort
+
+`/model <id>`, `/mode minimal|standard|parallel`, dan `/effort low|medium|high|xhigh|max|off` berlaku untuk permintaan berikutnya di chat, web, Telegram, dan ACP. `/model` menolak id yang tidak dikenal config maupun katalog model (`/model <id> --force` untuk memaksa). Setiap model memakai batasnya sendiri: `max_tokens` dan `effort` dari `[llm]` hanya untuk model utama, dari `[[llm.fallback]]` untuk model cadangan itu; model lain tidak membawa keduanya. Server `openai-compat` yang menolak `reasoning_effort` membuatnya tidak dikirim lagi, dengan satu peringatan.
+
+<a id="id-retensi"></a>
+
+#### Retensi sesi
+
+```toml
+[sessions]
+retention_days = 0     # 0 = mati. N > 0: saat sesi dibuka, sesi yang lebih tua dari N hari dihapus
+max_spill_mb = 256     # batas outputs/ per sesi; yang terlama dihapus selagi sesi berjalan, yang terbaru tetap
+```
+
+`karsa sessions prune --older-than 30d [--dry-run]` menghapus manual (`d`, `h`, `m`). Sesi yang sedang aktif atau terkunci tidak pernah dihapus, dan symlink tidak diikuti.
+
+<a id="id-eval"></a>
+
+#### Eval
+
+```
+karsa eval ./eval --replay                        # putar rekaman sesi, tanpa jaringan
+karsa eval ./eval --live --max-cost 0.50 --trials 3 --json
+```
+
+Satu case per berkas `*.json`: `{"id", "prompt", "fixture"?, "recording"? (log sesi untuk --replay), "allow"?, "checks": [...]}`; check: `file_contains`, `command_exit`, `tool_called`, `max_turns`, `max_cost_usd`. Tiap percobaan berjalan di salinan fixture sementara dengan `HOME` sementara dan hanya variabel environment dasar (tanpa API key). Tool melewati gate izin tanpa pengawas: baca, dan edit di dalam salinan itu, ditambah yang ada di `allow` case (nama tool atau prefix bash; `bash` membuka semua perintah). `--live` wajib punya batas biaya (`--max-cost` atau `[limits] max_cost_usd`, per percobaan) dan harga model yang diketahui; run berhenti begitu batasnya lewat, dan batas harian/bulanan ikut berlaku. `command_exit` dan `allow` menjalankan program: jalankan hanya folder eval milikmu sendiri.
+
+<a id="id-telegram"></a>
+
+#### Telegram: pairing dan media
+
+Keduanya mati secara default.
+
+```toml
+[telegram]
+pairing = false        # true: chat pribadi tak dikenal mendapat kode 8 karakter (berlaku 10 menit)
+accept_media = false   # true: foto/dokumen dari chat yang diizinkan disimpan lalu disebut di prompt
+max_file_mb = 20       # maksimum 20
+```
+
+Kode disetujui hanya dari terminal: `karsa telegram pair approve <kode>` (`list`, `revoke <chatId>`). Satu chat dijawab paling banyak sekali per 10 menit. Berkas media disimpan di `<home>/telegram-inbox/<chatId>/` dengan nama yang dibersihkan.
+
+#### Jadwal dan heartbeat
+
+```toml
+[schedule]
+enabled = false                # true untuk menjalankan
+max_runs_per_day = 24
+heartbeat_every = "30m"        # seberapa sering <home>/HEARTBEAT.md dijalankan; "off" = tidak
+active_hours = "8-22"          # jam lokal; kosong = kapan saja (boleh melewati tengah malam: "22-6")
+
+[[schedule.jobs]]
+id = "triage"
+when = "0 9 * * 1-5"           # cron 5 kolom, "every:2h", atau "at:2026-12-31T09:00:00"
+prompt = "ringkas issue baru"
+# active_hours = "9-17"        # menggantikan nilai [schedule] untuk job ini
+```
+
+`karsa schedule tick` (dipanggil cron atau systemd timer, mis. tiap 5 menit) menjalankan yang jatuh tempo secara unattended lewat `karsa run`; `karsa schedule` menampilkan status. Heartbeat dan setiap job berjalan paling banyak sekali per interval, tick ganda tidak mengulang, `HEARTBEAT.md` kosong tidak memanggil model, dan estop serta batas harian berlaku.
 
 #### ACP (`karsa acp`)
 
@@ -656,7 +742,7 @@ KARSA_WEB_TOKEN=... karsa serve --port 9000 --host 0.0.0.0   # non-loopback waji
 karsa telegram                   # long polling, tanpa webhook
 ```
 
-Web UI: daftar sesi, chat SSE streaming, izin dan `ask_user` sebagai tombol. API selalu butuh token (tanpa `--token` atau `KARSA_WEB_TOKEN`, token acak dibuat saat start); bind loopback menolak `Host`/`Origin` non-loopback, token dibandingkan timing-safe; pertanyaan tanpa browser yang terhubung dibatalkan setelah 5 menit; sesi yang diam 15 menit ditutup dan paling banyak 8 sesi hidup sekaligus; resume hanya menerima id sesi, bukan path. Telegram: satu sesi per chat yang diizinkan, izin dijawab dari chat (angka atau `y`/`a`/`s`/`n`, satu pertanyaan pada satu waktu), perintah `/new` `/sessions` `/resume` `/compact` `/plan` `/queue` `/cancel` `/help`; foto belum didukung; grup wajib pengirimnya ada di `allowed_user_ids`.
+Web UI: daftar sesi, chat SSE streaming, izin dan `ask_user` sebagai tombol. API selalu butuh token (tanpa `--token` atau `KARSA_WEB_TOKEN`, token acak dibuat saat start); bind loopback menolak `Host`/`Origin` non-loopback, token dibandingkan timing-safe; pertanyaan tanpa browser yang terhubung dibatalkan setelah 5 menit; sesi yang diam 15 menit ditutup dan paling banyak 8 sesi hidup sekaligus; resume hanya menerima id sesi, bukan path. Telegram: satu sesi per chat yang diizinkan (atau dipasangkan, lihat [Telegram: pairing dan media](#id-telegram)), izin dijawab dari chat (angka atau `y`/`a`/`s`/`n`, satu pertanyaan pada satu waktu), perintah `/new` `/sessions` `/resume` `/compact` `/plan` `/queue` `/cancel` `/help`; foto dan dokumen hanya bila `accept_media = true`; grup wajib pengirimnya ada di `allowed_user_ids`.
 
 #### Berkas di disk
 
@@ -668,7 +754,7 @@ Web UI: daftar sesi, chat SSE streaming, izin dan `ask_user` sebagai tombol. API
 | `mcp-cwd/` | Folder kosong tempat server MCP dijalankan bila folder kerja tidak dipercaya |
 | `commands/<nama>.md` | Perintah slash buatanmu |
 | `cache/models-dev.json` | Cache harga & jendela konteks dari `models.dev` (segar 24 jam) |
-| `checkpoints/<sessionId>/` | Repo shadow-git per sesi untuk `/undo`; dihapus setelah 14 hari atau di luar 20 sesi terbaru |
+| `checkpoints/<hash folder kerja>/` | Repo shadow-git untuk `/undo`, satu per folder kerja, satu ref per sesi; ref dihapus setelah 14 hari atau di luar 20 sesi terbaru, lalu objeknya dibersihkan (`git gc`) |
 | `skills/<name>/SKILL.md` | Skill milikmu |
 | `skills-pending/` | Perubahan skill dari review yang menunggu persetujuanmu |
 | `skills-backups/<stamp>/` | Snapshot pustaka skill sebelum kurator (`karsa skills undo`) |
@@ -728,7 +814,7 @@ Jujur dari status terakhir di `docs/PLAN.md`, bukan janji tanggal:
 
 **Mengapa perintah ini bertanya (atau ditolak)?** Jalankan `karsa perm test "<perintah>"`: ia mencetak keputusan dan aturan yang menentukannya tanpa menjalankan perintah.
 
-**`/undo` tidak mengembalikan sebuah berkas?** Berkas yang di-gitignore, berkas rahasia, dan isi repo git di dalam folder proyek tidak ikut checkpoint.
+**`/undo` tidak mengembalikan sebuah berkas?** Berkas yang di-gitignore, berkas rahasia, dan isi repo git di dalam folder proyek tidak ikut checkpoint. Berkas yang kamu ubah sesudah turn adalah konflik dan dibiarkan (`/undo force` menimpanya).
 
 **Perintah bash berantai harus dijawab berkali-kali?** Jawab `s` (“sesi ini”) pada pertanyaan izin untuk grant sesi, atau `--allow "<prefix>"` / aturan config untuk yang persisten. Deny keras dan pemindai tidak bisa dilewati grant.
 
@@ -909,7 +995,7 @@ bun link                            # Linux/macOS; on Windows use install.ps1
 karsa <command>
 ```
 
-To update a cloned install: `karsa update` (`--check` only looks). It refuses when there are uncommitted edits, only fast-forwards, and then installs the dependencies.
+To update a cloned install: `karsa update` (`--check` only looks). It refuses when there are uncommitted edits or when the clone is not on `main`, only fast-forwards, and then installs the dependencies.
 
 Examples below use `karsa`.
 
@@ -1114,7 +1200,7 @@ A running session refuses the next call and kills its background commands; while
 | `KARSA_WEB_TOKEN` | Web UI token when `--token` is not given (without either, a random one is made and printed in the URL) |
 | `KARSA_TRUST_PROJECT` | `1` lets project instructions, rules, skills, commands and MCP servers, & `[verify]` run for the current folder |
 | `NO_COLOR` | Set to anything: output without colours |
-| `KARSA_NO_CHECKPOINTS` | `1` disables shadow-git checkpoints & `/undo` in `chat` |
+| `KARSA_NO_CHECKPOINTS` | `1` disables shadow-git checkpoints & `/undo` everywhere |
 | `KARSA_BASH_COMMAND` | Internal: command transport to Git Bash on Windows (removed before the command runs) |
 
 The shell the model runs never receives your API key: variables whose name looks secret (`*KEY*`, `*SECRET*`, `*TOKEN*`, …) are stripped, and the `api_key_env` variable is always stripped whatever its name.
@@ -1169,7 +1255,9 @@ On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-wi
 | Command in chat | Use |
 |---|---|
 | `/diff [all]` | File changes since the last prompt, or since the session started |
-| `/undo`, `/checkpoints` | Put the folder back to before the last prompt; list the checkpoints |
+| `/undo [--preview] [force\|all]`, `/checkpoints` | Take back what the agent changed in the last prompt; list the checkpoints |
+| `/rewind [n] [chat\|files\|both]`, `/rewind redo` | Go back to the start of prompt n (conversation, files, or both) |
+| `/model [id]`, `/mode [name]`, `/effort [level]` | Switch model, mode or effort without restarting |
 | `/compact [what to keep]` | Summarise the conversation now |
 | `/context` | What fills the context window, by category |
 | `/handoff [focus]` | A new session that starts from a brief of this one; the old one is untouched |
@@ -1179,7 +1267,7 @@ On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-wi
 | `/new`, `/resume [id\|last]`, `/sessions` | New session, continue a session, list sessions |
 | `/skills`, `/mcp`, `/paste`, `/help`, `/exit` | Skills, MCP servers, image from the clipboard, help, leave |
 
-Alt+Enter or Ctrl+J starts a new line, and a pasted multi-line block stays one message. What you type while the model works steers that turn; what you did not send is back in the next composer. Repeating `/undo` goes one checkpoint further back; gitignored and secret files are not restored. Every `image:<path>` in a line (a Ctrl+V paste in the middle of a sentence too) is sent as an image, in order; one later in the line that names no file stays text, and the chat says so. Every file is named before it is sent (`Attaching image: <path>`). A file that is not really a png/jpg/gif/webp, a secret-looking file, one in `.git` or Karsa's data folder (clipboard pastes excepted), or one a `read` rule denies is never attached, and the message is not sent. Only `karsa chat` reads files named in the text: Web, Telegram and `karsa run` send the text as it is, and ACP attaches only the images the client sends. Ctrl+C while a `/…` command runs does not leave the chat: `/diff`, `/checkpoints`, `/sessions`, `/paste` and `/skills add <url>` are cancelled, and one that changes files, such as `/undo`, is waited for. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
+Alt+Enter or Ctrl+J starts a new line, and a pasted multi-line block stays one message. What you type while the model works steers that turn; what you did not send is back in the next composer. Repeating `/undo` goes one checkpoint further back; gitignored and secret files are not restored (details under [Undo and rewind](#en-undo)). Every `image:<path>` in a line (a Ctrl+V paste in the middle of a sentence too) is sent as an image, in order; one later in the line that names no file stays text, and the chat says so. Every file is named before it is sent (`Attaching image: <path>`). A file that is not really a png/jpg/gif/webp, a secret-looking file, one in `.git` or Karsa's data folder (clipboard pastes excepted), or one a `read` rule denies is never attached, and the message is not sent. Only `karsa chat` reads files named in the text: Web, Telegram and `karsa run` send the text as it is, and ACP attaches only the images the client sends. Ctrl+C while a `/…` command runs does not leave the chat: `/diff`, `/checkpoints`, `/sessions`, `/paste` and `/skills add <url>` are cancelled, and one that changes files, such as `/undo`, is waited for. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
 
 Slash commands while a turn runs: `/plan`, `/perm`, `/queue`, `/dequeue` and `/help` act at once (on the web only `/plan`; `/perm` without an argument lists the modes instead of opening the picker). Any other command is answered with a message and not sent to the model; only plain text steers the turn.
 
@@ -1298,6 +1386,8 @@ karsa mcp list | enable <name> | disable <name> | remove <name>
 
 `mcp add` refuses a name that is already there (`--force` replaces it) and an option that does not apply (`--env` with `--url`, `--transport` without `--url`). Their tools appear as `mcp__<server>__<tool>` from the next session on and ask for permission like any other tool. A trusted project may carry an `.agents/mcp.toml` of the same shape, but `env:NAME` values in that file are not read. Results over 2,000 lines or 50 KB are cut for the model; the full text is kept in the session folder.
 
+Every `karsa mcp` / `/mcp` change keeps the old file as `config.toml.bak`. A rewrite drops comments in `config.toml`: when there are any, a dated `config.toml.bak.<time>` copy is kept (the newest 5) and you are told where.
+
 In a folder that is **not** trusted, stdio servers (those an ACP client hands over and the `provider = "mcp"` memory server too) do not start in the working folder but in `<home>/mcp-cwd`, because a server run by Bun or using dotenv would load that folder's `bunfig.toml`/`.env`. For a server that needs paths relative to the project (like the `.` above): `karsa trust <folder>`, or set `cwd = "project"` in its table.
 
 **A server that dies.** A lost connection is restarted when it is next needed, at most 5 times per server in a session (the first at once, then after 0.5 s, 1 s, 2 s and 4 s). A call that was never sent runs once on the new process. A call cut off under way is repeated only when its tool is read-only (`readOnlyHint` from a server in your config); otherwise the model is told it was not repeated. The `provider = "mcp"` memory server follows the same rules.
@@ -1322,6 +1412,88 @@ karsa trajectory export <id> --format messages --out t.jsonl
 ```
 
 Resume rebuilds the conversation from the log (repairing a log cut off mid-tool-call), carries usage/cost forward, and does not re-add context blocks. A session that is still open in another process is refused. Trajectory export masks secrets by default, including inside tool arguments and results (`--no-redact` to skip), and never modifies the log; `--out` files are owner-only (POSIX). A log with a corrupt line in the middle still resumes: the line is skipped with a warning.
+
+<a id="en-undo"></a>
+
+#### Undo and rewind
+
+A checkpoint is a snapshot of the working folder in Karsa's own shadow-git repo (your project's `.git` is not touched), taken at the start and at the end of every prompt. `chat` always takes them; the other front ends only when listed:
+
+```toml
+[checkpoints]
+surfaces = ["chat"]        # add "run", "web", "telegram", "acp"
+max_untracked_mb = 2       # larger untracked files are not stored (0 = no limit)
+```
+
+A session that takes checkpoints (web, Telegram and ACP included) has `/undo`, `/checkpoints`, `/diff` and `/rewind`. There are none when the working folder is `$HOME` or `/`.
+
+- `/undo` takes back only what the **agent** changed in that prompt. A file you changed afterwards too (or while the end snapshot was being taken) is a **conflict** and is left alone; `/undo force` overwrites it, `/undo all` restores the whole folder to before that prompt (your edits included). `--preview` shows exactly what would change and writes nothing.
+- A file that existed before the turn but was not stored (too large, gitignored, a git repository inside the project) is **never deleted**.
+- If Karsa was killed or crashed before the end snapshot, `/undo` refuses (the agent's changes cannot be told apart from yours) and points at `/undo all`.
+- What you edit **while** a turn runs cannot be told apart from what the agent changes through `bash`.
+- `/rewind` lists the same points, with the same numbers, as `/checkpoints`. `/rewind 2` goes back to the start of the second newest prompt: the conversation and everything the agent changed since (`chat`, `files` or `both`; `--preview`, `force`). `/rewind redo` brings the conversation back, one step, until there is a new prompt. Both are written to the session log, so a resume gives the same history, and the rewound calls' cost still counts.
+
+<a id="en-model"></a>
+
+#### Switching model, mode and effort
+
+`/model <id>`, `/mode minimal|standard|parallel` and `/effort low|medium|high|xhigh|max|off` apply to the next request in chat, web, Telegram and ACP. `/model` refuses an id neither the config nor the model catalog knows (`/model <id> --force` switches anyway). Each model gets its own limits: `[llm]` `max_tokens` and `effort` belong to the main model, a `[[llm.fallback]]` entry's to that model; another model gets neither. An `openai-compat` server that refuses `reasoning_effort` is not sent it again, with one warning.
+
+<a id="en-retention"></a>
+
+#### Session retention
+
+```toml
+[sessions]
+retention_days = 0     # 0 = off. N > 0: opening a session removes sessions older than N days
+max_spill_mb = 256     # cap on a session's outputs/; the oldest go while it runs, the newest stays
+```
+
+`karsa sessions prune --older-than 30d [--dry-run]` prunes by hand (`d`, `h`, `m`). Active or locked sessions are never removed, and symlinks are not followed.
+
+<a id="en-eval"></a>
+
+#### Eval
+
+```
+karsa eval ./eval --replay                        # replay recorded sessions, no network
+karsa eval ./eval --live --max-cost 0.50 --trials 3 --json
+```
+
+One case per `*.json` file: `{"id", "prompt", "fixture"?, "recording"? (a session log, for --replay), "allow"?, "checks": [...]}`; checks: `file_contains`, `command_exit`, `tool_called`, `max_turns`, `max_cost_usd`. Each trial runs in a temporary copy of the fixture with a temporary `HOME` and only basic environment variables (no API keys). Tools pass the unattended permission gate: reads, and edits inside the copy, plus the case's `allow` (tool names or bash prefixes; `bash` opens every command). `--live` needs a cost cap (`--max-cost` or `[limits] max_cost_usd`, per trial) and a model with a known price; the run stops once the cap is passed, and the daily/monthly caps apply too. `command_exit` and `allow` run programs: only run eval folders of your own.
+
+<a id="en-telegram"></a>
+
+#### Telegram pairing and media
+
+Both are off by default.
+
+```toml
+[telegram]
+pairing = false        # true: an unknown private chat gets an 8-character code (10 minutes)
+accept_media = false   # true: photos/documents from allowed chats are saved and named in the prompt
+max_file_mb = 20       # at most 20
+```
+
+A code is approved from a terminal only: `karsa telegram pair approve <code>` (`list`, `revoke <chatId>`). A chat is answered at most once per 10 minutes. Media is saved under `<home>/telegram-inbox/<chatId>/` with a sanitised name.
+
+#### Schedule and heartbeat
+
+```toml
+[schedule]
+enabled = false                # true to run anything
+max_runs_per_day = 24
+heartbeat_every = "30m"        # how often <home>/HEARTBEAT.md runs; "off" never
+active_hours = "8-22"          # local hours; empty = any time (may wrap midnight: "22-6")
+
+[[schedule.jobs]]
+id = "triage"
+when = "0 9 * * 1-5"           # 5-field cron, "every:2h", or "at:2026-12-31T09:00:00"
+prompt = "summarise the new issues"
+# active_hours = "9-17"        # overrides the [schedule] value for this job
+```
+
+`karsa schedule tick` (run it from cron or a systemd timer, e.g. every 5 minutes) runs what is due, unattended, through `karsa run`; `karsa schedule` shows the status. The heartbeat and each job run at most once per interval, a repeated tick does nothing, an empty `HEARTBEAT.md` calls no model, and the emergency stop and daily cap hold.
 
 #### ACP (`karsa acp`)
 
@@ -1363,7 +1535,7 @@ KARSA_WEB_TOKEN=... karsa serve --port 9000 --host 0.0.0.0   # non-loopback need
 karsa telegram                   # long polling, no webhook
 ```
 
-Web UI: session list, SSE-streamed chat, permission and `ask_user` buttons. The API always needs a token (without `--token` or `KARSA_WEB_TOKEN` a random one is made at start); loopback binds reject non-loopback `Host`/`Origin`, tokens are compared in constant time; a question with no browser connected is cancelled after 5 minutes; a session idle for 15 minutes is closed and at most 8 are live at once; resume accepts session ids only, never paths. Telegram: one session per allowed chat, permissions answered from chat (a number or `y`/`a`/`s`/`n`, one question at a time), commands `/new` `/sessions` `/resume` `/compact` `/plan` `/queue` `/cancel` `/help`; photos are not supported yet; groups additionally require the sender in `allowed_user_ids`.
+Web UI: session list, SSE-streamed chat, permission and `ask_user` buttons. The API always needs a token (without `--token` or `KARSA_WEB_TOKEN` a random one is made at start); loopback binds reject non-loopback `Host`/`Origin`, tokens are compared in constant time; a question with no browser connected is cancelled after 5 minutes; a session idle for 15 minutes is closed and at most 8 are live at once; resume accepts session ids only, never paths. Telegram: one session per allowed (or paired, see [Telegram pairing and media](#en-telegram)) chat, permissions answered from chat (a number or `y`/`a`/`s`/`n`, one question at a time), commands `/new` `/sessions` `/resume` `/compact` `/plan` `/queue` `/cancel` `/help`; photos and documents only with `accept_media = true`; groups additionally require the sender in `allowed_user_ids`.
 
 #### Files on disk
 
@@ -1375,7 +1547,7 @@ Web UI: session list, SSE-streamed chat, permission and `ask_user` buttons. The 
 | `mcp-cwd/` | Empty folder where MCP servers start when the working folder is not trusted |
 | `commands/<name>.md` | Your own slash commands |
 | `cache/models-dev.json` | Cached pricing & context windows from `models.dev` (24h fresh) |
-| `checkpoints/<sessionId>/` | Per-session shadow-git repo for `/undo`; deleted after 14 days or beyond the newest 20 sessions |
+| `checkpoints/<worktree hash>/` | Shadow-git repo for `/undo`, one per working folder with one ref per session; refs go after 14 days or beyond the newest 20 sessions, and their objects are then freed (`git gc`) |
 | `skills/<name>/SKILL.md` | Your skills |
 | `skills-pending/` | Skill changes from a review, waiting for you |
 | `skills-backups/<stamp>/` | Pre-curator skill snapshots (`karsa skills undo`) |
@@ -1435,7 +1607,7 @@ Honest state from the latest `docs/PLAN.md` status, not date promises:
 
 **Why does this command ask (or get denied)?** Run `karsa perm test "<command>"`: it prints the decision and the rule behind it without running the command.
 
-**`/undo` did not bring a file back?** Gitignored files, secret files, and the contents of git repositories nested in the project folder are not in a checkpoint.
+**`/undo` did not bring a file back?** Gitignored files, secret files, and the contents of git repositories nested in the project folder are not in a checkpoint. A file you changed after the turn is a conflict and is left alone (`/undo force` overwrites it).
 
 **Chained bash commands ask every time?** Answer `s` (“this session”) for a session grant, or use `--allow "<prefix>"` / config rules for persistent allows. Hard denies and the shell scan cannot be waved through by grants.
 

@@ -13,7 +13,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  readlinkSync,
+  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -40,7 +40,8 @@ import {
   runningGit,
   type GitRunOptions,
 } from "./checkpoint-git";
-import { planUndo, type TreeRef, type UndoPlan } from "./undo-plan";
+import { GC_NEEDED_FILE } from "./checkpoint-retention";
+import { planAgentUndo, planFullRestore, type Snapshot, type SnapshotKind, type TreeRef, type UndoPlan } from "./undo-plan";
 
 export { CHECKPOINT_LIMITS };
 
@@ -125,6 +126,8 @@ export interface PlannedUndoResult extends RestoreResult {
   restoredFiles: string[];
   removedFiles: string[];
   conflicts: string[];
+  /** Files that existed before the turn without being stored: left as they are. */
+  keptFiles: string[];
   headMoved?: { from: string; to: string };
 }
 
@@ -309,6 +312,11 @@ function deleteSessionRefsInRepo(gitDir: string, safeId: string): void {
       // no packed-refs
     }
     if (!hasLoose && !hasPacked) continue;
+    try {
+      writeFileSync(join(gitDir, GC_NEEDED_FILE), ""); // the next retention run frees the objects
+    } catch {
+      // best effort
+    }
     try {
       spawnSync("git", ["-c", "core.hooksPath=", "--git-dir", gitDir, "update-ref", "-d", ref], {
         env,
@@ -763,41 +771,100 @@ async function countIgnored(store: CheckpointStore, opts?: GitRunOptions): Promi
   return count;
 }
 
+const META_DIR = "karsa-meta";
+/** Longest unstored list kept with a snapshot; beyond it the list counts as unknown. */
+const MAX_UNSTORED = 20_000;
+
+/** Kept next to a snapshot commit: what it could not store, and what may not be the agent's. */
+interface SnapshotMeta {
+  unstored?: string[];
+  late?: string[];
+}
+
+const metaPath = (store: CheckpointStore, commit: string): string => join(store.gitDir, META_DIR, `${commit}.json`);
+
+function writeMeta(store: CheckpointStore, commit: string, meta: SnapshotMeta): void {
+  mkdirSync(join(store.gitDir, META_DIR), { recursive: true, mode: 0o700 });
+  atomicWriteFileSync(metaPath(store, commit), JSON.stringify(meta), { mode: 0o600 });
+}
+
+function readMeta(store: CheckpointStore, commit: string): SnapshotMeta {
+  try {
+    const raw = JSON.parse(readFileSync(metaPath(store, commit), "utf8")) as Record<string, unknown>;
+    const strings = (v: unknown): string[] | undefined =>
+      Array.isArray(v) && v.every((x) => typeof x === "string") ? v : undefined;
+    const unstored = strings(raw.unstored);
+    const late = strings(raw.late);
+    return { ...(unstored ? { unstored } : {}), ...(late ? { late } : {}) };
+  } catch {
+    return {};
+  }
+}
+
+/** What exists in the worktree but never enters a snapshot (folders end in `/`); `undefined`: too much. */
+async function listUnstored(store: CheckpointStore, opts: GitRunOptions): Promise<string[] | undefined> {
+  // `runGit`, not the bounded listing: a failed git must not read as "nothing is left out".
+  const out = await runGit(store, ["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"], undefined, opts);
+  const names = out.split("\0").filter((n) => n !== "" && n !== ".git/");
+  return names.length > MAX_UNSTORED ? undefined : names;
+}
+
+/** True when `path` (or, once it is gone, the folder that held it) was written after `cutoffMs`. */
+function writtenAfter(root: string, path: string, cutoffMs: number): boolean {
+  let current = join(root, path);
+  for (;;) {
+    try {
+      const st = lstatSync(current);
+      return Math.floor(Math.max(st.mtimeMs, st.ctimeMs)) > cutoffMs;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current || relative(root, current) === "") return false;
+      current = parent;
+    }
+  }
+}
+
 async function writeCommit(
   store: CheckpointStore,
   tree: string,
   parent: string | undefined,
   label: string,
   worktreeHead?: string,
+  meta: SnapshotMeta = {},
 ): Promise<string> {
   const message = worktreeHead !== undefined ? `${label}\n\n${WORKTREE_HEAD_TRAILER}: ${worktreeHead}` : label;
   if (store.legacy) {
     await runGit(store, ["commit", "-q", "--no-verify", "--allow-empty", "-m", message]);
-    return (await runGit(store, ["rev-parse", "HEAD"])).trim();
+    const head = (await runGit(store, ["rev-parse", "HEAD"])).trim();
+    writeMeta(store, head, meta);
+    return head;
   }
   const args = ["commit-tree", tree, ...(parent !== undefined ? ["-p", parent] : []), "-m", message];
   const commit = (await runGit(store, args)).trim();
+  // Written first: a ref never names a snapshot whose list of left-out files is missing.
+  writeMeta(store, commit, meta);
+  // A git killed during an earlier update leaves `<ref>.lock` behind.
+  removeStaleLock(store, join(store.gitDir, store.ref));
   await runGit(store, ["update-ref", store.ref, commit, parent ?? ZERO_OID]);
   return commit;
 }
 
+interface CommitOptions {
+  /** For the safety commit before a restore: nothing to save, nothing committed. */
+  onlyIfChanged?: boolean;
+  /** End-of-turn snapshot: changes written after this time (ms) are not taken for the agent's. */
+  cutoffMs?: number;
+}
+
 /**
  * Snapshots the worktree. Every prompt is committed, changed or not, so `/undo` can tell which
- * state each prompt started from; `onlyIfChanged` is for the safety commit before a restore.
+ * state each prompt started from.
  */
-export function takeCheckpoint(
-  store: CheckpointStore,
-  label: string,
-  opts: { onlyIfChanged?: boolean } = {},
-): Promise<string | undefined> {
+export function takeCheckpoint(store: CheckpointStore, label: string, opts: CommitOptions = {}): Promise<string | undefined> {
   return exclusive(store, () => commitCheckpoint(store, label, opts));
 }
 
-async function commitCheckpoint(
-  store: CheckpointStore,
-  label: string,
-  opts: { onlyIfChanged?: boolean },
-): Promise<string | undefined> {
+async function commitCheckpoint(store: CheckpointStore, label: string, opts: CommitOptions): Promise<string | undefined> {
   if (store.disabled !== undefined) return undefined;
   await ensureRepo(store);
   const parent = await resolveRef(store, store.ref);
@@ -813,7 +880,17 @@ async function commitCheckpoint(
         // commit if parent tree lookup fails
       }
     }
-    return writeCommit(store, tree, parent, label, worktreeHead);
+    const meta: SnapshotMeta = {};
+    if (isPromptLabel(label)) {
+      const unstored = await listUnstored(store, gitOpts);
+      if (unstored) meta.unstored = unstored;
+    }
+    if (opts.cutoffMs !== undefined && parent !== undefined) {
+      const changed = await runGit(store, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", `${parent}^{tree}`, tree]);
+      const cutoff = opts.cutoffMs;
+      meta.late = changed.split("\0").filter((p) => p !== "" && writtenAfter(store.cwd, p, cutoff));
+    }
+    return writeCommit(store, tree, parent, label, worktreeHead, meta);
   });
 }
 
@@ -846,26 +923,6 @@ export async function listCheckpoints(store: CheckpointStore, limit = 100): Prom
   return items;
 }
 
-/** Remembers what is at `path` now; the returned function puts exactly that back. */
-function saveFile(path: string): () => void {
-  let before: { link: string } | { data: Buffer; mode: number } | undefined;
-  try {
-    const info = lstatSync(path);
-    if (info.isSymbolicLink()) before = { link: readlinkSync(path) };
-    else if (info.isFile()) before = { data: readFileSync(path), mode: info.mode & 0o777 };
-    else return () => {};
-  } catch {
-    before = undefined;
-  }
-  return () => {
-    rmSync(path, { force: true });
-    if (before === undefined) return;
-    mkdirSync(dirname(path), { recursive: true });
-    if ("link" in before) symlinkSync(before.link, path);
-    else writeFileSync(path, before.data, { mode: before.mode });
-  };
-}
-
 interface TreeEntry {
   mode: string;
   sha: string;
@@ -888,9 +945,10 @@ async function readTreeEntries(store: CheckpointStore, treeOrRef: string): Promi
   return map;
 }
 
-function toTreeRef(map: ReadonlyMap<string, TreeEntry>): TreeRef {
+/** The stored files of a tree, as the planners compare them (secrets and gitlinks never listed). */
+async function readTreeRef(store: CheckpointStore, tree: string): Promise<TreeRef> {
   const out: Record<string, string> = Object.create(null) as Record<string, string>;
-  for (const [path, entry] of map) out[path] = `${entry.mode}:${entry.sha}`;
+  for (const [path, entry] of await readTreeEntries(store, tree)) out[path] = `${entry.mode}:${entry.sha}`;
   return out;
 }
 
@@ -915,122 +973,137 @@ function checkHeadMoved(store: CheckpointStore, target: CheckpointInfo): { from:
   return { from: target.worktreeHead, to: nowHead };
 }
 
-/**
- * Finds the end-of-turn checkpoint paired with `target` (`after prompt N`), or falls back to the
- * next prompt checkpoint if none exists (multi-turn undo when end-of-turn snapshot is absent).
- */
-export function findAfterCheckpoint(all: readonly CheckpointInfo[], target: CheckpointInfo): CheckpointInfo | undefined {
-  const n = promptNumberOf(target.label);
+/** Label suffix of an `/undo` that left conflicts, so `/undo force` goes to the same prompt again. */
+const PARTIAL_MARK = " [partial]";
+
+const snapshotKind = (label: string): SnapshotKind =>
+  isPromptLabel(label) ? "prompt" : isAfterPromptLabel(label) ? "after" : label.startsWith("undo to ") ? "undo" : "other";
+
+/** The `after prompt N` snapshot of the prompt checkpoint `target`, when the turn's end was taken. */
+export function pairedAfter(all: readonly CheckpointInfo[], target: CheckpointInfo): CheckpointInfo | undefined {
   const idx = all.findIndex((c) => c.ref === target.ref);
-  if (idx < 0) return undefined;
-  if (n !== undefined) {
-    const wanted = `after prompt ${n}`;
-    for (let i = idx - 1; i >= 0; i--) {
-      const item = all[i]!;
-      if (item.label === wanted) return item;
-      if (item.label.startsWith("undo to ") || isPromptLabel(item.label)) break;
-    }
-  }
   for (let i = idx - 1; i >= 0; i--) {
     const item = all[i]!;
-    if (item.label.startsWith("undo to ")) return undefined;
-    if (isPromptLabel(item.label)) return item;
+    if (item.label === `after ${target.label}`) return item;
+    if (item.label.startsWith("undo to ") || isPromptLabel(item.label)) break;
   }
   return undefined;
 }
 
-/** Pure dry-run calculation of what `/undo` would change without modifying disk. */
-export function planCheckpointUndo(
-  store: CheckpointStore,
-  target: CheckpointInfo,
-  after?: CheckpointInfo,
-): Promise<{ plan: UndoPlan; headMoved?: { from: string; to: string }; afterRef?: string }> {
-  return exclusive(store, async () => {
-    const headMoved = checkHeadMoved(store, target);
-    const all = await listCheckpoints(store, 1000);
-    const resolvedAfter = after ?? findAfterCheckpoint(all, target);
-    const beforeMap = await readTreeEntries(store, target.ref);
-    const parent = await resolveRef(store, store.ref);
-    const currentTree = await withTempIndex(store, parent, async (gitOpts) => {
-      await stageWorktreeWith(store, gitOpts);
-      return writeTree(store, gitOpts);
-    });
-    const currentMap = await readTreeEntries(store, currentTree);
-    const afterMap = resolvedAfter ? await readTreeEntries(store, resolvedAfter.ref) : currentMap;
-    const plan = planUndo(toTreeRef(beforeMap), toTreeRef(afterMap), toTreeRef(currentMap));
-    return {
-      plan,
-      ...(headMoved !== undefined ? { headMoved } : {}),
-      ...(resolvedAfter !== undefined ? { afterRef: resolvedAfter.ref } : {}),
-    };
+/** The closest prompt checkpoint taken after `target`. */
+function nextPromptAfter(all: readonly CheckpointInfo[], target: CheckpointInfo): CheckpointInfo | undefined {
+  return all.slice(0, all.findIndex((c) => c.ref === target.ref)).findLast((c) => isPromptLabel(c.label));
+}
+
+export class MissingEndSnapshotError extends Error {
+  constructor(label: string) {
+    super(
+      `checkpoint "${label}" has no end-of-turn snapshot (Karsa was closed or crashed before it could be taken), ` +
+        `so the agent's changes cannot be told apart from yours. Nothing was changed. "/undo all --preview" shows ` +
+        `what restoring the whole workspace to before that prompt would do; "/undo all" does it (your later edits are reverted too).`,
+    );
+    this.name = "MissingEndSnapshotError";
+  }
+}
+
+/** The tree of the worktree as it is now. */
+async function currentTreeOf(store: CheckpointStore): Promise<string> {
+  const parent = await resolveRef(store, store.ref);
+  return withTempIndex(store, parent, async (gitOpts) => {
+    await stageWorktreeWith(store, gitOpts);
+    return writeTree(store, gitOpts);
   });
 }
 
-/** Restores `target` completely (legacy `/undo all`): safety-commit, then reset tree to `target`. */
-export function restoreCheckpoint(store: CheckpointStore, target: CheckpointInfo): Promise<RestoreResult> {
-  return exclusive(store, () => restoreAll(store, target));
+export interface RestoreOptions {
+  mode?: UndoMode;
+  /** `turn` (default, `/undo`): only that prompt's changes. `since`: every turn from it on (`/rewind files`). */
+  scope?: "turn" | "since";
 }
 
-async function restoreAll(store: CheckpointStore, target: CheckpointInfo): Promise<RestoreResult> {
-  const safetyRef = await commitCheckpoint(store, "pre-undo safety", { onlyIfChanged: true });
-  const headRef = await resolveRef(store, store.ref);
-  let removed = 0;
-  if (headRef !== undefined) {
+async function planRestore(store: CheckpointStore, target: CheckpointInfo, opts: RestoreOptions): Promise<UndoPlan> {
+  const currentTree = await currentTreeOf(store);
+  const current = await readTreeRef(store, currentTree);
+  const trees = new Map<string, TreeRef>();
+  const snapshot = async (c: CheckpointInfo): Promise<Snapshot> => {
+    let files = trees.get(c.tree);
+    if (!files) trees.set(c.tree, (files = await readTreeRef(store, c.tree)));
+    const meta = readMeta(store, c.ref);
+    return { kind: snapshotKind(c.label), files, unstored: meta.unstored, late: new Set(meta.late) };
+  };
+  if (opts.mode === "all") return planFullRestore(await snapshot(target), current);
+
+  const all = await listCheckpoints(store, 10_000);
+  const at = all.findIndex((c) => c.ref === target.ref);
+  if (at < 0) throw new Error(`checkpoint "${target.ref}" not found`);
+  const since = opts.scope === "since";
+  const after = pairedAfter(all, target);
+  const commits = since ? all.slice(0, at + 1).reverse() : after ? [target, after] : [target];
+  const chain: Snapshot[] = [];
+  for (const [i, c] of commits.entries()) {
+    const start = await snapshot(c);
+    chain.push(start);
+    if (start.kind !== "prompt" || commits[i + 1]?.label === `after ${c.label}`) continue;
+    // No end snapshot: harmless only when nothing changed before the next prompt.
+    const next = nextPromptAfter(all, c);
+    if ((next?.tree ?? currentTree) !== c.tree) throw new MissingEndSnapshotError(c.label);
+    chain.push({ ...start, kind: "after" });
+  }
+  return planAgentUndo(chain, current, (path) => {
     try {
-      const added = await runGit(store, ["diff", "--name-only", "-z", "--diff-filter=A", target.ref, headRef]);
-      removed = added.split("\0").filter((n) => n !== "").length;
+      // A folder there is not a file of the user's: applying removes it when it is empty.
+      return !lstatSync(join(store.cwd, path)).isDirectory();
     } catch {
-      // ignore count fallback
+      return false;
+    }
+  });
+}
+
+/** Folders that held only removed files go with them, as git does; the first one with content stays. */
+function removeEmptyParents(root: string, abs: string): void {
+  for (let dir = dirname(abs); relative(root, dir) !== "" && !relative(root, dir).startsWith(".."); dir = dirname(dir)) {
+    try {
+      rmdirSync(dir);
+    } catch {
+      return;
     }
   }
-  const ignoredNotRestored = await withTempIndex(store, headRef, async (gitOpts) => {
-    // A snapshot taken by an earlier version may hold secrets or gitlinks: the files on disk win.
-    const targetSecrets = (await runGit(store, ["ls-tree", "-r", "-z", "--name-only", target.ref]))
-      .split("\0")
-      .filter((name) => name !== "" && isSecretPath(name));
-    const keep = targetSecrets.map((name) => saveFile(join(store.cwd, name)));
-    try {
-      await runGit(store, ["read-tree", "--reset", "-u", target.ref], undefined, gitOpts);
-    } finally {
-      for (const putBack of keep) putBack();
-    }
-    const gitlinks = (await runGit(store, ["ls-files", "-s", "-z"], undefined, gitOpts))
-      .split("\0")
-      .filter((line) => line.startsWith("160000 "))
-      .map((line) => line.slice(line.indexOf("\t") + 1));
-    await removeFromIndex(store, [...gitlinks, ...targetSecrets], gitOpts);
-    const tree = await writeTree(store, gitOpts);
-    await writeCommit(
-      store,
-      tree,
-      headRef,
-      `undo to ${target.label} (${target.ref.slice(0, 8)})`,
-      readWorktreeHead(store.cwd),
-    );
-    // Remember where we went so the next /undo walks further back instead of toggling.
-    try {
-      await runGit(store, ["update-ref", store.undoCursorRef, target.ref]);
-    } catch {
-      // optimisation only
-    }
-    return countIgnored(store, gitOpts);
-  });
+}
+
+async function writeStored(store: CheckpointStore, abs: string, stored: string): Promise<void> {
+  const [mode = "", sha = ""] = stored.split(":");
+  const data = await runGitBuffer(store, ["cat-file", "blob", sha]);
+  mkdirSync(dirname(abs), { recursive: true });
+  try {
+    const info = lstatSync(abs);
+    if (info.isSymbolicLink() || mode === "120000") rmSync(abs, { force: true });
+    else if (info.isDirectory()) rmdirSync(abs);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  if (mode === "120000") symlinkSync(data.toString("utf8"), abs);
+  else await atomicWriteFile(abs, data, { mode: mode === "100755" ? 0o755 : 0o644, forceMode: mode === "100755" });
+}
+
+/** Restores `target` completely (`/undo all`): safety-commit, then make the worktree what it stored. */
+export async function restoreCheckpoint(store: CheckpointStore, target: CheckpointInfo): Promise<RestoreResult> {
+  const r = await restoreCheckpointPlanned(store, target, { mode: "all" });
   return {
     target,
-    ...(safetyRef !== undefined ? { safetyRef } : {}),
-    removedUntracked: removed,
-    ignoredNotRestored,
+    ...(r.safetyRef !== undefined ? { safetyRef: r.safetyRef } : {}),
+    removedUntracked: r.removedUntracked,
+    ignoredNotRestored: r.ignoredNotRestored,
   };
 }
 
 /**
- * Restores `target` using `planUndo` so only agent-touched files are touched (unless `mode` is `"all"`).
- * Conflicts (files modified again after the turn ended) are skipped unless `mode` is `"force"`.
+ * Restores `target`: only the agent's changes (`safe`, skipping conflicts; `force`, overwriting them),
+ * or everything it stored (`all`). A preview returns exactly the files applying would change.
  */
 export function restoreCheckpointPlanned(
   store: CheckpointStore,
   target: CheckpointInfo,
-  opts: { mode?: UndoMode; preview?: boolean; after?: CheckpointInfo } = {},
+  opts: RestoreOptions & { preview?: boolean } = {},
 ): Promise<PlannedUndoResult> {
   return exclusive(store, () => restorePlanned(store, target, opts));
 }
@@ -1038,165 +1111,76 @@ export function restoreCheckpointPlanned(
 async function restorePlanned(
   store: CheckpointStore,
   target: CheckpointInfo,
-  opts: { mode?: UndoMode; preview?: boolean; after?: CheckpointInfo },
+  opts: RestoreOptions & { preview?: boolean },
 ): Promise<PlannedUndoResult> {
   const mode: UndoMode = opts.mode ?? "safe";
   const headMoved = checkHeadMoved(store, target);
-  if (mode === "all" && opts.preview !== true) {
-    const beforeMap = await readTreeEntries(store, target.ref);
-    const parent = await resolveRef(store, store.ref);
-    const currentTree = await withTempIndex(store, parent, async (gitOpts) => {
-      await stageWorktreeWith(store, gitOpts);
-      return writeTree(store, gitOpts);
-    });
-    const currentMap = await readTreeEntries(store, currentTree);
-    const diffPlan = planUndo(toTreeRef(beforeMap), toTreeRef(currentMap), toTreeRef(currentMap));
-    const r = await restoreAll(store, target);
-    return {
-      ...r,
-      applied: true,
-      mode,
-      restoredFiles: diffPlan.restore,
-      removedFiles: diffPlan.remove,
-      conflicts: [],
-      ...(headMoved !== undefined ? { headMoved } : {}),
-    };
-  }
-
-  const all = await listCheckpoints(store, 1000);
-  const resolvedAfter = opts.after ?? findAfterCheckpoint(all, target);
-  const beforeMap = await readTreeEntries(store, target.ref);
-  const parent = await resolveRef(store, store.ref);
-  const currentTree = await withTempIndex(store, parent, async (gitOpts) => {
-    await stageWorktreeWith(store, gitOpts);
-    return writeTree(store, gitOpts);
-  });
-  const currentMap = await readTreeEntries(store, currentTree);
-  const afterMap = resolvedAfter ? await readTreeEntries(store, resolvedAfter.ref) : currentMap;
-  const plan = planUndo(toTreeRef(beforeMap), toTreeRef(afterMap), toTreeRef(currentMap));
-
-  if (opts.preview === true) {
-    return {
-      target,
-      applied: false,
-      mode,
-      ignoredNotRestored: 0,
-      removedUntracked: plan.remove.length,
-      restoredFiles: plan.restore,
-      removedFiles: plan.remove,
-      conflicts: plan.conflicts,
-      ...(headMoved !== undefined ? { headMoved } : {}),
-    };
-  }
-
-  const toRestore = [...plan.restore];
-  const toRemove = [...plan.remove];
-  let skippedConflicts: string[] = [];
-  if (mode === "force") {
-    for (const file of plan.conflicts) {
-      if (beforeMap.has(file)) toRestore.push(file);
-      else toRemove.push(file);
-    }
-    toRestore.sort();
-    toRemove.sort();
-  } else {
-    skippedConflicts = plan.conflicts;
-  }
-
-  if (toRestore.length === 0 && toRemove.length === 0) {
-    return {
-      target,
-      applied: false,
-      mode,
-      ignoredNotRestored: 0,
-      removedUntracked: 0,
-      restoredFiles: [],
-      removedFiles: [],
-      conflicts: skippedConflicts,
-      ...(headMoved !== undefined ? { headMoved } : {}),
-    };
-  }
+  const plan = await planRestore(store, target, opts);
+  const force = mode === "force";
+  const restore = force ? [...plan.restore, ...plan.conflicts.filter((p) => plan.content.has(p))].sort() : plan.restore;
+  const remove = force ? [...plan.remove, ...plan.conflicts.filter((p) => !plan.content.has(p))].sort() : plan.remove;
+  const result: PlannedUndoResult = {
+    target,
+    mode,
+    applied: false,
+    restoredFiles: [],
+    removedFiles: [],
+    conflicts: force ? [] : [...plan.conflicts],
+    keptFiles: plan.kept,
+    ignoredNotRestored: 0,
+    removedUntracked: 0,
+    ...(headMoved !== undefined ? { headMoved } : {}),
+  };
+  if (opts.preview === true) return { ...result, restoredFiles: restore, removedFiles: remove, removedUntracked: remove.length };
+  if (restore.length === 0 && remove.length === 0 && mode !== "all") return result;
 
   const safetyRef = await commitCheckpoint(store, "pre-undo safety", { onlyIfChanged: true });
-  const appliedRestore: string[] = [];
-  const appliedRemove: string[] = [];
-
-  for (const relPath of toRemove) {
-    if (isSecretPath(relPath)) continue;
-    const abs = safeWorktreeTarget(store.cwd, relPath);
+  if (safetyRef !== undefined) result.safetyRef = safetyRef;
+  const root = realExistingSync(store.cwd) ?? resolve(store.cwd);
+  for (const path of remove) {
+    const abs = safeWorktreeTarget(store.cwd, path);
     if (abs === undefined) continue;
     rmSync(abs, { force: true });
-    appliedRemove.push(relPath);
+    removeEmptyParents(root, abs);
+    result.removedFiles.push(path);
   }
-  for (const relPath of toRestore) {
-    if (isSecretPath(relPath)) continue;
-    const entry = beforeMap.get(relPath);
-    if (!entry) continue;
-    const abs = safeWorktreeTarget(store.cwd, relPath);
+  for (const path of restore) {
+    const abs = safeWorktreeTarget(store.cwd, path);
     if (abs === undefined) continue;
-    const data = await runGitBuffer(store, ["cat-file", "blob", entry.sha]);
-    mkdirSync(dirname(abs), { recursive: true });
-    if (entry.mode === "120000") {
-      rmSync(abs, { force: true });
-      symlinkSync(data.toString("utf8"), abs);
-    } else {
-      try {
-        if (lstatSync(abs).isSymbolicLink()) rmSync(abs, { force: true });
-      } catch {
-        // does not exist yet
-      }
-      const isExec = entry.mode === "100755";
-      await atomicWriteFile(abs, data, { mode: isExec ? 0o755 : 0o644, forceMode: isExec });
+    try {
+      await writeStored(store, abs, plan.content.get(path)!);
+      result.restoredFiles.push(path);
+    } catch {
+      // Something is in the way (a folder with the user's files): left as it is, and said so.
+      result.conflicts.push(path);
     }
-    appliedRestore.push(relPath);
   }
+  result.removedUntracked = result.removedFiles.length;
+  result.applied = mode === "all" || result.restoredFiles.length > 0 || result.removedFiles.length > 0;
+  if (!result.applied) return result;
 
-  if (appliedRestore.length === 0 && appliedRemove.length === 0) {
-    return {
-      target,
-      applied: false,
-      mode,
-      ...(safetyRef !== undefined ? { safetyRef } : {}),
-      removedUntracked: 0,
-      ignoredNotRestored: 0,
-      restoredFiles: [],
-      removedFiles: [],
-      conflicts: skippedConflicts,
-      ...(headMoved !== undefined ? { headMoved } : {}),
-    };
-  }
-
-  const newParent = await resolveRef(store, store.ref);
-  const ignoredNotRestored = await withTempIndex(store, newParent, async (gitOpts) => {
+  const parent = await resolveRef(store, store.ref);
+  result.ignoredNotRestored = await withTempIndex(store, parent, async (gitOpts) => {
     await stageWorktreeWith(store, gitOpts);
     const tree = await writeTree(store, gitOpts);
+    const partial = result.conflicts.length > 0 ? PARTIAL_MARK : "";
     await writeCommit(
       store,
       tree,
-      newParent,
-      `undo to ${target.label} (${target.ref.slice(0, 8)})`,
+      parent,
+      `undo to ${target.label} (${target.ref.slice(0, 8)})${partial}`,
       readWorktreeHead(store.cwd),
     );
+    // Remember where we went so the next /undo walks further back instead of toggling.
     try {
+      removeStaleLock(store, join(store.gitDir, store.undoCursorRef));
       await runGit(store, ["update-ref", store.undoCursorRef, target.ref]);
     } catch {
       // optimisation only
     }
     return countIgnored(store, gitOpts);
   });
-
-  return {
-    target,
-    applied: true,
-    mode,
-    ...(safetyRef !== undefined ? { safetyRef } : {}),
-    removedUntracked: appliedRemove.length,
-    ignoredNotRestored,
-    restoredFiles: appliedRestore,
-    removedFiles: appliedRemove,
-    conflicts: skippedConflicts,
-    ...(headMoved !== undefined ? { headMoved } : {}),
-  };
+  return result;
 }
 
 export const isPromptLabel = (label: string): boolean => /^prompt \d+/.test(label);
@@ -1218,37 +1202,28 @@ export async function lastPromptNumber(store: CheckpointStore): Promise<number> 
 }
 
 /**
- * The target for `/undo`: the newest prompt checkpoint whose turn changed something (or differs
- * from the worktree when no end-of-turn snapshot exists), or `undefined` when there is none.
- * Right after an undo (no prompt since), walks strictly past the restored cursor so repeated
- * `/undo` walks further back even when unrelated user edits stay on disk.
+ * The target for `/undo`: the newest prompt checkpoint whose turn changed something (or whose end is
+ * unknown and differs from what came next), or `undefined` when there is none. Right after an undo
+ * (no prompt since), walks strictly past the restored cursor, except that `force` after an undo that
+ * left conflicts goes to the same prompt again.
  */
-export async function undoTarget(store: CheckpointStore): Promise<CheckpointInfo | undefined> {
+export async function undoTarget(store: CheckpointStore, opts: { mode?: UndoMode } = {}): Promise<CheckpointInfo | undefined> {
   const all = await listCheckpoints(store, 1000);
   const prompts = all.filter((c) => isPromptLabel(c.label));
   if (prompts.length === 0) return undefined;
-  const parent = await resolveRef(store, store.ref);
-  const current = await exclusive(store, async () =>
-    withTempIndex(store, parent, async (gitOpts) => {
-      await stageWorktreeWith(store, gitOpts);
-      return writeTree(store, gitOpts);
-    }),
-  );
+  const current = await exclusive(store, () => currentTreeOf(store));
   let from = 0;
   // The cursor is only meaningful while no prompt checkpoint was taken after the last undo.
   const lastUndo = all.findIndex((c) => c.label.startsWith("undo to "));
   if (lastUndo >= 0 && !all.slice(0, lastUndo).some((c) => isPromptLabel(c.label))) {
     const cursor = await resolveRef(store, store.undoCursorRef);
     const cursorIdx = cursor !== undefined ? prompts.findIndex((c) => c.ref === cursor) : -1;
+    if (cursorIdx >= 0 && opts.mode === "force" && all[lastUndo]!.label.endsWith(PARTIAL_MARK)) return prompts[cursorIdx];
     from = cursorIdx >= 0 ? cursorIdx + 1 : 0;
   }
   for (const c of prompts.slice(from)) {
-    const after = findAfterCheckpoint(all, c);
-    if (after !== undefined && isAfterPromptLabel(after.label)) {
-      if (c.tree !== after.tree) return c;
-    } else if (c.tree !== current) {
-      return c;
-    }
+    const end = pairedAfter(all, c) ?? nextPromptAfter(all, c);
+    if (c.tree !== (end?.tree ?? current)) return c;
   }
   return undefined;
 }

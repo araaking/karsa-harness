@@ -11,6 +11,8 @@ export interface PruneSessionsOptions {
   olderThanMs: number;
   dryRun?: boolean;
   nowMs?: number;
+  /** A session folder that is never removed (the one being opened). */
+  keep?: string;
 }
 
 export interface PruneSessionsResult {
@@ -81,6 +83,7 @@ export function pruneSessions(opts: PruneSessionsOptions): PruneSessionsResult {
       if (s.isSymbolicLink() || !s.isDirectory()) continue;
       if (!parseSessionFolder(s.name)) continue;
       const dirPath = join(projDir, s.name);
+      if (dirPath === opts.keep) continue;
       let mtimeMs: number;
       try {
         mtimeMs = statSync(join(dirPath, "session.jsonl")).mtimeMs;
@@ -127,11 +130,16 @@ export function parseAgeSpec(spec: string): number | undefined {
   return n * mult;
 }
 
-/** Caps `<sessionDir>/outputs/` by deleting the oldest files until total size <= `maxBytes`. */
+/**
+ * Caps `<sessionDir>/outputs/` by deleting the oldest files until total size <= `maxBytes`. The newest
+ * file is kept even alone over the cap, and an `outputs` that is a symlink is left alone.
+ */
 export function pruneSpillOutputs(outputsDir: string, maxBytes: number): { removed: number; remainingBytes: number } {
   if (maxBytes <= 0) return { removed: 0, remainingBytes: 0 };
   let entries;
   try {
+    // Pruning behind a link would delete files that are not spill files.
+    if (!lstatSync(outputsDir).isDirectory()) return { removed: 0, remainingBytes: 0 };
     entries = readdirSync(outputsDir, { withFileTypes: true });
   } catch {
     return { removed: 0, remainingBytes: 0 };
@@ -152,7 +160,7 @@ export function pruneSpillOutputs(outputsDir: string, maxBytes: number): { remov
   if (total <= maxBytes) return { removed: 0, remainingBytes: total };
   files.sort((a, b) => a.mtimeMs - b.mtimeMs);
   let removed = 0;
-  for (const f of files) {
+  for (const f of files.slice(0, -1)) {
     if (total <= maxBytes) break;
     try {
       unlinkSync(f.path);

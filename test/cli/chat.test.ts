@@ -63,7 +63,8 @@ describe("karsa chat", () => {
     expect(h.llm.requests[1]!.messages.at(-1)!.content.at(-1)).toEqual({ type: "text", text: "/etc/hosts has a typo" });
     // A known command with arguments and an unknown word are answered locally, never sent.
     expect(h.llm.calls).toBe(2);
-    expect(h.out.text()).toContain("/undo takes no arguments");
+    // `/undo` takes `--preview`, `force` or `all` (F1-17): anything else gets its usage, not a model call.
+    expect(h.out.text()).toContain("Usage: /undo [--preview] [force|all]");
     expect(h.out.text()).toContain("/checkpoints takes no arguments");
     expect(h.out.text()).toContain("Unknown command /foo");
   });

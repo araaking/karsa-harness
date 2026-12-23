@@ -103,6 +103,10 @@ export interface Session {
   contextWindow: number | undefined;
   /** Effective context window for `modelId` (explicit config for primary model -> models.dev -> built-in). */
   windowOf: (modelId: string) => number | undefined;
+  /** True when the config or the model catalog knows `modelId`. */
+  knowsModel: (modelId: string) => boolean;
+  /** Switches the model, with that model's context window, max_tokens and effort. */
+  setModel: (modelId: string) => void;
   memory: MemorySession;
   tools: Tool[];
   /** Skills, or `undefined` when `[skills] enabled = false`. */
@@ -123,6 +127,10 @@ export interface Session {
   flushSpend: () => Promise<void>;
   /** Stops the memory and MCP sessions, then closes the session log. Safe to call more than once; never throws. */
   stop: () => Promise<void>;
+  /** Called after `/rewind` or its redo: instructions injected once into dropped messages are injected again. */
+  historyRewritten: () => void;
+  /** True when the session takes workspace checkpoints (`/undo`, `/diff`, `/rewind`). */
+  readonly checkpointing: boolean;
   /** Workspace checkpoints taken at each prompt start (shadow git), newest first. */
   listCheckpoints: () => Promise<{ ref: string; label: string; time?: number }[]>;
   /** Restores the workspace to before the last prompt; throws with a clear message when impossible. */

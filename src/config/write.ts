@@ -1,5 +1,6 @@
 // Writes `config.toml`.
 
+import { formatActiveHours } from "../shared/schedule";
 import { stringify } from "smol-toml";
 import { writePrivateFile } from "../shared/atomic-file";
 import {
@@ -282,7 +283,16 @@ export function toToml(config: Config): Table {
     out.schedule = {
       enabled: config.schedule.enabled,
       max_runs_per_day: config.schedule.maxRunsPerDay,
-      ...(config.schedule.jobs.length > 0 ? { jobs: config.schedule.jobs.map((j) => ({ ...j })) } : {}),
+      heartbeat_every: config.schedule.heartbeatEvery,
+      ...(config.schedule.activeHours ? { active_hours: formatActiveHours(config.schedule.activeHours) } : {}),
+      ...(config.schedule.jobs.length > 0
+        ? {
+            jobs: config.schedule.jobs.map(({ activeHours, ...job }) => ({
+              ...job,
+              ...(activeHours ? { active_hours: formatActiveHours(activeHours) } : {}),
+            })),
+          }
+        : {}),
     };
   }
   return out;

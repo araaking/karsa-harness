@@ -247,6 +247,14 @@ describe("anthropic: request", () => {
     expect("thinking" in body).toBe(false);
   });
 
+  test("a request's effort overrides the configured one, and \"off\" sends none (F1-13)", async () => {
+    const { client: c, calls } = client([fx("anthropic-text.sse")], { effort: "high" });
+    await collect(c, { ...request, effort: "low" });
+    await collect(c, { ...request, effort: "off" });
+    expect(calls[0]!.body.output_config).toEqual({ effort: "low" });
+    expect("output_config" in calls[1]!.body).toBe(false);
+  });
+
   test("without a system prompt and without auto caching the last tool carries the breakpoint", async () => {
     const { client: c, calls } = client([fx("anthropic-text.sse")], { autoCache: false });
     await collect(c, { ...request, system: "" });
@@ -563,5 +571,13 @@ describe("anthropic: failed tool results with nothing to say (BUG-50)", () => {
     expect(toWireMessages(parsed.replay.messages)[2]!.content).toEqual([
       { type: "tool_result", tool_use_id: "t1", is_error: true, content: "(no error output)" },
     ]);
+  });
+});
+
+describe("a stream with broken JSON (F1-20)", () => {
+  test("ends with an error event instead of a silent success", async () => {
+    const { client: c } = client([() => sseResponse(["data: {not json}\n\n"])]);
+    const events = await collect(c, REQUEST);
+    expect(events.at(-1)).toEqual({ type: "error", error: "Malformed JSON in stream" });
   });
 });

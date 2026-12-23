@@ -131,6 +131,22 @@ describe("every launcher line carries the flags", () => {
     expect(readFileSync(INSTALL_PS1, "utf8")).not.toContain("keepExistingExe");
   });
 
+  test("the karsa.cmd shim puts the console's code page back and keeps the exit code (F1-21)", () => {
+    // Read as text: there is no Windows here; the live checklist covers running it.
+    const ps1 = readFileSync(INSTALL_PS1, "utf8");
+    const shim = ps1.slice(ps1.indexOf("$shim = @("), ps1.indexOf("-join", ps1.indexOf("$shim = @(")));
+    const at = (needle: string) => {
+      expect(shim).toContain(needle);
+      return shim.indexOf(needle);
+    };
+    const saved = at("('chcp')");
+    const utf8 = at("chcp 65001");
+    const run = at("run `\"$cmdEntry`\" %*");
+    const restored = at("chcp %KARSA_CP%");
+    const exit = at("exit /b %KARSA_EXIT%");
+    expect([saved, utf8, run, restored, exit]).toEqual([saved, utf8, run, restored, exit].sort((a, b) => a - b));
+  });
+
   test("the empty bunfig of the Windows shims configures nothing", () => {
     expect(parse(readFileSync(EMPTY_BUNFIG, "utf8"))).toEqual({});
   });
@@ -210,6 +226,13 @@ esac
     await writeFile(karsa, oldShim(), { mode: 0o755 });
     await install();
     expect(readFileSync(karsa, "utf8")).toContain("--no-env-file --config=/dev/null run");
+    await expectSafeKarsa();
+  });
+
+  test("an old Karsa shim pointing at a checkout that is gone is replaced", async () => {
+    await writeFile(karsa, `#!/usr/bin/env sh\nexec bun run '${join(root, "gone", "src", "cli", "main.ts")}' "$@"\n`, { mode: 0o755 });
+    await install();
+    expect(readFileSync(karsa, "utf8")).toContain(`run '${entry}'`);
     await expectSafeKarsa();
   });
 

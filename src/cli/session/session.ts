@@ -18,7 +18,7 @@ import {
   createApplyPatchTool, createAskUserTool, createTools, createWebFetchTool, createWebSearchTool,
 } from "../../tools";
 import type { McpTools } from "../../mcp";
-import { pruneSpillOutputs } from "../store/session-retention";
+import { applySessionRetention, createSpillCap } from "./session-housekeeping";
 import { createCacheMissWatcher } from "../store/trace";
 import { composeAfterToolCall } from "./after-tool";
 import { profileWarnings } from "./agent-profiles";
@@ -32,7 +32,7 @@ import { imageByteLimitForConfig } from "./llm";
 import { connectConfiguredMcpServers, mergeSessionMcp } from "./mcp-config";
 import type { ReviewKit } from "./review";
 import { createSubagentTool, SUBAGENT_TOOL, type RunSubagent } from "./subagent";
-import { checkpointsOffError, createCheckpointController } from "./session-checkpoints";
+import { checkpointsOffError, createSessionCheckpoints } from "./session-checkpoints";
 import { buildCompactionSummarizer, resolveCompactionLlm } from "./session-compaction";
 import { buildSessionSystem, createContextProviderSet } from "./session-context";
 import { createCompactionFlush } from "./session-flush";
@@ -41,6 +41,7 @@ import { resolveApiKey, secretEnvNames, shellBaseEnv } from "./session-env";
 import { buildSessionGate } from "./session-gate";
 import { buildMainAgent } from "./session-agent";
 import { resolveModelInfo } from "./session-models";
+import { isKnownModel, modelLimits } from "./model-switch";
 import { buildLlmChain, buildVariantLlmConfig } from "./session-llm";
 import { buildReviewKit, resolveReviewLlm } from "./session-review";
 import { buildSubagentRunner } from "./session-subagent";
@@ -106,9 +107,11 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         throw new CliError(errorMessage(e));
       }
     }
+    applySessionRetention({ config, home, dir, now: deps.now, onWarning });
     const provider = makeMemoryProvider(deps, config);
     const trust = resolveFolderTrust({ cwd, home, deps, onWarning });
     const outputsDir = sessionOutputsDir(dir);
+    const capSpill = createSpillCap(config, outputsDir);
     const takenNames = (opts.extraTools ?? []).map((t) => t.name);
     // Overlap memory subprocess spawn, MCP server handshakes, and model registry load.
     const [memRes, mcpRes, modelRes, extraRes] = await Promise.allSettled([
@@ -277,22 +280,10 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     // Shadow-git checkpoints enabled by surface config (default `["chat"]`, F2-02).
     const checkpointsOff = deps.env.KARSA_NO_CHECKPOINTS === "1";
     const activeSurface = opts.surface ?? (opts.mode === "unattended" ? "run" : "chat");
-    const surfaceEnabled = opts.checkpoints === true || (config.checkpoints?.surfaces?.includes(activeSurface) === true);
-    const checkpoints =
-      surfaceEnabled && !checkpointsOff
-        ? createCheckpointController({
-            home,
-            sessionId,
-            cwd,
-            env: deps.env,
-            onWarning,
-            ...(config.checkpoints?.maxUntrackedMb !== undefined ? { maxUntrackedMb: config.checkpoints.maxUntrackedMb } : {}),
-            getLogSeq: () => agentRef.agent?.logSeq ?? 0,
-            onCheckpointTaken: async (ref, atSeq) => {
-              await agentRef.agent?.recordCheckpoint(ref, atSeq);
-            },
-          })
-        : undefined;
+    const checkpoints = createSessionCheckpoints({
+      config, env: deps.env, home, sessionId, cwd, surface: activeSurface, forced: opts.checkpoints === true,
+      agent: () => agentRef.agent, onWarning,
+    });
 
     // User lifecycle hooks (`[[hooks]]`, strictly user config only, F2-08).
     const halted = shell.halted;
@@ -441,16 +432,18 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     agentRef.agent = agent;
     ledger = spend.follow(agent, "prompt");
     const cacheMiss = createCacheMissWatcher(onWarning);
+    const historyRewritten = (): void => {
+      pathRules.reset();
+      nestedInstr?.reset();
+      cacheMiss.reset();
+    };
     agent.subscribe((event) => {
       if (event.type === "message_end" && event.message.role === "assistant") {
         batches.note(event.message.content);
         if (event.message.usage) cacheMiss.observe(agent.model, event.message.usage);
       }
-      if (event.type === "compaction") {
-        pathRules.reset();
-        nestedInstr?.reset();
-        cacheMiss.reset();
-      }
+      if (event.type === "compaction") historyRewritten();
+      if (event.type === "tool_execution_end") capSpill();
       if (event.type === "agent_end") void checkpoints?.onTurnEnd();
       // Cancelling the parent cancels its sub-agents, background ones included.
       if (event.type === "agent_end" && event.stopReason === "cancelled") pool?.stop(undefined, { silent: true });
@@ -490,6 +483,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       },
       get mode() { return currentMode; },
       get planMode() { return planMode; },
+      checkpointing: checkpoints !== undefined,
+      historyRewritten,
       setPlanMode(on: boolean) { planMode = on; },
       get permissionMode() { return currentPermissionMode; },
       setPermissionMode(next: PermissionMode) { currentPermissionMode = next; },
@@ -510,6 +505,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       config,
       contextWindow,
       windowOf,
+      knowsModel: (id) => isKnownModel(config, id, windowOf, overrides),
+      setModel: (id) => agent.switchModel(id, { contextWindow: windowOf(id), ...modelLimits(config, id) }),
       memory: memorySession,
       get tools() {
         return toolset.all;
@@ -550,7 +547,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         await agent.close();
         await checkpoints?.settle();
         await ledger?.flush();
-        pruneSpillOutputs(outputsDir, (config.sessions?.maxSpillMb ?? 256) * 1024 * 1024);
+        capSpill();
       },
       listCheckpoints: async () => (checkpoints ? checkpoints.list() : []),
       undo: async (opts) => {

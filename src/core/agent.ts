@@ -98,6 +98,7 @@ export class Agent {
   private currentModel: string;
   private currentTools: Tool[];
   private currentContextWindow: number | undefined;
+  private currentMaxTokens: number | undefined;
   private currentEffort: "low" | "medium" | "high" | "xhigh" | "max" | "off" | undefined;
   private parallelTools: boolean;
   private readonly loopGuard: LoopGuard;
@@ -107,7 +108,8 @@ export class Agent {
   /** Stream-rule reminders not delivered yet (see `LoopEnv.streamReminders`). */
   private readonly streamReminders: string[] = [];
   private followUpQueue: { input: PromptInput; resolve: (r: PromptResult) => void; reject: (e: unknown) => void }[] = [];
-  private undoRewindState: { messages: Message[]; toSeq: number } | undefined;
+  /** What the last rewind replaced, until a new prompt or a compaction makes it stale. */
+  private undoRewindState: { messages: Message[]; toSeq: number; contextPending: boolean } | undefined;
 
   constructor(options: AgentOptions) {
     this.opts = options;
@@ -115,6 +117,7 @@ export class Agent {
     this.currentModel = options.model;
     this.currentTools = options.tools;
     this.currentContextWindow = options.limits?.contextWindow;
+    this.currentMaxTokens = options.maxTokens;
     this.currentEffort = options.effort;
     this.parallelTools = options.limits?.parallelTools ?? false;
     this.loopGuard = createLoopGuard({
@@ -207,6 +210,19 @@ export class Agent {
     if (contextWindow !== undefined) this.currentContextWindow = contextWindow;
   }
 
+  /**
+   * Switches to a model with the limits that belong to it. Unlike `setModel`, an absent `maxTokens`
+   * or `effort` clears the one of the model before.
+   */
+  switchModel(
+    model: string,
+    limits: { contextWindow?: number; maxTokens: number | undefined; effort: AgentOptions["effort"] },
+  ): void {
+    this.setModel(model, limits.contextWindow);
+    this.currentMaxTokens = limits.maxTokens;
+    this.currentEffort = limits.effort;
+  }
+
   /** Copy of the tools the next prompt will offer the model (see `setTools`). */
   get tools(): readonly Tool[] {
     return this.currentTools.slice();
@@ -254,21 +270,32 @@ export class Agent {
   /** Rewinds the live history to `messages` at `toSeq` and appends an append-only marker (F2-03). */
   async rewindTo(toSeq: number, messages: Message[]): Promise<void> {
     if (this.controller) throw new Error("Cannot rewind while a turn is running.");
-    this.undoRewindState = { messages: this.history.slice(), toSeq };
+    this.undoRewindState = { messages: this.history.slice(), toSeq, contextPending: this.sessionContextPending };
     this.history.splice(0, this.history.length, ...messages);
-    this.streamReminders.length = 0; // they are about answers that are gone
-    this.tracker.clearLastCall();
-    this.loopGuard.reset();
+    // Back before the first prompt (or to a bare brief), the context it carried is gone: send it again.
+    this.sessionContextPending ||= !messages.some((m) => m.role === "user") || isBareSummary(messages);
+    this.historyRewritten();
     await this.append("conversation/rewind", { toSeq });
   }
 
   /** Undoes the most recent rewind (single-step redo). Returns false when none is stored. */
-  redoRewind(): boolean {
-    if (!this.undoRewindState || this.controller) return false;
-    this.history.splice(0, this.history.length, ...this.undoRewindState.messages);
+  async redoRewind(): Promise<boolean> {
+    const undone = this.undoRewindState;
+    if (!undone || this.controller) return false;
+    this.history.splice(0, this.history.length, ...undone.messages);
+    this.sessionContextPending = undone.contextPending;
     this.undoRewindState = undefined;
-    this.tracker.clearLastCall();
+    this.historyRewritten();
+    await this.append("conversation/redo", { toSeq: undone.toSeq });
     return true;
+  }
+
+  /** The history was replaced: what was measured about the old one no longer holds. */
+  private historyRewritten(): void {
+    this.streamReminders.length = 0; // they are about answers that are gone
+    this.tracker.clearLastCall();
+    this.loopGuard.reset();
+    delete this.compactionState.mark;
   }
 
   /**
@@ -316,7 +343,7 @@ export class Agent {
             onUsage: (u: Usage) => {
               reported = { ...u };
             },
-            ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
+            ...(this.currentMaxTokens !== undefined ? { maxTokens: this.currentMaxTokens } : {}),
             ...(this.currentEffort !== undefined ? { effort: this.currentEffort } : {}),
           },
           ctl.signal,
@@ -416,6 +443,7 @@ export class Agent {
         }
       }
       this.history.splice(0, this.history.length, ...outcome.messages);
+      this.undoRewindState = undefined;
       if (outcome.context !== undefined) this.sessionContextPending = false;
       this.tracker.clearLastCall();
       this.loopGuard.reset();
@@ -633,6 +661,7 @@ export class Agent {
         outcome = { stopReason: "error", error: refused, ...(overCap !== undefined ? { detail: "spend_cap" } : {}) };
       } else {
         this.sessionContextPending &&= signal.aborted;
+        this.undoRewindState = undefined;
         this.history.push(userMessage);
         await this.emit({ type: "message_start", message: userMessage });
         await this.emit({ type: "message_end", message: userMessage });
@@ -716,7 +745,7 @@ export class Agent {
       llm: this.opts.llm,
       model: this.currentModel,
       system: this.opts.system,
-      ...(this.opts.maxTokens !== undefined ? { maxTokens: this.opts.maxTokens } : {}),
+      ...(this.currentMaxTokens !== undefined ? { maxTokens: this.currentMaxTokens } : {}),
       ...(this.currentEffort !== undefined ? { effort: this.currentEffort } : {}),
       tools: this.currentTools,
       limits: {
