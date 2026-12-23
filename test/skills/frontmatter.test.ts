@@ -93,3 +93,22 @@ describe("skills index with a folded description (BUG-36)", () => {
     }
   });
 });
+
+describe("parseFrontmatter: strict is an option", () => {
+  const text = ["---", "name: a", "  indented: x", "two words: y", "name: b", "---", "Body.", ""].join("\n");
+
+  test("by default unread lines are ignored, as skills, commands and rules expect", () => {
+    const r = parseFrontmatter(text);
+    expect(r?.meta).toEqual({ name: "b" });
+    expect(r?.body).toBe("Body.\n");
+    expect(r?.error).toBeUndefined();
+    expect(parseFrontmatter("---\nname: a\n")).toBeUndefined();
+  });
+
+  test("strict names the first line it cannot read", () => {
+    expect(parseFrontmatter(text, { strict: true })?.error).toContain("line 3");
+    expect(parseFrontmatter("---\nname: a\n", { strict: true })?.error).toContain("never closed");
+    expect(parseFrontmatter("plain text\n", { strict: true })).toBeUndefined();
+    expect(parseFrontmatter("---\nname: a\n# note\n\n---\n", { strict: true })?.error).toBeUndefined();
+  });
+});

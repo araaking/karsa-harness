@@ -332,17 +332,19 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[compaction] enabled` / `threshold_fraction` / `keep_recent` / `llm` | `true` / `0.85` / `20` / `true` | Kompaksi konteks terstruktur oleh model (fallback deterministik) |
 | `[compaction] keep_recent_tokens` / `model` / `prune` | tak diset / model utama / `true` | Ekor yang dipertahankan dalam token (menang atas `keep_recent`) / model peringkas / jangan kirim ulang output tool lama secara utuh |
 | `[compaction]`, `[review]`, `[subagent]` `fallback` | `"inherit"` | `"none"` = peran itu tidak memakai rantai `[[llm.fallback]]` |
-| `[mode] default` | `"standard"` | `minimal`, `standard`, atau `parallel` |
+| `[mode] default` | `"standard"` | `minimal`, `standard`, `parallel`, atau nama `[modes.<name>]` |
 | `[ui] show_thinking` | `false` | Tampilkan thinking model |
 | `[notify] bell` / `command` / `min_seconds` | `false` / — / `20` | Beri tahu saat prompt yang lama selesai atau saat ada pertanyaan (`chat`, `run`): bel terminal dan/atau perintah shell, yang menerima `KARSA_NOTIFY_EVENT`, `KARSA_NOTIFY_MESSAGE`, dan `KARSA_NOTIFY_CWD` |
 | `[subagent] enabled` / `model` / `max_turns` | `true` / model utama / `10` | Delegasi sub-agent |
 | `[subagent] deny_tools` / `max_result_chars` | `[]` / `24000` | Tool tambahan yang ditolak untuk anak; batas ukuran hasil anak (`0` = tanpa batas) |
-| `[subagent] persist` / `max_resumes` | `true` / `3` | Simpan transcript anak; berapa kali boleh dilanjutkan |
-| `[subagent] max_running` / `max_queued` / `background` / `max_wakes` | `3` / `8` / `false` / `5` | Anak batch dan latar belakang |
+| `[subagent] persist` / `max_resumes` | `true` / `3` | Simpan transcript anak dan tawarkan `resume`; berapa kali boleh dilanjutkan |
+| `[subagent] batch` / `background` | `false` / `false` | Tawarkan `tasks` (beberapa anak sekaligus) / `background: true` dan `subagent_status` |
+| `[subagent] max_running` / `max_queued` / `max_wakes` | `3` / `8` / `5` | Batas anak batch dan latar belakang |
 | `[subagent] stall_idle_s` / `stall_tool_s` / `timeout_s` | `450` / `1200` / `0` | Watchdog anak (detik; `0` = mati) |
 | `[subagent] worktree` | `false` | Eksperimental: tawarkan `isolation: "worktree"` |
 | `[subagent] btw` | `false` | Eksperimental: daftarkan perintah `/btw` |
-| `[models] fast` / `strong` | tak diset | Model untuk `model: fast` / `strong` di profil agent |
+| `[models] fast` / `strong` | tak diset | Model untuk `fast` / `strong` di profil agent dan `[modes.<name>]` |
+| `[modes.<name>] groups` / `edit_globs` / `model` / `prompt` / `max_turns` | tak diset | Custom mode (lihat [Mode & sub-agent](#id-mode)) |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Pengaturan bot Telegram |
 | `[telegram] pairing` / `accept_media` / `max_file_mb` | `false` / `false` / `20` | Pairing chat baru / terima foto dan dokumen / batas ukurannya (maks. 20). Lihat [Telegram: pairing dan media](#id-telegram) |
 | `[web] enabled` / `max_chars` | `false` / `20000` | Tool `web_fetch` / batas teks per halaman atau hasil cari (min. 500). Lihat [Akses web](#id-web) |
@@ -656,7 +658,7 @@ Sesi yang mengambil checkpoint (termasuk web, Telegram, dan ACP) punya `/undo`, 
 
 #### Ganti model, mode, effort
 
-`/model <id>`, `/mode minimal|standard|parallel`, dan `/effort low|medium|high|xhigh|max|off` berlaku untuk permintaan berikutnya di chat, web, Telegram, dan ACP. `/model` menolak id yang tidak dikenal config maupun katalog model (`/model <id> --force` untuk memaksa). Setiap model memakai batasnya sendiri: `max_tokens` dan `effort` dari `[llm]` hanya untuk model utama, dari `[[llm.fallback]]` untuk model cadangan itu; model lain tidak membawa keduanya. Server `openai-compat` yang menolak `reasoning_effort` membuatnya tidak dikirim lagi, dengan satu peringatan.
+`/model <id>`, `/mode minimal|standard|parallel` (atau nama [custom mode](#id-mode)), dan `/effort low|medium|high|xhigh|max|off` berlaku untuk permintaan berikutnya di chat, web, Telegram, dan ACP. `/model` menolak id yang tidak dikenal config maupun katalog model (`/model <id> --force` untuk memaksa). Setiap model memakai batasnya sendiri: `max_tokens` dan `effort` dari `[llm]` hanya untuk model utama, dari `[[llm.fallback]]` untuk model cadangan itu; model lain tidak membawa keduanya. Server `openai-compat` yang menolak `reasoning_effort` membuatnya tidak dikirim lagi, dengan satu peringatan.
 
 <a id="id-retensi"></a>
 
@@ -728,17 +730,27 @@ Skema ACP v1: `mode`, `model`, dan `thinking` dikirim sebagai config option `sel
 
 `additionalDirectories`: Karsa tidak mengiklankan `sessionCapabilities.additionalDirectories`, jadi klien v1 yang patuh tidak mengirimnya. Bila klien tetap mengirim folder (path absolut) di `session/new|load|resume`, membaca di sana (`read`, `grep`, `glob`, `ls`, dan perintah bash read-only bawaan) tidak bertanya izin, dan folder itu disebut di blok `<environment>`. Selain itu tidak ada yang berubah: file rahasia tetap tidak dilonggarkan, izin tulis tidak bertambah, `AGENTS.md`/skills dari folder itu tidak dimuat, dan sesi yang sudah terbuka tetap memakai folder awalnya.
 
+<a id="id-mode"></a>
+
 #### Mode & sub-agent
 
 - `minimal`: hanya tool read-only. `standard`: semua tool, berurutan. `parallel`: semua tool, panggilan yang disetujui berjalan bersamaan (izin tetap satu-satu).
 - Tool `subagent` mendelegasikan satu tugas mandiri ke agen anak segar (satu tingkat, gate yang sama, berbagi satu pagu biaya dengan induk). Kemajuan dilaporkan sebagai `plan_update` di ACP. Tiap agen mencatat sendiri berkas yang sudah dibacanya (induk, tiap sub-agent, review): bacaan satu agen tidak berlaku untuk yang lain, dan sesudah satu agen mengubah berkas, agen lain harus membacanya lagi sebelum mengubahnya.
 - Anak tidak pernah mendapat `subagent`, `ask_user`, `skill_manage`, tool memory yang menulis, `job`, atau nama di `[subagent] deny_tools`, dan tidak bisa memulai job latar belakang. `kind: "explore"` hanya memberi tool read-only. Anak memakai redaksi secret, batas (`max_turns`, `max_wall_s`, `max_total_tokens`, pagu biaya, `repetition_guard`), stream rule proyek, dan hook `post_tool` yang sama dengan induk. Batas waktu dan token berlaku per anak; pemakaiannya juga masuk hitungan induk.
 - Hasil anak dibingkai sebagai data tak tepercaya. Di atas `[subagent] max_result_chars` hasilnya dipotong (awal dan akhir) dan teks penuhnya disimpan di folder `outputs/` sesi.
-- Transcript disimpan di `<folder sesi>/subagents/<id>.jsonl`; `resume: "<id>"` (dari footer hasil) melanjutkannya. `karsa trajectory export` menyertakannya, dan menghapus sesi ikut menghapusnya.
-- `tasks: [{id, prompt, after?}]` menjalankan sampai 8 anak; yang punya `after` menunggu. Pertanyaan izin tetap satu per satu. `[subagent] background = true` membuka `background: true` dan tool `subagent_status` (list, wait, steer, stop). Anak latar tidak pernah bertanya (yang butuh izin ditolak), dan selesainya membangunkan induk paling banyak `max_wakes` kali per sesi. Membatalkan induk (Ctrl+C) menghentikan semua anak.
+- Transcript disimpan di `<folder sesi>/subagents/<id>.jsonl`; `resume: "<id>"` (dari footer hasil) melanjutkannya, paling banyak `max_resumes` kali; `[subagent] persist = false` tidak menyimpan transcript dan tidak menawarkan `resume`. `karsa trajectory export` menyertakannya, dan menghapus sesi ikut menghapusnya.
+- `[subagent] batch = true` (bawaan mati) menambah `tasks: [{id, prompt, after?}]`: sampai 8 anak; yang punya `after` menunggu. Pertanyaan izin tetap satu per satu. `[subagent] background = true` (bawaan mati) membuka `background: true` dan tool `subagent_status` (list, wait, steer, stop). Anak latar tidak pernah bertanya (yang butuh izin ditolak), dan selesainya membangunkan induk paling banyak `max_wakes` kali per sesi. Membatalkan induk (Ctrl+C) menghentikan semua anak.
 - Anak yang diam `stall_idle_s`, tertahan di satu tool `stall_tool_s`, atau melewati `timeout_s` dihentikan; waktu menunggu jawaban izin tidak dihitung.
-- Profil agent: `~/.karsa/agents/*.md` (dan `.agents/agents/*.md` hanya di folder tepercaya) dengan frontmatter `name`, `description`, `groups` (`read`, `edit`, `command`, `mcp`), `edit_globs`, `model` (`fast`/`strong`, atau id untuk profil user), `max_turns`; dipakai lewat `agent: "<name>"`, didaftar oleh `/agent`. Profil hanya mempersempit: ia beririsan dengan `[modes]` sesi dan izin induk. `edit_globs` membatasi bash ke perintah read-only dan MCP ke tool read-only. Daftar kosong berarti tidak ada. Grup atau key yang tak dikenal membuat profil tidak dipakai (diberi tahu saat sesi mulai). Profil proyek tidak bisa menaikkan `max_turns`.
-- `[modes.<name>]` di config memakai field `groups` / `edit_globs` yang sama; saat ini hanya `minimal`, `standard`, dan `parallel` yang bisa dipilih.
+- Profil agent: `~/.karsa/agents/*.md` (dan `.agents/agents/*.md` hanya di folder tepercaya) dengan frontmatter `name`, `description`, `groups` (`read`, `edit`, `command`, `mcp`), `edit_globs`, `model` (`fast`/`strong`, atau id untuk profil user), `max_turns`; dipakai lewat `agent: "<name>"` (ditawarkan hanya bila saat sesi dibuka ada profil yang bisa dipakai), didaftar oleh `/agent`. Profil hanya mempersempit: ia beririsan dengan `[modes]` sesi dan izin induk. `edit_globs` membatasi bash ke perintah read-only dan MCP ke tool read-only. Daftar kosong berarti tidak ada. Frontmatter dibaca ketat: hanya baris `key: value` tanpa indentasi, item `- …` di bawah key kosong, blok `>`/`|`, komentar `#`, dan baris kosong. Baris lain (mis. `  groups: read` yang menjorok), key ganda, grup atau key tak dikenal, atau `max_turns` yang bukan angka membuat profil tidak dipakai (diberi tahu saat sesi mulai) — tidak pernah dipakai dengan batasan yang lebih longgar. Profil proyek tidak bisa menaikkan `max_turns`.
+- **Custom mode.** `[modes.<name>]` di `config.toml` berisi `groups`, `edit_globs`, `model` (`fast`/`strong`/id), `prompt`, dan `max_turns`. Pilih dengan `/mode <name>`, `--mode <name>`, `[mode] default`, pilihan mode di web, atau mode picker ACP. Selama mode itu aktif: `groups`/`edit_globs` berlaku untuk induk dan sub-agent (beririsan dengan profil agent), `model` dipakai (`--model` saat mulai menang; `/model` berlaku sampai ganti mode, dan menjadi model bagi mode tanpa `model`), `prompt` ditambahkan ke system prompt (mengganti mode mengulang prompt cache), dan `max_turns` mengganti `limits.max_turns` (`--max-turns` menang). `prompt` dan `max_turns` tidak diteruskan ke sub-agent. Tabel bernama `minimal`/`standard`/`parallel` mengubah mode bawaan itu.
+
+  ```toml
+  [modes.review]
+  groups = ["read"]
+  model = "strong"
+  prompt = "Tinjau saja: laporkan masalah, jangan mengubah berkas."
+  max_turns = 20
+  ```
 - **Worktree (eksperimental, bawaan mati).** `[subagent] worktree = true` menambah `isolation: "worktree"`: anak bekerja di `~/.karsa/worktrees/<sesi>/<id>` dari commit `HEAD` (perubahan yang belum di-commit tidak terlihat), hasilnya diff (termasuk isi berkas baru) yang tidak pernah di-merge, lalu worktree dihapus; bila diff gagal diambil, worktree dibiarkan. Batasan: hanya untuk satu `prompt` di latar depan; berkas yang di-ignore git hanya disebut namanya; tool yang menulis di luar worktree (mis. MCP) tidak diberikan; `[verify]` dan path rules tidak jalan. Tool berkas tidak bisa menulis di luar worktree, tetapi bash hanya diperiksa dari teks perintahnya — untuk batas yang sungguhan nyalakan `[sandbox]`.
 - `/btw <pertanyaan>`: satu pertanyaan sampingan tentang percakapan ini. Riwayat dan log tidak berubah, tidak ada tool yang dijalankan, biayanya masuk buku biaya dan tunduk pada pagu, Ctrl+C membatalkannya. Tidak tersedia saat turn berjalan. Mati secara bawaan: nyalakan dengan `[subagent] btw = true`.
 
@@ -1137,17 +1149,19 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[compaction] enabled` / `threshold_fraction` / `keep_recent` / `llm` | `true` / `0.85` / `20` / `true` | Structured LLM compaction (deterministic fallback) |
 | `[compaction] keep_recent_tokens` / `model` / `prune` | unset / main model / `true` | Kept tail in tokens (wins over `keep_recent`) / summarizer model / do not re-send old tool output in full |
 | `[compaction]`, `[review]`, `[subagent]` `fallback` | `"inherit"` | `"none"` keeps that role off the `[[llm.fallback]]` chain |
-| `[mode] default` | `"standard"` | `minimal`, `standard`, or `parallel` |
+| `[mode] default` | `"standard"` | `minimal`, `standard`, `parallel`, or the name of a `[modes.<name>]` |
 | `[ui] show_thinking` | `false` | Show model thinking |
 | `[notify] bell` / `command` / `min_seconds` | `false` / — / `20` | Tell you when a long prompt ends or a question waits (`chat`, `run`): terminal bell and/or a shell command, which gets `KARSA_NOTIFY_EVENT`, `KARSA_NOTIFY_MESSAGE` and `KARSA_NOTIFY_CWD` |
 | `[subagent] enabled` / `model` / `max_turns` | `true` / main model / `10` | Sub-agent delegation |
 | `[subagent] deny_tools` / `max_result_chars` | `[]` / `24000` | More tools denied to children; size cap of a child's result (`0` = none) |
-| `[subagent] persist` / `max_resumes` | `true` / `3` | Keep child transcripts; how often one may be resumed |
-| `[subagent] max_running` / `max_queued` / `background` / `max_wakes` | `3` / `8` / `false` / `5` | Batch and background children |
+| `[subagent] persist` / `max_resumes` | `true` / `3` | Keep child transcripts and offer `resume`; how often one may be resumed |
+| `[subagent] batch` / `background` | `false` / `false` | Offer `tasks` (several children at once) / `background: true` and `subagent_status` |
+| `[subagent] max_running` / `max_queued` / `max_wakes` | `3` / `8` / `5` | Limits of batch and background children |
 | `[subagent] stall_idle_s` / `stall_tool_s` / `timeout_s` | `450` / `1200` / `0` | Child watchdog (seconds; `0` = off) |
 | `[subagent] worktree` | `false` | Experimental: offer `isolation: "worktree"` |
 | `[subagent] btw` | `false` | Experimental: register the `/btw` command |
-| `[models] fast` / `strong` | unset | Models for `model: fast` / `strong` in agent profiles |
+| `[models] fast` / `strong` | unset | Models for `fast` / `strong` in agent profiles and `[modes.<name>]` |
+| `[modes.<name>] groups` / `edit_globs` / `model` / `prompt` / `max_turns` | unset | Custom modes (see [Modes & sub-agents](#en-modes)) |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Telegram bot settings |
 | `[telegram] pairing` / `accept_media` / `max_file_mb` | `false` / `false` / `20` | Pairing of new chats / accept photos and documents / their size limit (at most 20). See [Telegram pairing and media](#en-telegram) |
 | `[web] enabled` / `max_chars` | `false` / `20000` | The `web_fetch` tool / text limit per page or search result (min. 500). See [Web access](#en-web) |
@@ -1461,7 +1475,7 @@ A session that takes checkpoints (web, Telegram and ACP included) has `/undo`, `
 
 #### Switching model, mode and effort
 
-`/model <id>`, `/mode minimal|standard|parallel` and `/effort low|medium|high|xhigh|max|off` apply to the next request in chat, web, Telegram and ACP. `/model` refuses an id neither the config nor the model catalog knows (`/model <id> --force` switches anyway). Each model gets its own limits: `[llm]` `max_tokens` and `effort` belong to the main model, a `[[llm.fallback]]` entry's to that model; another model gets neither. An `openai-compat` server that refuses `reasoning_effort` is not sent it again, with one warning.
+`/model <id>`, `/mode minimal|standard|parallel` (or a [custom mode](#en-modes) name) and `/effort low|medium|high|xhigh|max|off` apply to the next request in chat, web, Telegram and ACP. `/model` refuses an id neither the config nor the model catalog knows (`/model <id> --force` switches anyway). Each model gets its own limits: `[llm]` `max_tokens` and `effort` belong to the main model, a `[[llm.fallback]]` entry's to that model; another model gets neither. An `openai-compat` server that refuses `reasoning_effort` is not sent it again, with one warning.
 
 <a id="en-retention"></a>
 
@@ -1533,17 +1547,27 @@ ACP v1 schema: `mode`, `model` and `thinking` are sent as `select` config option
 
 `additionalDirectories`: Karsa does not advertise `sessionCapabilities.additionalDirectories`, so a client that follows v1 does not send it. If a client sends folders (absolute paths) with `session/new|load|resume` anyway, reading there (`read`, `grep`, `glob`, `ls` and the built-in read-only bash commands) needs no permission question, and the folders are named in the `<environment>` block. Nothing else changes: secret files get no exception, writing gets no extra permission, their `AGENTS.md`/skills are not loaded, and a session that is already open keeps the folders it started with.
 
+<a id="en-modes"></a>
+
 #### Modes & sub-agents
 
 - `minimal`: read-only tools only. `standard`: all tools, sequentially. `parallel`: all tools, approved calls run concurrently (questions stay one-by-one).
 - The `subagent` tool delegates one self-contained task to a fresh child agent (one level deep, same gate, one cost budget shared with the parent). Progress appears as ACP `plan_update`s. Every agent keeps its own record of the files it has read (the parent, each sub-agent, a review): one agent's read does not count for another, and after one changes a file the others must read it again before changing it.
 - A child never gets `subagent`, `ask_user`, `skill_manage`, a memory-writing tool, `job`, or a name in `[subagent] deny_tools`, and it cannot start background jobs. `kind: "explore"` gives read-only tools only. A child has the parent's secret redaction, limits (`max_turns`, `max_wall_s`, `max_total_tokens`, cost caps, `repetition_guard`), project stream rules and `post_tool` hooks. Time and token limits apply to each child; what it uses also counts against the parent.
 - A child's result is framed as untrusted data. Above `[subagent] max_result_chars` it is cut (head and tail) and the full text is kept in the session's `outputs/` folder.
-- Transcripts are kept in `<session folder>/subagents/<id>.jsonl`; `resume: "<id>"` (from the result footer) continues one. `karsa trajectory export` includes them, and removing a session removes them.
-- `tasks: [{id, prompt, after?}]` runs up to 8 children; one with `after` waits. Permission questions stay one at a time. `[subagent] background = true` opens `background: true` and the `subagent_status` tool (list, wait, steer, stop). A background child never asks (what needs approval is denied), and finishing wakes the parent at most `max_wakes` times per session. Cancelling the parent (Ctrl+C) stops every child.
+- Transcripts are kept in `<session folder>/subagents/<id>.jsonl`; `resume: "<id>"` (from the result footer) continues one, at most `max_resumes` times; with `[subagent] persist = false` no transcript is kept and `resume` is not offered. `karsa trajectory export` includes them, and removing a session removes them.
+- `[subagent] batch = true` (off by default) adds `tasks: [{id, prompt, after?}]`: up to 8 children; one with `after` waits. Permission questions stay one at a time. `[subagent] background = true` (off by default) opens `background: true` and the `subagent_status` tool (list, wait, steer, stop). A background child never asks (what needs approval is denied), and finishing wakes the parent at most `max_wakes` times per session. Cancelling the parent (Ctrl+C) stops every child.
 - A child that is silent for `stall_idle_s`, stuck in one tool for `stall_tool_s`, or past `timeout_s` is stopped; time spent waiting for a permission answer does not count.
-- Agent profiles: `~/.karsa/agents/*.md` (and `.agents/agents/*.md` in trusted folders only) with frontmatter `name`, `description`, `groups` (`read`, `edit`, `command`, `mcp`), `edit_globs`, `model` (`fast`/`strong`, or an id in a user profile), `max_turns`; used with `agent: "<name>"`, listed by `/agent`. A profile only narrows: it intersects with the session's `[modes]` restriction and the parent's permissions. `edit_globs` limits bash to read-only commands and MCP to read-only tools. An empty list means none. An unknown group or key makes the profile unusable (said at session start). A project profile cannot raise `max_turns`.
-- `[modes.<name>]` in the config takes the same `groups` / `edit_globs` fields; today only `minimal`, `standard` and `parallel` can be selected.
+- Agent profiles: `~/.karsa/agents/*.md` (and `.agents/agents/*.md` in trusted folders only) with frontmatter `name`, `description`, `groups` (`read`, `edit`, `command`, `mcp`), `edit_globs`, `model` (`fast`/`strong`, or an id in a user profile), `max_turns`; used with `agent: "<name>"` (offered only when a usable profile exists as the session opens), listed by `/agent`. A profile only narrows: it intersects with the session's `[modes]` restriction and the parent's permissions. `edit_globs` limits bash to read-only commands and MCP to read-only tools. An empty list means none. The frontmatter is read strictly: only unindented `key: value` lines, `- …` items under an empty key, `>`/`|` blocks, `#` comments and blank lines. Any other line (an indented `  groups: read`, say), a key given twice, an unknown group or key, or a `max_turns` that is not a number makes the profile unusable (said at session start) — it is never used with fewer restrictions. A project profile cannot raise `max_turns`.
+- **Custom modes.** A `[modes.<name>]` table in `config.toml` takes `groups`, `edit_globs`, `model` (`fast`/`strong`/id), `prompt` and `max_turns`. Select it with `/mode <name>`, `--mode <name>`, `[mode] default`, the web mode picker or the ACP mode picker. While it is on: `groups`/`edit_globs` hold for the parent and its sub-agents (intersected with an agent profile), `model` is used (`--model` wins at start; a `/model` choice lasts until the mode changes and is what modes without a `model` use), `prompt` is added to the system prompt (switching modes restarts the prompt cache), and `max_turns` replaces `limits.max_turns` (`--max-turns` wins). `prompt` and `max_turns` are not passed on to sub-agents. A table named `minimal`/`standard`/`parallel` changes that built-in mode.
+
+  ```toml
+  [modes.review]
+  groups = ["read"]
+  model = "strong"
+  prompt = "Review only: report problems, do not change files."
+  max_turns = 20
+  ```
 - **Worktree (experimental, off by default).** `[subagent] worktree = true` adds `isolation: "worktree"`: the child works in `~/.karsa/worktrees/<session>/<id>` from the `HEAD` commit (uncommitted changes are not visible), returns a diff (new files' contents included) that is never merged, and the worktree is then removed; if the diff cannot be taken, the worktree is kept. Limits: single foreground `prompt` only; files git ignores are only named; tools that could write outside the worktree (e.g. MCP) are withheld; `[verify]` and path rules do not run. File tools cannot write outside the worktree, but bash is checked by its text only — turn `[sandbox]` on for a real boundary.
 - `/btw <question>`: one side question about the current conversation. History and log stay unchanged, no tool is run, its cost goes to the spend ledger and obeys the caps, Ctrl+C cancels it. Not available while a turn runs. Off by default: turn it on with `[subagent] btw = true`.
 

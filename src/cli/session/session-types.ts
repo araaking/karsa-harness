@@ -60,6 +60,8 @@ export interface SessionOptions {
    * Default: `[mode] default` from the config, else `standard`.
    */
   sessionMode?: SessionModeName;
+  /** `--max-turns` of a run: wins over a mode's `max_turns` and `[limits] max_turns`. */
+  maxTurns?: number;
   /** Extra folders a `read` may use without asking (ACP `additionalDirectories`). */
   additionalCwds?: string[];
   /** Replaces the static system prompt (ACP unstable `systemPrompt`); memory guidance is appended. */

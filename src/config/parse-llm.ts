@@ -313,6 +313,7 @@ export function parseSubagent(root: Table): SubagentConfig | undefined {
     "fallback",
     "deny_tools",
     "max_result_chars",
+    "batch",
     "persist",
     "max_resumes",
     "max_running",
@@ -334,6 +335,7 @@ export function parseSubagent(root: Table): SubagentConfig | undefined {
       ? fail("subagent.deny_tools", "must be an array of strings.")
       : undefined;
   const maxResultChars = optNumber(t, "subagent", "max_result_chars", { integer: true, min: 0 });
+  const batch = optBool(t, "subagent", "batch");
   const persist = optBool(t, "subagent", "persist");
   const maxResumes = optNumber(t, "subagent", "max_resumes", { integer: true, min: 0 });
   const maxRunning = optNumber(t, "subagent", "max_running", { integer: true, min: 1 });
@@ -352,6 +354,7 @@ export function parseSubagent(root: Table): SubagentConfig | undefined {
     maxTurns: optNumber(t, "subagent", "max_turns", { integer: true, min: 1 }) ?? DEFAULT_SUBAGENT.maxTurns,
     ...(denyTools !== undefined ? { denyTools } : {}),
     ...(maxResultChars !== undefined ? { maxResultChars } : {}),
+    ...(batch !== undefined ? { batch } : {}),
     ...(persist !== undefined ? { persist } : {}),
     ...(maxResumes !== undefined ? { maxResumes } : {}),
     ...(maxRunning !== undefined ? { maxRunning } : {}),

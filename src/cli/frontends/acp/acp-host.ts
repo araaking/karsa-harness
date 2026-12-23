@@ -4,7 +4,7 @@
 import { rm, stat } from "node:fs/promises";
 import pkg from "../../../../package.json";
 import { ErrorCode, RpcError, sessionNotFound, type HostSession, type McpServerSpec, type OpenParams, type SessionHost } from "../../../acp";
-import type { SessionModeName } from "../../../config";
+import { modeNames } from "../../../config";
 import { conversationItems, filterSecretEnv, type FileStateStore, type Tool } from "../../../core";
 import { connectMcpServers, sanitizePart, type McpServerInput } from "../../../mcp";
 import { clientBashTool, clientReadTool, clientWriteTool } from "./acp-client-tools";
@@ -165,6 +165,7 @@ export function createHost(ctx: HostContext): SessionHost {
       get mode() {
         return session.mode;
       },
+      modeIds: modeNames(loaded.config.modes),
       get model() {
         return session.agent.model;
       },
@@ -182,7 +183,7 @@ export function createHost(ctx: HostContext): SessionHost {
         await saveStoredTitle(session.dir, title).catch((e) => sessionWarn(`could not save session title: ${errorMessage(e)}`));
       },
       dispatchLine: (text) => host.dispatchLine(text),
-      setMode: (mode) => session.setMode(mode as SessionModeName),
+      setMode: (mode) => session.setMode(mode),
       setModel: (modelId) => session.setModel(modelId),
       setShowThinking: () => {
         // The ACP server owns the translator flag; nothing session-side to flip.

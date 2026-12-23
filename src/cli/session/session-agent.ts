@@ -27,6 +27,8 @@ export interface MainAgentInputs {
   config: Config;
   contextWindow: number | undefined;
   mode: SessionModeName;
+  /** The mode's turn limit, or the run's; `[limits] max_turns` when absent. */
+  maxTurns?: number | undefined;
   /** True when the mode was chosen explicitly (flag/option), not taken from the config default. */
   explicitMode: boolean;
   gate: NonNullable<Hooks["beforeToolCall"]>;
@@ -66,7 +68,7 @@ export function buildMainAgent(i: MainAgentInputs): Agent {
     cwd: i.cwd,
     ...(limits.maxTokens !== undefined ? { maxTokens: limits.maxTokens } : {}),
     limits: {
-      maxTurns: config.limits.maxTurns,
+      maxTurns: i.maxTurns ?? config.limits.maxTurns,
       ...(config.limits.maxCostUsd !== undefined ? { maxCostUsd: config.limits.maxCostUsd } : {}),
       ...(i.contextWindow !== undefined ? { contextWindow: i.contextWindow } : {}),
       ...(config.compaction !== undefined ? { compaction: { ...config.compaction } } : {}),

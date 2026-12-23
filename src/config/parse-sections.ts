@@ -286,11 +286,11 @@ export function parseSkills(root: Table): SkillsConfig {
   return { enabled: optBool(t, "skills", "enabled") ?? DEFAULT_SKILLS.enabled };
 }
 
-export function parseMode(root: Table): ModeConfig | undefined {
+export function parseMode(root: Table, custom: readonly string[]): ModeConfig | undefined {
   if (root.mode === undefined) return undefined;
   const t = section(root, "mode");
   rejectUnknown(t, "mode", ["default"]);
-  return { default: optEnum(t, "mode", "default", MODES) ?? DEFAULT_MODE.default };
+  return { default: optEnum(t, "mode", "default", [...new Set([...MODES, ...custom])]) ?? DEFAULT_MODE.default };
 }
 
 export function parseModes(root: Table): Record<string, CustomModeConfig> | undefined {

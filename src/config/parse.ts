@@ -77,8 +77,8 @@ export function parseConfig(text: string, options: ParseOptions): Config {
   ]);
   const notify = parseNotify(root);
   const compaction = parseCompaction(root);
-  const mode = parseMode(root);
   const modes = parseModes(root);
+  const mode = parseMode(root, Object.keys(modes ?? {}));
   const models = parseModels(root);
   const ui = parseUi(root);
   const subagent = parseSubagent(root);

@@ -1,7 +1,7 @@
 // The slash commands every front-end gets from its session host: nothing in them needs a terminal.
 // `/undo`, `/checkpoints` and `/diff` are registered only where the session takes checkpoints.
 
-import { DEFAULT_COMPACTION, MODES, sessionLogPath, type SessionModeName } from "../../config";
+import { DEFAULT_COMPACTION, findMode, modeNames, sessionLogPath } from "../../config";
 import { contextReport, DEFAULT_COMPACTION_SETTINGS, estimateMessagesChars, minifyToolParameters, replayEntries } from "../../core";
 import { stripTerminalControls, stripTerminalControlsMultiline } from "../../shared/terminal-text";
 import { errorMessage, type CliDeps } from "../deps";
@@ -352,15 +352,15 @@ export function registerHostCommands(i: HostCommandInputs): void {
   registry.register(
     "mode",
     (args) => {
-      const target = args.trim().toLowerCase();
-      if (target === "") return { handled: true, output: `Current mode: ${session.mode} (available: ${MODES.join(", ")})` };
-      if (!(MODES as readonly string[]).includes(target)) {
-        return { handled: true, output: `Unknown mode "${target}". Available: ${MODES.join(", ")}` };
-      }
-      session.setMode(target as SessionModeName);
+      const typed = args.trim();
+      const names = modeNames(loaded.config.modes).join(", ");
+      if (typed === "") return { handled: true, output: `Current mode: ${session.mode} (available: ${names})` };
+      const target = findMode(loaded.config.modes, typed);
+      if (target === undefined) return { handled: true, output: `Unknown mode "${typed}". Available: ${names}` };
+      session.setMode(target);
       return { handled: true, output: `Mode switched to ${target}.` };
     },
-    { description: "Show or switch session mode", argumentHint: "[minimal|standard|parallel]", builtin: true },
+    { description: "Show or switch session mode", argumentHint: `[${modeNames(loaded.config.modes).join("|")}]`, builtin: true },
   );
   registry.register(
     "effort",

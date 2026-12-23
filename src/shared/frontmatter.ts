@@ -4,6 +4,8 @@
 export interface Frontmatter {
   meta: Record<string, string>;
   body: string;
+  /** Strict mode only: why the block cannot be trusted. `meta` may then miss keys: do not use it. */
+  error?: string;
 }
 
 const KEY_VALUE = /^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/;
@@ -68,20 +70,36 @@ function blockScalar(style: string, chomp: string | undefined, indicator: string
 
 /**
  * Parses the frontmatter at the start of `text`. Only unindented single-line `key: value` lines
- * count (values may be quoted); every other line inside the block is ignored. Returns `undefined`
- * when the text does not start with a `---` line or the block is never closed.
+ * count (values may be quoted); by default every other line inside the block is ignored. Returns
+ * `undefined` when the text does not start with a `---` line or the block is never closed.
+ *
+ * With `strict` (for a file whose keys restrict something, where a lost line would widen it) every
+ * line must be a `key: value`, a list item of the key above, part of a block scalar, a `#` comment
+ * or blank, and no key may come twice. Anything else sets `error`, as do a block that is never
+ * closed and one that starts after the first line.
  */
-export function parseFrontmatter(text: string): Frontmatter | undefined {
+export function parseFrontmatter(text: string, options: { strict?: boolean } = {}): Frontmatter | undefined {
+  const strict = options.strict === true;
   const lines = text.replace(/^﻿/, "").split(/\r?\n/);
-  if (lines[0]?.trim() !== "---") return undefined;
+  if (lines[0]?.trim() !== "---") {
+    if (!strict || lines.find((l) => l.trim() !== "")?.trim() !== "---") return undefined;
+    return { meta: {}, body: "", error: "the frontmatter must start with `---` on the first line" };
+  }
   const meta: Record<string, string> = {};
+  let error: string | undefined;
+  const refuse = (index: number, why: string): void => {
+    if (strict) error ??= `line ${index + 1} ${why}: ${JSON.stringify(lines[index]!.slice(0, 60))}`;
+  };
   // Block lists: a `key:` line with an empty value followed by `- item` lines joins into
   // `key: item1, item2` (the shape discover's listValue reads). Only entered from an EMPTY
   // value, so prose lines starting with `- ` after a scalar value are never swallowed.
   let listKey: string | undefined;
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i]!;
-    if (line.trim() === "---") return { meta, body: lines.slice(i + 1).join("\n") };
+    // Strict: an indented `---` must not end the block early and push the keys below into the body.
+    if (strict ? /^---[ \t]*$/.test(line) : line.trim() === "---") {
+      return { meta, body: lines.slice(i + 1).join("\n"), ...(error !== undefined ? { error } : {}) };
+    }
     const item = /^\s*-[ \t]+(.*)$/.exec(line);
     if (item && listKey !== undefined) {
       const value = unquote(item[1]!);
@@ -90,6 +108,7 @@ export function parseFrontmatter(text: string): Frontmatter | undefined {
     }
     const m = KEY_VALUE.exec(line);
     if (m) {
+      if (Object.hasOwn(meta, m[1]!)) refuse(i, "gives a key a second time");
       const scalar = BLOCK_SCALAR.exec(m[2]!.trim());
       if (scalar) {
         // Collect the indented (or blank) lines that belong to the block scalar.
@@ -102,7 +121,9 @@ export function parseFrontmatter(text: string): Frontmatter | undefined {
       }
       meta[m[1]!] = unquote(m[2]!);
       listKey = m[2]!.trim() === "" ? m[1]! : undefined;
+    } else if (!/^\s*(#.*)?$/.test(line)) {
+      refuse(i, "cannot be read");
     }
   }
-  return undefined;
+  return strict ? { meta, body: "", error: "the frontmatter block is never closed (---)" } : undefined;
 }

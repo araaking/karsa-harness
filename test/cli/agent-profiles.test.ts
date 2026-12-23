@@ -198,10 +198,76 @@ describe("where profiles come from", () => {
     expect(readFileSync(inProject("a.txt"), "utf8")).toBe("x");
   });
 
-  test("a [modes.<name>] that no mode can select is reported", async () => {
+  test("a custom [modes.<name>] is selectable, so nothing is reported about it", async () => {
     await writeTestConfig(sb, { extra: '[modes.review]\ngroups = ["read"]\n' });
     const h = makeHarness(sb, { turns: [textReply("ok")] });
     expect(await run(h)).toBe(0);
-    expect(h.err.text()).toContain("[modes.review]");
+    expect(h.err.text()).not.toContain("[modes.review]");
+  });
+});
+
+describe("frontmatter is read strictly: a line that is not understood never widens a profile", () => {
+  const load = (name: string) => loadAgentProfiles({ home: sb.home, cwd: sb.cwd, trusted: true }).get(name)!;
+
+  const BROKEN: [string, string][] = [
+    ["an indented key", "  groups: read"],
+    ["a space inside a key", "edit globs: docs/**"],
+    ["a key with a full-width colon", "groups： read"],
+    ["a line that is no key at all", "read only please"],
+    ["a list item with no open list", "groups: read\n- edit"],
+    ["a list item without its space", "groups:\n  -read"],
+    ["a list cut over two lines", "groups: [read,\n  edit]"],
+    ["a key given twice", "groups: read\ngroups: read, edit, command"],
+    ["an indented closing marker", "  ---\ngroups: read"],
+    ["a turn limit that is not a number", "max_turns: few"],
+    ["a turn limit with a suffix", "max_turns: 5x"],
+    ["an empty turn limit", "max_turns:"],
+  ];
+
+  for (const [label, frontmatter] of BROKEN) {
+    test(`${label} makes the profile unusable`, () => {
+      profile("bad", frontmatter);
+      expect(load("bad").error).toBeDefined();
+    });
+  }
+
+  test("an unclosed block and a block that starts late are reported, not skipped", () => {
+    mkdirSync(join(sb.home, "agents"), { recursive: true });
+    writeFileSync(join(sb.home, "agents", "open.md"), "---\nname: open\ngroups: read\nYou are open.\n");
+    writeFileSync(join(sb.home, "agents", "late.md"), "\n---\nname: late\ngroups: read\n---\nbody\n");
+    writeFileSync(join(sb.home, "agents", "notes.md"), "# Notes\n\nNot a profile.\n");
+    expect(load("open").error).toContain("never closed");
+    expect(load("late").error).toContain("first line");
+    expect(load("notes")).toBeUndefined();
+  });
+
+  test("comments, blank lines, block lists and block scalars are understood", async () => {
+    profile("fine", "# who may do what\ngroups:\n  - read\n\n  # and editing\n  - edit\nedit_globs:\n- docs/**\nmax_turns: 3 # short");
+    writeFileSync(join(sb.home, "agents", "folded.md"), "---\nname: folded\ndescription: >\n  Reads,\n  and no more.\ngroups: read\n---\nbody\n");
+    const fine = load("fine");
+    expect(fine.error).toBeUndefined();
+    expect(fine.groups).toEqual(["read", "edit"]);
+    expect(fine.editGlobs).toEqual(["docs/**"]);
+    expect(fine.maxTurns).toBe(3);
+    expect(load("folded").error).toBeUndefined();
+    expect(load("folded").groups).toEqual(["read"]);
+  });
+
+  test("no child runs under a broken profile, and the user is told at start", async () => {
+    profile("indented", "  groups: read");
+    const h = underProfile("indented", [call("c1", "write", { path: "indented.txt", content: "x" })]);
+    expect(await run(h)).toBe(0);
+    expect(resultOf(h, "s1")).toContain("not usable");
+    expect(resultOf(h, "s1")).toContain("line 4");
+    expect(h.llm.requests.some(isChild)).toBe(false);
+    expect(existsSync(inProject("indented.txt"))).toBe(false);
+    expect(h.err.text()).toContain('agent profile "indented" is not usable');
+  });
+
+  test("a broken project profile does not hand its name to the user's one", () => {
+    profile("same", "groups: read, edit");
+    profile("same", "  groups: read", join(sb.cwd, ".agents", "agents"));
+    expect(load("same").source).toBe("project");
+    expect(load("same").error).toBeDefined();
   });
 });

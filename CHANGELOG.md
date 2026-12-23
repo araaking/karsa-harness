@@ -83,6 +83,30 @@ entries are keyed by commit until the first release.
   keeps verify commands and hooks from starting. `--network` cuts bash off from the network where a sandbox
   launcher is installed and says so when it cannot. The model cannot lift a stop: such commands are denied
   whatever the rules say, and `resume` needs a terminal outside any shell Karsa started.
+### Added — sub-agents, agent profiles and custom modes (F1-10, F2-04, F2-05, F2-07)
+
+- **Sub-agent isolation (F1-10).** A child never gets `subagent`, `ask_user`, `skill_manage` or a
+  memory-writing tool; `[subagent] deny_tools` denies more. `kind: "explore"` gives read-only tools only.
+  A result over `[subagent] max_result_chars` (default 24000, owner decision K8; `0` = none) is cut head and
+  tail, with the full text in the session's `outputs/`.
+- **Child transcripts and `resume` (F2-04).** `[subagent] persist` (default `true`, as the plan says) keeps
+  `subagents/<id>.jsonl` (0600) and offers `resume`, at most `max_resumes` (3) times.
+- **Batch and background children (F2-05), both off by default:** `[subagent] batch = true` offers `tasks`
+  (up to 8, with `after`); `background = true` offers `background` and `subagent_status`. Limits:
+  `max_running`, `max_queued`, `max_wakes`, `stall_idle_s`, `stall_tool_s`, `timeout_s`.
+- **Agent profiles and custom modes (F2-07):** Markdown profiles, listed by `/agent`; `[models] fast` /
+  `strong`; `[modes.<name>]` with `groups`, `edit_globs`, `model`, `prompt`, `max_turns`, selected with
+  `/mode`, `--mode`, `[mode] default`, the web and ACP pickers. `karsa perm test --mode` knows them.
+
+### Fixed — sub-agent defaults, custom modes and profile parsing (final review)
+
+- **An agent profile failed open:** an indented `  groups: read` or a misspelled `edit globs:` was dropped
+  and the child got more than intended. Profile frontmatter is now read strictly; such a profile is unusable.
+- **Custom modes could not be selected** and their `model`, `prompt` and `max_turns` were ignored.
+- **The `subagent` schema offered `tasks`, `background` and `agent` although nothing turned them on.** A
+  parameter is now in the schema only when its feature is (`agent`: at least one usable profile). Behaviour
+  change: `tasks` needs `[subagent] batch = true`.
+
 ### Security — sub-agents, agent profiles and the worktree child (revision of F1-10, F2-04, F2-05, F2-07, F2-18)
 
 - A sub-agent now has the session's secret redactor: its requests, its `subagents/*.jsonl` transcript, the spill file of a long result and a worktree diff are masked like the parent's. It also gets the parent's wall-clock and token limits, repetition guard, project stream rules and `post_tool` hooks, and a stop reason is now said in its result.

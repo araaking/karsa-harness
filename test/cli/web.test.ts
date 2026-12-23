@@ -175,6 +175,21 @@ describe("karsa serve (web UI)", () => {
     await events.body?.cancel();
   });
 
+  test("a custom [modes.<name>] is offered by the page and accepted for a session", async () => {
+    await writeTestConfig(sb, { extra: '[modes."re<view"]\ngroups = ["read"]\n' });
+    await startWeb([]);
+    const html = await (await fetch(`${base}/?token=${server!.token}`)).text();
+    expect(html).toContain("<option>re&lt;view</option>");
+    const open = (mode: string) =>
+      fetch(`${base}/api/sessions`, { method: "POST", headers: headers(), body: JSON.stringify({ cwd: sb.cwd, mode }) });
+    const created = await open("re<view");
+    expect(created.status).toBe(200);
+    expect(((await created.json()) as { mode: string }).mode).toBe("re<view");
+    const refused = await open("turbo");
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toContain("re<view");
+  });
+
   test("a cross-origin POST and a rebinding Host are refused on a loopback bind", async () => {
     await startWeb([], "sekret");
     const raw = (headersIn: Record<string, string>) =>

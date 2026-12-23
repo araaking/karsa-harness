@@ -34,7 +34,7 @@ export function createChatRenderer(scope: ChatScope, showThinking: boolean, usag
     describe: session.describe,
     costOf: session.costOf,
     ...(session.contextWindow !== undefined ? { contextWindow: session.contextWindow } : {}),
-    maxTurns: loaded.config.limits.maxTurns,
+    maxTurns: () => session.agent.maxTurns,
     ...(loaded.config.limits.maxCostUsd !== undefined ? { maxCostUsd: loaded.config.limits.maxCostUsd } : {}),
     ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
     showThinking,

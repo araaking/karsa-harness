@@ -10,7 +10,7 @@ Options:
                         (hard-denied commands are still refused)
       --permission <m>  Permission mode: strict, ask (default), auto-edit, or auto
       --model <id>      Use this model instead of the one in the config
-      --mode <m>        minimal (read-only tools only), standard, or parallel (concurrent tools)
+      --mode <m>        minimal (read-only tools only), standard, parallel (concurrent tools), or a [modes.<name>]
       --show-thinking   Show the model's thinking while it works (see also [ui] show_thinking)
       --resume <id>     Continue an earlier session (a session id, or "last"): looked up in
                         this folder first, then in every project; a path works too. It keeps

@@ -159,6 +159,7 @@ export function toToml(config: Config): Table {
     if (s.maxTurns !== DEFAULT_SUBAGENT.maxTurns) t.max_turns = s.maxTurns;
     if (s.denyTools !== undefined && s.denyTools.length > 0) t.deny_tools = s.denyTools;
     if (s.maxResultChars !== undefined) t.max_result_chars = s.maxResultChars;
+    if (s.batch !== undefined) t.batch = s.batch;
     if (s.persist !== undefined) t.persist = s.persist;
     if (s.maxResumes !== undefined) t.max_resumes = s.maxResumes;
     if (s.maxRunning !== undefined) t.max_running = s.maxRunning;

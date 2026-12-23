@@ -4,11 +4,14 @@
 import type { SubagentConfig } from "../../config";
 import type { Agent, Tool } from "../../core";
 import { errorMessage } from "../deps";
+import { loadAgentProfiles } from "./agent-profiles";
 import { createChildPool, createSubagentStatusTool, type ChildPool, type PoolRunResult } from "./child-pool";
 import { createSubagentTool, type RunSubagent } from "./subagent";
 
 export interface DelegationInputs {
   config: SubagentConfig;
+  /** Where agent profiles are read from, to know whether `agent` is worth offering. */
+  profiles: { home: string; cwd: string; trusted: boolean };
   /** The main agent, once built: a finished background child wakes it. */
   agent: () => Agent | undefined;
   /** True once the session is closing: nothing is woken then. */
@@ -56,13 +59,21 @@ export function createSessionDelegation(i: DelegationInputs): SessionDelegation 
         },
       })
     : undefined;
+  const hasProfiles = config.enabled && [...loadAgentProfiles(i.profiles).values()].some((p) => p.error === undefined);
   const subagentTool = config.enabled
     ? createSubagentTool(
         (prompt, signal, callOpts) =>
           runSubagentImpl
             ? runSubagentImpl(prompt, signal, callOpts)
             : Promise.reject(new Error("the subagent runner is not wired yet")),
-        { ...(pool ? { pool } : {}), allowBackground: config.background === true, allowIsolation: config.worktree === true },
+        {
+          ...(pool ? { pool } : {}),
+          allowBatch: config.batch === true,
+          allowBackground: config.background === true,
+          allowResume: config.persist !== false,
+          allowAgent: hasProfiles,
+          allowIsolation: config.worktree === true,
+        },
       )
     : undefined;
   const statusTools: Tool[] = pool && config.background === true ? [createSubagentStatusTool(pool)] : [];

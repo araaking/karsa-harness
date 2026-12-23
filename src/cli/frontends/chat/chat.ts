@@ -94,7 +94,7 @@ async function runChatSession(
   let renderer: ReturnType<typeof createRenderer> | undefined;
   const { ask, askUser } = createChatAsk(ui);
   const permissionMode = parsePermissionMode(values.permission);
-  const sessionMode = parseSessionMode(values.mode);
+  const sessionMode = parseSessionMode(values.mode, loaded.config.modes);
   // A session resumed from another folder runs in its own folder (tools, memory, rules).
   const cwd = resume?.replay.header.cwd || deps.cwd;
   const view: ComposerView = {

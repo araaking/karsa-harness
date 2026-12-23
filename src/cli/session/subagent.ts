@@ -29,66 +29,95 @@ export interface SubagentCallOptions {
   onSteer?: (steer: (text: string) => void) => void;
 }
 
+/** A newer parameter is offered only when its feature is on; off, the schema does not have it. */
 export interface SubagentToolOptions {
   pool?: ChildPool;
+  /** `[subagent] batch = true`: offer `tasks`. */
+  allowBatch?: boolean;
+  /** `[subagent] background = true`: offer `background`. */
   allowBackground?: boolean;
+  /** `[subagent] persist` (on unless turned off): offer `resume`. */
+  allowResume?: boolean;
+  /** At least one usable agent profile exists: offer `agent`. */
+  allowAgent?: boolean;
   /** `[subagent] worktree = true`: offer `isolation: "worktree"`. */
   allowIsolation?: boolean;
 }
 
 export type RunSubagent = (prompt: string, signal?: AbortSignal, opts?: SubagentCallOptions) => Promise<SubagentOutcome>;
 
-const taskSchema = Type.Object({
-  id: Type.String({ minLength: 1, description: "Unique short identifier for this task within the batch." }),
-  prompt: Type.String({ minLength: 1, description: "Complete self-contained task prompt for this sub-agent." }),
-  after: Type.Optional(
-    Type.Array(Type.String({ minLength: 1 }), { description: "Task ids in this batch that must complete first." }),
-  ),
-  kind: Type.Optional(Type.Union([Type.Literal("general"), Type.Literal("explore")])),
-  agent: Type.Optional(Type.String({ description: "Optional markdown agent profile name." })),
-});
+const kindSchema = Type.Union([Type.Literal("general"), Type.Literal("explore")]);
+const agentSchema = Type.Optional(Type.String({ description: "Optional markdown agent profile name." }));
 
-const schema = Type.Object({
-  prompt: Type.Optional(
-    Type.String({
-      minLength: 1,
-      description:
-        "The complete task for a single sub-agent, written as if to a colleague who sees none of this conversation: goal, relevant files/paths, and what the final answer must contain. Omit when passing `tasks`.",
-    }),
-  ),
-  tasks: Type.Optional(
-    Type.Array(taskSchema, {
-      minItems: 1,
-      maxItems: 8,
-      description:
-        "Optional batch of up to 8 tasks (with optional `after` DAG dependencies) run through the child pool. Omit when passing `prompt`.",
-    }),
-  ),
-  background: Type.Optional(
-    Type.Boolean({
-      description:
-        "Run in the background and return immediately (requires [subagent] background = true). Manage with `subagent_status`.",
-    }),
-  ),
-  kind: Type.Optional(
-    Type.Union([Type.Literal("general"), Type.Literal("explore")], {
-      description: 'Child profile: "general" (default) or "explore" (read-only tools only, no bash/write/edit).',
-    }),
-  ),
-  resume: Type.Optional(
-    Type.String({ description: "Resume a previous persisted sub-agent of this session by its id." }),
-  ),
-  agent: Type.Optional(
-    Type.String({ description: "Optional markdown agent profile name." }),
-  ),
-});
+function subagentSchema(o: SubagentToolOptions) {
+  const task = Type.Object({
+    id: Type.String({ minLength: 1, description: "Unique short identifier for this task within the batch." }),
+    prompt: Type.String({ minLength: 1, description: "Complete self-contained task prompt for this sub-agent." }),
+    after: Type.Optional(
+      Type.Array(Type.String({ minLength: 1 }), { description: "Task ids in this batch that must complete first." }),
+    ),
+    kind: Type.Optional(kindSchema),
+    ...(o.allowAgent ? { agent: agentSchema } : {}),
+  });
+  const prompt = Type.String({
+    minLength: 1,
+    description: `The complete task for a single sub-agent, written as if to a colleague who sees none of this conversation: goal, relevant files/paths, and what the final answer must contain.${o.allowBatch ? " Omit when passing `tasks`." : ""}`,
+  });
+  return Type.Object({
+    prompt: o.allowBatch ? Type.Optional(prompt) : prompt,
+    ...(o.allowBatch
+      ? {
+          tasks: Type.Optional(
+            Type.Array(task, {
+              minItems: 1,
+              maxItems: 8,
+              description:
+                "Optional batch of up to 8 tasks (with optional `after` DAG dependencies) run through the child pool. Omit when passing `prompt`.",
+            }),
+          ),
+        }
+      : {}),
+    ...(o.allowBackground
+      ? {
+          background: Type.Optional(
+            Type.Boolean({ description: "Run in the background and return immediately. Manage with `subagent_status`." }),
+          ),
+        }
+      : {}),
+    kind: Type.Optional(
+      Type.Union([Type.Literal("general"), Type.Literal("explore")], {
+        description: 'Child profile: "general" (default) or "explore" (read-only tools only, no bash/write/edit).',
+      }),
+    ),
+    ...(o.allowResume
+      ? {
+          resume: Type.Optional(
+            Type.String({ description: "Resume a previous persisted sub-agent of this session by its id." }),
+          ),
+        }
+      : {}),
+    ...(o.allowAgent ? { agent: agentSchema } : {}),
+    ...(o.allowIsolation
+      ? {
+          isolation: Type.Optional(
+            Type.Literal("worktree", {
+              description: "Run writer child inside an isolated git worktree (returns diff, never auto-merges).",
+            }),
+          ),
+        }
+      : {}),
+  });
+}
 
-const isolationSchema = Type.Object({
-  ...schema.properties,
-  isolation: Type.Optional(
-    Type.Literal("worktree", { description: "Run writer child inside an isolated git worktree (returns diff, never auto-merges)." }),
-  ),
-});
+function subagentDescription(o: SubagentToolOptions): string {
+  return [
+    o.allowBatch
+      ? "Delegate one self-contained task (`prompt`) or a batch/DAG of up to 8 tasks (`tasks`) to sub-agents with their own conversations, isolated tools, and bounded model calls."
+      : "Delegate one self-contained task to a sub-agent with its own conversation, isolated tools, and a bounded number of model calls.",
+    ...(o.allowBackground ? ["Set `background: true` to launch asynchronously and manage it with `subagent_status`."] : []),
+    "Each sub-agent sees only the prompt you give it, so include everything it needs.",
+  ].join(" ");
+}
 
 function firstLine(text: string, max = 100): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -156,11 +185,8 @@ function formatBatchJobs(jobs: readonly PoolJob[]): ToolResult {
 export function createSubagentTool(run: RunSubagent, toolOpts: SubagentToolOptions = {}): Tool {
   return {
     name: SUBAGENT_TOOL,
-    description:
-      "Delegate one self-contained task (`prompt`) or a batch/DAG of up to 8 tasks (`tasks`) to sub-agents with their own conversations, isolated tools, and bounded model calls. " +
-      "Set `background: true` (when enabled in config) to launch asynchronously and manage via `subagent_status`. " +
-      "Each sub-agent sees only the prompt you give it, so include everything it needs.",
-    parameters: toolOpts.allowIsolation ? isolationSchema : schema,
+    description: subagentDescription(toolOpts),
+    parameters: subagentSchema(toolOpts),
     describe(params): ToolDescription {
       const p = (typeof params === "object" && params !== null ? params : {}) as {
         prompt?: unknown;
@@ -184,10 +210,17 @@ export function createSubagentTool(run: RunSubagent, toolOpts: SubagentToolOptio
     async execute(_id, params, signal): Promise<ToolResult> {
       const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, unknown>;
       const prompt = typeof p.prompt === "string" ? p.prompt.trim() : "";
-      const hasTasks = p.tasks !== undefined;
+      const hasTasks = p.tasks !== undefined && p.tasks !== null;
       const background = p.background === true;
       const hasResume = typeof p.resume === "string" && p.resume.trim() !== "";
       const hasIsolation = p.isolation === "worktree";
+
+      if (p.tasks !== undefined && p.tasks !== null && !toolOpts.allowBatch) {
+        return {
+          content: [{ type: "text", text: "Batch sub-agents are off. Pass one `prompt`, or enable `[subagent] batch = true` in config." }],
+          isError: true,
+        };
+      }
 
       // Never run in the session folder when the model believes it is isolated.
       if (p.isolation !== undefined && !(hasIsolation && toolOpts.allowIsolation)) {
@@ -264,7 +297,7 @@ export function createSubagentTool(run: RunSubagent, toolOpts: SubagentToolOptio
       }
 
       if (prompt === "") {
-        return { content: [{ type: "text", text: "The subagent needs a prompt (or a tasks array): the complete task to delegate." }], isError: true };
+        return { content: [{ type: "text", text: "The subagent needs a prompt: the complete task to delegate." }], isError: true };
       }
       let outcome: SubagentOutcome;
       const callOpts: SubagentCallOptions = {

@@ -6,12 +6,15 @@ import { MODE_IDS, type AcpModel, type ConfigOptionDef, type HostSession } from 
 
 const MODE_NAMES: Record<string, string> = { minimal: "Minimal (read-only)", standard: "Standard", parallel: "Parallel" };
 
+const modeIds = (session: HostSession): readonly string[] => session.modeIds ?? MODE_IDS;
+const modeName = (id: string): string => (Object.hasOwn(MODE_NAMES, id) ? MODE_NAMES[id]! : id);
+
 export function modesBlock(session: HostSession): unknown {
   // Advertised only when the session can actually switch: advertising modes that
   // `session/set_mode` then refuses (-32601) would be a broken promise in the response.
   if (session.setMode === undefined) return undefined;
   return {
-    availableModes: MODE_IDS.map((id) => ({ id, name: MODE_NAMES[id] ?? id })),
+    availableModes: modeIds(session).map((id) => ({ id, name: modeName(id) })),
     currentModeId: session.mode ?? "standard",
   };
 }
@@ -56,7 +59,7 @@ export function configOptionsOf(entry: Entry): ConfigOptionDef[] {
       type: "select",
       category: "mode",
       currentValue: session.mode ?? "standard",
-      options: MODE_IDS.map((id) => ({ value: id, name: MODE_NAMES[id] ?? id })),
+      options: modeIds(session).map((id) => ({ value: id, name: modeName(id) })),
     });
   }
   const models = selectableModels(entry);
@@ -104,8 +107,8 @@ async function sendConfigOptions(conn: Connection, entry: Entry): Promise<void> 
 }
 
 export async function applyMode(conn: Connection, entry: Entry, modeId: string): Promise<void> {
-  if (!(MODE_IDS as readonly string[]).includes(modeId)) {
-    throw invalidParams(`Unknown mode "${modeId}". Available modes: ${MODE_IDS.join(", ")}.`);
+  if (!modeIds(entry.session).includes(modeId)) {
+    throw invalidParams(`Unknown mode "${modeId}". Available modes: ${modeIds(entry.session).join(", ")}.`);
   }
   if (!entry.session.setMode) {
     throw new RpcError(ErrorCode.MethodNotFound, "session/set_mode is not supported by this session.");

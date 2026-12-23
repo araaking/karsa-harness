@@ -24,6 +24,8 @@ export interface TelegramSessionLike {
     abort(): void;
     readonly messages: readonly Message[];
     readonly running?: boolean;
+    /** The turn limit in effect (it follows the session mode). */
+    readonly maxTurns?: number;
     steer?(text: string): void;
     followUp?(text: string): Promise<PromptResult>;
   };
@@ -150,11 +152,11 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
   }
 
   /** What to send when one prompt cycle is over: its text, and why it stopped if that was not normal. */
-  function replyText(text: string, result: PromptResult): string {
+  function replyText(agent: TelegramSessionLike["agent"], text: string, result: PromptResult): string {
     const explanation = explainStop(result.stopReason, {
       ...(result.detail !== undefined ? { detail: result.detail } : {}),
       ...(result.error !== undefined ? { error: result.error } : {}),
-      maxTurns: opts.maxTurns,
+      maxTurns: agent.maxTurns ?? opts.maxTurns,
       ...(opts.maxCostUsd !== undefined ? { maxCostUsd: opts.maxCostUsd } : {}),
     });
     return [text, explanation ?? ""].filter((s) => s !== "").join("\n");
@@ -174,7 +176,7 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
       else if (event.type === "message_end" && event.message.role === "assistant") text = textOf(event.message);
       else if (event.type === "agent_end") {
         state.cycles++;
-        const reply = replyText(text, event);
+        const reply = replyText(session.agent, text, event);
         // Not awaited here: a slow Telegram must not hold up the agent.
         if (reply.trim() !== "") state.sent = state.sent.then(() => say(chatId, reply));
       }
@@ -200,7 +202,7 @@ export function createTelegramHandler(opts: TelegramHandlerOptions): TelegramHan
     // Wait for the replies already under way, so the next message is answered after them.
     if (state !== undefined && state.cycles !== cycles) return state.sent;
     // An agent without events: one reply for the whole prompt.
-    const reply = replyText(assistantTextSince(session.agent.messages, before), result);
+    const reply = replyText(session.agent, assistantTextSince(session.agent.messages, before), result);
     if (reply.trim() !== "") await say(chatId, reply);
   }
 

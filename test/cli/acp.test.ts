@@ -122,6 +122,22 @@ describe("acp: initialize", () => {
   });
 });
 
+describe("acp: custom modes", () => {
+  test("[modes.<name>] is advertised, can be set, and its model and prompt are used", async () => {
+    const extra = '[modes.review]\ngroups = ["read"]\nmodel = "review-model"\nprompt = "Review only."\n';
+    const { peer, h } = await start({ config: { extra }, turns: [textReply("ok")] });
+    const res = await peer.call("session/new", { cwd: sb.cwd, mcpServers: [] });
+    const ids = res.modes.availableModes.map((m: { id: string }) => m.id);
+    expect(ids).toEqual(["minimal", "standard", "parallel", "review"]);
+    expect(await peer.call("session/set_mode", { sessionId: res.sessionId, modeId: "review" })).toEqual({});
+    const bad = await peer.request("session/set_mode", { sessionId: res.sessionId, modeId: "constructor" });
+    expect(bad.error!.message).toContain("review");
+    await prompt(peer, res.sessionId);
+    expect(h.llm.requests[0]!.model).toBe("review-model");
+    expect(h.llm.requests[0]!.system).toContain("Review only.");
+  });
+});
+
 describe("acp: a --model outside the configured list", () => {
   test("is the current value and one of the options, and can be picked again", async () => {
     const { peer } = await start({ args: ["--model", "other-model"] });

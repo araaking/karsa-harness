@@ -38,7 +38,7 @@ Options:
       --max-turns <n>   Model calls of this run (instead of limits.max_turns)
       --max-time <s>    Wall-clock limit in seconds for this run (pauses during interactive waits)
       --model <id>      Use this model instead of the one in the config
-      --mode <m>        minimal (read-only tools only), standard, or parallel (concurrent tools)
+      --mode <m>        minimal (read-only tools only), standard, parallel (concurrent tools), or a [modes.<name>]
       --show-thinking   Show the model's thinking on stderr (see also [ui] show_thinking)
   -h, --help            Show this help
 
@@ -210,11 +210,11 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
   const prompt = await readPrompt(values, deps);
   const json = values.json === true;
   const warn = (m: string) => void deps.stderr.write(`warning: ${m}\n`);
-  const sessionMode = parseSessionMode(values.mode);
   const allow = values.allow ?? [];
   const allowAll = values["allow-all"] === true;
 
   const configured = await loadCliConfig(deps);
+  const sessionMode = parseSessionMode(values.mode, configured.config.modes);
   const resume =
     values.resume !== undefined
       ? await loadSessionForChat(configured.home, deps.cwd, values.resume, (m) => void deps.stderr.write(`${m}\n`))
@@ -247,6 +247,7 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
       allowAll,
       cwd,
       ...(maxWallS !== undefined ? { maxWallS } : {}),
+      ...(values["max-turns"] !== undefined ? { maxTurns: Number(values["max-turns"]) } : {}),
       ...(resume ? { resume } : {}),
       ...(values.model !== undefined ? { model: values.model } : {}),
       ...(sessionMode !== undefined ? { sessionMode } : {}),
@@ -280,7 +281,7 @@ async function runPrompt(values: RunValues, deps: CliDeps, report: RunResult): P
     describe: session.describe,
     costOf: session.costOf,
     ...(session.contextWindow !== undefined ? { contextWindow: session.contextWindow } : {}),
-    maxTurns: loaded.config.limits.maxTurns,
+    maxTurns: () => agent.maxTurns,
     ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
     ...(session.memory.label ? { memoryLabel: session.memory.label } : {}),
     showThinking: values["show-thinking"] === true || loaded.config.ui?.showThinking === true,

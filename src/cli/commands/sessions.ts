@@ -30,7 +30,7 @@ Options:
       --at <seq>      With --branch: copy entries up to this seq instead of the whole log
       --search <text> Search session contents for words; ranked by hit count, with a snippet
       --model <id>    (with --resume/--branch) model for the chat
-      --mode <m>      (with --resume/--branch) minimal, standard or parallel
+      --mode <m>      (with --resume/--branch) minimal, standard, parallel or a [modes.<name>]
       --allow <x>     (with --resume/--branch) allow a tool or bash prefix, repeatable
       --allow-all     (with --resume/--branch) allow everything except irreversible tools
   -h, --help          Show this help

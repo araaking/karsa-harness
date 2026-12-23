@@ -131,7 +131,7 @@ export function buildGateSet(i: GateSetInputs) {
       ? createUserHooksRunner({ hooks: config.hooks, cwd: at, baseEnv: shellBaseEnv(deps.env, i.hiddenEnv), onWarning, halted: i.shell.halted })
       : undefined;
   const userHooks = hooksIn(cwd);
-  for (const warning of profileWarnings({ home, cwd, trusted: trust.trusted, modes: config.modes })) onWarning(warning);
+  for (const warning of profileWarnings({ home, cwd, trusted: trust.trusted })) onWarning(warning);
 
   const shared = {
     cwd, additionalCwds: opts.additionalCwds, rules: config.permissions.rules,

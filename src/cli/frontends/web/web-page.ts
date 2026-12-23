@@ -14,7 +14,7 @@ button{cursor:pointer} .ev{color:#666} .err{color:#b00}
 pre{white-space:pre-wrap;word-break:break-all;margin:6px 0;max-height:30vh;overflow:auto;background:#fff;padding:6px}
 </style></head><body>
 <div id="side"><h3>Sessions</h3><div id="list"></div>
-<select id="mode"><option value="">mode: config default</option><option>minimal</option><option>standard</option><option>parallel</option></select>
+<select id="mode"><option value="">mode: config default</option><!--modes--></select>
 <button id="newbtn">New session in server folder</button></div>
 <div id="main"><div id="log"></div>
 <div id="perm"></div>
@@ -76,6 +76,10 @@ else if(r.stopReason&&r.stopReason!=="end_turn")line("stopped: "+r.stopReason+(r
 refresh().catch(fail);
 </script></body></html>`;
 
-export function renderPage(nonce: string): string {
-  return PAGE.replaceAll("NONCE", nonce);
+const ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+
+export function renderPage(nonce: string, modes: readonly string[]): string {
+  // Mode names come from the config's table keys: any text is possible.
+  const options = modes.map((m) => `<option>${m.replace(/[&<>"]/g, (c) => ENTITIES[c]!)}</option>`).join("");
+  return PAGE.replaceAll("NONCE", nonce).replace("<!--modes-->", () => options);
 }

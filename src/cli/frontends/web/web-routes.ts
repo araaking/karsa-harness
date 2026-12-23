@@ -1,6 +1,7 @@
 // The HTTP routes of the web UI: the page and the small JSON + event-stream API.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { modeNames } from "../../../config";
 import type { AskUserAnswer, AskUserOption } from "../../../core";
 import { CliError } from "../../deps";
 import { explainStop } from "../../ui/render";
@@ -49,7 +50,8 @@ async function prompt(ctx: RouteContext, ws: WebSession, req: IncomingMessage, r
     ws.busy = true;
     try {
       const result = await ws.host.session.agent.prompt(next.kind === "prompt" ? next.text : text);
-      const { maxTurns, maxCostUsd } = ctx.loaded.config.limits;
+      const { maxCostUsd } = ctx.loaded.config.limits;
+      const { maxTurns } = ws.host.session.agent;
       const explanation = explainStop(result.stopReason, {
         ...(result.detail !== undefined ? { detail: result.detail } : {}),
         ...(result.error !== undefined ? { error: result.error } : {}),
@@ -149,7 +151,7 @@ export async function route(ctx: RouteContext, req: IncomingMessage, res: Server
     // Served without a token: it holds nothing but static markup, and every API call is checked.
     const nonce = newToken();
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": pageCsp(nonce) });
-    res.end(renderPage(nonce));
+    res.end(renderPage(nonce, modeNames(ctx.loaded.config.modes)));
     return;
   }
   if (!url.pathname.startsWith("/api/")) return json(res, 404, { error: "not found" });

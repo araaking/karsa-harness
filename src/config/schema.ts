@@ -59,7 +59,8 @@ export interface PriceEntry {
 
 export const MODES = ["minimal", "standard", "parallel"] as const;
 
-export type SessionModeName = (typeof MODES)[number];
+/** A built-in mode, or the name of a `[modes.<name>]` table. */
+export type SessionModeName = (typeof MODES)[number] | (string & {});
 
 export const PERMISSION_MODES = ["strict", "ask", "auto-edit", "auto"] as const;
 
@@ -170,6 +171,8 @@ export interface SubagentConfig {
   denyTools?: string[];
   /** Character cap on sub-agent results before spilling to session outputs (0 = unlimited). */
   maxResultChars?: number;
+  /** Offer the `tasks` batch parameter (up to 8 children with `after` dependencies). Default false. */
+  batch?: boolean;
   /** Persist child transcripts under `<sessionDir>/subagents/<id>.jsonl`. Default true. */
   persist?: boolean;
   /** Maximum times a persisted child transcript may be resumed. Default 3. */

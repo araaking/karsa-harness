@@ -20,7 +20,7 @@ import { createCompactionFlush } from "./session-flush";
 import { createSessionRedactor, resolveApiKey, secretEnvNames } from "./session-env";
 import { buildGateSet } from "./session-gate";
 import { buildMainAgent, followAgentEvents } from "./session-agent";
-import { isKnownModel, modelLimits } from "./model-switch";
+import { isKnownModel } from "./model-switch";
 import { buildLlmChain, buildVariantLlmConfig } from "./session-llm";
 import { buildReviewKit, resolveReviewLlm } from "./session-review";
 import { buildSubagentRunner } from "./session-subagent";
@@ -66,9 +66,9 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   });
   for (const warning of [...cleartextWarnings(config), ...inheritedKeyWarnings(config)]) onWarning(warning);
   const { llm, primary, buildClient, wrapFallbacks } = chain;
-  const model = opts.model ?? config.llm.model;
-  const subagentCfg: SubagentConfig = config.subagent ?? { ...DEFAULT_SUBAGENT };
   const modes = createSessionModes(config, opts);
+  const model = modes.startModel();
+  const subagentCfg: SubagentConfig = config.subagent ?? { ...DEFAULT_SUBAGENT };
 
   const started: StartedServices = {};
   const sink: FileSink = createFileSink(sessionLogPath(dir), { durability: config.sessions?.durability });
@@ -106,7 +106,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const lifecycle = { stopped: false };
     const agentRef: { agent?: Agent } = {};
     const delegation = createSessionDelegation({
-      config: subagentCfg, agent: () => agentRef.agent, stopped: () => lifecycle.stopped, onWarning,
+      config: subagentCfg, profiles: { home, cwd, trusted: trust.trusted }, agent: () => agentRef.agent, stopped: () => lifecycle.stopped, onWarning,
     });
     const { pool } = delegation;
 
@@ -183,7 +183,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     });
     let activeProviders = providersFor(toolset.skills);
     const agent = buildMainAgent({
-      llm, model, system, compactWith, tools: toolset.offered, sessionId, cwd, config, contextWindow,
+      llm, model, system: modes.system(system), maxTurns: modes.maxTurns(), compactWith, tools: toolset.offered, sessionId, cwd, config, contextWindow,
       mode: modes.mode(), explicitMode: opts.sessionMode !== undefined, gate: hooks.gate, checkpoints,
       afterToolCall: hooks.afterToolCall,
       memory: memorySession, providers: activeProviders, priceOverrides: overrides, now: deps.now, onWarning, resume,
@@ -247,6 +247,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       setPermissionMode: modes.setPermissionMode,
       setMode(next: SessionModeName) {
         modes.switchMode(next);
+        modes.apply(agent, system, windowOf);
         // A live switch is explicit: standard is sequential even if the config enabled parallel.
         agent.setParallelTools(next === "parallel");
         // Tool set recomputed purely for the new mode (skills rebuilt so `tools:` conditions follow).
@@ -262,7 +263,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       contextWindow,
       windowOf,
       knowsModel: (id) => isKnownModel(config, id, windowOf, overrides),
-      setModel: (id) => agent.switchModel(id, { contextWindow: windowOf(id), ...modelLimits(config, id) }),
+      setModel: (id) => modes.useModel(agent, id, windowOf),
       memory: memorySession,
       get tools() {
         return toolset.all;

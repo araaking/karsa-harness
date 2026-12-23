@@ -37,6 +37,7 @@ export {
   type SessionPick,
 } from "./paths";
 export { isFolderTrusted, loadTrustedFolders, setFolderTrusted, trustKey } from "./trust";
+export { findMode, modeNames, modeTable } from "./modes";
 export {
   DEFAULT_MAX_TIMEOUT_S,
   DEFAULT_MAX_TURNS,

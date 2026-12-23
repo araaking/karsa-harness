@@ -249,6 +249,21 @@ export class Agent {
     return this.opts.system;
   }
 
+  /** Replaces the system prompt for subsequent prompts (mode switches use this). */
+  setSystem(system: string): void {
+    this.opts = { ...this.opts, system };
+  }
+
+  /** Model calls one prompt may take. */
+  get maxTurns(): number {
+    return this.opts.limits?.maxTurns ?? DEFAULT_MAX_TURNS;
+  }
+
+  /** Replaces the turn limit for subsequent prompts (mode switches use this). */
+  setMaxTurns(maxTurns: number): void {
+    this.opts = { ...this.opts, limits: { ...this.opts.limits, maxTurns } };
+  }
+
   get logSeq(): number {
     return this.log.lastSeq;
   }

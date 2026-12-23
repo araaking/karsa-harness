@@ -2,6 +2,7 @@
 // run at once, closing the ones nobody uses, and closing all of them with the server.
 
 import { stat } from "node:fs/promises";
+import { modeNames, type SessionModeName } from "../../../config";
 import type { AgentEvent, AskPermission, AskUser, AskUserAnswer, PermissionOutcome } from "../../../core";
 import { stripTerminalControls, stripTerminalControlsMultiline } from "../../../shared/terminal-text";
 import { CliError, errorMessage, type CliDeps } from "../../deps";
@@ -48,10 +49,11 @@ export interface SessionRegistry {
   closeAll(): Promise<void>;
 }
 
-function parseMode(value: unknown): "minimal" | "standard" | "parallel" | undefined {
+function parseMode(value: unknown, modes: LoadedConfig["config"]["modes"]): SessionModeName | undefined {
   if (typeof value !== "string" || value === "") return undefined;
-  if (value === "minimal" || value === "standard" || value === "parallel") return value;
-  throw new CliError(`mode must be minimal, standard or parallel (got "${value}").`, 400);
+  const names = modeNames(modes);
+  if (names.includes(value)) return value;
+  throw new CliError(`mode must be one of: ${names.join(", ")} (got "${value}").`, 400);
 }
 
 async function requireFolder(cwd: string): Promise<void> {
@@ -113,7 +115,7 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
 
   async function start(
     cwd: string,
-    mode: ReturnType<typeof parseMode>,
+    mode: SessionModeName | undefined,
     resume: Awaited<ReturnType<typeof loadSessionForChat>> | undefined,
   ): Promise<WebSession> {
     let ws: WebSession | undefined;
@@ -200,7 +202,7 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
     return promise;
   }
 
-  async function resumeSession(ref: string, mode: ReturnType<typeof parseMode>): Promise<WebSession> {
+  async function resumeSession(ref: string, mode: SessionModeName | undefined): Promise<WebSession> {
     const running = live.get(ref) ?? resuming.get(ref);
     if (running !== undefined) return running;
     const peek = await loadSessionForChat(loaded.home, deps.cwd, ref, (m) => void deps.stderr.write(`${m}\n`));
@@ -227,7 +229,7 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
   return {
     async open(body) {
       if (shutdown.signal.aborted) throw new CliError("the server is shutting down", 503);
-      const mode = parseMode(body.mode);
+      const mode = parseMode(body.mode, loaded.config.modes);
       if (typeof body.resumeId === "string" && body.resumeId !== "") {
         // Ids only: a browser must not be able to point the server at an arbitrary file or folder.
         if (looksLikePath(body.resumeId)) throw new CliError("resumeId must be a session id (or \"last\"), not a path.", 400);

@@ -341,6 +341,7 @@ describe("batch and background children (F2-05)", () => {
   }, 10_000);
 
   test("batch children ask one question at a time", async () => {
+    await writeTestConfig(sb, { extra: "[subagent]\nbatch = true\n" });
     const h = makeHarness(sb, {
       turns: script(
         [
@@ -377,7 +378,7 @@ describe("batch and background children (F2-05)", () => {
   });
 
   test("cancelling the parent stops foreground and background children", async () => {
-    await writeTestConfig(sb, { extra: "[subagent]\nbackground = true\n" });
+    await writeTestConfig(sb, { extra: "[subagent]\nbatch = true\nbackground = true\n" });
     const aborted: string[] = [];
     let waiting = 0;
     const h = makeHarness(sb, {
@@ -427,7 +428,7 @@ describe("batch and background children (F2-05)", () => {
   }, 15_000);
 
   test("background wake-ups are bounded and the log replays exactly", async () => {
-    await writeTestConfig(sb, { extra: "[subagent]\nbackground = true\nmax_wakes = 1\n" });
+    await writeTestConfig(sb, { extra: "[subagent]\nbatch = true\nbackground = true\nmax_wakes = 1\n" });
     const h = makeHarness(sb, {
       turns: script(
         [call("s1", "subagent", { tasks: [{ id: "a", prompt: "one" }, { id: "b", prompt: "two" }], background: true })],

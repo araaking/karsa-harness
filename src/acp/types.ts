@@ -81,8 +81,10 @@ export interface HostSession {
   contextWindow: number | undefined;
   /** Forward thinking deltas as `agent_thought_chunk` updates. */
   showThinking?: boolean;
-  /** Current session mode id (`minimal` | `standard` | `parallel`). */
+  /** Current session mode id (`minimal` | `standard` | `parallel`, or a custom one). */
   mode?: string;
+  /** The mode ids `session/set_mode` accepts, when there are more than the built-in ones. */
+  modeIds?: readonly string[];
   /** Current model id. */
   model?: string;
   /** Existing session title, if any. */
