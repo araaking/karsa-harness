@@ -7,6 +7,20 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Fixed — keyboard dead in `karsa chat` after a permission question (owner report, Windows)
+
+- The chat now takes the terminal once: raw mode on and one stdin listener from start to exit. The composer, the
+  steering line, the menus (permission, `/model`, `/perm`, `/resume`, commands, folder trust) and the line prompts
+  read through it, so nothing pauses stdin or switches raw mode between them. `karsa setup` and other commands are
+  unchanged.
+- Because raw mode stays on, Ctrl+C while nothing is reading (during a slash command or the exit review) is handled
+  by the chat itself, with the same effect as before. Keys typed then are not echoed; they arrive at the next prompt
+  (an Enter typed then submits the line).
+- `KARSA_DEBUG_INPUT=1` logs the input lifecycle to `<home>/logs/input-debug.log` (times, reader, byte counts; never
+  what was typed).
+- Verified on Linux (a fake console that goes deaf after a pause, and a real pseudo-terminal). **Not verified on
+  Windows**: the freeze could not be reproduced here.
+
 ### Added — `/model` favorites, providers and search (owner request)
 
 - Favorites: Ctrl+F in the picker, or `/model fav [id|n]`, `/model unfav <id>`, `/model favs` everywhere. A favorite is

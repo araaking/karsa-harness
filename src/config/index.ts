@@ -24,6 +24,7 @@ export {
   sessionLogPath,
   modelRegistryCachePath,
   modelFavoritesPath,
+  inputDebugLogPath,
   providerModelsCachePath,
   subagentsDir,
   tracesDir,

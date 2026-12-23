@@ -48,7 +48,8 @@ export function createChatUi(deps: CliDeps, commandNames: readonly string[]): Ch
   let offActive: (() => void) | undefined;
   const ensureReader = (): LineReader => {
     if (!active) {
-      active = createLineReader(deps.stdin, deps.stdout, {
+      // `ui.deps`: the chat swaps in the stream of the terminal it has taken.
+      active = createLineReader(ui.deps.stdin, deps.stdout, {
         completer: (line) => completeSlashLine(line, ui.commandNames),
       });
       offActive = active.onInterrupt((sig?: NodeJS.Signals) => ui.onInterrupt(sig));

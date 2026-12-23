@@ -7,6 +7,7 @@ import type { InStream, OutStream } from "../../deps";
 import { createKeyReader, type Key, type KeyReader } from "../../ui/keys";
 import type { RawInStream } from "../../ui/prompt-base";
 import { disableMode, enableMode } from "../../ui/terminal-state";
+import { nameReader } from "../../ui/tty-input";
 import { getColumns, windowLine, type TtyOutStream } from "../../ui/tui";
 
 export interface SteerInput {
@@ -109,6 +110,7 @@ export function createSteerInput(
         for (const key of batch) if (keys) apply(key);
       });
       enableMode(out, "bracketedPaste");
+      nameReader(stdin, "steering");
       rawIn.on("data", onData);
       rawIn.resume?.();
       if (buf !== "") redraw();

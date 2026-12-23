@@ -13,6 +13,7 @@ import type { ChatInputOptions } from "./composer-types";
 import { createKeyReader, type Key } from "./keys";
 import { hasEnded, type RawInStream } from "./prompt-base";
 import { disableMode, enableMode } from "./terminal-state";
+import { nameReader } from "./tty-input";
 import { subscribeResize } from "./tui";
 
 export type { ChatInputOptions, ComposerScreen, SlashMenuItem } from "./composer-types";
@@ -149,6 +150,7 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
       return;
     }
     enableMode(stdout, "bracketedPaste");
+    nameReader(stdin, "composer");
     rawIn.resume?.();
     rawIn.on("data", onData);
     rawIn.on("end", onEnd);

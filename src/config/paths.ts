@@ -184,6 +184,11 @@ export function mcpNeutralDir(home: string): string {
   return join(home, "mcp-cwd");
 }
 
+/** `<home>/logs/input-debug.log`: written only with `KARSA_DEBUG_INPUT=1`; never holds what was typed. */
+export function inputDebugLogPath(home: string): string {
+  return join(home, "logs", "input-debug.log");
+}
+
 /** `<home>/commands/`: user markdown slash commands. */
 export function commandsDir(home: string): string {
   return join(home, "commands");

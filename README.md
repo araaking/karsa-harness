@@ -416,6 +416,7 @@ Sesi yang berjalan menolak call berikutnya dan mematikan perintah latar belakang
 | Nama di `[telegram] token_env` | Token bot Telegram (default `TELEGRAM_BOT_TOKEN`) |
 | `KARSA_WEB_TOKEN` | Token Web UI bila `--token` tidak diberikan (tanpa keduanya, token acak dibuat dan dicetak di URL) |
 | `KARSA_TRUST_PROJECT` | `1` mengizinkan instruksi, rules, skills, perintah, dan server MCP proyek, serta `[verify]`, di folder saat ini |
+| `KARSA_DEBUG_INPUT` | `1` membuat `karsa chat` mencatat siklus input terminal ke `<home>/logs/input-debug.log` (untuk melaporkan keyboard yang mati; isi ketikan tidak pernah dicatat) |
 | `NO_COLOR` | Diisi apa saja: keluaran tanpa warna |
 | `KARSA_NO_CHECKPOINTS` | `1` mematikan checkpoint shadow-git & `/undo` di semua permukaan |
 | `KARSA_BASH_COMMAND` | Internal: transport perintah ke Git Bash di Windows (dihapus sebelum perintah jalan) |
@@ -872,6 +873,7 @@ Aturan di atas berlaku sama (folder tepercaya, pemakaian bersama, stop darurat, 
 | `cache/models-dev.json` | Cache harga & jendela konteks dari `models.dev` (segar 24 jam) |
 | `cache/provider-models.json` | Daftar model tiap provider untuk `/model` (segar 24 jam; tanpa key atau URL) |
 | `model-favorites.json` | Model favorit dari `/model` |
+| `logs/input-debug.log` | Hanya dengan `KARSA_DEBUG_INPUT=1`: siapa yang membaca terminal dan berapa byte masuk, tanpa isi ketikan |
 | `checkpoints/<hash folder kerja>/` | Repo shadow-git untuk `/undo`, satu per folder kerja, satu ref per sesi; ref dihapus setelah 14 hari atau di luar 20 sesi terbaru, lalu objeknya dibersihkan (`git gc`) |
 | `skills/<name>/SKILL.md` | Skill milikmu |
 | `skills-pending/` | Perubahan skill dari review yang menunggu persetujuanmu |
@@ -938,6 +940,8 @@ Jujur dari status terakhir di `docs/PLAN.md`, bukan janji tanggal:
 **Perintah bash berantai harus dijawab berkali-kali?** Jawab `s` (“sesi ini”) pada pertanyaan izin untuk grant sesi, atau `--allow "<prefix>"` / aturan config untuk yang persisten. Deny keras dan pemindai tidak bisa dilewati grant.
 
 **Perintah sangat panjang gagal di Windows?** Perintah dikirim lewat env var ke Git Bash; batasnya 30.000 karakter di Windows (batas satu nilai env 32.767). Pecah pekerjaan atau tulis skrip ke berkas lalu jalankan berkasnya.
+
+**Tidak bisa mengetik lagi di `karsa chat` (misalnya di Windows sesudah menjawab pertanyaan izin)?** Jalankan `karsa update`, lalu coba lagi. Kalau masih terjadi, nyalakan catatan input, ulangi sampai macet, ketik beberapa huruf, tutup jendela terminal, lalu kirim berkas `~/.karsa/logs/input-debug.log` (di Windows `%USERPROFILE%\.karsa\logs\input-debug.log`). Di PowerShell: `$env:KARSA_DEBUG_INPUT = "1"; karsa`. Di bash: `KARSA_DEBUG_INPUT=1 karsa`. Berkas itu hanya berisi waktu, pembaca terminal, dan jumlah byte, bukan apa yang diketik.
 
 **Bisakah saya mengarahkan model saat ia sedang bekerja?** Ya. Di `karsa chat` (terminal) dan Telegram, yang kamu ketik saat model berjalan langsung mengarahkan turn itu; `/queue <teks>` menyimpannya untuk setelah turn selesai.
 
@@ -1328,6 +1332,7 @@ A running session refuses the next call and kills its background commands; while
 | Name in `[telegram] token_env` | Telegram bot token (default `TELEGRAM_BOT_TOKEN`) |
 | `KARSA_WEB_TOKEN` | Web UI token when `--token` is not given (without either, a random one is made and printed in the URL) |
 | `KARSA_TRUST_PROJECT` | `1` lets project instructions, rules, skills, commands and MCP servers, & `[verify]` run for the current folder |
+| `KARSA_DEBUG_INPUT` | `1` makes `karsa chat` log the lifecycle of the terminal input to `<home>/logs/input-debug.log` (to report a dead keyboard; what you type is never logged) |
 | `NO_COLOR` | Set to anything: output without colours |
 | `KARSA_NO_CHECKPOINTS` | `1` disables shadow-git checkpoints & `/undo` everywhere |
 | `KARSA_BASH_COMMAND` | Internal: command transport to Git Bash on Windows (removed before the command runs) |
@@ -1784,6 +1789,7 @@ The rules above apply alike (trusted folders, shared use, emergency stop, what i
 | `cache/models-dev.json` | Cached pricing & context windows from `models.dev` (24h fresh) |
 | `cache/provider-models.json` | Each provider's model list for `/model` (24h fresh; no key, no URL) |
 | `model-favorites.json` | The models starred in `/model` |
+| `logs/input-debug.log` | Only with `KARSA_DEBUG_INPUT=1`: who reads the terminal and how many bytes arrive, never what was typed |
 | `checkpoints/<worktree hash>/` | Shadow-git repo for `/undo`, one per working folder with one ref per session; refs go after 14 days or beyond the newest 20 sessions, and their objects are then freed (`git gc`) |
 | `skills/<name>/SKILL.md` | Your skills |
 | `skills-pending/` | Skill changes from a review, waiting for you |
@@ -1850,6 +1856,8 @@ Honest state from the latest `docs/PLAN.md` status, not date promises:
 **Chained bash commands ask every time?** Answer `s` (“this session”) for a session grant, or use `--allow "<prefix>"` / config rules for persistent allows. Hard denies and the shell scan cannot be waved through by grants.
 
 **Very long commands fail on Windows?** Commands are transported to Git Bash via an env var; the Windows limit is 30,000 characters (single env value max 32,767). Split the work or write a script file and run the file.
+
+**Cannot type any more in `karsa chat` (for example on Windows after answering a permission question)?** Run `karsa update` and try again. If it still happens, turn the input log on, repeat until it hangs, type a few letters, close the terminal window and send the file `~/.karsa/logs/input-debug.log` (on Windows `%USERPROFILE%\.karsa\logs\input-debug.log`). PowerShell: `$env:KARSA_DEBUG_INPUT = "1"; karsa`. Bash: `KARSA_DEBUG_INPUT=1 karsa`. The file holds only times, which part of Karsa was reading, and byte counts, not what was typed.
 
 **Can I steer the model while it is working?** Yes. In `karsa chat` (a terminal) and Telegram, what you type while the model runs steers that turn; `/queue <text>` keeps it for after the turn.
 

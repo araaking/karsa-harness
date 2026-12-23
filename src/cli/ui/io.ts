@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import type { InStream, OutStream } from "../deps";
 import { interactiveSecret, interactiveSelect, isRawTty, PromptCancelledError, renderDone, style, type SelectItem } from "./prompt-ui";
+import { nameReader } from "./tty-input";
 
 export interface LineReader {
   /**
@@ -32,6 +33,7 @@ export interface LineReaderOptions {
 
 export function createLineReader(stdin: InStream, stdout: OutStream, opts: LineReaderOptions = {}): LineReader {
   const terminal = stdin.isTTY === true;
+  nameReader(stdin, "line");
   const rl = createInterface({
     input: stdin,
     ...(terminal ? { output: stdout as NodeJS.WritableStream } : {}),

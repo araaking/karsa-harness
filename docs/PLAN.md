@@ -935,3 +935,7 @@ Keputusan (supaya reviewer bisa membantahnya):
 - `/model` kini memulihkan pilihan saat `--resume` (dulu kembali ke model config). Pindah provider ditolak selagi turn berjalan.
 - "Satu-satunya yang cocok langsung dipakai" tidak berlaku untuk kecocokan fuzzy pada teks mirip id utuh: hanya disarankan.
 - **Belum diverifikasi:** provider sungguhan (termasuk replay riwayat lintas provider, mis. `reasoning_content` DeepSeek setelah giliran model lain), dan TTY sungguhan (Ctrl+F).
+
+## Keyboard mati di `karsa chat` sesudah pertanyaan izin (laporan owner di Windows, 2026-12-23)
+
+**Diperbaiki, diuji di Linux saja (konsol palsu yang tuli sesudah `pause()`, dan pseudo-terminal asli); belum diverifikasi di Windows.** Terminal diambil sekali per `karsa chat` (`cli/ui/tty-input.ts`): raw mode dan satu listener dari awal sampai keluar; pembaca lain memakai stream pengganti stdin, jadi `pause`/`setRawMode` mereka tidak sampai ke terminal. `karsa setup` tidak diubah (masih mengambil dan melepas terminal per pertanyaan). Bila masih macet di Windows: minta owner menjalankan dengan `KARSA_DEBUG_INPUT=1` dan mengirim `<home>/logs/input-debug.log`.

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 import { findTrustRoot } from "../../../prompt";
 import { stripTerminalControls } from "../../../shared/terminal-text";
+import { createInputDebugLog } from "../../store/input-debug-log";
 import { formatListedSession, listStoredSessions } from "../../store/session-list";
 import { createChatAsk } from "./chat-ask";
 import { registerChatBuiltins } from "./chat-builtins";
@@ -29,6 +30,7 @@ import type { EngineKind } from "../../../config";
 import { loadCliConfig, parsePermissionMode, parseSessionMode } from "../../session/config-loader";
 import { CliError, type CliDeps } from "../../deps";
 import { createNotices, EXIT_REVIEW_NOTICE } from "../../ui/notices";
+import { openTtyInput, type TtyInput } from "../../ui/tty-input";
 import type { createRenderer } from "../../ui/render";
 import type { LoadedConfig } from "../../session/session";
 import { createSessionHost, type SessionHost } from "../../session/session-host";
@@ -61,6 +63,20 @@ async function startingSession(values: ChatValues, loaded: LoadedConfig, ui: Cha
   if (values.resume === undefined) return undefined;
   if (values.at !== undefined) throw new CliError("--at only makes sense together with --branch.", 2);
   return loadSessionForChat(loaded.home, deps.cwd, values.resume, ui.out);
+}
+
+/**
+ * A raw terminal is taken once for the whole chat: from here on every reader (composer, steering,
+ * pickers, line prompts) reads the stream that stands in for stdin.
+ */
+function takeTerminal(ui: ChatUi, home: string): TtyInput | undefined {
+  if (!ui.rawTty) return undefined;
+  const { deps } = ui;
+  const log = deps.env.KARSA_DEBUG_INPUT === "1" ? createInputDebugLog(home, deps.now) : undefined;
+  log?.(`chat start: platform=${deps.platform ?? "?"} bun=${deps.runtimeVersion ?? "?"}`);
+  const terminal = openTtyInput(deps.stdin, { interrupt: () => ui.onInterrupt(), log });
+  if (terminal) ui.deps = { ...deps, stdin: terminal.stream };
+  return terminal;
 }
 
 /** How long leaving during the start waits to close a session that is just about open. */
@@ -282,10 +298,11 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
   let resume = await startingSession(values, loaded, ui);
   /** Applies to new sessions, and to the one asked for on the command line; a later /resume follows its log. */
   let flag = engine;
-  const trust = createFolderTrustPrompt(ui, loaded.home);
   const history: string[] = [];
+  const terminal = takeTerminal(ui, loaded.home);
 
   try {
+    const trust = createFolderTrustPrompt(ui, loaded.home);
     while (!ui.leaving) {
       const targetCwd = resume?.replay.header.cwd || deps.cwd;
       const trustGate = await trust.ask(targetCwd);
@@ -309,6 +326,7 @@ export async function chatCommand(args: string[], deps: CliDeps): Promise<number
     }
   } finally {
     ui.releaseReader();
+    terminal?.close();
   }
 
   if (ui.leaving && ui.exitCode === 130) ui.out("");

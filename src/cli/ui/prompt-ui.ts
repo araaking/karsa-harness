@@ -8,6 +8,7 @@ import { createKeyReader, type Key } from "./keys";
 import { hardWrap, terminalRows, visibleRange } from "./picker-layout";
 import { hasEnded, PromptCancelledError, renderDone, style, type CancelReason, type RawInStream } from "./prompt-base";
 import { disableMode, enableMode } from "./terminal-state";
+import { nameReader } from "./tty-input";
 import {
   getColumns,
   hairline,
@@ -431,6 +432,7 @@ export function interactiveSelect(
       reject(new Error("Could not switch terminal to raw mode."));
       return;
     }
+    nameReader(stdin, "picker");
     rawIn.resume?.();
     rawIn.on("data", onData);
     rawIn.on("end", onEnd);
