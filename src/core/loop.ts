@@ -369,6 +369,7 @@ async function runTurn(env: LoopEnv, specs: ToolSpec[]): Promise<TurnResult> {
   if (calls.length === 0) return { message, toolResults: [], outcome: { stopReason: "end_turn" } };
 
   env.toolCallsSinceNudge = (env.toolCallsSinceNudge ?? 0) + calls.length;
+  env.batch = calls.length > 1 ? {} : undefined; // the calls of this one reply, when there are several
   const concurrencyMode = env.limits.toolConcurrency ?? (env.limits.parallelTools ? "all" : "serial");
   if (concurrencyMode !== "serial" && calls.length > 1) {
     const toolResults = await processCallsParallel(env, calls, concurrencyMode, env.limits.maxParallel ?? 8);

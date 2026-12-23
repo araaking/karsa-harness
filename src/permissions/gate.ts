@@ -10,6 +10,7 @@ import {
   bashEscape,
   evaluate,
   guardedWrite,
+  judge,
   savedRuleFor,
   sessionGrantApplies,
   touchesRepoConfig,
@@ -181,8 +182,8 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     };
   };
 
-  let batchRejectionNote: string | undefined;
-  let lastCallIdPrefix = "";
+  /** The note of a rejected call, per batch: it answers the other calls of that model reply too. */
+  const rejectionNotes = new WeakMap<object, string>();
 
   const sanitizeFeedback = (raw: string | undefined): string | undefined => {
     if (!raw) return undefined;
@@ -190,22 +191,20 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     return cleaned === "" ? undefined : cleaned;
   };
 
-  const gate: Hooks["beforeToolCall"] & { resetBatch?: () => void } = async (call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision> => {
+  return async (call: ToolCallInfo, signal: AbortSignal): Promise<GateDecision> => {
+    // The tool that really runs (`mcp_call` names another one): the stop and the hooks see that one.
+    const target = judge(call, options).call;
     // Emergency stop check runs before every allow (F2-09).
-    const estopReason = options.checkEstop?.(call);
+    const estopReason = options.checkEstop?.(call) ?? (target !== call ? options.checkEstop?.(target) : undefined);
     if (estopReason !== undefined) {
       return { decision: "deny", source: "rule", reason: estopReason };
     }
     // User `pre_tool` hook may only deny (never allow) (F2-08).
     if (options.preToolHook) {
-      const hookDeny = await options.preToolHook(call, signal);
+      const hookDeny = await options.preToolHook(target, signal);
       if (hookDeny !== undefined) {
         return { decision: "deny", source: "rule", reason: hookDeny };
       }
-    }
-    // Reset batch rejection note when moving outside the same turn's parallel batch.
-    if (lastCallIdPrefix === "" && batchRejectionNote !== undefined) {
-      batchRejectionNote = undefined;
     }
     // Looked at anew for every call: the repository can change between two of them.
     const facts = await repoFacts(call, options.cwd, options.folderTrusted);
@@ -218,24 +217,34 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
       const why = verdict.reason !== undefined ? `: ${verdict.reason}` : "";
       return { decision: "deny", source: "unattended", reason: `${UNATTENDED_REASON}${why}` };
     }
-    if (batchRejectionNote !== undefined) {
-      return { decision: "deny", source: "user", reason: `the user rejected this call: ${batchRejectionNote}` };
+    const note = call.batch ? rejectionNotes.get(call.batch) : undefined;
+    if (note !== undefined) {
+      return { decision: "deny", source: "user", reason: `the user rejected this call: ${note}` };
     }
 
-    const { action, resource } = actionAndResource(call);
+    // From here on everything (what is shown, saved and granted) is about the tool that runs.
+    const judged = judge(call, ctx);
+    const { action, resource } = actionAndResource(judged.call);
     const escape = action === "bash" ? bashEscape(resource, ctx) : undefined;
-    const toSave = savedRuleFor(call, ctx);
-    const grantable = !(verdict.kind === "ask" && verdict.byRule) && !escape?.once && sessionGrantApplies(call, ctx);
-    const fallback = resource ? `${action}: ${resource}` : call.name;
+    const toSave = savedRuleFor(judged.call, judged.ctx);
+    const grantable =
+      !(verdict.kind === "ask" && verdict.byRule) && !escape?.once && sessionGrantApplies(judged.call, judged.ctx);
+    const fallback = resource ? `${action}: ${resource}` : target.name;
     // Spelled out before the whitespace fold, which would turn a U+FEFF into a plain space.
     const baseSummary = call.describe?.summary ?? stripTerminalControls(revealInvisible(fallback).replace(/\s+/g, " "));
     let detail = call.describe ? call.describe.detail : revealInvisible(fallback) === baseSummary ? undefined : fallback;
+    // One question covers all the files of a patch: each one is listed, preview or not.
+    if (call.resources && call.resources.length > 0) {
+      detail = call.resources.map((r) => stripTerminalControls(r.detail ?? r.summary)).join("\n");
+    }
+    const guarded = guardedWrite(judged.call, ctx);
     // Diff preview (F1-01): computed ONLY when the policy verdict is `ask`.
     if (options.diffPreview !== false && call.preview) {
       try {
         const preview = await call.preview(signal);
         if (preview && preview.diff.trim() !== "") {
-          detail = detail ? `${detail}\n\n${preview.diff}` : preview.diff;
+          // A picker may show the detail only, so the mark of a guarded file goes there too.
+          detail = [guarded ? GUARDED_NOTES[guarded] : undefined, detail, preview.diff].filter(Boolean).join("\n\n");
         }
       } catch {
         // Preview failure must never block the permission prompt.
@@ -249,7 +258,6 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
         : [];
     // A link hides where the command really goes: said in the summary and in the full text.
     const links = linkNotes(escape?.links ?? []);
-    const guarded = guardedWrite(call, ctx);
     const summary = [
       baseSummary,
       ...(guarded ? [GUARDED_NOTES[guarded]] : []),
@@ -260,14 +268,14 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     const offered: PermissionRequest["options"] = [
       { id: "allow_once", name: "Allow once", kind: "allow_once" },
       ...(toSave ? [{ id: "allow_always", name: alwaysName(toSave), kind: "allow_always" as const }] : []),
-      ...(grantable ? [{ id: "allow_session", name: sessionName(call.name), kind: "allow_always" as const }] : []),
+      ...(grantable ? [{ id: "allow_session", name: sessionName(judged.call.name), kind: "allow_always" as const }] : []),
       { id: "reject_once", name: "Reject", kind: "reject_once" },
     ];
     // Every front end shows this request, so invisible and reordering characters are spelled out here.
     const request: PermissionRequest = {
       id: randomUUID(),
       toolCallId: call.id,
-      tool: call.name,
+      tool: judged.call.name,
       summary: revealInvisible(summary),
       ...(fullText !== undefined ? { detail: revealInvisible(fullText) } : {}),
       options: offered.map((o) => ({ ...o, name: revealInvisible(o.name) })),
@@ -279,16 +287,15 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
       return { decision: "deny", source: "user", reason: "the request was cancelled" };
     }
     if (chosen.kind === "reject_once") {
-      const note = sanitizeFeedback(outcome.outcome === "selected" ? outcome.feedback : undefined);
-      if (note !== undefined) {
-        batchRejectionNote = note;
-        lastCallIdPrefix = call.id;
-        return { decision: "deny", source: "user", reason: `the user rejected this call: ${note}` };
+      const feedback = sanitizeFeedback(outcome.outcome === "selected" ? outcome.feedback : undefined);
+      if (feedback !== undefined) {
+        if (call.batch) rejectionNotes.set(call.batch, feedback);
+        return { decision: "deny", source: "user", reason: `the user rejected this call: ${feedback}` };
       }
       return { decision: "deny", source: "user", reason: "the user rejected this call" };
     }
     if (chosen.id === "allow_session") {
-      if (grantable) sessionGrants.add(call.name);
+      if (grantable) sessionGrants.add(judged.call.name);
       return allowed(call, "user");
     }
     if (chosen.kind === "allow_always" && toSave) {
@@ -300,9 +307,4 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     }
     return allowed(call, "user");
   };
-  gate.resetBatch = () => {
-    batchRejectionNote = undefined;
-    lastCallIdPrefix = "";
-  };
-  return gate;
 }

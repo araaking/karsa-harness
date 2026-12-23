@@ -5,6 +5,7 @@ import { Type } from "@sinclair/typebox";
 import { hashContent, type FileStateStore } from "../core/file-state";
 import { MAX_IMAGE_BYTES_DEFAULT, sniffImageBytes, sniffImageKind } from "../core/images";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
+import { lineAnchor } from "./edit";
 import { MAX_BYTES, MAX_LINES, byteLength, sliceBytesStart, splitLines } from "./truncate";
 import { extractOutline, formatOutlineFooter } from "./outline";
 import { errnoCode, errorMessage } from "../shared/errors";
@@ -216,13 +217,7 @@ export function createReadTool(options: {
       // A cut line was not shown whole, so it does not count as seen.
       remember(first, cutLine ? first - 1 : last);
       let text = options.anchors
-        ? out
-            .map((line, idx) => {
-              const ln = first + idx;
-              const h = createHash("sha1").update(line.replace(/\r$/, "")).digest("hex").slice(0, 4);
-              return `${ln}#${h}| ${line}`;
-            })
-            .join("\n")
+        ? out.map((line, idx) => `${lineAnchor(first + idx, line)}| ${line}`).join("\n")
         : out.join("\n");
       const complete = first === 1 && last === total && !cutLine;
       // Cut by the line/byte caps (not by the caller's own limit): keep the whole file reachable, as bash does.

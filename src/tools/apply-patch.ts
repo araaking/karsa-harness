@@ -2,7 +2,7 @@
 // exposes every target via `resources()` for permission policy, computes one combined preview diff,
 // and rolls back previously written files if a later write fails.
 
-import { mkdir, readFile, stat, unlink } from "node:fs/promises";
+import { chmod, mkdir, readFile, stat, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe";
@@ -10,13 +10,16 @@ import { hashContent, type FileStateStore } from "../core/file-state";
 import type { Tool, ToolDescription, ToolPreview, ToolResult } from "../core/types";
 import { errnoCode, errorMessage } from "../shared/errors";
 import { matchEdit, replacementFor } from "./edit-match";
-import { buildUnifiedDiff } from "./unified-diff";
+import { buildPatchDiff, type DiffFile } from "./unified-diff";
 import {
+  diffSide,
   errorResult,
   fileStateProblem,
   looksBinary,
   recordOwnWrite,
   resolvePath,
+  StaleFileError,
+  staleGuard,
   summaryPath,
   textResult,
   validate,
@@ -46,10 +49,19 @@ interface PreparedOp {
   abs: string;
   op: "update" | "create" | "delete";
   existed: boolean;
+  /** Permission bits of a file that is deleted, so a rollback brings it back as it was. */
+  mode?: number;
   originalBytes?: Buffer;
   originalText?: string;
   nextText?: string;
   partlyRead: boolean;
+}
+
+type OpName = "update" | "create" | "delete";
+
+/** `content` without `edits` creates (or overwrites) the file. */
+function opOf(item: { op?: OpName; content?: string; edits?: unknown }): OpName {
+  return item.op ?? (item.content !== undefined && !item.edits ? "create" : "update");
 }
 
 async function prepareOverlay(
@@ -63,7 +75,7 @@ async function prepareOverlay(
     const abs = resolvePath(cwd, item.path);
     if (seen.has(abs)) return { ok: false, error: `Duplicate target in patch: ${abs}. Combine edits for the same file.` };
     seen.add(abs);
-    const op = item.op ?? (item.content !== undefined && !item.edits ? "create" : "update");
+    const op = opOf(item);
 
     if (op === "create") {
       if (item.content === undefined) return { ok: false, error: `Create op for ${abs} requires content.` };
@@ -113,7 +125,7 @@ async function prepareOverlay(
       partlyRead = status === "partial";
     }
     if (op === "delete") {
-      ops.push({ abs, op, existed: true, originalBytes: raw, partlyRead });
+      ops.push({ abs, op, existed: true, mode: s.mode & 0o7777, originalBytes: raw, partlyRead });
       continue;
     }
     if (looksBinary(raw)) return { ok: false, error: `${abs} looks like a binary file.` };
@@ -162,7 +174,24 @@ async function prepareOverlay(
   return { ok: true, ops };
 }
 
-export function createApplyPatchTool(options: { cwd: string; fileState?: FileStateStore }): Tool {
+/** Puts back what a failed patch had already changed, newest first. */
+async function rollBack(applied: readonly PreparedOp[], fileState: FileStateStore | undefined): Promise<void> {
+  for (const prev of [...applied].reverse()) {
+    try {
+      if (prev.existed && prev.originalBytes) {
+        await atomicWriteFile(prev.abs, prev.originalBytes);
+        if (prev.mode !== undefined) await chmod(prev.abs, prev.mode);
+      } else if (!prev.existed) {
+        await unlink(prev.abs).catch(() => {});
+      }
+      fileState?.forget(prev.abs); // read it again before the next change
+    } catch {
+      // report the original failure
+    }
+  }
+}
+
+export function createApplyPatchTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number }): Tool {
   return {
     name: "apply_patch",
     description:
@@ -173,9 +202,14 @@ export function createApplyPatchTool(options: { cwd: string; fileState?: FileSta
       if (!v.ok) return [];
       return v.value.files.map((f) => {
         const abs = resolvePath(options.cwd, f.path);
-        const { shown } = summaryPath(abs);
-        const action = f.op === "create" ? "write" : "edit";
-        return { action, resource: abs, summary: `${f.op ?? "update"} ${shown}` };
+        const op = opOf(f);
+        return {
+          action: op === "create" ? "write" : "edit",
+          resource: abs,
+          summary: `${op} ${summaryPath(abs).shown}`,
+          detail: `${op} ${abs}`,
+          ...(op === "delete" ? { destructive: true } : {}),
+        };
       });
     },
     describe(params): ToolDescription {
@@ -189,21 +223,25 @@ export function createApplyPatchTool(options: { cwd: string; fileState?: FileSta
         summary: count > 1 ? `Patch ${count} files (starting with ${shown})` : `Patch ${shown}`,
       };
     },
-    async preview(params): Promise<ToolPreview | undefined> {
+    async preview(params, _signal, redact): Promise<ToolPreview | undefined> {
       const v = validate("apply_patch", schema, params);
       if (!v.ok) return undefined;
       const prep = await prepareOverlay(options.cwd, v.value.files, options.fileState);
       if (!prep.ok) return undefined;
-      const diffs: string[] = [];
-      let truncated = false;
-      for (const op of prep.ops) {
-        const oldText = op.originalText ?? "";
-        const newText = op.op === "delete" ? "" : (op.nextText ?? "");
-        const d = buildUnifiedDiff(op.abs, oldText, newText, { maxLines: 80 });
-        diffs.push(d.diff);
-        truncated ||= d.truncated;
-      }
-      return { diff: diffs.join("\n\n"), files: prep.ops.map((o) => o.abs), truncated };
+      const files: DiffFile[] = prep.ops.map((op) => {
+        // A deleted or replaced file may be anything: its bytes decide what can be compared.
+        const old = op.originalText !== undefined ? { text: op.originalText } : op.originalBytes ? diffSide(op.originalBytes) : { text: "" };
+        return {
+          label: op.abs,
+          oldText: old.text,
+          newText: op.nextText ?? "",
+          created: !op.existed,
+          deleted: op.op === "delete",
+          note: "note" in old ? old.note : undefined,
+        };
+      });
+      const d = buildPatchDiff(files, { maxLines: options.diffPreviewLines, redact });
+      return { diff: d.diff, files: prep.ops.map((o) => o.abs), truncated: d.truncated };
     },
     async execute(_id, params): Promise<ToolResult> {
       const v = validate("apply_patch", schema, params);
@@ -225,24 +263,21 @@ export function createApplyPatchTool(options: { cwd: string; fileState?: FileSta
               await unlink(op.abs);
             } else {
               await mkdir(dirname(op.abs), { recursive: true });
-              await atomicWriteFile(op.abs, op.nextText ?? "");
+              await atomicWriteFile(
+                op.abs,
+                op.nextText ?? "",
+                // A change that landed since the patch was prepared is refused, not overwritten.
+                options.fileState && op.existed
+                  ? { beforeRename: staleGuard(op.abs, options.fileState, op.op === "create" ? "overwrite" : "edit") }
+                  : {},
+              );
               if (options.fileState) await recordOwnWrite(options.fileState, op.abs, op.nextText ?? "", op.partlyRead);
             }
             applied.push(op);
           }
         } catch (err) {
-          // Best-effort rollback in reverse order.
-          for (const prev of [...applied].reverse()) {
-            try {
-              if (prev.existed && prev.originalBytes) {
-                await atomicWriteFile(prev.abs, prev.originalBytes);
-              } else if (!prev.existed) {
-                await unlink(prev.abs).catch(() => {});
-              }
-            } catch {
-              // report original failure
-            }
-          }
+          await rollBack(applied, options.fileState);
+          if (err instanceof StaleFileError) return errorResult(`${err.message} The patch was rolled back.`);
           return errorResult(`Patch failed and was rolled back: ${errorMessage(err)}`);
         }
         const lines = prep.ops.map((o) => `- ${o.op}: ${o.abs}`);

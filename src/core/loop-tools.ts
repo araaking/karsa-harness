@@ -198,7 +198,14 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
         resources = undefined;
       }
     }
-    const preview = tool.preview ? (sig?: AbortSignal) => tool.preview!(args, sig) : undefined;
+    // The preview is file text on its way to a front end: masked with the session's redactor.
+    const redact = env.redactor?.redact;
+    const preview = tool.preview
+      ? async (sig?: AbortSignal) => {
+          const made = await tool.preview!(args, sig, redact);
+          return made && redact ? { ...made, diff: redact(made.diff) } : made;
+        }
+      : undefined;
     const waitStarted = env.now();
     try {
       const info: ToolCallInfo = {
@@ -208,6 +215,7 @@ async function prepareCall(env: LoopEnv, call: ToolCallContent): Promise<Prepare
         ...(describe ? { describe } : {}),
         ...(resources && resources.length > 0 ? { resources } : {}),
         ...(preview ? { preview } : {}),
+        ...(env.batch ? { batch: env.batch } : {}),
       };
       const raced = await Promise.race([gate(info, env.signal), env.aborted]);
       env.pausedMs = (env.pausedMs ?? 0) + Math.max(0, env.now() - waitStarted);

@@ -90,6 +90,8 @@ export interface LoopEnv {
   wrapUpSent?: boolean;
   /** Runtime stop-gate / rejection / stream-rule state for this prompt (F1-05, F2-15). */
   userDeclinedInPrompt?: boolean;
+  /** Identity of the current model reply's tool calls (see `ToolCallInfo.batch`). */
+  batch?: object;
   stopNudges?: number;
   toolCallsSinceNudge?: number;
   lengthContinuationsUsed?: number;

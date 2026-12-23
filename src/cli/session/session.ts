@@ -214,7 +214,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     // Optional `apply_patch` tool when model matches `[edit] patch_models` (F2-13).
     const patchModels = config.edit?.patchModels ?? [];
     const patchTools: Tool[] = patchModels.includes(model) || patchModels.includes("*")
-      ? [createApplyPatchTool({ cwd, fileState })]
+      ? [createApplyPatchTool({ cwd, fileState, diffPreviewLines })]
       : [];
     const ownFileTools = (): Tool[] => {
       const own = createFileStateStore();
@@ -222,7 +222,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       const files = createFileTools({ cwd, outputsDir, fileState: own, maxImageBytes: imageByteLimitForConfig(config), diffPreviewLines, editAnchors }).map(
         (t) => replaced.get(t.name) ?? t,
       );
-      if (patchTools.length > 0) files.push(createApplyPatchTool({ cwd, fileState: own }));
+      if (patchTools.length > 0) files.push(createApplyPatchTool({ cwd, fileState: own, diffPreviewLines }));
       return files;
     };
 

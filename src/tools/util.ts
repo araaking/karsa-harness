@@ -3,6 +3,7 @@ import { isAbsolute, normalize, resolve } from "node:path";
 import type { TSchema, Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import { hashContent, type FileStateStore, type FileStatus } from "../core/file-state";
+import { decodeUtf8Strict } from "../core/fs-safe";
 import type { ToolResult } from "../core/types";
 import { errnoCode } from "../shared/errors";
 import { stripTerminalControls } from "../shared/terminal-text";
@@ -57,6 +58,18 @@ export function capDiffText(text: string): { text: string; truncated: boolean } 
   // Never split a UTF-16 surrogate pair at the boundary.
   if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end--;
   return { text: text.slice(0, end) + "\n[diff truncated]", truncated: true };
+}
+
+/** Larger files are not compared line by line in a permission preview. */
+export const MAX_DIFF_BYTES = 16 * 1024 * 1024;
+
+/** The old side of a preview diff; when the bytes cannot be compared, `note` says why and `text` is empty. */
+export function diffSide(buf: Buffer): { text: string; note?: string } {
+  if (buf.length <= MAX_DIFF_BYTES && !looksBinary(buf)) {
+    const dec = decodeUtf8Strict(buf);
+    if (dec.ok) return { text: (dec.bom ? "\uFEFF" : "") + dec.text };
+  }
+  return { text: "", note: `(the current file, ${buf.length} bytes, is not text or too large to compare)` };
 }
 
 /** A tool-call id made safe for use as a file name. */

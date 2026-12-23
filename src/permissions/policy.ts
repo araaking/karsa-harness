@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import path from "node:path";
 import type { PermissionMode, ToolGroup } from "../config";
 import type { ToolCallInfo } from "../core/hooks";
+import type { ToolDescription } from "../core/types";
 import { compileGlob } from "../shared/glob";
 import {
   changesNoFile,
@@ -127,6 +128,53 @@ function isGuardedSkillCall(call: ToolCallInfo): boolean {
   return args.action === "delete" || args.action === "import_url";
 }
 
+type ToolSets = Pick<PolicyContext, "irreversibleTools" | "readOnlyTools" | "knownTools">;
+
+const MCP_CALL = "mcp_call";
+const isMcpTool = (name: string): boolean =>
+  name === MCP_CALL || name.startsWith("mcp__") || name.startsWith("mcp_resource_");
+
+/** `set` with `name` in it or not. */
+function withName(set: ReadonlySet<string> | undefined, name: string, member: boolean): ReadonlySet<string> {
+  const out = new Set(set);
+  if (member) out.add(name);
+  else out.delete(name);
+  return out;
+}
+
+/**
+ * A wrapper call (`mcp_call`) is judged as the tool it runs: that tool's name, arguments and flags, so
+ * that no answer or rule for one tool ever covers another. A wrapper that cannot say what it runs may
+ * run anything, and no lasting answer covers it.
+ */
+export function judge<C extends ToolSets>(call: ToolCallInfo, ctx: C): { call: ToolCallInfo; ctx: C } {
+  const delegate = call.describe?.delegate;
+  if (!delegate) {
+    if (call.name !== MCP_CALL) return { call, ctx };
+    return { call, ctx: { ...ctx, irreversibleTools: withName(ctx.irreversibleTools, call.name, true) } };
+  }
+  const { delegate: _unwrapped, ...describe } = call.describe!;
+  return {
+    call: { ...call, name: delegate.name, args: delegate.args, describe },
+    ctx: {
+      ...ctx,
+      irreversibleTools: withName(ctx.irreversibleTools, delegate.name, delegate.irreversible === true),
+      readOnlyTools: withName(ctx.readOnlyTools, delegate.name, delegate.readOnly === true),
+      knownTools: withName(ctx.knownTools, delegate.name, true),
+    },
+  };
+}
+
+/** One target of a multi-file call (`apply_patch`), as a call of its own. */
+function targetOf(call: ToolCallInfo, describe: ToolDescription): ToolCallInfo {
+  const { resources: _all, ...rest } = call;
+  return { ...rest, describe };
+}
+
+function targetsOf(call: ToolCallInfo): ToolCallInfo[] | undefined {
+  return call.resources && call.resources.length > 0 ? call.resources.map((r) => targetOf(call, r)) : undefined;
+}
+
 function matchesAllowFlag(value: string, call: ToolCallInfo, action: string, resource: string, ctx: PolicyContext): boolean {
   if (ctx.knownTools.has(value)) return value === call.name;
   // Any other value is a bash command prefix.
@@ -145,6 +193,7 @@ function gitAllowWithheld(resource: string, ctx: PolicyContext): boolean {
 }
 
 const WRITE_ACTIONS: ReadonlySet<string> = new Set(["write", "edit"]);
+const APPLY_PATCH = "apply_patch";
 const PLAN_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "read",
   "grep",
@@ -168,6 +217,11 @@ export type GuardedWrite = "agent-config" | "protected";
  * (no `--allow` flag opens it either), wins when both apply.
  */
 export function guardedWrite(call: ToolCallInfo, ctx: Folders & Pick<PolicyContext, "instructionFiles">): GuardedWrite | undefined {
+  const targets = targetsOf(call);
+  if (targets) {
+    const found = targets.map((t) => guardedWrite(t, ctx));
+    return found.find((g) => g === "agent-config") ?? found.find((g) => g !== undefined);
+  }
   const { action, resource } = actionAndResource(call);
   const { cwd, platform, instructionFiles: names = [] } = ctx;
   if (WRITE_ACTIONS.has(action)) {
@@ -214,6 +268,7 @@ export function bashEscape(resource: string, ctx: PolicyContext): { once: boolea
 
 function matchesSaved(rule: SavedRule, call: ToolCallInfo, action: string, resource: string, ctx: PolicyContext): boolean {
   if (isGuardedSkillCall(call)) return false; // a saved "always skill_manage" from a patch must not cover deletes
+  if (call.describe?.destructive) return false; // nor does any saved rule cover removing a file
   switch (rule.kind) {
     case "bash_prefix":
       if (action !== "bash" || !commandHasPrefix(resource, rule.prefix)) return false;
@@ -223,7 +278,10 @@ function matchesSaved(rule: SavedRule, call: ToolCallInfo, action: string, resou
       // A saved whole-tool allow must never cover bash (it would allow compound commands) or irreversible tools.
       return rule.tool === call.name && action !== "bash" && !ctx.irreversibleTools.has(call.name);
     case "tool_in_cwd": {
-      if (rule.tool !== call.name || action !== call.name) return false;
+      // `apply_patch` judges each of its targets as a `write` or an `edit`, never a secret one.
+      const patched = call.name === APPLY_PATCH && WRITE_ACTIONS.has(action);
+      if (rule.tool !== call.name || (action !== call.name && !patched)) return false;
+      if (patched && targetIsSecret(resource, ctx.cwd, ctx.platform)) return false;
       if (ctx.irreversibleTools.has(call.name)) return false;
       const same = isInsideCwd(rule.cwd, ctx.cwd, ctx.platform) && isInsideCwd(ctx.cwd, rule.cwd, ctx.platform);
       // `.git/**` and Karsa's data folder never ride on "always in this folder".
@@ -271,8 +329,10 @@ export function sessionGrantApplies(
   call: ToolCallInfo,
   ctx: Pick<PolicyContext, "irreversibleTools" | "repoExecConfig" | "gitContentSafe" | "instructionFiles"> & Partial<Folders>,
 ): boolean {
+  const targets = targetsOf(call);
+  if (targets) return targets.every((t) => sessionGrantApplies(t, ctx));
   if (ctx.irreversibleTools.has(call.name)) return false;
-  if (isGuardedSkillCall(call)) return false;
+  if (isGuardedSkillCall(call) || call.describe?.destructive) return false;
   const { action, resource } = actionAndResource(call);
   const { cwd, platform, instructionFiles = [] } = ctx;
   if (cwd !== undefined && platform !== undefined) {
@@ -290,7 +350,9 @@ const allow = (step: "explicit" | "saved" | "session" | "builtin"): Verdict => (
 const deny = (reason: string): Verdict => ({ kind: "deny", reason });
 
 /** Evaluates the decision order of PLAN.md "Izin" (first match wins) and says which step decided. */
-export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
+export function decide(original: ToolCallInfo, context: PolicyContext): Decision {
+  const { call, ctx } = judge(original, context);
+  const wrapper = call === original ? undefined : original.name;
   const { action, resource } = actionAndResource(call);
   const irreversible = ctx.irreversibleTools.has(call.name);
   const match: MatchContext = { cwd: ctx.cwd, platform: ctx.platform };
@@ -332,7 +394,7 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
             ? "edit"
             : action === "bash"
               ? "command"
-              : call.name.startsWith("mcp__") || call.name === "mcp_call"
+              : isMcpTool(call.name)
                 ? "mcp"
                 : undefined;
       if (groupOf && !cm.groups.includes(groupOf)) {
@@ -350,15 +412,14 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
     }
   }
 
-  // 2 and 3 (config part). Deny rules first; then the last matching allow/ask rule.
-  const configVerdict = resolveConfigRules(
-    ctx.rules,
-    action,
-    resource,
-    match,
-    irreversible ? call.name : undefined,
-    call.name,
-  );
+  // 2 and 3 (config part). Deny rules first; then the last matching allow/ask rule. Removing a file takes
+  // an allow rule that names the tool itself (a rule for edits does not), and a deny on a wrapper holds.
+  const rules = call.describe?.destructive ? ctx.rules.filter((r) => r.effect !== "allow" || r.action === call.name) : ctx.rules;
+  const wrapperDenied = wrapper
+    ? resolveConfigRules(ctx.rules.filter((r) => r.effect === "deny"), action, resource, match, undefined, wrapper)
+    : undefined;
+  const configVerdict =
+    wrapperDenied ?? resolveConfigRules(rules, action, resource, match, irreversible ? call.name : undefined, call.name);
   if (configVerdict) {
     const { effect, rule } = configVerdict;
     const verdict: Verdict =
@@ -415,6 +476,7 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
     mode === "auto-edit" &&
     WRITE_ACTIONS.has(action) &&
     !irreversible &&
+    !call.describe?.destructive &&
     !protectedWrite &&
     !targetIsSecret(resource, ctx.cwd, ctx.platform) &&
     isInsideCwd(resource, ctx.cwd, ctx.platform)
@@ -441,18 +503,22 @@ export function decide(call: ToolCallInfo, ctx: PolicyContext): Decision {
 }
 
 export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
-  // Multi-resource calls (e.g. `apply_patch`): evaluate every target and keep the strictest verdict.
-  if (call.resources && call.resources.length > 0) {
-    let strictest: Verdict = { kind: "allow", step: "builtin" };
-    for (const res of call.resources) {
-      const v = decide({ ...call, describe: res, resources: undefined }, ctx).verdict;
-      if (v.kind === "deny") return v;
-      if (v.kind === "ask") strictest = v;
-      else if (strictest.kind === "allow" && v.step !== "builtin") strictest = v;
-    }
-    return strictest;
+  const targets = targetsOf(call);
+  if (!targets) return decide(call, ctx).verdict;
+  // Every target of a multi-file call is judged, and the strictest answer is the call's.
+  const verdicts = targets.map((t) => decide(t, ctx).verdict);
+  const denied = verdicts.find((v) => v.kind === "deny");
+  if (denied) return denied;
+  const asks = verdicts.filter((v) => v.kind === "ask");
+  if (asks.length > 0) {
+    const reason = (asks.find((v) => v.reason === AGENT_CONFIG_REASON) ?? asks.find((v) => v.reason !== undefined))?.reason;
+    return {
+      kind: "ask",
+      ...(asks.some((v) => v.byRule) ? { byRule: true as const } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    };
   }
-  return decide(call, ctx).verdict;
+  return verdicts.find((v) => v.kind === "allow" && v.step !== "builtin") ?? verdicts[0]!;
 }
 
 export interface Explanation extends Decision {
@@ -471,14 +537,15 @@ function howToAllow(call: ToolCallInfo, ctx: PolicyContext, decision: Decision):
     return `remove the ${decision.rule.effect} rule "${decision.rule.action} ${decision.rule.resource}"`;
   }
   const { action, resource } = actionAndResource(call);
+  const { name } = judge(call, ctx).call;
   const allowed = (next: PolicyContext): boolean => evaluate(call, next).kind === "allow";
   const prefix = action === "bash" && !isCompound(resource) ? extractPrefix(resource)?.join(" ") : undefined;
-  const flag = action === "bash" ? prefix : call.name;
+  const flag = action === "bash" ? prefix : name;
   if (flag !== undefined && allowed({ ...ctx, allow: [...ctx.allow, flag] })) return `--allow ${JSON.stringify(flag)}`;
   // A compound command only matches a rule whose resource is exactly `*`.
   const resources = action === "bash" && isCompound(resource) ? ["*"] : [resource || "*", "*"];
   for (const r of resources) {
-    const rule: Rule = { action: action === "bash" ? action : call.name, resource: r, effect: "allow" };
+    const rule: Rule = { action: action === "bash" ? action : name, resource: r, effect: "allow" };
     if (allowed({ ...ctx, rules: [...ctx.rules, rule] })) return ruleText(rule);
   }
   return undefined;
@@ -498,9 +565,15 @@ export function explain(call: ToolCallInfo, ctx: PolicyContext): Explanation {
  * (its only asks are for paths outside cwd, and a saved rule would open every path).
  */
 export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule | null {
+  const targets = targetsOf(call);
+  if (targets) {
+    // Offered only when one rule covers every file of the patch.
+    const rules = targets.map((t) => savedRuleFor(t, ctx));
+    return rules.every((r) => r !== null) ? rules[0]! : null;
+  }
   const { action, resource } = actionAndResource(call);
   if (ctx.irreversibleTools.has(call.name)) return null;
-  if (isGuardedSkillCall(call)) return null; // never offered: a delete is confirmed every time
+  if (isGuardedSkillCall(call) || call.describe?.destructive) return null; // never offered: a delete is confirmed every time
   if (guardedWrite(call, ctx) !== undefined) return null; // nor for `.git`, Karsa's data folder or agent config
   if (action === "bash" && hasScanFindings(resource)) return null; // never offered for scanned shapes
   if (action === "bash") {
@@ -511,12 +584,15 @@ export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule 
     return prefix ? { kind: "bash_prefix", prefix: prefix.join(" ") } : null;
   }
   if (action === "read") return null;
+  if (call.name === APPLY_PATCH && targetIsSecret(resource, ctx.cwd, ctx.platform)) return null;
   if (action === "write" || action === "edit") return { kind: "tool_in_cwd", tool: call.name, cwd: ctx.cwd };
   return { kind: "tool", tool: call.name };
 }
 
 /** Does an allowed call put the repo config at risk (a write into `.git/`, `git config`, …)? The gate uses it to set `repoConfigTouched`. */
 export function touchesRepoConfig(call: ToolCallInfo, cwd: string, platform: Platform): boolean {
+  const targets = targetsOf(call);
+  if (targets) return targets.some((t) => touchesRepoConfig(t, cwd, platform));
   const { action, resource } = actionAndResource(call);
   if (WRITE_ACTIONS.has(action)) return isProtectedTarget(resource, cwd, platform);
   if (action !== "bash") return false;

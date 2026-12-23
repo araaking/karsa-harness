@@ -4,13 +4,15 @@ import { Type } from "@sinclair/typebox";
 import { atomicWriteFile, decodeUtf8Strict, withPathLock } from "../core/fs-safe";
 import { hashContent, type FileStateStore } from "../core/file-state";
 import type { Tool, ToolDescription, ToolPreview, ToolResult } from "../core/types";
-import { buildUnifiedDiff } from "./unified-diff";
+import { buildPatchDiff } from "./unified-diff";
 import { errnoCode, errorMessage } from "../shared/errors";
 import {
   capDiffText,
+  diffSide,
   errorResult,
   fileStateProblem,
   looksBinary,
+  MAX_DIFF_BYTES,
   recordOwnWrite,
   resolvePath,
   StaleFileError,
@@ -42,23 +44,28 @@ export function createWriteTool(options: { cwd: string; fileState?: FileStateSto
       const { shown, detail } = summaryPath(resource);
       return { action: "write", resource, summary: `Write ${bytes} bytes to ${shown}`, ...(detail ? { detail } : {}) };
     },
-    async preview(params): Promise<ToolPreview | undefined> {
+    async preview(params, _signal, redact): Promise<ToolPreview | undefined> {
       const v = validate("write", schema, params);
       if (!v.ok) return undefined;
       const abs = resolvePath(options.cwd, v.value.path);
-      let oldText = "";
+      // Whatever the old side is (large, binary, unreadable as text), the new content is always shown.
+      let old: { text: string; note?: string } = { text: "" };
+      let created = false;
       try {
         const s = await stat(abs);
-        if (s.isDirectory() || s.size > 256 * 1024) return undefined;
-        const buf = await readFile(abs);
-        if (looksBinary(buf)) return undefined;
-        const dec = decodeUtf8Strict(buf);
-        if (!dec.ok) return undefined;
-        oldText = (dec.bom ? "\uFEFF" : "") + dec.text;
+        if (s.isDirectory()) return undefined;
+        old =
+          s.size > MAX_DIFF_BYTES
+            ? { text: "", note: `(the current file, ${s.size} bytes, is too large to compare)` }
+            : diffSide(await readFile(abs));
       } catch (e) {
         if (errnoCode(e) !== "ENOENT") return undefined;
+        created = true;
       }
-      const d = buildUnifiedDiff(abs, oldText, v.value.content, { maxLines: options.diffPreviewLines ?? 200 });
+      const d = buildPatchDiff([{ label: abs, oldText: old.text, newText: v.value.content, created, note: old.note }], {
+        maxLines: options.diffPreviewLines,
+        redact,
+      });
       return { diff: d.diff, files: [abs], truncated: d.truncated };
     },
     async execute(_id, params): Promise<ToolResult> {

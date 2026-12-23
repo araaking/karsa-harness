@@ -20,7 +20,12 @@ export interface ToolCallInfo {
   describe?: ToolDescription;
   /** Optional multi-target descriptions (e.g. `apply_patch`); policy evaluates every target. */
   resources?: ToolDescription[];
-  /** Optional preview callback run by the gate ONLY when the policy verdict is `ask`. */
+  /**
+   * Set when the model reply this call came from holds several calls (compared by identity): a reject
+   * note applies to the calls of one such batch only.
+   */
+  batch?: object;
+  /** Optional preview callback run by the gate ONLY when the policy verdict is `ask`; secrets are masked. */
   preview?: (signal?: AbortSignal) => Promise<{ diff: string; files: string[]; truncated: boolean } | undefined>;
 }
 

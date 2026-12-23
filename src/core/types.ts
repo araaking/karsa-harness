@@ -23,6 +23,13 @@ export interface ToolDescription {
   summary: string;
   /** The complete text of what will run or change, when `summary` does not show all of it. */
   detail?: string;
+  /** Removes something (a patch that deletes a file): only an explicit answer or rule for it allows it. */
+  destructive?: boolean;
+  /**
+   * Set by a wrapper tool (`mcp_call`): the tool this call really runs. Permissions judge the call as
+   * that tool: its name, its arguments and its flags.
+   */
+  delegate?: { name: string; args: unknown; irreversible?: boolean; readOnly?: boolean };
 }
 
 /** Diff/summary preview computed without touching disk, attached to permission prompts (F1-01). */
@@ -47,8 +54,11 @@ export interface Tool {
   describe?(params: unknown): ToolDescription;
   /** Optional multi-target resources (e.g. `apply_patch`), each evaluated by permission policy. */
   resources?(params: unknown): ToolDescription[];
-  /** Optional side-effect-free preview shown when the gate must ask the user. */
-  preview?(params: unknown, signal?: AbortSignal): Promise<ToolPreview | undefined>;
+  /**
+   * Optional side-effect-free preview shown when the gate must ask the user. `redact` masks the session's
+   * secrets; apply it to the file text before any line is cut.
+   */
+  preview?(params: unknown, signal?: AbortSignal, redact?: (text: string) => string): Promise<ToolPreview | undefined>;
   /** Concurrency hint for barrier scheduling (`safe` mode). Default: `"shared"` iff `readOnly`. */
   concurrency?(params: unknown): "shared" | "exclusive";
   /** Cannot be undone; permission policy treats it more strictly. */

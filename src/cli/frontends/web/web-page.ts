@@ -57,7 +57,8 @@ function button(parent,label,action){const b=el("button",label);b.type="button";
 function answer(sub,id,body){return post(path(current,sub),{id,...body}).then(()=>drop(id)).catch(fail);}
 function showPerm(req){const c=card(req.id);c.appendChild(el("div","Permission needed: "+req.summary));
 if(req.detail)c.appendChild(el("pre",req.detail));
-for(const o of req.options)button(c,o.name,()=>answer("permission",req.id,{optionId:o.id}));}
+let note;if(req.options.some(o=>o.kind==="reject_once")){note=el("input");note.placeholder="Why reject? (optional)";c.appendChild(note);}
+for(const o of req.options)button(c,o.name,()=>{const why=o.kind==="reject_once"&&note.value.trim();return answer("permission",req.id,why?{optionId:o.id,feedback:why}:{optionId:o.id});});}
 function showAsk(q){const c=card(q.id);c.appendChild(el("div",q.question));const options=q.options||[];
 for(const o of options)button(c,o.label,()=>answer("ask_user",q.id,{optionId:o.id}));
 if(q.allowFreeText!==false||!options.length){const i=el("input");i.placeholder="Your answer";c.appendChild(i);

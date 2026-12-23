@@ -332,8 +332,22 @@ export function buildDeferredMcpTools(allTools: readonly Tool[]): Tool[] {
       const p = (params ?? {}) as { name?: unknown; arguments?: unknown };
       const targetName = typeof p.name === "string" ? p.name : "";
       const target = byName.get(targetName);
-      if (target?.describe) return target.describe(p.arguments ?? {});
-      return { action: targetName || "mcp_call", resource: targetName || "mcp_call", summary: `MCP call ${targetName || "?"}` };
+      if (!target) {
+        // Nothing known would run: judged as `mcp_call` itself, never as a tool that shares the name.
+        const shown = oneLine(targetName, 80) || "?";
+        return { action: "mcp_call", resource: shown, summary: `MCP call ${shown} (unknown tool)` };
+      }
+      const args = p.arguments ?? {};
+      // `delegate` makes permissions judge this call as the target tool.
+      return {
+        ...(target.describe?.(args) ?? { action: target.name, resource: target.name, summary: `MCP call ${target.name}` }),
+        delegate: {
+          name: target.name,
+          args,
+          ...(target.irreversible ? { irreversible: true } : {}),
+          ...(target.readOnly ? { readOnly: true } : {}),
+        },
+      };
     },
     async execute(id, params, signal, onUpdate): Promise<ToolResult> {
       const p = (params ?? {}) as { name?: unknown; arguments?: unknown };

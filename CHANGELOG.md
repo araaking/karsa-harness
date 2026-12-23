@@ -16,6 +16,29 @@ entries are keyed by commit until the first release.
   deadline (60 s, search 30 s), not only an idle timeout.
 - **A redirect to another host is no longer followed**, so it cannot reach a host nobody was asked about.
 - **The search key (`web.api_key_env`) no longer reaches `bash`** and other child processes.
+### Added — diff preview, reject with a note, `apply_patch` and anchored edits (F1-01, F1-02, F2-13)
+
+- **Permission questions for `edit`, `write` and `apply_patch` carry a diff** (`[permissions] diff_preview`,
+  default on; `diff_preview_lines`, default 200). Every hunk is shown within one budget, omissions are
+  counted, secrets are masked by the session's redactor, and large or binary old files still show the new
+  content.
+- **Reject with a note** (terminal, Telegram, web). The note goes to the model and answers the other calls of
+  the same reply only.
+- **`apply_patch` and anchored edits**, both off by default (`[edit] patch_models = []`, `anchors = false`)
+  until an eval shows they help. Every target of a patch is judged and listed; a delete is never approved by
+  `auto-edit`, a saved answer, a session grant or an `edit` rule; an anchored edit replaces exactly the tagged
+  lines.
+
+### Fixed — permissions (Phase 1/2 review: findings 1, 2, 18, 23, 30)
+
+- After one reject with a note, every later question of the session was denied.
+- The diff preview showed one cut hunk, which could hide added lines; anchored edits and files over 256 KB
+  had none.
+- `apply_patch` judged and listed only its first file, so a `.git/config` or delete further down slipped
+  through.
+- With deferred MCP tools, "always allow" on one tool allowed every tool through `mcp_call`, destructive ones
+  included. `mcp_call` is now judged as its target (old `mcp_call` answers no longer match).
+- A custom mode without the `mcp` group still allowed `mcp_resource_read`.
 
 ### Fixed — Telegram replies, commands and timeouts (F0-08: BUG-52, BUG-58, IMP-06)
 

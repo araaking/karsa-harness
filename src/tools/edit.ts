@@ -40,12 +40,21 @@ const schema = Type.Object({
   replaceAll: Type.Optional(
     Type.Boolean({ description: "Replace every occurrence (exact, line-ending or typographic matches only) instead of requiring one." }),
   ),
-  startAnchor: Type.Optional(Type.String({ description: "Optional anchored start line tag (`<line>#<hash>`) when [edit] anchors is enabled." })),
-  endAnchor: Type.Optional(Type.String({ description: "Optional anchored end line tag (`<line>#<hash>`) when [edit] anchors is enabled." })),
 });
 
+const anchoredSchema = Type.Object({
+  ...schema.properties,
+  startAnchor: Type.Optional(
+    Type.String({ description: "Instead of oldText: the `<line>#<hash>` tag `read` shows on the first line to replace." }),
+  ),
+  endAnchor: Type.Optional(Type.String({ description: "Tag of the last line to replace (default: startAnchor)." })),
+});
+
+const ANCHOR_HELP =
+  " Or pass startAnchor (and endAnchor for a range), the `<line>#<hash>` tags `read` shows, with newText: exactly those lines are replaced (empty newText removes them).";
+
 export function lineAnchor(lineNum: number, lineText: string): string {
-  const hash = createHash("sha1").update(lineText.replace(/\r$/, "")).digest("hex").slice(0, 4);
+  const hash = createHash("sha1").update(lineText.replace(/^\uFEFF/, "").replace(/\r$/, "")).digest("hex").slice(0, 4);
   return `${lineNum}#${hash}`;
 }
 
@@ -112,12 +121,185 @@ interface Range {
   pair: number;
 }
 
+/** How the file ends its lines: the majority, and what a text replacing a given region takes. */
+function lineEndings(content: string) {
+  const crlfCount = (content.match(/\r\n/g) ?? []).length;
+  const lfOnlyCount = (content.match(/(?<!\r)\n/g) ?? []).length;
+  const crlf = crlfCount > lfOnlyCount;
+  /**
+   * Whether text replacing content[start, end) is written with CRLF: the region's own endings win, a
+   * single-line region takes the ending of the line it sits on, and only an undecided case (a tie, or
+   * a last line without an ending) falls back to the file majority. So an LF-only region inside a
+   * CRLF-majority file keeps LF instead of gaining CRLF.
+   */
+  const crlfAt = (start: number, end: number): boolean => {
+    const region = content.slice(start, end);
+    const c = (region.match(/\r\n/g) ?? []).length;
+    const l = (region.match(/(?<!\r)\n/g) ?? []).length;
+    if (c + l > 0) return c === l ? crlf : c > l;
+    const nl = content.indexOf("\n", end);
+    if (nl !== -1) return nl > 0 && content[nl - 1] === "\r";
+    return crlf;
+  };
+  const fromLFAt = (s: string, start: number, end: number) => (crlfAt(start, end) ? s.replace(/\n/g, "\r\n") : s);
+  return { crlf, fromLFAt };
+}
+
+type Planned = { ok: true; updated: string; sorted: Range[] } | { ok: false; result: ToolResult };
+
+const refused = (text: string, details?: unknown): Planned => ({ ok: false, result: errorResult(text, details) });
+
+/** Applies non-overlapping ranges of the original content; refuses a newly written redaction marker. */
+function spliceRanges(abs: string, content: string, ranges: Range[]): Planned {
+  const sorted = [...ranges].sort((a, b) => a.start - b.start);
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i]!.start < sorted[i - 1]!.end) {
+      return refused(`Edits overlap in ${abs} (edit at character ${sorted[i]!.start}); nothing was written.`);
+    }
+  }
+  let updated = content;
+  for (const r of [...sorted].reverse()) {
+    updated = updated.slice(0, r.start) + r.diffNew + updated.slice(r.end);
+  }
+  if (countRedactedMarkers(updated) > countRedactedMarkers(content)) {
+    return refused(`Refused to write a new [REDACTED:...] placeholder into ${abs}; provide the real content instead.`);
+  }
+  return { ok: true, updated, sorted };
+}
+
+/** The new content of an oldText/newText edit, without writing: `execute` and `preview` both use it. */
+function planEdit(abs: string, content: string, bom: boolean, pairs: EditPair[], isMulti: boolean, replaceAll: boolean): Planned {
+  const { fromLFAt } = lineEndings(content);
+  const stripBom = (p: EditPair): EditPair =>
+    bom
+      ? {
+          oldText: p.oldText.startsWith("\uFEFF") ? p.oldText.slice(1) : p.oldText,
+          newText: p.newText.startsWith("\uFEFF") ? p.newText.slice(1) : p.newText,
+        }
+      : p;
+
+  // Every pair is matched against the ORIGINAL content; offsets are original offsets, so the lines
+  // that are not edited keep their bytes (mixed line endings included).
+  const cleanPairs = pairs.map(stripBom);
+  const ranges: Range[] = [];
+  for (const [i, pair] of cleanPairs.entries()) {
+    const prefix = isMulti ? `Edit ${i + 1}: ` : "";
+    const suffix = isMulti ? " Nothing was written." : "";
+    const results = matchEdit(content, pair.oldText, { replaceAll });
+    const first = results[0]!;
+    if (!first.ok) {
+      if (first.reason === "not_found") {
+        return refused(
+          `${prefix}oldText was not found in ${abs} (0 matches; tried exact, line-ending, typographic, trailing-whitespace and indent-insensitive matching). Check wording and whitespace.${suffix}`,
+          {
+            matches: 0,
+            ...(isMulti ? { editIndex: i } : {}),
+            reason: "not_found",
+            ...(first.hint !== undefined ? { hint: first.hint, hintLines: first.hintLines } : {}),
+          },
+        );
+      }
+      const n = first.lines.length;
+      const where = `lines ${lineList(first.lines)}`;
+      const msg =
+        first.tier === "exact"
+          ? `${prefix}oldText matches ${n} places in ${abs} (${where}); it must match exactly once. Add surrounding context to make it unique, or pass replaceAll.${suffix}`
+          : first.tier === "lf" || first.tier === "typographic"
+            ? `${prefix}oldText matches ${n} places in ${abs} (${where}; ignoring ${first.tier === "lf" ? "line-ending" : "typographic"} differences); it must match exactly once. Add surrounding context to make it unique, or pass replaceAll.${suffix}`
+            : `${prefix}oldText was not found exactly in ${abs}, and the ${TIER_LABEL[first.tier]} search found ${n} candidates (${where}); it must match exactly once. Add surrounding context to make it unique.${suffix}`;
+      return refused(msg, { matches: n, ...(isMulti ? { editIndex: i } : {}), reason: "ambiguous", lines: first.lines });
+    }
+    for (const m of results) {
+      if (!m.ok) continue;
+      ranges.push({
+        start: m.start,
+        end: m.end,
+        tier: m.tier,
+        startLine: m.startLine,
+        diffOld: content.slice(m.start, m.end),
+        diffNew: fromLFAt(replacementFor(pair.newText, m), m.start, m.end),
+        pair: i,
+      });
+    }
+  }
+  return spliceRanges(abs, content, ranges);
+}
+
+interface Anchored {
+  startLine: number;
+  endLine: number;
+  startTag: string;
+  endTag: string;
+  newText: string;
+}
+
+/** The anchored form of the arguments: `undefined` when no anchor was given. */
+function anchorsOf(v: {
+  oldText?: string;
+  newText?: string;
+  edits?: EditPair[];
+  replaceAll?: boolean;
+  startAnchor?: string;
+  endAnchor?: string;
+}): Anchored | { error: string } | undefined {
+  if (v.startAnchor === undefined && v.endAnchor === undefined) return undefined;
+  if (v.startAnchor === undefined) return { error: "Invalid parameters for edit: endAnchor needs startAnchor." };
+  if (v.oldText !== undefined || v.edits !== undefined || v.replaceAll === true) {
+    return { error: "Invalid parameters for edit: give either anchors or oldText/edits/replaceAll, not both." };
+  }
+  if (v.newText === undefined) return { error: "Invalid parameters for edit: anchors need newText." };
+  const startTag = v.startAnchor.trim().toLowerCase();
+  const endTag = (v.endAnchor ?? v.startAnchor).trim().toLowerCase();
+  const start = /^(\d+)#[0-9a-f]{4}$/.exec(startTag);
+  const end = /^(\d+)#[0-9a-f]{4}$/.exec(endTag);
+  if (!start || !end) return { error: "Invalid anchor format; expected `<line>#<4-hex>`." };
+  const startLine = Number(start[1]);
+  const endLine = Number(end[1]);
+  if (startLine < 1 || endLine < startLine) return { error: "Invalid anchor line range." };
+  return { startLine, endLine, startTag, endTag, newText: v.newText };
+}
+
+/**
+ * The new content of an anchored edit: exactly the tagged lines are replaced, by their position, so
+ * an equal line or block elsewhere in the file does not matter.
+ */
+function planAnchored(abs: string, content: string, a: Anchored): Planned {
+  const lines = content.split("\n");
+  const total = content === "" ? 0 : content.endsWith("\n") ? lines.length - 1 : lines.length;
+  if (a.endLine > total) return refused(`Anchor end line ${a.endLine} is beyond EOF (${total}).`);
+  if (lineAnchor(a.startLine, lines[a.startLine - 1]!) !== a.startTag) {
+    return refused(`Stale startAnchor ${a.startTag}; re-read the file.`);
+  }
+  if (lineAnchor(a.endLine, lines[a.endLine - 1]!) !== a.endTag) {
+    return refused(`Stale endAnchor ${a.endTag}; re-read the file.`);
+  }
+  const lengthOf = (from: number, to: number): number => lines.slice(from, to).reduce((n, l) => n + l.length + 1, 0);
+  let start = lengthOf(0, a.startLine - 1);
+  const lastStart = start + lengthOf(a.startLine - 1, a.endLine - 1);
+  const last = lines[a.endLine - 1]!;
+  let end = lastStart + last.length - (last.endsWith("\r") ? 1 : 0);
+  let diffNew = "";
+  if (a.newText === "") {
+    // The lines go with their endings; a last line without one takes the ending before it.
+    end = lastStart + last.length + 1;
+    if (end > content.length) {
+      end = content.length;
+      if (start > 0) start -= content[start - 2] === "\r" ? 2 : 1;
+    }
+  } else {
+    diffNew = lineEndings(content).fromLFAt(toLF(a.newText).replace(/\n$/, ""), start, end);
+  }
+  const diffOld = content.slice(start, end);
+  if (diffOld === diffNew) return refused("newText equals the anchored lines; nothing to change.");
+  return spliceRanges(abs, content, [{ start, end, tier: "exact", startLine: a.startLine, diffOld, diffNew, pair: 0 }]);
+}
+
 /** The read-modify-write of one edit; callers hold the path lock so parallel edits to a file both land. */
 async function applyEdit(
   abs: string,
-  pairs: EditPair[],
+  plan: (content: string, bom: boolean) => Planned,
   isMulti: boolean,
-  replaceAll: boolean,
+  pairCount: number,
   fileState: FileStateStore | undefined,
 ): Promise<ToolResult> {
   let raw: Buffer;
@@ -149,90 +331,10 @@ async function applyEdit(
   const content = decoded.text;
   const bom = decoded.bom;
 
-  const crlfCount = (content.match(/\r\n/g) ?? []).length;
-  const lfOnlyCount = (content.match(/(?<!\r)\n/g) ?? []).length;
-  const crlf = crlfCount > lfOnlyCount;
-  /**
-   * Whether text replacing content[start, end) is written with CRLF: the region's own endings win, a
-   * single-line region takes the ending of the line it sits on, and only an undecided case (a tie, or
-   * a last line without an ending) falls back to the file majority. So an LF-only region inside a
-   * CRLF-majority file keeps LF instead of gaining CRLF.
-   */
-  const crlfAt = (start: number, end: number): boolean => {
-    const region = content.slice(start, end);
-    const c = (region.match(/\r\n/g) ?? []).length;
-    const l = (region.match(/(?<!\r)\n/g) ?? []).length;
-    if (c + l > 0) return c === l ? crlf : c > l;
-    const nl = content.indexOf("\n", end);
-    if (nl !== -1) return nl > 0 && content[nl - 1] === "\r";
-    return crlf;
-  };
-  const fromLFAt = (s: string, start: number, end: number) => (crlfAt(start, end) ? s.replace(/\n/g, "\r\n") : s);
-  const stripBom = (p: EditPair): EditPair =>
-    bom
-      ? {
-          oldText: p.oldText.startsWith("\uFEFF") ? p.oldText.slice(1) : p.oldText,
-          newText: p.newText.startsWith("\uFEFF") ? p.newText.slice(1) : p.newText,
-        }
-      : p;
-
-  // Every pair is matched against the ORIGINAL content; offsets are original offsets, so the lines
-  // that are not edited keep their bytes (mixed line endings included).
-  const cleanPairs = pairs.map(stripBom);
-  const ranges: Range[] = [];
-  for (const [i, pair] of cleanPairs.entries()) {
-    const prefix = isMulti ? `Edit ${i + 1}: ` : "";
-    const suffix = isMulti ? " Nothing was written." : "";
-    const results = matchEdit(content, pair.oldText, { replaceAll });
-    const first = results[0]!;
-    if (!first.ok) {
-      if (first.reason === "not_found") {
-        return errorResult(
-          `${prefix}oldText was not found in ${abs} (0 matches; tried exact, line-ending, typographic, trailing-whitespace and indent-insensitive matching). Check wording and whitespace.${suffix}`,
-          {
-            matches: 0,
-            ...(isMulti ? { editIndex: i } : {}),
-            reason: "not_found",
-            ...(first.hint !== undefined ? { hint: first.hint, hintLines: first.hintLines } : {}),
-          },
-        );
-      }
-      const n = first.lines.length;
-      const where = `lines ${lineList(first.lines)}`;
-      const msg =
-        first.tier === "exact"
-          ? `${prefix}oldText matches ${n} places in ${abs} (${where}); it must match exactly once. Add surrounding context to make it unique, or pass replaceAll.${suffix}`
-          : first.tier === "lf" || first.tier === "typographic"
-            ? `${prefix}oldText matches ${n} places in ${abs} (${where}; ignoring ${first.tier === "lf" ? "line-ending" : "typographic"} differences); it must match exactly once. Add surrounding context to make it unique, or pass replaceAll.${suffix}`
-            : `${prefix}oldText was not found exactly in ${abs}, and the ${TIER_LABEL[first.tier]} search found ${n} candidates (${where}); it must match exactly once. Add surrounding context to make it unique.${suffix}`;
-      return errorResult(msg, { matches: n, ...(isMulti ? { editIndex: i } : {}), reason: "ambiguous", lines: first.lines });
-    }
-    for (const m of results) {
-      if (!m.ok) continue;
-      ranges.push({
-        start: m.start,
-        end: m.end,
-        tier: m.tier,
-        startLine: m.startLine,
-        diffOld: content.slice(m.start, m.end),
-        diffNew: fromLFAt(replacementFor(pair.newText, m), m.start, m.end),
-        pair: i,
-      });
-    }
-  }
-  const sorted = [...ranges].sort((a, b) => a.start - b.start);
-  for (let i = 1; i < sorted.length; i++) {
-    if (sorted[i]!.start < sorted[i - 1]!.end) {
-      return errorResult(`Edits overlap in ${abs} (edit at character ${sorted[i]!.start}); nothing was written.`);
-    }
-  }
-  let updated = content;
-  for (const r of [...sorted].reverse()) {
-    updated = updated.slice(0, r.start) + r.diffNew + updated.slice(r.end);
-  }
-  if (countRedactedMarkers(updated) > countRedactedMarkers(content)) {
-    return errorResult(`Refused to write a new [REDACTED:...] placeholder into ${abs}; provide the real content instead.`);
-  }
+  const { crlf } = lineEndings(content);
+  const planned = plan(content, bom);
+  if (!planned.ok) return planned.result;
+  const { updated, sorted } = planned;
   const finalText = (bom ? "\uFEFF" : "") + updated;
   try {
     await atomicWriteFile(abs, finalText, fileState ? { beforeRename: staleGuard(abs, fileState, "edit") } : {});
@@ -289,10 +391,10 @@ async function applyEdit(
     });
   }
   return textResult(
-    `Edited ${abs}: applied ${cleanPairs.length} replacements${sorted.length > cleanPairs.length ? ` (${sorted.length} occurrences)` : ""}${tierNote(sorted.map((r) => r.tier))}. Nothing else changed.\n${snippet}`,
+    `Edited ${abs}: applied ${pairCount} replacements${sorted.length > pairCount ? ` (${sorted.length} occurrences)` : ""}${tierNote(sorted.map((r) => r.tier))}. Nothing else changed.\n${snippet}`,
     {
       path: abs,
-      editsApplied: cleanPairs.length,
+      editsApplied: pairCount,
       applied,
       lineEnding: crlf ? "crlf" : "lf",
       ...(anyIndent ? { fuzzy: "indent" as const } : {}),
@@ -317,15 +419,20 @@ function withFailureHelp(r: ToolResult, failures: number): ToolResult {
 
 export function createEditTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number; anchors?: boolean }): Tool {
   const failures = new Map<string, number>();
+  const parameters = options.anchors ? anchoredSchema : schema;
+  // Without anchors the schema has no anchor fields, and whatever is sent for them is ignored.
+  const parse = (params: unknown) => validate("edit", parameters as typeof anchoredSchema, params);
+  const anchored = (v: Parameters<typeof anchorsOf>[0]) => (options.anchors ? anchorsOf(v) : undefined);
   return {
     name: "edit",
     description:
       "Replace text in a file. oldText must match exactly once; if not found it is retried, strictest first, ignoring line endings, " +
       "curly quotes/dashes, trailing whitespace, then indentation (the first tier that hits decides; several hits are an error). " +
-      "replaceAll replaces every exact occurrence. Or pass edits[] for several all-or-nothing replacements matched against the original file. Line endings are preserved.",
-    parameters: schema,
+      "replaceAll replaces every exact occurrence. Or pass edits[] for several all-or-nothing replacements matched against the original file. Line endings are preserved." +
+      (options.anchors ? ANCHOR_HELP : ""),
+    parameters,
     describe(params): ToolDescription {
-      const v = validate("edit", schema, params);
+      const v = parse(params);
       const raw = v.ok ? v.value.path : String((params as { path?: unknown } | null)?.path ?? "");
       const resource = v.ok ? resolvePath(options.cwd, raw) : raw;
       const n = v.ok && v.value.edits ? v.value.edits.length : 1;
@@ -337,11 +444,9 @@ export function createEditTool(options: { cwd: string; fileState?: FileStateStor
         ...(detail ? { detail } : {}),
       };
     },
-    async preview(params): Promise<ToolPreview | undefined> {
-      const v = validate("edit", schema, params);
+    async preview(params, _signal, redact): Promise<ToolPreview | undefined> {
+      const v = parse(params);
       if (!v.ok) return undefined;
-      const checked = validatePairs(v.value);
-      if (!checked.ok) return undefined;
       const abs = resolvePath(options.cwd, v.value.path);
       let raw: Buffer;
       try {
@@ -354,65 +459,31 @@ export function createEditTool(options: { cwd: string; fileState?: FileStateStor
       if (looksBinary(raw)) return undefined;
       const dec = decodeUtf8Strict(raw);
       if (!dec.ok) return undefined;
-      const content = dec.text;
-      const ranges: { start: number; end: number; rep: string }[] = [];
-      for (const pair of checked.pairs) {
-        if (pair.oldText === "") return undefined;
-        const results = matchEdit(content, pair.oldText, { replaceAll: v.value.replaceAll === true });
-        if (!results[0]?.ok) return undefined;
-        for (const m of results) {
-          if (m.ok) ranges.push({ start: m.start, end: m.end, rep: replacementFor(pair.newText, m) });
-        }
+      // The same computation as `execute`, so what is approved is what gets written; an edit that
+      // will be refused has no preview.
+      const anchor = anchored(v.value);
+      let planned: Planned;
+      if (anchor) {
+        if ("error" in anchor) return undefined;
+        planned = planAnchored(abs, dec.text, anchor);
+      } else {
+        const checked = validatePairs(v.value);
+        if (!checked.ok || checked.pairs.some((p) => p.oldText === "")) return undefined;
+        planned = planEdit(abs, dec.text, dec.bom, checked.pairs, v.value.edits !== undefined, v.value.replaceAll === true);
       }
-      const sorted = [...ranges].sort((a, b) => a.start - b.start);
-      for (let i = 1; i < sorted.length; i++) if (sorted[i]!.start < sorted[i - 1]!.end) return undefined;
-      let updated = content;
-      for (const r of [...sorted].reverse()) updated = updated.slice(0, r.start) + r.rep + updated.slice(r.end);
-      const d = buildUnifiedDiff(abs, content, updated, { maxLines: options.diffPreviewLines ?? 200 });
+      if (!planned.ok) return undefined;
+      const mark = dec.bom ? "\uFEFF" : "";
+      const d = buildUnifiedDiff(abs, mark + dec.text, mark + planned.updated, { maxLines: options.diffPreviewLines, redact });
       return { diff: d.diff, files: [abs], truncated: d.truncated };
     },
     async execute(_id, params): Promise<ToolResult> {
-      const v = validate("edit", schema, params);
+      const v = parse(params);
       if (!v.ok) return errorResult(v.error);
       const abs = resolvePath(options.cwd, v.value.path);
-      if (options.anchors && v.value.startAnchor && v.value.newText !== undefined) {
-        const mStart = /^(\d+)#([0-9a-f]{4})$/i.exec(v.value.startAnchor.trim());
-        const mEnd = v.value.endAnchor ? /^(\d+)#([0-9a-f]{4})$/i.exec(v.value.endAnchor.trim()) : mStart;
-        if (!mStart || !mEnd) return errorResult("Invalid anchor format; expected `<line>#<4-hex>`.");
-        const startLine = Number(mStart[1]);
-        const endLine = Number(mEnd[1]);
-        if (startLine < 1 || endLine < startLine) return errorResult("Invalid anchor line range.");
-        return withPathLock(abs, async () => {
-          let raw: Buffer;
-          let st;
-          try {
-            st = await stat(abs);
-            raw = await readFile(abs);
-          } catch (e) {
-            return errorResult(`Cannot read ${abs}: ${errorMessage(e)}`);
-          }
-          const dec = decodeUtf8Strict(raw);
-          if (!dec.ok) return errorResult(`${abs} is not valid UTF-8.`);
-          let partlyRead = false;
-          if (options.fileState) {
-            const status = options.fileState.check(abs, { mtimeMs: st.mtimeMs, size: st.size, hash: hashContent(raw) });
-            const problem = fileStateProblem(status, abs, "edit");
-            if (problem) return errorResult(problem, { reason: "file_state", status });
-            partlyRead = status === "partial";
-          }
-          const lines = dec.text.split("\n");
-          if (endLine > lines.length) return errorResult(`Anchor end line ${endLine} is beyond EOF (${lines.length}).`);
-          if (lineAnchor(startLine, lines[startLine - 1]!) !== `${startLine}#${mStart[2]!.toLowerCase()}`) {
-            return errorResult(`Stale startAnchor ${v.value.startAnchor}; re-read the file.`);
-          }
-          if (lineAnchor(endLine, lines[endLine - 1]!) !== `${endLine}#${mEnd[2]!.toLowerCase()}`) {
-            return errorResult(`Stale endAnchor ${v.value.endAnchor ?? v.value.startAnchor}; re-read the file.`);
-          }
-          const oldSlice = lines.slice(startLine - 1, endLine).join("\n");
-          return applyEdit(abs, [{ oldText: oldSlice, newText: v.value.newText! }], false, false, options.fileState).then((res) =>
-            partlyRead ? res : res,
-          );
-        });
+      const anchor = anchored(v.value);
+      if (anchor) {
+        if ("error" in anchor) return errorResult(anchor.error);
+        return withPathLock(abs, () => applyEdit(abs, (content) => planAnchored(abs, content, anchor), false, 1, options.fileState));
       }
       const checked = validatePairs(v.value);
       if (!checked.ok) return errorResult(checked.error);
@@ -424,9 +495,9 @@ export function createEditTool(options: { cwd: string; fileState?: FileStateStor
         }
       }
 
-      const result = await withPathLock(abs, () =>
-        applyEdit(abs, pairs, v.value.edits !== undefined, v.value.replaceAll === true, options.fileState),
-      );
+      const isMulti = v.value.edits !== undefined;
+      const plan = (content: string, bom: boolean) => planEdit(abs, content, bom, pairs, isMulti, v.value.replaceAll === true);
+      const result = await withPathLock(abs, () => applyEdit(abs, plan, isMulti, pairs.length, options.fileState));
       const reason = (result.details as { reason?: string } | undefined)?.reason;
       if (!result.isError) {
         failures.delete(abs);
