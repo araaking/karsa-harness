@@ -865,3 +865,15 @@ Risiko:
 Usulan hulu untuk ingatan (tidak memblokir v0.1):
 - `ingatan doctor --json`, agar Karsa tidak perlu mem-parse teks.
 - Cara membuat file proyek yang hanya berisi `business` (tanpa `agent`), yang akan menghilangkan efek samping pada harness lain.
+
+## Revisi Fase 1–2 audit: loop inti, penjaga, dan pencarian
+
+Status (revisi atas implementasi owner, temuan review #4, #7, #10, #11, #16, #19, #25, #28): F1-03..F1-09, F1-12, F1-14, F1-16, F2-11, F2-14 (ranker dan `history`; `[mcp] deferred` mengikuti temuan #18) dan F2-15 punya test akseptasi. Default yang berlaku: K6 = 0 lanjutan, K7 = stop-gate mati, `history` mati (`[sessions] history_tool`, gate G2), `[search] backend = "builtin"`.
+
+Keputusan yang diambil saat merevisi (supaya reviewer bisa membantahnya):
+
+- **ripgrep hanya pencocok.** Daftar file selalu dari walker bawaan; aturan lewati (rahasia, `.karsa`, `.gitignore`, ukuran, `include`) dan format hasil jadi satu untuk dua backend.
+- **Id bingkai konten tak dipercaya** diturunkan dari sumber+isi (bukan acak), supaya loop guard mengenali hasil yang sama; isi tetap tidak bisa menutup bingkai karena setiap tag dan id di dalamnya dinetralkan.
+- **`max_total_tokens` menghitung semua token**, termasuk baca/tulis cache; biaya diatur `max_cost_usd`.
+- **Reminder stream rule pada jawaban terakhir** disimpan di memori dan ikut prompt berikutnya (tidak menambah turn). Pada `karsa run` sekali jalan reminder itu tidak sampai ke model.
+

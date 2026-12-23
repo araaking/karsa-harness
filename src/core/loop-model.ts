@@ -184,7 +184,9 @@ export async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<Mode
   };
 
   const repetition = env.limits.repetitionGuard === "abort" ? createRepetitionDetector() : undefined;
-  const ruleMatcher = env.streamRules && env.streamRules.length > 0 ? createStreamRuleMatcher(env.streamRules) : undefined;
+  // One matcher per call (its windows), one `fired` set per prompt: a rule interrupts or reminds once.
+  const ruleMatcher =
+    env.streamRules && env.streamRules.length > 0 ? createStreamRuleMatcher(env.streamRules, env.streamRulesFired) : undefined;
   const streamAbort = new AbortController();
   const onParentAbort = (): void => streamAbort.abort();
   env.signal.addEventListener("abort", onParentAbort, { once: true });

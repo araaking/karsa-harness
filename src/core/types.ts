@@ -63,6 +63,8 @@ export interface Tool {
   concurrency?(params: unknown): "shared" | "exclusive";
   /** Cannot be undone; permission policy treats it more strictly. */
   irreversible?: boolean;
+  /** The call spends its time waiting for the user (`ask_user`): it does not count against `maxWallS`. */
+  waitsForUser?: boolean;
   /** Changes nothing (it only reads); used to tell what a background review actually saved. */
   readOnly?: boolean;
   execute(

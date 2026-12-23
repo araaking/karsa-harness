@@ -9,15 +9,13 @@ import {
   type SubagentConfig,
 } from "../../config";
 import {
-  compileStreamRules, createFileSink, createFileStateStore, createSecretRedactor, createStopGateChain,
-  type Agent, type FileSink, type FileStateStore, type Hooks, type Tool,
+  compileStreamRules, createFileSink, createFileStateStore, createSecretRedactor, type Agent, type FileSink, type FileStateStore, type Hooks, type Tool,
 } from "../../core";
 import { costOf } from "../../llm";
 import { startMemory, type MemorySession } from "../../memory";
 import { createNestedInstructionsHook, createPathRules } from "../../prompt";
 import {
-  createApplyPatchTool, createAskUserTool,
-  createTools, createWebFetchTool, createWebSearchTool, todoEntriesFromMessages,
+  createApplyPatchTool, createAskUserTool, createTools, createWebFetchTool, createWebSearchTool,
 } from "../../tools";
 import type { McpTools } from "../../mcp";
 import { pruneSpillOutputs } from "../store/session-retention";
@@ -47,6 +45,7 @@ import { buildReviewKit, resolveReviewLlm } from "./session-review";
 import { buildSubagentRunner } from "./session-subagent";
 import { createHistoryTool, createToolsetBuilder, describeToolCall, resolveFolderTrust } from "./session-toolset";
 import { buildVerifyHooks } from "./session-verify";
+import { buildStopGate } from "./session-stop-gate";
 import { createEditBatches } from "./verify";
 import type { Session, SessionOptions } from "./session-types";
 
@@ -251,13 +250,10 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         )
       : undefined;
     const subagentStatusTools: Tool[] = pool && subagentCfg.background === true ? [createSubagentStatusTool(pool)] : [];
-    const historyTool = createHistoryTool({
-      home,
-      cwd,
-      currentSessionId: sessionId,
-      ...(redactor ? { redactor } : {}),
-      injectionScan: config.security?.injectionScan === "warn",
-    });
+    // Off by default (G2): `[sessions] history_tool = true`.
+    const historyTools = config.sessions?.historyTool === true
+      ? [createHistoryTool({ home, cwd, currentSessionId: sessionId, ...(redactor ? { redactor } : {}), injectionScan: config.security?.injectionScan === "warn" })]
+      : [];
 
     // Both sets of servers connected at once, so a name can only clash now.
     const names = new Set([...takenNames, ...mcpSession.tools.map((t) => t.name)]);
@@ -273,7 +269,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         ...webTools,
         ...patchTools,
         ...subagentStatusTools,
-        historyTool,
+        ...historyTools,
         ...mcpSession.tools,
         ...extraMcpTools,
         ...(opts.askUser ? [createAskUserTool(opts.askUser)] : []),
@@ -389,7 +385,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const nestedInstr = config.instructions.nested
       ? createNestedInstructionsHook({ root: trust.root, cwd, trusted: trust.trusted, files: config.instructions.files, maxChars: config.instructions.maxChars })
       : undefined;
-    const streamRules = compileStreamRules(pathRules.streamRules());
+    const streamRules = compileStreamRules(pathRules.streamRules(), onWarning);
     const spend = createSpendMeter({
       home, sessionId, now: deps.now, onWarning,
       surface: activeSurface,
@@ -410,23 +406,10 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       overSpendCap: (childrenCost) => overCap?.((ledger?.pending() ?? 0) + childrenCost),
       verifyHook, pathRules, batches, compactWith, priceOverrides: overrides, now: deps.now, onPlan: opts.onPlan, onWarning,
     });
-    const stopChecks: ((info: { nudges: number; toolCallsSinceNudge: number }) => Promise<string | undefined>)[] = [];
-    if (config.stopGate?.todos) {
-      stopChecks.push(async () => {
-        const entries = todoEntriesFromMessages(agentRef.agent?.messages ?? []);
-        const open = (entries ?? []).filter((e) => e.status === "pending" || e.status === "in_progress");
-        if (open.length === 0) return undefined;
-        return `[stop-gate: ${open.length} open todo item${open.length === 1 ? "" : "s"} remain; complete them or update todo status before finishing.]`;
-      });
-    }
-    if (userHooks) stopChecks.push(userHooks.stop);
-    const beforeStop = stopChecks.length > 0
-      ? createStopGateChain({
-          maxNudges: config.stopGate?.maxNudges ?? 2,
-          checks: stopChecks,
-          isSkipped: () => planMode,
-        })
-      : undefined;
+    const beforeStop = buildStopGate({
+      config: config.stopGate, messages: () => agentRef.agent?.messages ?? [], verifyFailure: verifyHooks.lastFailure,
+      userStop: userHooks?.stop, isPlanMode: () => planMode,
+    });
     const reviewKitRef: { kit?: ReviewKit } = {};
     let flushIndex = 0;
     const beforeCompaction: Hooks["beforeCompaction"] | undefined =

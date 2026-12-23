@@ -29,6 +29,11 @@ export interface LoopGuard {
   observe(call: { id?: string; name: string; args: unknown }, result: ToolResult): GuardVerdict;
   /** Halves failure counters across prompt boundaries (never hard-stops on the first call of a new prompt). */
   newPrompt(): void;
+  /**
+   * Sets how to tell whether the model can still read an earlier result (see `isElided`). The loop sets
+   * it for every prompt: a guard that outlives one prompt cannot know it when it is created.
+   */
+  bindElided(isElided: NonNullable<LoopGuardOptions["isElided"]>): void;
   /** Forgets everything (a steering message from the user, a compaction). */
   reset(): void;
 }
@@ -146,6 +151,7 @@ interface Candidate {
 
 export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
   const strict = opts.mode === "strict";
+  let isElided = opts.isElided;
   let history: Entry[] = [];
   let streakKey = "";
   let streak = 0;
@@ -295,7 +301,7 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
       // identical-result: the same read call, the same answer, nothing changed in between.
       const seen = resultSeen.get(key);
       // "Use the earlier one" is only honest while the model can still read the earlier one.
-      const gone = text.length >= STUB_MIN_CHARS && seen?.id !== undefined && opts.isElided?.(seen.id) === true;
+      const gone = text.length >= STUB_MIN_CHARS && seen?.id !== undefined && isElided?.(seen.id) === true;
       if (seen !== undefined && seen.hash === hash && !gone) {
         seen.count++;
         if (text.length >= STUB_MIN_CHARS && seen.count >= IDENTICAL_RESULT_WARN) {
@@ -390,5 +396,5 @@ export function createLoopGuard(opts: LoopGuardOptions): LoopGuard {
     return best.verdict;
   };
 
-  return { observe, newPrompt, reset };
+  return { observe, newPrompt, reset, bindElided: (fn) => void (isElided = fn) };
 }

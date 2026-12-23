@@ -1,5 +1,6 @@
 // The loop's guards (turns, cost, context window, wall-clock, total tokens) and the status line.
 
+import type { Usage } from "../llm/types";
 import type { LoopEnv, LoopOutcome } from "./loop-env";
 import { CONTEXT_LIMIT_FRACTION } from "./loop-env";
 import { contextTokens } from "./usage";
@@ -11,10 +12,18 @@ export function activeElapsedMs(env: LoopEnv, startedAt: number): number {
   return Math.max(0, env.now() - startedAt - (env.pausedMs ?? 0));
 }
 
-/** Total input + output tokens consumed during this prompt. */
+/**
+ * Every token of a call: input, output, and what was read from or written to the prompt cache. The
+ * token budget counts them all (a provider reports cached tokens apart from `input`); what they cost is
+ * `max_cost_usd`'s business.
+ */
+export function allTokens(u: Usage): number {
+  return u.input + u.output + u.cacheRead + u.cacheWrite;
+}
+
+/** Tokens consumed during this prompt, by the model calls and whatever was delegated. */
 export function promptTotalTokens(env: LoopEnv): number {
-  const total = env.usage.usage.input + env.usage.usage.output;
-  return Math.max(0, total - (env.promptTokensStart ?? 0));
+  return Math.max(0, allTokens(env.usage.usage) - (env.promptTokensStart ?? 0));
 }
 
 function shouldWrapUp(env: LoopEnv, startedAt: number): string | undefined {

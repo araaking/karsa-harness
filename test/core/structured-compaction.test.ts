@@ -94,6 +94,16 @@ describe("Agent compactNow with an injected summarizer", () => {
     expect(entry.data.via).toBe("deterministic");
   });
 
+  test("an empty summary that was billed falls back to the deterministic one and counts its usage", async () => {
+    const h = await seededAgent(async () => ({ summary: "", usage: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0 } }));
+    const before = h.agent.usage.input;
+    expect(await h.agent.compactNow()).toBe(true);
+    expect(textOfMessage(h.agent.messages[0]!)).toContain("first question");
+    expect(h.agent.usage.input).toBe(before + 100);
+    const entry = entriesOfType(h.sink.entries, "compaction/run")[0] as { data: { via?: string } };
+    expect(entry.data.via).toBe("deterministic");
+  });
+
   test("llmSummary=false never calls the summarizer", async () => {
     let calls = 0;
     const h = await seededAgent(

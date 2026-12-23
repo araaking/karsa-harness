@@ -73,29 +73,20 @@ export async function closeCalls(
   return out;
 }
 
-/**
- * Common bookkeeping for one tool call: log, events, and the matching `tool` message. Whatever
- * `produce` does, the call gets a result: a call without one would make every later request invalid.
- */
-export async function processCall(
-  env: LoopEnv,
-  call: ToolCallContent,
-  produce: () => Promise<ToolResult>,
-): Promise<ToolResult> {
+/** The `tool/call` log entry and the start event: both happen before the call is judged or run. */
+async function announceCall(env: LoopEnv, call: ToolCallContent): Promise<number> {
   const started = env.now();
   await env.log("tool/call", { toolCallId: call.id, name: call.name, args: call.args });
   await env.emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.args });
-  let result: ToolResult;
-  try {
-    result = await produce();
-  } catch (err) {
-    env.internalError(err);
-    result = textResult(`Tool ${call.name} failed: ${errorMessage(err)}`, true);
-  }
+  return started;
+}
+
+/**
+ * Puts a call's result into the history and the log. Both land together, BEFORE anything is awaited by
+ * an event listener, so the log keeps the order of the history. The parallel path calls this in call order.
+ */
+async function storeResult(env: LoopEnv, call: ToolCallContent, result: ToolResult): Promise<ToolMessage> {
   const isError = result.isError === true;
-  // History entry and log entry land together, BEFORE any emit is awaited: with parallel calls a
-  // listener that delays this call's events must not let a later-finishing call overtake it in
-  // the log, or replay order would diverge from the live history order.
   const message: ToolMessage = { role: "tool", toolCallId: call.id, content: result.content, isError };
   env.messages.push(message);
   const details = result.details;
@@ -108,16 +99,49 @@ export async function processCall(
     content: result.content,
     ...(outputPath !== undefined ? { outputPath } : {}),
   });
+  return message;
+}
+
+async function emitEnd(env: LoopEnv, call: ToolCallContent, result: ToolResult, started: number): Promise<void> {
   await env.emit({
     type: "tool_execution_end",
     toolCallId: call.id,
     toolName: call.name,
     result,
-    isError,
+    isError: result.isError === true,
     durationMs: env.now() - started,
   });
+}
+
+async function emitResultMessage(env: LoopEnv, message: ToolMessage): Promise<void> {
   await env.emit({ type: "message_start", message });
   await env.emit({ type: "message_end", message });
+}
+
+function failedResult(env: LoopEnv, call: ToolCallContent, err: unknown): ToolResult {
+  env.internalError(err);
+  return textResult(`Tool ${call.name} failed: ${errorMessage(err)}`, true);
+}
+
+/**
+ * Common bookkeeping for one tool call: log, events, and the matching `tool` message. Whatever
+ * `produce` does, the call gets a result: a call without one would make every later request invalid.
+ */
+export async function processCall(
+  env: LoopEnv,
+  call: ToolCallContent,
+  produce: () => Promise<ToolResult>,
+): Promise<ToolResult> {
+  const started = await announceCall(env, call);
+  let result: ToolResult;
+  try {
+    result = await produce();
+  } catch (err) {
+    result = failedResult(env, call, err);
+  }
+  const message = await storeResult(env, call, result);
+  await emitEnd(env, call, result, started);
+  await emitResultMessage(env, message);
   return result;
 }
 
@@ -268,11 +292,13 @@ async function executePrepared(env: LoopEnv, call: ToolCallContent, tool: Tool):
       env.emit({ type: "tool_execution_update", toolCallId: call.id, toolName: call.name, partialResult: safePartial }),
     );
   };
+  const waitStarted = tool.waitsForUser === true ? env.now() : undefined;
   const run = (async () => tool.execute(call.id, call.args, env.signal, onUpdate))().then(
     (value) => ({ kind: "ok" as const, value }),
     (error: unknown) => ({ kind: "err" as const, error }),
   );
   const outcome = await Promise.race([run, env.aborted]);
+  if (waitStarted !== undefined) env.pausedMs = (env.pausedMs ?? 0) + Math.max(0, env.now() - waitStarted);
   settled = true;
   await updates;
   if (outcome === ABORTED) return interrupted();
@@ -395,9 +421,10 @@ export function partitionToolBatches<T extends { call: ToolCallContent; prepared
 }
 
 /**
- * Barrier-aware parallel execution for one turn: gates are asked sequentially in call order first,
- * then approved calls execute in barrier batches respecting `mode` and `maxParallel`.
- * Log entries and returned results preserve call order.
+ * Barrier-aware parallel execution for one turn: every call is announced and its gate asked
+ * sequentially in call order (the user sees one question at a time), then the approved calls execute in
+ * barrier batches respecting `mode` and `maxParallel`. Each call ends (event) as it completes; history,
+ * log and returned results keep the call order, and a result is logged as soon as all earlier ones are.
  */
 export async function processCallsParallel(
   env: LoopEnv,
@@ -405,51 +432,54 @@ export async function processCallsParallel(
   mode: "serial" | "safe" | "all" = "all",
   maxParallel = 8,
 ): Promise<ToolResult[]> {
-  const results: ToolResult[] = new Array(calls.length) as ToolResult[];
-  const deniedByIndex = new Map<number, ToolResult>();
-  const pending: { index: number; call: ToolCallContent; prepared: Extract<PreparedCall, { ready: true }> }[] = [];
+  const started: number[] = [];
+  const done: (ToolResult | undefined)[] = new Array(calls.length);
+  const results: ToolResult[] = [];
+  let storing: Promise<void> = Promise.resolve();
+  const settle = async (index: number, result: ToolResult): Promise<void> => {
+    await emitEnd(env, calls[index]!, result, started[index]!);
+    done[index] = result;
+    storing = storing.then(async () => {
+      while (results.length < calls.length && done[results.length] !== undefined) {
+        const next = results.length;
+        results.push(done[next]!);
+        await emitResultMessage(env, await storeResult(env, calls[next]!, done[next]!));
+      }
+    });
+    await storing;
+  };
 
+  const pending: { index: number; call: ToolCallContent; prepared: Extract<PreparedCall, { ready: true }> }[] = [];
   for (let i = 0; i < calls.length; i++) {
     const call = calls[i]!;
+    started[i] = await announceCall(env, call);
     if (env.signal.aborted) {
-      deniedByIndex.set(i, textResult(INTERRUPTED_TEXT, true));
+      await settle(i, textResult(INTERRUPTED_TEXT, true));
       continue;
     }
-    const prepared = await prepareCall(env, call);
-    if (!prepared.ready) {
-      deniedByIndex.set(i, applyLoopGuard(env, call, prepared.result));
-    } else {
-      pending.push({ index: i, call, prepared });
+    let prepared: PreparedCall;
+    try {
+      prepared = await prepareCall(env, call);
+    } catch (err) {
+      prepared = { ready: false, result: failedResult(env, call, err) };
     }
+    if (!prepared.ready) await settle(i, applyLoopGuard(env, call, prepared.result));
+    else pending.push({ index: i, call, prepared });
   }
 
-  const executedByIndex = new Map<number, ToolResult>();
-  const batches = partitionToolBatches(pending, mode, maxParallel);
-  for (const batch of batches) {
-    if (batch.length === 1) {
-      const p = batch[0]!;
-      const executed = annotateResult(
-        p.prepared,
-        await applyAfterToolCall(env, p.prepared.call, await executePrepared(env, p.prepared.call, p.prepared.tool)),
-      );
-      executedByIndex.set(p.index, applyLoopGuard(env, p.call, executed));
-    } else {
-      await Promise.all(
-        batch.map(async (p) => {
-          const executed = annotateResult(
-            p.prepared,
-            await applyAfterToolCall(env, p.prepared.call, await executePrepared(env, p.prepared.call, p.prepared.tool)),
-          );
-          executedByIndex.set(p.index, applyLoopGuard(env, p.call, executed));
-        }),
-      );
-    }
-  }
-
-  for (let i = 0; i < calls.length; i++) {
-    const call = calls[i]!;
-    const finalResult = deniedByIndex.get(i) ?? executedByIndex.get(i) ?? textResult(INTERRUPTED_TEXT, true);
-    results[i] = await processCall(env, call, async () => finalResult);
+  for (const batch of partitionToolBatches(pending, mode, maxParallel)) {
+    await Promise.all(
+      batch.map(async ({ index, call, prepared }) => {
+        let result: ToolResult;
+        try {
+          const executed = await executePrepared(env, prepared.call, prepared.tool);
+          result = applyLoopGuard(env, call, annotateResult(prepared, await applyAfterToolCall(env, prepared.call, executed)));
+        } catch (err) {
+          result = failedResult(env, call, err);
+        }
+        await settle(index, result);
+      }),
+    );
   }
   return results;
 }

@@ -59,6 +59,8 @@ export interface LoopEnv {
   emit(event: AgentEvent): Promise<void>;
   log<K extends EntryType>(type: K, data: EntryDataMap[K]): Promise<void>;
   internalError(err: unknown): void;
+  /** Whether a follow-up prompt is queued (then the stop gate stays quiet: more work is coming). */
+  hasFollowUps?: () => boolean;
   /** Takes the queued steering texts (see `Agent.steer`); empty when none. */
   takeSteering?: () => string[];
   /** Whether a steering text is queued (so an `end_turn` can still continue the prompt). */
@@ -96,7 +98,13 @@ export interface LoopEnv {
   toolCallsSinceNudge?: number;
   lengthContinuationsUsed?: number;
   streamInterruptMessage?: string;
+  /**
+   * Reminders of non-interrupt stream rules still to be delivered before a model call. The Agent owns
+   * the array, so a reminder on a final answer reaches the model with the next prompt.
+   */
   streamReminders?: string[];
+  /** Ids of the stream rules that fired in this prompt: a rule fires at most once per prompt. */
+  streamRulesFired?: Set<string>;
 }
 
 export interface LoopOutcome {

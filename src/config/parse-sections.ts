@@ -452,8 +452,10 @@ export function parseSearch(root: Table): SearchConfig | undefined {
 export function parseSessions(root: Table): SessionsConfig | undefined {
   if (root.sessions === undefined) return undefined;
   const t = section(root, "sessions");
-  rejectUnknown(t, "sessions", ["retention_days", "max_spill_mb"]);
+  rejectUnknown(t, "sessions", ["retention_days", "max_spill_mb", "history_tool"]);
+  const historyTool = optBool(t, "sessions", "history_tool");
   return {
+    ...(historyTool !== undefined ? { historyTool } : {}),
     retentionDays: optNumber(t, "sessions", "retention_days", { integer: true, min: 0 }) ?? DEFAULT_SESSIONS.retentionDays,
     maxSpillMb: optNumber(t, "sessions", "max_spill_mb", { min: 1 }) ?? DEFAULT_SESSIONS.maxSpillMb,
   };

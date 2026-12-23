@@ -238,8 +238,10 @@ export function createReadTool(options: {
         text += spillPath
           ? `\n[showing lines ${first}-${last} of ${total}; full file: ${spillPath}; use offset/limit to read more]`
           : `\n[showing lines ${first}-${last} of ${total}; use offset/limit to read more]`;
-        if (whole) {
-          const outlineFooter = formatOutlineFooter(extractOutline(abs, whole.toString("utf8")));
+        // A map of what was NOT shown, for a read the caps cut off. A ranged read is the model already
+        // navigating: it gets none (F2-11).
+        if (whole && cutByCap && offset === 1) {
+          const outlineFooter = formatOutlineFooter(extractOutline(abs, whole.toString("utf8"), undefined, last));
           if (outlineFooter) text += `\n${outlineFooter}`;
         }
       }

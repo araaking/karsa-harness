@@ -247,7 +247,11 @@ export function toToml(config: Config): Table {
   if (config.debug !== undefined) out.debug = { trace: config.debug.trace };
   if (config.search !== undefined) out.search = { backend: config.search.backend };
   if (config.sessions !== undefined) {
-    out.sessions = { retention_days: config.sessions.retentionDays, max_spill_mb: config.sessions.maxSpillMb };
+    out.sessions = {
+      retention_days: config.sessions.retentionDays,
+      max_spill_mb: config.sessions.maxSpillMb,
+      ...(config.sessions.historyTool !== undefined ? { history_tool: config.sessions.historyTool } : {}),
+    };
   }
   if (config.checkpoints !== undefined) {
     out.checkpoints = { surfaces: config.checkpoints.surfaces, max_untracked_mb: config.checkpoints.maxUntrackedMb };

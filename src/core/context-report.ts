@@ -32,12 +32,15 @@ function messageTextLen(message: Message): number {
   return len;
 }
 
+/** A memory provider's block, whatever the provider: `<memory…>`, `<name-context>` or `<name-recall>`. */
+const MEMORY_BLOCK = /^<(?:memory\b|[\w-]{1,64}-(?:context|recall)[\s>])/;
+
 function classifyUserBlock(text: string): "instructions" | "skills" | "memory" | "environment" | "user" {
   const head = text.trimStart();
   if (head.startsWith("<project_instructions") || head.startsWith("<instructions")) return "instructions";
   if (head.startsWith("<skills")) return "skills";
-  if (head.startsWith("<memory")) return "memory";
   if (head.startsWith("<environment")) return "environment";
+  if (MEMORY_BLOCK.test(head)) return "memory";
   return "user";
 }
 

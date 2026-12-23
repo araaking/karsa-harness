@@ -47,13 +47,16 @@ function patternsFor(filePath: string): readonly [string, RegExp][] | undefined 
   return undefined;
 }
 
-/** Extracts top-level / obvious symbol declarations with 1-based line numbers (partial heuristic). */
-export function extractOutline(filePath: string, text: string, maxSymbols = 40): OutlineSymbol[] {
+/**
+ * Extracts top-level / obvious symbol declarations with 1-based line numbers (partial heuristic).
+ * Only declarations after line `afterLine` are listed (a truncated read has shown the earlier ones).
+ */
+export function extractOutline(filePath: string, text: string, maxSymbols = 40, afterLine = 0): OutlineSymbol[] {
   const patterns = patternsFor(filePath);
   if (!patterns) return [];
   const lines = text.split(/\r?\n/);
   const out: OutlineSymbol[] = [];
-  for (let i = 0; i < lines.length && out.length < maxSymbols; i++) {
+  for (let i = afterLine; i < lines.length && out.length < maxSymbols; i++) {
     const line = lines[i]!;
     for (const [kind, re] of patterns) {
       const m = re.exec(line);

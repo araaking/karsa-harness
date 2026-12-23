@@ -312,6 +312,11 @@ export interface VerifyHooks {
   afterToolCall: NonNullable<Hooks["afterToolCall"]>;
   /** Captures a one-time baseline for matching `check` rules before the first allowed edit. */
   beforeEdit: (call: ToolCallInfo, signal?: AbortSignal) => Promise<void>;
+  /**
+   * The checks that failed the last time they ran (a command or format rule that exited non-zero, a
+   * check rule with new diagnostics), for `[stop_gate] verify = "failed"`. Undefined when none did.
+   */
+  lastFailure: () => string | undefined;
 }
 
 const isEdit = (name: string): boolean => name === "write" || name === "edit" || name === "apply_patch";
@@ -344,6 +349,42 @@ function diagnosticLines(output: string): string[] {
     .split(/\r?\n/)
     .map((l) => l.trimEnd())
     .filter((l) => l.trim() !== "");
+}
+
+/**
+ * A diagnostic line without what moves with an edit or a run: positions, durations, clock times and
+ * totals. Two runs' lines that are equal after this are the same diagnostic. File names, error codes
+ * and messages are kept.
+ */
+export function normalizeDiagnostic(line: string): string {
+  return line
+    .trim()
+    .replace(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?/g, "#date")
+    .replace(/\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b/g, "#time")
+    .replace(/^\d+\s*([|│])/, "# $1") // source excerpt gutter
+    .replace(/^\d+:\d+(?=\s)/, "#:#") // eslint's "12:5  error"
+    .replace(/\(\d+(?:,\s*\d+){0,3}\)/g, "(#)") // tsc's "a.ts(12,5)"
+    .replace(/:\d+(?::\d+)?(?=$|[:\s),\]'"-])/g, ":#") // "a.ts:12:5"
+    .replace(/\b(lines?|col|column)\s+\d+/gi, "$1 #")
+    .replace(/\b\d+(?:\.\d+)?\s?(?:ms|µs|us|ns|s|sec|secs|seconds?|m|min|mins|minutes?)\b/g, "#s")
+    .replace(/\b\d+(?= (?:errors?|warnings?|problems?|files?|tests?|failures?|issues?)\b)/g, "#")
+    .replace(/\s+/g, " ");
+}
+
+/** The lines of `now` that `before` does not account for: a second copy of an old diagnostic is new. */
+function newDiagnostics(before: readonly string[], now: readonly string[]): string[] {
+  const left = new Map<string, number>();
+  for (const line of before) {
+    const key = normalizeDiagnostic(line);
+    left.set(key, (left.get(key) ?? 0) + 1);
+  }
+  return now.filter((line) => {
+    const key = normalizeDiagnostic(line);
+    const count = left.get(key) ?? 0;
+    if (count === 0) return true;
+    left.set(key, count - 1);
+    return false;
+  });
 }
 
 function substituteFile(argv: readonly string[], rel: string): string[] {
@@ -387,7 +428,13 @@ export function createVerifyHooks(opts: VerifyHookOptions): VerifyHooks {
     match: compileGlob(rule.glob),
     label: rule.command.join(" "),
   }));
-  const baselines = new Map<string, Set<string>>();
+  const baselines = new Map<string, readonly string[]>();
+  /** What failed the last time it ran, by check. */
+  const failures = new Map<string, string>();
+  const note = (key: string, failed: boolean, block: string): void => {
+    if (failed) failures.set(key, block);
+    else failures.delete(key);
+  };
   const warned = new Set<string>();
   let queue: Promise<void> = Promise.resolve();
   const waiting = new Set<string>();
@@ -438,7 +485,7 @@ export function createVerifyHooks(opts: VerifyHookOptions): VerifyHooks {
       ...(signal !== undefined ? { signal } : {}),
     });
     if (baseRun.spawnError !== undefined || baseRun.aborted) return;
-    baselines.set(key, new Set(diagnosticLines(baseRun.output)));
+    baselines.set(key, diagnosticLines(baseRun.output));
   };
 
   const beforeEdit = async (call: ToolCallInfo, signal?: AbortSignal): Promise<void> => {
@@ -487,7 +534,9 @@ export function createVerifyHooks(opts: VerifyHookOptions): VerifyHooks {
         if (verifyRun.spawnError !== undefined) {
           warnOnce("cmd", verifyRun.spawnError);
         } else if (!verifyRun.aborted) {
-          blocks.push(formatVerifyBlock(opts.command, verifyRun));
+          const block = formatVerifyBlock(opts.command, verifyRun);
+          blocks.push(block);
+          note("command", verifyRun.timedOut || verifyRun.exitCode !== 0, block);
         }
       }
 
@@ -553,11 +602,10 @@ export function createVerifyHooks(opts: VerifyHookOptions): VerifyHooks {
                   }
                 }
               }
-              if (ruleRun.exitCode !== 0 || ruleRun.timedOut) {
-                blocks.push(formatVerifyBlock(shownCmd, ruleRun));
-              } else {
-                blocks.push(`[verify:format] ${shownCmd} -> exit 0 (${secs}s)`);
-              }
+              const failed = ruleRun.exitCode !== 0 || ruleRun.timedOut;
+              const block = failed ? formatVerifyBlock(shownCmd, ruleRun) : `[verify:format] ${shownCmd} -> exit 0 (${secs}s)`;
+              blocks.push(block);
+              note(baselineKey(idx, target.rel), failed, block);
               continue;
             }
 
@@ -566,19 +614,23 @@ export function createVerifyHooks(opts: VerifyHookOptions): VerifyHooks {
             const bKey = baselineKey(idx, target.rel);
             const baseline = baselines.get(bKey);
             if (baseline === undefined) {
-              baselines.set(bKey, new Set(lines));
+              baselines.set(bKey, lines);
               if (ruleRun.exitCode !== 0 || ruleRun.timedOut || lines.length > 0) {
-                blocks.push(formatVerifyBlock(shownCmd, ruleRun));
+                const block = formatVerifyBlock(shownCmd, ruleRun);
+                blocks.push(block);
+                note(bKey, ruleRun.exitCode !== 0 || ruleRun.timedOut, block);
               }
               continue;
             }
-            const fresh = lines.filter((l) => !baseline.has(l));
+            const fresh = newDiagnostics(baseline, lines);
+            if (fresh.length === 0 && !ruleRun.timedOut) failures.delete(bKey);
             if (fresh.length > 0) {
               const cut = truncateMiddle(fresh.join("\n"), undefined, { maxBytes: MAX_OUTPUT_BYTES, maxLines: 120 });
               const head = ruleRun.timedOut
                 ? `[verify:check] ${shownCmd} -> timed out after ${secs}s (${fresh.length} new diagnostic line${fresh.length === 1 ? "" : "s"})`
                 : `[verify:check] ${shownCmd} -> exit ${ruleRun.exitCode ?? "?"} (${secs}s, ${fresh.length} new diagnostic line${fresh.length === 1 ? "" : "s"})`;
               blocks.push(`${head}\n${cut.text}`);
+              failures.set(bKey, `${head}\n${cut.text}`);
             } else if (ruleRun.exitCode !== 0 || ruleRun.timedOut) {
               blocks.push(
                 ruleRun.timedOut
@@ -599,7 +651,10 @@ export function createVerifyHooks(opts: VerifyHookOptions): VerifyHooks {
     }
   };
 
-  return { afterToolCall, beforeEdit };
+  const lastFailure = (): string | undefined =>
+    failures.size === 0 ? undefined : truncateMiddle([...failures.values()].join("\n"), undefined, { maxBytes: MAX_OUTPUT_BYTES / 2, maxLines: 60 }).text;
+
+  return { afterToolCall, beforeEdit, lastFailure };
 }
 
 /** The `afterToolCall` hook: verify runs only after successful `write`/`edit`/`apply_patch` results, serialized across parallel edits. */

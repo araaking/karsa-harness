@@ -104,6 +104,8 @@ export class Agent {
   private readonly compactionSettings: CompactionSettings;
   private readonly outputPaths = new Map<string, string>();
   private steeringQueue: string[] = [];
+  /** Stream-rule reminders not delivered yet (see `LoopEnv.streamReminders`). */
+  private readonly streamReminders: string[] = [];
   private followUpQueue: { input: PromptInput; resolve: (r: PromptResult) => void; reject: (e: unknown) => void }[] = [];
   private undoRewindState: { messages: Message[]; toSeq: number } | undefined;
 
@@ -254,6 +256,7 @@ export class Agent {
     if (this.controller) throw new Error("Cannot rewind while a turn is running.");
     this.undoRewindState = { messages: this.history.slice(), toSeq };
     this.history.splice(0, this.history.length, ...messages);
+    this.streamReminders.length = 0; // they are about answers that are gone
     this.tracker.clearLastCall();
     this.loopGuard.reset();
     await this.append("conversation/rewind", { toSeq });
@@ -750,6 +753,8 @@ export class Agent {
       sessionContext: () => this.sessionContextNow(signal, aborted),
       takeSteering: () => this.steeringQueue.splice(0),
       hasSteering: () => this.steeringQueue.length > 0,
+      hasFollowUps: () => this.followUpQueue.length > 0,
+      streamReminders: this.streamReminders,
       spillPath: (id) => this.outputPaths.get(id),
       recordSpillPath: (id, p) => {
         this.outputPaths.set(id, p);

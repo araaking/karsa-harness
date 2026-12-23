@@ -285,6 +285,16 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[limits] max_cost_usd_per_day` / `max_cost_usd_per_month` | tak diset | Pagu biaya semua sesi per hari / per bulan (waktu lokal), termasuk review dan sub-agent; dihitung saat sebuah prompt selesai |
 | `[limits] loop_guard` | `"advisory"` | `"strict"` = loop yang tidak maju dihentikan, bukan hanya diperingatkan |
 | `[limits] parallel_tools` | `false` | Tool satu turn berjalan bersamaan (izin tetap berurutan) |
+| `[limits] tool_concurrency` / `max_parallel` | `"serial"` / `8` | `"safe"`: tool read-only berjalan bersamaan, tool lain jadi pembatas; `"all"` sama dengan `parallel_tools = true` |
+| `[limits] length_continuations` | `0` | Lanjutkan otomatis jawaban teks yang terpotong batas output, paling banyak sebanyak ini per prompt |
+| `[limits] repetition_guard` | `"off"` | `"abort"` = hentikan output model yang mengulang blok baris yang persis sama |
+| `[limits] max_wall_s` / `max_total_tokens` / `wrap_up_at` | tak diset / tak diset / `0.8` | Anggaran waktu dan token per prompt; di `wrap_up_at` model diminta merangkum |
+| `[stop_gate] todos` / `verify` / `max_nudges` | `false` / `"off"` / `2` | Minta satu turn lagi bila todo masih terbuka, atau (`verify = "failed"`) verify terakhir gagal |
+| `[[verify.rules]] glob` / `command` / `kind` / `timeout_s` | — | Cek (`"check"`) atau formatter (`"format"`) per glob, `command` berupa array tanpa shell; `{file}` diganti path |
+| `[search] backend` | `"builtin"` | `"auto"` = `grep` memakai ripgrep bila terpasang |
+| `[sessions] history_tool` | `false` | `true` = model mendapat tool `history` (cari sesi lama proyek ini) |
+| `[security] injection_scan` | `"off"` | `"warn"` = beri peringatan bila konten tak dipercaya mirip injeksi prompt |
+| `[debug] trace` | `false` | Catat jejak request ke `<home>/traces/` (juga `KARSA_TRACE=1`) |
 | `[bash] shell` | auto (Git Bash di Windows) | Path shell, atau nama saja (`zsh`) yang dicari di PATH |
 | `[bash] timeout_s` / `max_timeout_s` | `120` / `600` | Timeout default / maksimum per perintah (semua `*_timeout_s` maks. `86400`) |
 | `[bash] env_passthrough` | `[]` | Env yang dipertahankan walau tampak rahasia (yang disaring: nama berisi KEY, SECRET, TOKEN, PASSWORD, PASSWD, CREDENTIAL, COOKIE, DATABASE_URL, PRIVATE, atau kata AUTH) |
@@ -452,6 +462,7 @@ Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer fu
 | `/diff [all]` | Perubahan berkas sejak prompt terakhir, atau sejak awal sesi |
 | `/undo`, `/checkpoints` | Kembalikan folder ke sebelum prompt terakhir; daftar checkpoint |
 | `/compact [yang dijaga]` | Ringkas percakapan sekarang |
+| `/context` | Apa yang mengisi jendela konteks, per kategori |
 | `/handoff [fokus]` | Sesi baru yang dimulai dari ringkasan sesi ini; sesi lama tetap utuh |
 | `/queue <teks>`, `/dequeue` | Antrekan prompt untuk setelah turn ini; kosongkan antrean |
 | `/plan [on\|off]`, `/perm [mode]` | Mode rencana (tanpa perubahan); mode izin |
@@ -461,6 +472,20 @@ Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer fu
 Alt+Enter atau Ctrl+J membuat baris baru, dan teks multi-baris yang di-paste tetap satu pesan. Yang kamu ketik saat model bekerja mengarahkan turn itu; yang belum dikirim muncul lagi di composer berikutnya. `/undo` yang diulang mundur satu checkpoint lagi; file yang di-gitignore dan file rahasia tidak ikut dipulihkan. Semua `image:<path>` di satu baris (termasuk hasil Ctrl+V di tengah kalimat) dikirim sebagai gambar, sesuai urutannya; yang di tengah baris dan file-nya tidak ada tetap dikirim sebagai teks, dengan pemberitahuan. Sebelum dikirim, tiap file yang dilampirkan disebut (`Attaching image: <path>`). File yang isinya bukan png/jpg/gif/webp, file rahasia, yang ada di `.git` atau folder data Karsa (kecuali tempel clipboard), atau yang ditolak aturan `read` tidak pernah dilampirkan, dan pesannya tidak dikirim. Hanya `karsa chat` yang mengambil file dari teks: Web, Telegram, dan `karsa run` mengirim teks apa adanya, dan ACP hanya melampirkan gambar yang dikirim klien. Ctrl+C selama perintah `/…` berjalan tidak keluar dari chat: `/diff`, `/checkpoints`, `/sessions`, `/paste`, dan `/skills add <url>` dibatalkan, sedangkan yang mengubah berkas seperti `/undo` ditunggu sampai selesai. Untuk mengelola folder terpercaya: `karsa trust [folder] [--revoke]` atau `--list`.
 
 Perintah slash saat turn berjalan: `/plan`, `/perm`, `/queue`, `/dequeue`, dan `/help` langsung berlaku (di web hanya `/plan`; `/perm` tanpa argumen menampilkan daftar, bukan picker). Perintah lain dijawab dengan pesan dan tidak dikirim ke model; hanya teks biasa yang mengarahkan turn.
+
+#### Penjaga loop, anggaran, pencarian, dan konteks
+
+Semua penjaga di bawah **mati secara default**; nyalakan lewat config.
+
+- **Anggaran.** `[limits] max_wall_s` dan `max_total_tokens` berlaku per prompt (`karsa run --max-time <detik>` untuk satu run). Token yang dihitung adalah **semua** token tiap panggilan, termasuk baca/tulis prompt cache; untuk membatasi biaya pakai `max_cost_usd`. Waktu menunggu kamu (pertanyaan izin, `ask_user`) tidak dihitung. Saat berhenti di anggaran, `karsa run` keluar dengan kode `3`.
+- **Stop-gate.** `[stop_gate] todos = true` atau `verify = "failed"`: bila model menyatakan selesai padahal todo masih terbuka, atau verify terakhir gagal (perintah keluar non-nol, atau ada diagnostik baru), ia diminta satu turn lagi, paling banyak `max_nudges` kali. Dilewati di mode rencana, setelah kamu menolak sebuah panggilan, saat ada pesan antre, atau bila batas sudah tercapai.
+- **Verify per glob.** `[[verify.rules]]` berjalan setelah `write`/`edit` di folder terpercaya. Rule `check` hanya melaporkan diagnostik **baru** dibanding sebelum edit pertama (nomor baris dan durasi diabaikan); rule `format` tidak membuat `edit` berikutnya dianggap usang. Baris yang sama persis di tempat lain dihitung baru hanya bila jumlahnya bertambah.
+- **`grep`.** Parameter `context` (0–5), `output` (`content`, `files`, `count`), dan `multiline`; baris panjang ditampilkan di sekitar match. Dengan `[search] backend = "auto"`, ripgrep hanya mencocokkan file yang dipilih walker bawaan, jadi file rahasia, `.karsa`, `.git`, `node_modules`, dan `.gitignore` tetap dilewati. Dialek regex ripgrep sedikit berbeda dari JavaScript (mis. `\d` mencakup digit Unicode); pola yang ditolaknya dicari oleh pencari bawaan.
+- **`read`** yang terpotong batas ukuran menyertakan daftar simbol di bagian yang belum tampil (TS/JS, Python, Go, Rust; heuristik, tidak lengkap). Bacaan dengan `offset`/`limit` tidak.
+- **`history`** (`[sessions] history_tool = true`): mencari sesi lama proyek ini saja, hasilnya diredaksi dan dibingkai sebagai data.
+- **Konten tak dipercaya.** Hasil server MCP, web, sub-agent, dan `history` dibingkai `<karsa-untrusted-…>` sebagai data, bukan instruksi. Ini mitigasi, bukan jaminan.
+- **Stream rules.** Di `.agents/rules/*.md` (folder terpercaya), frontmatter `stream: <regex>`, `scope: args|text` (default `args`), `interrupt: true|false`. Tiap rule menyala paling banyak sekali per prompt. `interrupt: true` memotong output dan menyisipkan rule; tanpa itu rule menjadi pengingat sebelum panggilan model berikutnya (bila jawaban sudah selesai, ikut prompt berikutnya di sesi yang sama; `karsa run` sekali jalan tidak punya prompt berikutnya). Batas: 32 rule, pola 200 karakter, jendela 4096 karakter; pola yang bisa membekukan (quantifier di dalam grup yang diulang, atau lebih dari 3 quantifier tak terbatas) ditolak dengan peringatan.
+- **`/context`** merinci isi jendela konteks. **Trace** (`[debug] trace` atau `KARSA_TRACE=1`) mencatat method, URL, header (tanpa key), ukuran, status, dan durasi tiap request ke `<home>/traces/<sesi>.jsonl` (mode 0600, disimpan 7 hari); isi percakapan tidak ikut dicatat.
 
 #### Izin
 
@@ -958,6 +983,16 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[limits] max_cost_usd_per_day` / `max_cost_usd_per_month` | unset | Spending caps over all sessions per day / month (local time), reviews and sub-agents included; counted when a prompt ends |
 | `[limits] loop_guard` | `"advisory"` | `"strict"` stops a loop that makes no progress instead of only warning |
 | `[limits] parallel_tools` | `false` | Run one turn's approved calls concurrently (asks stay sequential) |
+| `[limits] tool_concurrency` / `max_parallel` | `"serial"` / `8` | `"safe"`: read-only tools run together, any other tool is a barrier; `"all"` is what `parallel_tools = true` does |
+| `[limits] length_continuations` | `0` | Continue a text answer cut off by the output limit, at most this often per prompt |
+| `[limits] repetition_guard` | `"off"` | `"abort"` stops model output that repeats an exact block of lines |
+| `[limits] max_wall_s` / `max_total_tokens` / `wrap_up_at` | unset / unset / `0.8` | Time and token budget per prompt; at `wrap_up_at` the model is asked to sum up |
+| `[stop_gate] todos` / `verify` / `max_nudges` | `false` / `"off"` / `2` | Ask for one more turn when todos are open, or (`verify = "failed"`) the last verify run failed |
+| `[[verify.rules]] glob` / `command` / `kind` / `timeout_s` | — | A check (`"check"`) or formatter (`"format"`) per glob; `command` is an array run without a shell, `{file}` is the path |
+| `[search] backend` | `"builtin"` | `"auto"` makes `grep` use ripgrep when it is installed |
+| `[sessions] history_tool` | `false` | `true` gives the model the `history` tool (search this project's earlier sessions) |
+| `[security] injection_scan` | `"off"` | `"warn"` adds a warning when untrusted content looks like a prompt injection |
+| `[debug] trace` | `false` | Write request traces to `<home>/traces/` (also `KARSA_TRACE=1`) |
 | `[bash] shell` | auto (Git Bash on Windows) | Shell path, or a bare name (`zsh`) looked up on PATH |
 | `[bash] timeout_s` / `max_timeout_s` | `120` / `600` | Default / maximum per-command timeout (every `*_timeout_s` is at most `86400`) |
 | `[bash] env_passthrough` | `[]` | Env vars kept even though they look secret (filtered: names containing KEY, SECRET, TOKEN, PASSWORD, PASSWD, CREDENTIAL, COOKIE, DATABASE_URL, PRIVATE, or the word AUTH) |
@@ -1125,6 +1160,7 @@ On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-wi
 | `/diff [all]` | File changes since the last prompt, or since the session started |
 | `/undo`, `/checkpoints` | Put the folder back to before the last prompt; list the checkpoints |
 | `/compact [what to keep]` | Summarise the conversation now |
+| `/context` | What fills the context window, by category |
 | `/handoff [focus]` | A new session that starts from a brief of this one; the old one is untouched |
 | `/queue <text>`, `/dequeue` | Queue a prompt for after this turn; empty the queue |
 | `/plan [on\|off]`, `/perm [mode]` | Plan mode (no changes); permission mode |
@@ -1134,6 +1170,20 @@ On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-wi
 Alt+Enter or Ctrl+J starts a new line, and a pasted multi-line block stays one message. What you type while the model works steers that turn; what you did not send is back in the next composer. Repeating `/undo` goes one checkpoint further back; gitignored and secret files are not restored. Every `image:<path>` in a line (a Ctrl+V paste in the middle of a sentence too) is sent as an image, in order; one later in the line that names no file stays text, and the chat says so. Every file is named before it is sent (`Attaching image: <path>`). A file that is not really a png/jpg/gif/webp, a secret-looking file, one in `.git` or Karsa's data folder (clipboard pastes excepted), or one a `read` rule denies is never attached, and the message is not sent. Only `karsa chat` reads files named in the text: Web, Telegram and `karsa run` send the text as it is, and ACP attaches only the images the client sends. Ctrl+C while a `/…` command runs does not leave the chat: `/diff`, `/checkpoints`, `/sessions`, `/paste` and `/skills add <url>` are cancelled, and one that changes files, such as `/undo`, is waited for. Manage trusted folders with `karsa trust [folder] [--revoke]` or `--list`.
 
 Slash commands while a turn runs: `/plan`, `/perm`, `/queue`, `/dequeue` and `/help` act at once (on the web only `/plan`; `/perm` without an argument lists the modes instead of opening the picker). Any other command is answered with a message and not sent to the model; only plain text steers the turn.
+
+#### Loop guards, budgets, search and context
+
+Every guard below is **off by default**; turn it on in the config.
+
+- **Budgets.** `[limits] max_wall_s` and `max_total_tokens` apply per prompt (`karsa run --max-time <seconds>` for one run). The token budget counts **every** token of every call, prompt-cache reads and writes included; use `max_cost_usd` to limit money. Time spent waiting for you (permission questions, `ask_user`) does not count. A run stopped by a budget exits `3`.
+- **Stop gate.** `[stop_gate] todos = true` or `verify = "failed"`: when the model says it is done while todos are open, or the last verify run failed (non-zero exit, or new diagnostics), it is asked for one more turn, at most `max_nudges` times. Skipped in plan mode, after you refused a call, while a message is queued, or when a limit is reached.
+- **Verify per glob.** `[[verify.rules]]` run after `write`/`edit` in trusted folders. A `check` rule reports only diagnostics that are **new** compared with before the first edit (line numbers and durations are ignored; an identical message counts as new when there is one more of it). A `format` rule does not make the next `edit` stale.
+- **`grep`.** Parameters `context` (0–5), `output` (`content`, `files`, `count`) and `multiline`; long lines are shown around the match. With `[search] backend = "auto"` ripgrep only matches the files the built-in walk picks, so secret files, `.karsa`, `.git`, `node_modules` and `.gitignore` are skipped as before. ripgrep's regex dialect differs slightly from JavaScript's (e.g. `\d` includes Unicode digits); a pattern it refuses is searched by the built-in engine.
+- **`read`** cut off by the size limits lists the symbols in the part not shown (TS/JS, Python, Go, Rust; a partial heuristic). Ranged reads (`offset`/`limit`) do not.
+- **`history`** (`[sessions] history_tool = true`): searches earlier sessions of this project only; results are redacted and framed as data.
+- **Untrusted content.** MCP, web, sub-agent and `history` results are framed in `<karsa-untrusted-…>` as data, not instructions. A mitigation, not a guarantee.
+- **Stream rules.** In `.agents/rules/*.md` (trusted folders), frontmatter `stream: <regex>`, `scope: args|text` (default `args`), `interrupt: true|false`. A rule fires at most once per prompt. `interrupt: true` cuts the output and injects the rule; otherwise it is a reminder before the next model call (after a final answer it comes with your next prompt of the same session; a one-shot `karsa run` has none). Limits: 32 rules, 200-character patterns, a 4096-character window; patterns that could freeze (a quantifier inside a repeated group, or more than 3 open-ended quantifiers) are refused with a warning.
+- **`/context`** shows what fills the window. **Trace** (`[debug] trace` or `KARSA_TRACE=1`) records method, URL, headers (no keys), size, status and duration of each request in `<home>/traces/<session>.jsonl` (mode 0600, kept 7 days); conversation content is not recorded.
 
 #### Permissions
 

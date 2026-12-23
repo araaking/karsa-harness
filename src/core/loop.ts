@@ -6,7 +6,7 @@ import { stripImageBlocks } from "./images";
 import { INTERRUPTED_TEXT, textResult, type LoopEnv, type LoopOutcome } from "./loop-env";
 import { createLoopGuard, DEFAULT_EXEMPT_TOOLS, DEFAULT_PROGRESS_TOOLS } from "./loop-guard";
 import { overheadTokens, prunedRequest, streamModel } from "./loop-model";
-import { checkGuards, makeStatusLine } from "./loop-status";
+import { allTokens, checkGuards, makeStatusLine } from "./loop-status";
 import { closeCalls, evaluateCall, processCall, processCallsParallel } from "./loop-tools";
 import type { EntryDataMap } from "./session-log";
 import type { Tool, ToolResult } from "./types";
@@ -99,20 +99,21 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
   const promptStartedAt = env.now();
   env.promptStartedAt = promptStartedAt;
   env.pausedMs ??= 0;
-  env.promptTokensStart ??= env.usage.usage.input + env.usage.usage.output;
+  env.promptTokensStart ??= allTokens(env.usage.usage);
   env.stopNudges ??= 0;
   env.toolCallsSinceNudge ??= 0;
   env.lengthContinuationsUsed ??= 0;
-  if (env.loopGuard) {
-    env.loopGuard.newPrompt();
-  } else {
+  env.streamRulesFired ??= new Set();
+  if (env.loopGuard) env.loopGuard.newPrompt();
+  else {
     env.loopGuard = createLoopGuard({
       mode: env.limits.loopGuard ?? "advisory",
       progressTools: DEFAULT_PROGRESS_TOOLS,
       exempt: DEFAULT_EXEMPT_TOOLS,
-      isElided: (id) => prunedRequest(env, env.messages, specs).elided.has(id),
     });
   }
+  // A repeated result is only withheld while the model can still read the earlier copy.
+  env.loopGuard.bindElided((id) => prunedRequest(env, env.messages, specs).elided.has(id));
   const injectUserText = async (text: string): Promise<void> => {
     const msg: Message = { role: "user", content: [{ type: "text", text }] };
     env.messages.push(msg);
@@ -171,12 +172,7 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
       // A steering text queued during this turn keeps the prompt alive past a normal end:
       // the model gets one more turn with the steering message in its history.
       if (turn.outcome.stopReason === "end_turn" && env.hasSteering?.()) continue;
-      if (
-        turn.outcome.stopReason === "end_turn" &&
-        env.hooks.beforeStop &&
-        !env.userDeclinedInPrompt &&
-        !env.signal.aborted
-      ) {
+      if (turn.outcome.stopReason === "end_turn" && env.hooks.beforeStop && mayNudge(env, modelCalls)) {
         let nudge: string | undefined;
         try {
           nudge = await env.hooks.beforeStop({
@@ -196,6 +192,17 @@ export async function runLoop(env: LoopEnv): Promise<LoopOutcome> {
       return finish(turn.outcome);
     }
   }
+}
+
+/**
+ * Whether the stop gate may ask for another turn: not after an abort or a refused call, not while a
+ * follow-up waits, and not when a limit would end the prompt anyway (which would turn a finished answer
+ * into a limit stop). A full context window is no limit here: the loop compacts it.
+ */
+function mayNudge(env: LoopEnv, modelCalls: number): boolean {
+  if (env.signal.aborted || env.userDeclinedInPrompt || env.hasFollowUps?.()) return false;
+  const limit = checkGuards(env, modelCalls);
+  return limit === undefined || limit.detail === "context_limit";
 }
 
 /** `compaction/run` payload (`tailTrimChars` is optional and ignored by older readers). */

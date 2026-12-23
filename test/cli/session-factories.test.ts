@@ -34,11 +34,17 @@ describe("buildCompactionSummarizer", () => {
     expect(JSON.stringify(llm.requests[0]!.messages)).toContain("summarize this");
   });
 
-  test("an LLM error, an empty answer and a thrown error all yield undefined", async () => {
+  test("an LLM error and a thrown error yield undefined; an empty answer yields only its usage", async () => {
     const err = buildCompactionSummarizer({ llm: new FakeLlmClient([errorTurn("boom")]), model: () => "m" });
     expect(await err("p", new AbortController().signal)).toBeUndefined();
+    // F1-19: the call was billed, so its usage is handed back; the empty summary makes compaction fall
+    // back to the deterministic one.
     const empty = buildCompactionSummarizer({ llm: new FakeLlmClient([textReply("   ")]), model: () => "m" });
-    expect(await empty("p", new AbortController().signal)).toBeUndefined();
+    expect(await empty("p", new AbortController().signal)).toEqual({
+      summary: "",
+      usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 },
+      model: "m",
+    });
     const throwing = buildCompactionSummarizer({
       llm: { stream: () => { throw new Error("x"); } } as never,
       model: () => "m",

@@ -232,6 +232,8 @@ export interface SearchConfig {
 export interface SessionsConfig {
   retentionDays: number;
   maxSpillMb: number;
+  /** Offer the model the read-only `history` search over this project's sessions. Default false. */
+  historyTool?: boolean;
 }
 
 export interface CheckpointsConfig {

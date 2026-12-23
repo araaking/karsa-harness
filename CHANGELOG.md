@@ -67,6 +67,57 @@ entries are keyed by commit until the first release.
 - The stall watchdog does not count time spent on a permission question, and notices short thresholds. Cancelling the parent stops background children too, and a cancel before a child's first model call no longer lets it run.
 - `/btw` can be cancelled (Ctrl+C, or the front end's stop), obeys the cost caps, is written to the spend ledger at once, and works after tool use.
 - `karsa trajectory export` includes sub-agent transcripts.
+### Added — core loop, guards, search and context (F1-03..F1-09, F1-12, F1-14, F1-16, F2-11, F2-14, F2-15)
+
+Everything here is off unless a config key turns it on; `grep` modes and `/context` are simply new.
+
+- `[limits] tool_concurrency = "safe" | "all"` and `max_parallel` (default `"serial"`, 8): read-only calls
+  run together, any other call is a barrier; `ask_user` and `todo` never overlap. Log and history keep the
+  call order.
+- `[limits] length_continuations` (default 0, K6): continue an answer cut off by the output limit.
+- `[stop_gate] todos` / `verify = "failed"` / `max_nudges` (off by default, K7): ask for one more turn when
+  todos are open or the last verify run failed.
+- `[limits] repetition_guard = "abort"`, `max_wall_s`, `max_total_tokens`, `wrap_up_at`, and
+  `karsa run --max-time`. A budget stop exits 3. **The token budget counts every token of every call,
+  prompt-cache reads and writes included.** Time spent waiting for you (permission questions, `ask_user`)
+  does not count against `max_wall_s`.
+- The loop guard now remembers across prompts (counters halved); the first call of a new prompt is never
+  stopped. Minor JSON defects in tool arguments (trailing comma, raw newline, code fence) are repaired;
+  cut-off input is still an error.
+- MCP, web, sub-agent and history results are framed as untrusted data; `[security] injection_scan = "warn"`
+  (default off) adds a warning on injection-like text.
+- `/context` shows what fills the window (memory blocks are their own row). `[debug] trace = true` or
+  `KARSA_TRACE=1` writes a request trace (0600, no auth headers or bodies, kept 7 days); a sudden
+  prompt-cache miss is reported once.
+- `grep` gained `context` (0–5), `output` (`content`, `files`, `count`) and `multiline`, shows long lines
+  around the match, and can use ripgrep with `[search] backend = "auto"` (default `"builtin"`).
+- `[[verify.rules]]`: per-glob `check` and `format` commands (trusted folders only); only new diagnostics
+  are reported. A `read` cut off by the size limits lists the symbols further down (TS/JS, Python, Go, Rust).
+- `[sessions] history_tool = true` (default off) offers a read-only `history` search over this project's
+  earlier sessions.
+- Stream rules: `stream:` / `scope:` / `interrupt:` in `.agents/rules/*.md` (trusted folders only).
+
+### Fixed — review of the Phase 1 and 2 work: core loop, guards and search
+
+- A re-read of a pruned result was refused by the loop guard ("use the earlier one") instead of returned.
+- With `parallel_tools`, tools ran before their `tool/call` log entry and start event, and end events came
+  only after the whole batch. A crash lost every result of the batch.
+- A multiline or long-line `grep` regex ran on the main thread, ignoring Ctrl+C (up to a frozen session).
+  A match past 32 KB into a line was not found.
+- `[search] backend = "auto"` searched secret files (context lines), the Karsa home, and with
+  `include="**"` also `.git` and `node_modules`. ripgrep now matches only the files the built-in walk picks.
+- The `history` tool was always offered and auto-allowed, also in `--mode minimal`. It is now opt-in.
+- The random id of the untrusted frame made the loop guard miss repeats; tag defusing was quadratic
+  (200 KB of `<system ` took 1.9 s) and a forged closing tag passed through.
+- An interrupting stream rule fired again on every model call until `max_turns`; a reminder on a final
+  answer was dropped (it now arrives with your next message).
+- A diagnostic on a shifted line, or with a new timing, was reported as new. `[stop_gate] verify = "failed"`
+  was read but did nothing.
+- Repetition detection missed tool arguments (JSON `\n`) and took different long rows for a loop. Pathological
+  stream-rule patterns are now refused. `/context` counted memory blocks as your messages. Every ranged
+  `read` got an outline.
+- A permission wait was excluded from `max_wall_s` but an `ask_user` wait was not; the token budget ignored
+  cached tokens.
 
 ### Fixed — Telegram replies, commands and timeouts (F0-08: BUG-52, BUG-58, IMP-06)
 
