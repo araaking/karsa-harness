@@ -236,9 +236,6 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         const val = deps.env[name];
         if (val) redactor.register(name, val);
       }
-      if (config.web?.apiKeyEnv && deps.env[config.web.apiKeyEnv]) {
-        redactor.register(config.web.apiKeyEnv, deps.env[config.web.apiKeyEnv]!);
-      }
     }
     redactorRef.redactor = redactor;
 

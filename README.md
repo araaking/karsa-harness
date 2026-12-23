@@ -320,6 +320,8 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[notify] bell` / `command` / `min_seconds` | `false` / — / `20` | Beri tahu saat prompt yang lama selesai atau saat ada pertanyaan (`chat`, `run`): bel terminal dan/atau perintah shell, yang menerima `KARSA_NOTIFY_EVENT`, `KARSA_NOTIFY_MESSAGE`, dan `KARSA_NOTIFY_CWD` |
 | `[subagent] enabled` / `model` / `max_turns` | `true` / model utama / `10` | Delegasi sub-agent |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Pengaturan bot Telegram |
+| `[web] enabled` / `max_chars` | `false` / `20000` | Tool `web_fetch` / batas teks per halaman atau hasil cari (min. 500). Lihat [Akses web](#id-web) |
+| `[web] search` / `search_url` / `api_key_env` | `"off"` / — / — | `"searxng"` atau `"brave"` menambah `web_search` / alamat SearXNG / **nama** env var berisi key Brave |
 
 <a id="id-env-var"></a>
 
@@ -423,6 +425,27 @@ karsa perm test --permission auto --allow "npm test" "npm test && rm -rf dist"
 ```
 
 Kode keluar: `0` diizinkan, `3` bertanya, `4` ditolak, `2` salah pakai.
+
+<a id="id-web"></a>
+
+#### Akses web (`web_fetch`, `web_search`)
+
+Mati secara default. Nyalakan di `config.toml`:
+
+```toml
+[web]
+enabled = true                        # menambah tool web_fetch
+search = "searxng"                    # default "off"; "searxng" atau "brave" menambah web_search
+search_url = "http://localhost:8888"  # untuk searxng
+# api_key_env = "BRAVE_API_KEY"       # untuk brave: NAMA env var berisi key
+```
+
+- `web_fetch` mengambil URL `http(s)` publik; HTML diubah jadi teks. Alamat loopback, privat, link-local, dan metadata cloud (juga bentuk IPv6, IPv4-mapped, NAT64, 6to4) ditolak setelah DNS, di setiap redirect, dan lagi saat koneksi dibuat.
+- Pengambilan halaman bertanya dan menampilkan URL penuh (periksa query-nya: URL bisa membawa data keluar). `karsa run` menolaknya tanpa `--allow web_fetch` atau aturan `[[permissions.rules]]` dengan `action = "web"`, `resource = "docs.example.com"`, `effect = "allow"` (aturan ini per host). **Batasan saat ini:** jawaban “untuk sesi ini” atau “selalu” untuk `web_fetch` berlaku untuk semua host.
+- Redirect ke host (atau port) lain tidak diikuti: model harus memanggil `web_fetch` lagi dengan URL baru, yang diperiksa izinnya untuk host itu.
+- Batas: isi 2 MB (hasil cari 1 MB), total 60 detik per fetch (cari 30 detik), maks. 5 redirect. Halaman yang dibentuk JavaScript hanya memberi HTML awalnya.
+- `search_url` boleh loopback atau LAN karena alamat itu dari config-mu, bukan dari model. SearXNG harus mengizinkan format `json` (`search.formats` di `settings.yml`), dan permintaan dikirim ke `/search` di akar server (SearXNG di subpath belum didukung).
+- Hasil dibingkai sebagai data tak tepercaya, bukan instruksi. Key pencarian tidak ikut ke `bash` maupun server MCP lain, dan disamarkan dari hasil tool.
 
 #### Instruksi dan rules proyek
 
@@ -891,6 +914,8 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[notify] bell` / `command` / `min_seconds` | `false` / — / `20` | Tell you when a long prompt ends or a question waits (`chat`, `run`): terminal bell and/or a shell command, which gets `KARSA_NOTIFY_EVENT`, `KARSA_NOTIFY_MESSAGE` and `KARSA_NOTIFY_CWD` |
 | `[subagent] enabled` / `model` / `max_turns` | `true` / main model / `10` | Sub-agent delegation |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Telegram bot settings |
+| `[web] enabled` / `max_chars` | `false` / `20000` | The `web_fetch` tool / text limit per page or search result (min. 500). See [Web access](#en-web) |
+| `[web] search` / `search_url` / `api_key_env` | `"off"` / — / — | `"searxng"` or `"brave"` adds `web_search` / the SearXNG address / the **name** of the env var holding the Brave key |
 
 <a id="en-env-vars"></a>
 
@@ -994,6 +1019,27 @@ karsa perm test --permission auto --allow "npm test" "npm test && rm -rf dist"
 ```
 
 Exit codes: `0` allowed, `3` asks, `4` denied, `2` usage error.
+
+<a id="en-web"></a>
+
+#### Web access (`web_fetch`, `web_search`)
+
+Off by default. Turn it on in `config.toml`:
+
+```toml
+[web]
+enabled = true                        # adds the web_fetch tool
+search = "searxng"                    # default "off"; "searxng" or "brave" adds web_search
+search_url = "http://localhost:8888"  # for searxng
+# api_key_env = "BRAVE_API_KEY"       # for brave: the NAME of the env var holding the key
+```
+
+- `web_fetch` gets a public `http(s)` URL; HTML is turned into text. Loopback, private, link-local and cloud-metadata addresses (IPv6, IPv4-mapped, NAT64 and 6to4 forms too) are refused after DNS, on every redirect and again when the connection is made.
+- A fetch asks and shows the full URL (check the query: a URL can carry data out). `karsa run` denies it without `--allow web_fetch` or a `[[permissions.rules]]` entry with `action = "web"`, `resource = "docs.example.com"`, `effect = "allow"` (such a rule is per host). **Current limit:** a “for this session” or “always” answer for `web_fetch` covers every host.
+- A redirect to another host (or port) is not followed: the model has to call `web_fetch` again with the new URL, which is checked for that host.
+- Limits: 2 MB per page (1 MB of search results), 60 s in total per fetch (30 s per search), at most 5 redirects. A page built by JavaScript gives only its initial HTML.
+- `search_url` may be loopback or on your LAN, because it comes from your config, not from the model. SearXNG must allow the `json` format (`search.formats` in `settings.yml`), and the request goes to `/search` at the server's root (a SearXNG under a subpath is not supported yet).
+- Results are framed as untrusted data, not instructions. The search key is not passed to `bash` or to other MCP servers, and it is masked in tool results.
 
 #### Project instructions and rules
 

@@ -9,4 +9,5 @@ export {
   checkImportHost,
   guardedLookup,
   createGuardedFetch,
+  beforeAbort,
 } from "../shared/netguard";

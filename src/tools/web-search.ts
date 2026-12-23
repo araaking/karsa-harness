@@ -5,9 +5,11 @@ import { Type } from "@sinclair/typebox";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { readBodyCapped } from "../shared/capped-body";
 import { errorMessage } from "../shared/errors";
-import { checkPublicHost, createGuardedFetch, defaultLookup, type GuardedFetch, type HostLookup } from "../shared/netguard";
+import { beforeAbort, checkPublicHost, createGuardedFetch, defaultLookup, type GuardedFetch, type HostLookup } from "../shared/netguard";
 import { frameUntrusted } from "../shared/untrusted";
 import { errorResult, textResult, validate } from "./util";
+
+const DEADLINE_MS = 30_000;
 
 const schema = Type.Object({
   query: Type.String({ minLength: 1, maxLength: 400, description: "Search query." }),
@@ -23,12 +25,18 @@ export interface WebSearchOptions {
   fetch?: GuardedFetch;
   allowPrivateHosts?: boolean;
   injectionScan?: boolean;
+  /** Total time for one search. Default 30 s. */
+  deadlineMs?: number;
 }
 
 export function createWebSearchTool(options: WebSearchOptions): Tool {
   const maxChars = options.maxChars ?? 16_000;
   const lookup = options.lookup ?? defaultLookup;
-  const doFetch = options.fetch ?? createGuardedFetch({ lookup, allowPrivateHosts: options.allowPrivateHosts === true, caller: "web_search" });
+  const deadlineMs = options.deadlineMs ?? DEADLINE_MS;
+  // A SearXNG address comes from the user's config (the model only picks the query), so it may be a
+  // local or LAN instance. Redirects are never followed, so it cannot be used to reach anything else.
+  const allowPrivateHosts = options.provider === "searxng" || options.allowPrivateHosts === true;
+  const doFetch = options.fetch ?? createGuardedFetch({ lookup, allowPrivateHosts, caller: "web_search" });
 
   return {
     name: "web_search",
@@ -62,23 +70,25 @@ export function createWebSearchTool(options: WebSearchOptions): Tool {
         headers["x-subscription-token"] = secret;
       }
 
-      if (!options.allowPrivateHosts) {
-        const refused = await checkPublicHost(url, lookup, "web_search");
-        if (refused) return errorResult(scrub(refused));
-      }
-
-      let res: Response;
-      try {
-        res = await doFetch(url, { redirect: "manual", headers, ...(signal ? { signal } : {}) });
-      } catch (e) {
-        return errorResult(scrub(`Search failed: ${errorMessage(e)}`));
-      }
-      if (!res.ok) return errorResult(scrub(`Search returned HTTP ${res.status}.`));
+      const deadline = AbortSignal.timeout(deadlineMs);
+      const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
       let raw: string;
+      let res: Response | undefined;
       try {
-        raw = await readBodyCapped(res, 1024 * 1024);
+        if (!allowPrivateHosts) {
+          const refused = await beforeAbort(checkPublicHost(url, lookup, "web_search"), stop);
+          if (refused) return errorResult(scrub(refused));
+        }
+        res = await beforeAbort(doFetch(url, { redirect: "manual", headers, signal: stop }), stop);
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return errorResult(`Search returned HTTP ${res.status}.`);
+        }
+        raw = await beforeAbort(readBodyCapped(res, 1024 * 1024), stop);
       } catch (e) {
-        return errorResult(scrub(`Failed reading search response: ${errorMessage(e)}`));
+        const why = deadline.aborted ? `it took longer than ${deadlineMs / 1000} s` : stop.aborted ? "interrupted" : errorMessage(e);
+        await res?.body?.cancel().catch(() => {});
+        return errorResult(scrub(`Search failed: ${why}`));
       }
       let lines: string[] = [];
       try {

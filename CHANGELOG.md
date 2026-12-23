@@ -7,6 +7,16 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added — web tools, off by default (F2-10, K13)
+
+- **`[web] enabled = true` offers `web_fetch`** (a public `http(s)` page as text); `search = "searxng"` or
+  `"brave"` adds `web_search`. Defaults: `enabled = false`, `search = "off"` (owner decision K13). A
+  SearXNG you configured may be on loopback or the LAN; URLs chosen by the model may not.
+- **HTML pages are converted in linear time** (200 KB of `<` took 13 s), and one fetch now has a total
+  deadline (60 s, search 30 s), not only an idle timeout.
+- **A redirect to another host is no longer followed**, so it cannot reach a host nobody was asked about.
+- **The search key (`web.api_key_env`) no longer reaches `bash`** and other child processes.
+
 ### Fixed — Telegram replies, commands and timeouts (F0-08: BUG-52, BUG-58, IMP-06)
 
 - **`/queue` lost the answer to the running prompt.** Only the last reply of a run was sent. Every prompt and

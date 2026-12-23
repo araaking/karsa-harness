@@ -168,6 +168,16 @@ export type GuardedFetch = (
 
 export type ImportFetch = GuardedFetch;
 
+/** `work`, but rejects when `signal` aborts even if the lookup, the fetch or the body ignores it. */
+export function beforeAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
 const SOCKET_TIMEOUT_MS = 30_000;
 

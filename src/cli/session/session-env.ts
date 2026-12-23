@@ -13,7 +13,7 @@ const SYSTEM_ENV_NAMES: ReadonlySet<string> = new Set([
 
 /**
  * Environment variable names carrying configured API keys or tokens (primary LLM, fallbacks,
- * review model, Telegram bot, and MCP `headers` / `env` references). Used to strip all configured secrets from shell/verify/MCP
+ * review model, Telegram bot, web search, and MCP `headers` / `env` references). Used to strip all configured secrets from shell/verify/MCP
  * child processes and to redact their values from error strings.
  */
 export function secretEnvNames(config: Config): string[] {
@@ -30,6 +30,7 @@ export function secretEnvNames(config: Config): string[] {
   for (const fb of config.llm.fallbacks ?? []) add(fb.apiKeyEnv);
   add(config.review.apiKeyEnv);
   add(config.telegram?.tokenEnv);
+  add(config.web?.apiKeyEnv);
   for (const server of Object.values(config.mcp?.servers ?? {})) {
     for (const value of Object.values(server.headers ?? {})) {
       if (value.startsWith("env:")) add(value.slice(4));
