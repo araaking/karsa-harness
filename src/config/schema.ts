@@ -190,6 +190,8 @@ export interface SubagentConfig {
   timeoutS?: number;
   /** Offer `isolation: "worktree"` (writer children in a git worktree; F2-18, deferred). Default false. */
   worktree?: boolean;
+  /** Register the `/btw` side question (F2-18, deferred, K15). Default false. */
+  btw?: boolean;
 }
 
 export interface TelegramConfig {

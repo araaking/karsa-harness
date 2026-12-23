@@ -2,6 +2,7 @@
 // environment a child shell starts from, and the API key lookup.
 
 import type { Config } from "../../config";
+import { createSecretRedactor, type SecretRedactor } from "../../core";
 import { isEnvVarName } from "../../shared/env-name";
 import { CliError, type CliDeps } from "../deps";
 
@@ -67,6 +68,18 @@ export function shellBaseEnv(
     out[name] = value;
   }
   return out;
+}
+
+/** The redactor of a session (F1-11), knowing the values of the configured secret variables; `undefined` when off. */
+export function createSessionRedactor(config: Config, env: CliDeps["env"], hiddenEnv: readonly string[]): SecretRedactor | undefined {
+  const mode = config.security?.redact ?? "values";
+  if (mode === "off") return undefined;
+  const redactor = createSecretRedactor({ patterns: mode === "values+patterns" });
+  for (const name of hiddenEnv) {
+    const value = env[name];
+    if (value) redactor.register(name, value);
+  }
+  return redactor;
 }
 
 /** The API key from the environment. Never printed; errors name only the variable. */

@@ -169,6 +169,7 @@ export function toToml(config: Config): Table {
     if (s.stallToolS !== undefined) t.stall_tool_s = s.stallToolS;
     if (s.timeoutS !== undefined) t.timeout_s = s.timeoutS;
     if (s.worktree !== undefined) t.worktree = s.worktree;
+    if (s.btw !== undefined) t.btw = s.btw;
     out.subagent = t;
   }
   if (config.telegram !== undefined) {

@@ -34,6 +34,7 @@ function repo(): void {
 }
 
 const ON = "[subagent]\nworktree = true\n";
+const BTW = "[subagent]\nbtw = true\n";
 const isolated = (prompt = "work") => call("s1", "subagent", { prompt, isolation: "worktree" });
 const childMakes = (...calls: ReturnType<typeof call>[]) =>
   makeHarness(sb, { turns: script([isolated()], (req) => calls[turnsSoFar(req)] ?? textReply("child done")) });
@@ -150,7 +151,32 @@ describe("isolation = worktree", () => {
   });
 });
 
+describe("/btw is off by default", () => {
+  test("it is not a command, and typing it asks the model nothing", async () => {
+    const h = makeHarness(sb, { turns: [textReply("never")] });
+    const { host } = await openHost(h);
+    expect(host.commands.has("btw")).toBe(false);
+    expect(await host.dispatchLine("/btw what is up?")).toMatchObject({ kind: "unknown" });
+    expect(h.llm.calls).toBe(0);
+    await host.close();
+  });
+
+  test("[subagent] btw = true registers it, and the key round-trips", async () => {
+    await writeTestConfig(sb, { extra: BTW });
+    const { host } = await openHost(makeHarness(sb));
+    expect(host.commands.has("btw")).toBe(true);
+    await host.close();
+    const config = parseConfig(configToml({ extra: BTW }), { defaultMemoryProvider: "none" });
+    expect(config.subagent!.btw).toBe(true);
+    expect(stringifyConfig(config)).toContain("btw = true");
+  });
+});
+
 describe("/btw", () => {
+  beforeEach(async () => {
+    await writeTestConfig(sb, { extra: BTW });
+  });
+
   test("answers without touching the history, and the next request is unchanged", async () => {
     const h = makeHarness(sb, { turns: [textReply("first"), textReply("aside answer"), textReply("second")] });
     const { host } = await openHost(h);
@@ -188,7 +214,7 @@ describe("/btw", () => {
 
   test("it is written to the spend ledger and refused at the spend cap", async () => {
     await writeTestConfig(sb, {
-      extra: '[pricing."fake-model"]\ninput = 1000000\noutput = 1000000\ncache_read = 0\ncache_write = 0\n[limits]\nmax_cost_usd_per_day = 10\n',
+      extra: `${BTW}[pricing."fake-model"]\ninput = 1000000\noutput = 1000000\ncache_read = 0\ncache_write = 0\n[limits]\nmax_cost_usd_per_day = 10\n`,
     });
     const h = makeHarness(sb, { turns: [textReply("aside"), textReply("never")] });
     const { host } = await openHost(h);

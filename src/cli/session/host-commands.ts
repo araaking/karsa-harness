@@ -231,6 +231,28 @@ function modelCommand(session: Session, config: LoadedConfig["config"], args: st
   return `Model switched to ${stripTerminalControls(target)}.${note}`;
 }
 
+/** `/btw`: one side question that leaves the history alone. */
+function registerBtw(registry: CommandRegistry, session: Session): void {
+  const { agent } = session;
+  registry.register(
+    "btw",
+    async (question, context) => {
+      const q = question.trim();
+      if (q === "") return { handled: true, output: "Usage: /btw <question>" };
+      try {
+        const res = await agent.askAside(q, context?.signal);
+        return { handled: true, output: res.text.trim() || "(no answer)" };
+      } catch (e) {
+        if (e instanceof Error && e.name === "AbortError") return { handled: true, output: "Side question cancelled." };
+        return { handled: true, output: `Side question failed: ${stripTerminalControls(errorMessage(e))}` };
+      } finally {
+        await session.flushSpend();
+      }
+    },
+    { description: "Ask a quick side question without polluting conversation history", argumentHint: "<question>", builtin: true },
+  );
+}
+
 export function registerHostCommands(i: HostCommandInputs): void {
   const { registry, session, loaded } = i;
   const { agent } = session;
@@ -351,23 +373,8 @@ export function registerHostCommands(i: HostCommandInputs): void {
     }),
     { description: "List available Markdown agent profiles", builtin: true },
   );
-  registry.register(
-    "btw",
-    async (question, context) => {
-      const q = question.trim();
-      if (q === "") return { handled: true, output: "Usage: /btw <question>" };
-      try {
-        const res = await agent.askAside(q, context?.signal);
-        return { handled: true, output: res.text.trim() || "(no answer)" };
-      } catch (e) {
-        if (e instanceof Error && e.name === "AbortError") return { handled: true, output: "Side question cancelled." };
-        return { handled: true, output: `Side question failed: ${stripTerminalControls(errorMessage(e))}` };
-      } finally {
-        await session.flushSpend();
-      }
-    },
-    { description: "Ask a quick side question without polluting conversation history", argumentHint: "<question>", builtin: true },
-  );
+  // Off by default (F2-18 deferred, K15).
+  if (loaded.config.subagent?.btw === true) registerBtw(registry, session);
   registry.register(
     "memory",
     async (args) => {

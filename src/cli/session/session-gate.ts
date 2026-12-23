@@ -1,15 +1,22 @@
 // The permission gate of the main agent (and its subagents): the rule-based gate from
 // `permissions`, optionally observed (ACP reports decisions to the client) and optionally
-// held back until the pending workspace checkpoint finished.
+// held back until the pending workspace checkpoint finished. `buildGateSet` wires a session's
+// gates together with the user's lifecycle hooks.
 
-import type { PermissionMode } from "../../config";
+import { permissionsPath, type Config, type PermissionMode } from "../../config";
 import type { AskPermission, GateDecision, Hooks, Tool, ToolCallInfo } from "../../core";
 import { createFileRuleStore, createGate, type GateOptions } from "../../permissions";
 import { projectInstructionFiles } from "../../prompt";
 import { SKILLS_LIST_TOOL, SKILL_VIEW_TOOL } from "../../skills";
 import { ASK_USER_TOOL } from "../../tools";
-import { errorMessage } from "../deps";
+import { errorMessage, type CliDeps } from "../deps";
+import { profileWarnings } from "./agent-profiles";
 import type { CheckpointController } from "./session-checkpoints";
+import { shellBaseEnv } from "./session-env";
+import type { SessionShell } from "./session-shell";
+import type { FolderTrust } from "./session-toolset";
+import type { SessionOptions } from "./session-types";
+import { createUserHooksRunner } from "./user-hooks";
 
 /** The instruction files the gate protects: the configured names and what the loaded file is made of. */
 export function instructionFileReader(cwd: string, names: readonly string[], homedir?: string): () => string[] {
@@ -95,4 +102,63 @@ export function buildSessionGate(inputs: SessionGateInputs): NonNullable<Hooks["
     : baseGate;
   if (!inputs.checkpoints) return observed;
   return inputs.checkpoints.wrapGate(observed, new Set(tools.filter((t) => t.readOnly === true).map((t) => t.name)));
+}
+
+export interface GateSetInputs {
+  opts: Pick<SessionOptions, "mode" | "ask" | "gateObserver" | "allow" | "allowAll" | "additionalCwds">;
+  config: Config;
+  home: string;
+  cwd: string;
+  deps: Pick<CliDeps, "env" | "platform" | "homedir">;
+  hiddenEnv: string[];
+  trust: FolderTrust;
+  tools: readonly Tool[];
+  memoryTools: readonly Tool[];
+  skillsEnabled: boolean;
+  checkpoints: CheckpointController | undefined;
+  shell: Pick<SessionShell, "halted" | "checkEstop">;
+  customMode: NonNullable<GateOptions["getCustomMode"]>;
+  isPlanMode: () => boolean;
+  getPermissionMode: () => PermissionMode;
+  onWarning: (message: string) => void;
+}
+
+export function buildGateSet(i: GateSetInputs) {
+  const { opts, config, home, cwd, deps, trust, onWarning } = i;
+  // User lifecycle hooks (`[[hooks]]`, strictly user config only, F2-08).
+  const hooksIn = (at: string) =>
+    config.hooks && config.hooks.length > 0
+      ? createUserHooksRunner({ hooks: config.hooks, cwd: at, baseEnv: shellBaseEnv(deps.env, i.hiddenEnv), onWarning, halted: i.shell.halted })
+      : undefined;
+  const userHooks = hooksIn(cwd);
+  for (const warning of profileWarnings({ home, cwd, trusted: trust.trusted, modes: config.modes })) onWarning(warning);
+
+  const shared = {
+    cwd, additionalCwds: opts.additionalCwds, rules: config.permissions.rules,
+    allow: opts.allow, allowAll: opts.allowAll, rulesPath: permissionsPath(home, cwd), platform: deps.platform,
+    tools: i.tools, memoryTools: i.memoryTools, skillsEnabled: i.skillsEnabled,
+    isPlanMode: i.isPlanMode,
+    getPermissionMode: i.getPermissionMode, folderTrusted: trust.trusted, onWarning,
+    instructionNames: config.instructions.files, homedir: deps.homedir,
+    diffPreview: config.permissions.diffPreview ?? true,
+    checkEstop: i.shell.checkEstop,
+    ...(userHooks ? { preToolHook: userHooks.preTool } : {}),
+  };
+  const gate = buildSessionGate({
+    ...shared,
+    mode: opts.mode, ask: opts.ask, gateObserver: opts.gateObserver, checkpoints: i.checkpoints, getCustomMode: i.customMode,
+  });
+  // Background children use an unattended gate so they never block waiting for interactive prompts.
+  const unattendedGate = buildSessionGate({
+    ...shared,
+    mode: "unattended",
+    getCustomMode: i.customMode,
+  });
+  // A worktree child's gate and hooks: the session's, judged against the worktree (no checkpoints).
+  const worktreeHooks = (at: string) => {
+    const hooks = hooksIn(at);
+    const atWorktree = { ...shared, cwd: at, mode: opts.mode, ask: opts.ask, gateObserver: opts.gateObserver, getCustomMode: i.customMode };
+    return { gate: buildSessionGate({ ...atWorktree, ...(hooks ? { preToolHook: hooks.preTool } : {}) }), postTool: hooks?.postTool };
+  };
+  return { userHooks, gate, unattendedGate, worktreeHooks };
 }

@@ -69,6 +69,7 @@ entries are keyed by commit until the first release.
 - `isolation: "worktree"` is deferred (owner decision K15): off unless `[subagent] worktree = true`, and not in the tool schema otherwise. When on, file tools, bash (and `[sandbox]`), gate, hooks and read-before-edit records work in the worktree; writes outside it are refused; the diff includes new files' contents and commits; the worktree is removed only after the diff was taken.
 - The stall watchdog does not count time spent on a permission question, and notices short thresholds. Cancelling the parent stops background children too, and a cancel before a child's first model call no longer lets it run.
 - `/btw` can be cancelled (Ctrl+C, or the front end's stop), obeys the cost caps, is written to the spend ledger at once, and works after tool use.
+- `/btw` is now off by default (F2-18 deferred, owner decision K15): it is registered only with `[subagent] btw = true`.
 - `karsa trajectory export` includes sub-agent transcripts.
 ### Added — core loop, guards, search and context (F1-03..F1-09, F1-12, F1-14, F1-16, F2-11, F2-14, F2-15)
 

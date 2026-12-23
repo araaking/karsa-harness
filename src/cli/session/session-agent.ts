@@ -1,14 +1,18 @@
-// Builds the main agent of a session from the parts the other session factories produced.
+// Builds the main agent of a session from the parts the other session factories produced, and
+// wires what the session does on the agent's events.
 
 import type { Config, SessionModeName } from "../../config";
 import { Agent, type CompiledStreamRule, type ContextProvider, type Hooks, type SecretRedactor, type SessionSink, type Tool } from "../../core";
 import { costOf, type LlmClient, type PriceOverrides } from "../../llm";
 import type { MemorySession } from "../../memory";
 import { errorMessage } from "../deps";
+import { createCacheMissWatcher } from "../store/trace";
+import type { ChildPool } from "./child-pool";
 import type { CheckpointController } from "./session-checkpoints";
 import type { CompactWith } from "./session-compaction";
 import { modelLimits } from "./model-switch";
 import type { StoredSession } from "../store/session-store";
+import type { EditBatches } from "./verify";
 
 export interface MainAgentInputs {
   llm: LlmClient;
@@ -135,4 +139,37 @@ export function buildMainAgent(i: MainAgentInputs): Agent {
         }
       : {}),
   });
+}
+
+export interface AgentEventInputs {
+  agent: Agent;
+  batches: EditBatches;
+  /** Forgets what was injected into messages that are gone. */
+  resetInjected: () => void;
+  capSpill: () => void;
+  checkpoints: CheckpointController | undefined;
+  pool: ChildPool | undefined;
+  onWarning: (message: string) => void;
+}
+
+/** Subscribes the session to its agent; returns what to call after the history was rewritten. */
+export function followAgentEvents(i: AgentEventInputs): () => void {
+  const { agent } = i;
+  const cacheMiss = createCacheMissWatcher(i.onWarning);
+  const historyRewritten = (): void => {
+    i.resetInjected();
+    cacheMiss.reset();
+  };
+  agent.subscribe((event) => {
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      i.batches.note(event.message.content);
+      if (event.message.usage) cacheMiss.observe(agent.model, event.message.usage);
+    }
+    if (event.type === "compaction") historyRewritten();
+    if (event.type === "tool_execution_end") i.capSpill();
+    if (event.type === "agent_end") void i.checkpoints?.onTurnEnd();
+    // Cancelling the parent cancels its sub-agents, background ones included.
+    if (event.type === "agent_end" && event.stopReason === "cancelled") i.pool?.stop(undefined, { silent: true });
+  });
+  return historyRewritten;
 }

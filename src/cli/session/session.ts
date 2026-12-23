@@ -4,51 +4,35 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
-  cleartextWarnings, inheritedKeyWarnings, DEFAULT_MODE, DEFAULT_SUBAGENT, mcpNeutralDir, permissionsPath,
-  sessionDir, sessionLogPath, sessionOutputsDir, userInstructionsPath, type PermissionMode, type SessionModeName,
-  type SubagentConfig,
+  cleartextWarnings, inheritedKeyWarnings, DEFAULT_SUBAGENT, sessionDir, sessionLogPath, sessionOutputsDir,
+  userInstructionsPath, type SessionModeName, type SubagentConfig,
 } from "../../config";
-import {
-  compileStreamRules, createFileSink, createFileStateStore, createSecretRedactor, type Agent, type FileSink, type FileStateStore, type Tool,
-} from "../../core";
-import { costOf } from "../../llm";
-import { startMemory, type MemorySession } from "../../memory";
-import { createNestedInstructionsHook, createPathRules } from "../../prompt";
-import {
-  createApplyPatchTool, createAskUserTool, createTools, createWebFetchTool, createWebSearchTool,
-} from "../../tools";
-import type { McpTools } from "../../mcp";
+import { createFileSink, type Agent, type FileSink, type SecretRedactor } from "../../core";
 import { applySessionRetention, createSpillCap } from "./session-housekeeping";
-import { createCacheMissWatcher } from "../store/trace";
-import { composeAfterToolCall } from "./after-tool";
-import { profileWarnings } from "./agent-profiles";
-import { childOwnTools } from "./child-tools";
-import { createChildPool, createSubagentStatusTool, type ChildPool, type PoolRunResult } from "./child-pool";
-import { createUserHooksRunner } from "./user-hooks";
 import { createSessionShell, type SessionShell } from "./session-shell";
 import { makeMemoryProvider } from "./config-loader";
 import { CliError, errorMessage } from "../deps";
-import { imageByteLimitForConfig } from "./llm";
-import { connectConfiguredMcpServers, mergeSessionMcp } from "./mcp-config";
 import type { ReviewKit } from "./review";
-import { createSubagentTool, SUBAGENT_TOOL, type RunSubagent } from "./subagent";
 import { checkpointsOffError, createSessionCheckpoints } from "./session-checkpoints";
 import { buildCompactionSummarizer, resolveCompactionLlm } from "./session-compaction";
 import { buildSessionSystem, createContextProviderSet } from "./session-context";
 import { createCompactionFlush } from "./session-flush";
-import { createSpendMeter, type CapCheck } from "../store/spend";
-import { resolveApiKey, secretEnvNames, shellBaseEnv } from "./session-env";
-import { buildSessionGate } from "./session-gate";
-import { buildMainAgent } from "./session-agent";
-import { resolveModelInfo } from "./session-models";
+import { createSessionRedactor, resolveApiKey, secretEnvNames } from "./session-env";
+import { buildGateSet } from "./session-gate";
+import { buildMainAgent, followAgentEvents } from "./session-agent";
 import { isKnownModel, modelLimits } from "./model-switch";
 import { buildLlmChain, buildVariantLlmConfig } from "./session-llm";
 import { buildReviewKit, resolveReviewLlm } from "./session-review";
 import { buildSubagentRunner } from "./session-subagent";
-import { createHistoryTool, createToolsetBuilder, describeToolCall, resolveFolderTrust } from "./session-toolset";
-import { buildVerifyHooks } from "./session-verify";
+import { describeToolCall, resolveFolderTrust } from "./session-toolset";
 import { buildStopGate } from "./session-stop-gate";
-import { createEditBatches } from "./verify";
+import { createSessionDelegation } from "./session-delegation";
+import { createSessionModes } from "./session-modes";
+import { createSessionSpend } from "./session-spend";
+import { startSessionServices, stopMcpServers, type StartedServices } from "./session-startup";
+import { createSessionStop } from "./session-teardown";
+import { buildToolHooks } from "./session-tool-hooks";
+import { buildBaseTools, buildSessionToolset } from "./session-tools";
 import type { Session, SessionOptions } from "./session-types";
 
 export type { LoadedConfig, Session, SessionOptions } from "./session-types";
@@ -69,7 +53,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
 
   const hiddenEnv = secretEnvNames(config);
   const apiKey = resolveApiKey(config, deps.env);
-  const redactorRef: { redactor?: ReturnType<typeof createSecretRedactor> } = {};
+  const redactorRef: { redactor?: SecretRedactor | undefined } = {};
   const chain = buildLlmChain({
     config,
     deps,
@@ -84,18 +68,9 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   const { llm, primary, buildClient, wrapFallbacks } = chain;
   const model = opts.model ?? config.llm.model;
   const subagentCfg: SubagentConfig = config.subagent ?? { ...DEFAULT_SUBAGENT };
-  let currentMode: SessionModeName = opts.sessionMode ?? config.mode?.default ?? DEFAULT_MODE.default;
-  let currentPermissionMode: PermissionMode = opts.allowAll
-    ? "auto"
-    : (opts.permissionMode ?? config.permissions.defaultMode ?? "ask");
-  let planMode = false;
+  const modes = createSessionModes(config, opts);
 
-  let memory: MemorySession | undefined;
-  let configuredMcp: McpTools | undefined;
-  let extraMcp: McpTools | undefined;
-  const stopMcp = async (): Promise<void> => {
-    await Promise.all([configuredMcp?.stop().catch(() => {}), extraMcp?.stop().catch(() => {})]);
-  };
+  const started: StartedServices = {};
   const sink: FileSink = createFileSink(sessionLogPath(dir), { durability: config.sessions?.durability });
   let shell: SessionShell | undefined;
   try {
@@ -113,169 +88,35 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const outputsDir = sessionOutputsDir(dir);
     const capSpill = createSpillCap(config, outputsDir);
     const takenNames = (opts.extraTools ?? []).map((t) => t.name);
-    // Overlap memory subprocess spawn, MCP server handshakes, and model registry load.
-    const [memRes, mcpRes, modelRes, extraRes] = await Promise.allSettled([
-      startMemory(
-        provider,
-        { cwd, sessionId, onWarning, env: deps.env, folders: { trusted: trust.trusted, neutralDir: mcpNeutralDir(home) } },
-        onWarning,
-      ),
-      connectConfiguredMcpServers({
-        config, cwd, home, trust, env: deps.env, hiddenEnv, onWarning,
-        outputsDir, maxImageBytes: imageByteLimitForConfig(config), takenNames,
-      }),
-      resolveModelInfo({ config, home, deps, model, onWarning }),
-      opts.connectExtraMcp?.({ outputsDir, takenNames }),
-    ]);
-    if (memRes.status === "fulfilled") memory = memRes.value;
-    if (mcpRes.status === "fulfilled") configuredMcp = mcpRes.value;
-    if (extraRes.status === "fulfilled") extraMcp = extraRes.value;
-    if (memRes.status === "rejected") throw memRes.reason;
-    if (mcpRes.status === "rejected") throw mcpRes.reason;
-    if (modelRes.status === "rejected") throw modelRes.reason;
-    if (extraRes.status === "rejected") throw extraRes.reason;
-    const memorySession = memRes.value;
-    const mcpSession = mcpRes.value;
-    const { windowOf, overrides, contextWindow } = modelRes.value;
+    const { memorySession, mcpSession, extraMcp, modelInfo } = await startSessionServices({
+      opts, provider, cwd, sessionId, model, trust, hiddenEnv, outputsDir, takenNames, started,
+    });
+    const { windowOf, overrides, contextWindow } = modelInfo;
 
     // Process groups, background jobs, OS sandbox and emergency stop.
     shell = createSessionShell({ config, cwd, home, deps, onWarning });
-    // Each agent has its own record of what it has read (edit/write check it): the main one here, and a
-    // new one for every other agent, whose history is not the main one's.
-    const overridesFor = (fileState: FileStateStore) => new Map((opts.toolOverrides?.(fileState) ?? []).map((t) => [t.name, t]));
-    const fileState = createFileStateStore(); // empty again after a resume
-    const editAnchors = config.edit?.anchors === true;
-    const diffPreviewLines = config.permissions.diffPreviewLines ?? 200;
-    const toolOptions: Parameters<typeof createTools>[0] = {
-      cwd,
-      outputsDir,
-      bash: {
-        ...(config.bash.shell !== undefined ? { shellPath: config.bash.shell } : {}),
-        timeoutS: config.bash.timeoutS,
-        maxTimeoutS: config.bash.maxTimeoutS,
-        envPassthrough: config.bash.envPassthrough,
-        condense: config.bash.condense,
-        onWarning,
-        ...shell.bash,
-      },
-      baseEnv: shellBaseEnv(deps.env, hiddenEnv),
-      ...(resume ? { resumeMessages: resume.replay.messages } : {}),
-      fileState,
-      maxImageBytes: imageByteLimitForConfig(config),
-      searchBackend: config.search?.backend ?? "builtin",
-      diffPreviewLines,
-      editAnchors,
-    };
-    const created = createTools(toolOptions);
-    const delegated = overridesFor(fileState);
-    const base = created.map((t) => delegated.get(t.name) ?? t);
-    // Optional `web_fetch` / `web_search` tools (F2-10).
-    const webTools: Tool[] = [];
-    if (config.web?.enabled) {
-      webTools.push(createWebFetchTool({ maxChars: config.web.maxChars, injectionScan: config.security?.injectionScan === "warn" }));
-      if (config.web.search === "searxng" || config.web.search === "brave") {
-        const key = config.web.apiKeyEnv ? deps.env[config.web.apiKeyEnv] : undefined;
-        webTools.push(
-          createWebSearchTool({
-            provider: config.web.search,
-            ...(config.web.searchUrl ? { searchUrl: config.web.searchUrl } : {}),
-            ...(key ? { apiKey: key } : {}),
-            maxChars: config.web.maxChars,
-            injectionScan: config.security?.injectionScan === "warn",
-          }),
-        );
-      }
-    }
-    // Optional `apply_patch` tool when model matches `[edit] patch_models` (F2-13).
-    const patchModels = config.edit?.patchModels ?? [];
-    const patchTools: Tool[] = patchModels.includes(model) || patchModels.includes("*")
-      ? [createApplyPatchTool({ cwd, fileState, diffPreviewLines })]
-      : [];
-    // The tools one other agent has of its own (a sub-agent, in a worktree if asked; the reviewer).
-    const ownFileTools = (worktree?: string): Tool[] =>
-      childOwnTools({ base: toolOptions, patch: patchTools.length > 0, overrides: overridesFor }, worktree);
-
+    const tools = buildBaseTools({
+      config, cwd, outputsDir, env: deps.env, hiddenEnv, shellBash: shell.bash,
+      resumeMessages: resume?.replay.messages, model, toolOverrides: opts.toolOverrides, onWarning,
+    });
     // Secret redactor (F1-11): values registered from configured secret env vars.
-    const redactMode = config.security?.redact ?? "values";
-    const redactor = redactMode === "off"
-      ? undefined
-      : createSecretRedactor({ patterns: redactMode === "values+patterns" });
-    if (redactor) {
-      for (const name of hiddenEnv) {
-        const val = deps.env[name];
-        if (val) redactor.register(name, val);
-      }
-    }
+    const redactor = createSessionRedactor(config, deps.env, hiddenEnv);
     redactorRef.redactor = redactor;
 
-    let stopped = false;
+    const lifecycle = { stopped: false };
     const agentRef: { agent?: Agent } = {};
-
-    // The subagent tool and pool exist before the gate (so they are known tools); the runner is
-    // wired after the gate and the system prompt exist.
-    let runSubagentImpl: RunSubagent | undefined;
-    const pool: ChildPool | undefined = subagentCfg.enabled
-      ? createChildPool({
-          ...(subagentCfg.maxRunning !== undefined ? { maxRunning: subagentCfg.maxRunning } : {}),
-          ...(subagentCfg.maxQueued !== undefined ? { maxQueued: subagentCfg.maxQueued } : {}),
-          ...(subagentCfg.maxWakes !== undefined ? { maxWakes: subagentCfg.maxWakes } : {}),
-          runTask: async (job): Promise<PoolRunResult> => {
-            if (!runSubagentImpl) throw new Error("the subagent runner is not wired yet");
-            const out = await runSubagentImpl(job.prompt, job.signal, {
-              ...(job.kind !== undefined ? { kind: job.kind } : {}),
-              ...(job.agent !== undefined ? { agent: job.agent } : {}),
-              ...(job.background ? { background: true } : {}),
-              ...(job.onSteer ? { onSteer: job.onSteer } : {}),
-            });
-            return {
-              text: out.text,
-              stopReason: out.stopReason,
-              ...(out.costUsd !== undefined ? { costUsd: out.costUsd } : {}),
-              ...(out.resumeId !== undefined ? { resumeId: out.resumeId } : {}),
-            };
-          },
-          onWake(summary) {
-            if (stopped) return;
-            const a = agentRef.agent;
-            if (!a) return;
-            void a
-              .followUp(`[subagent mailbox] ${summary}\nUse subagent_status (action="wait") to read the result.`)
-              .catch((e) => onWarning(`background subagent wake failed: ${errorMessage(e)}`));
-          },
-        })
-      : undefined;
-    const subagentTool = subagentCfg.enabled
-      ? createSubagentTool(
-          (prompt, signal, callOpts) =>
-            runSubagentImpl
-              ? runSubagentImpl(prompt, signal, callOpts)
-              : Promise.reject(new Error("the subagent runner is not wired yet")),
-          { ...(pool ? { pool } : {}), allowBackground: subagentCfg.background === true, allowIsolation: subagentCfg.worktree === true },
-        )
-      : undefined;
-    const subagentStatusTools: Tool[] = pool && subagentCfg.background === true ? [createSubagentStatusTool(pool)] : [];
-    // Off by default (G2): `[sessions] history_tool = true`.
-    const historyTools = config.sessions?.historyTool === true
-      ? [createHistoryTool({ home, cwd, currentSessionId: sessionId, ...(redactor ? { redactor } : {}), injectionScan: config.security?.injectionScan === "warn" })]
-      : [];
-
-    // Both sets of servers connected at once, so they are combined (and a name clash settled) now.
-    const mcp = mergeSessionMcp([mcpSession, extraMcp], { config, outputsDir, takenNames, onWarning });
-    const toolsetBuilder = createToolsetBuilder({
-      config, home, cwd, platform: deps.platform, projectTrusted: trust.trusted, base,
-      memoryTools: memorySession.tools,
-      extraTools: [
-        ...webTools,
-        ...patchTools,
-        ...subagentStatusTools,
-        ...historyTools,
-        ...mcp.tools,
-        ...(opts.askUser ? [createAskUserTool(opts.askUser)] : []),
-        ...(opts.extraTools ?? []),
-      ],
-      subagentTool, subagentToolName: SUBAGENT_TOOL, onWarning,
+    const delegation = createSessionDelegation({
+      config: subagentCfg, agent: () => agentRef.agent, stopped: () => lifecycle.stopped, onWarning,
     });
-    let toolset = toolsetBuilder.buildToolset(currentMode);
+    const { pool } = delegation;
+
+    const { mcp, builder: toolsetBuilder } = buildSessionToolset({
+      config, home, cwd, sessionId, platform: deps.platform, trust, redactor, tools,
+      statusTools: delegation.statusTools, subagentTool: delegation.subagentTool,
+      memoryTools: memorySession.tools, mcpSets: [mcpSession, extraMcp], outputsDir, takenNames,
+      askUser: opts.askUser, extraTools: opts.extraTools, onWarning,
+    });
+    let toolset = toolsetBuilder.buildToolset(modes.mode());
 
     // Shadow-git checkpoints enabled by surface config (default `["chat"]`, F2-02).
     const checkpointsOff = deps.env.KARSA_NO_CHECKPOINTS === "1";
@@ -285,59 +126,17 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       agent: () => agentRef.agent, onWarning,
     });
 
-    // User lifecycle hooks (`[[hooks]]`, strictly user config only, F2-08).
-    const halted = shell.halted;
-    const hooksIn = (at: string) =>
-      config.hooks && config.hooks.length > 0
-        ? createUserHooksRunner({ hooks: config.hooks, cwd: at, baseEnv: shellBaseEnv(deps.env, hiddenEnv), onWarning, halted })
-        : undefined;
-    const userHooks = hooksIn(cwd);
-    for (const warning of profileWarnings({ home, cwd, trusted: trust.trusted, modes: config.modes })) onWarning(warning);
-
-    const getCustomMode = () => {
-      const cm = config.modes?.[currentMode];
-      if (!cm) return undefined;
-      return {
-        ...(cm.groups ? { groups: cm.groups } : {}),
-        ...(cm.editGlobs ? { editGlobs: cm.editGlobs } : {}),
-      };
-    };
-
-    const sharedGateBase = {
-      cwd, additionalCwds: opts.additionalCwds, rules: config.permissions.rules,
-      allow: opts.allow, allowAll: opts.allowAll, rulesPath: permissionsPath(home, cwd), platform: deps.platform,
-      tools: toolset.all, memoryTools: memorySession.tools, skillsEnabled: toolset.skills !== undefined,
-      isPlanMode: () => planMode,
-      getPermissionMode: () => currentPermissionMode, folderTrusted: trust.trusted, onWarning,
-      instructionNames: config.instructions.files, homedir: deps.homedir,
-      diffPreview: config.permissions.diffPreview ?? true,
-      checkEstop: shell.checkEstop,
-      ...(userHooks ? { preToolHook: userHooks.preTool } : {}),
-    };
-    const gate = buildSessionGate({
-      ...sharedGateBase,
-      mode: opts.mode, ask: opts.ask, gateObserver: opts.gateObserver, checkpoints, getCustomMode,
+    const { userHooks, gate, unattendedGate, worktreeHooks } = buildGateSet({
+      opts, config, home, cwd, deps, hiddenEnv, trust, tools: toolset.all, memoryTools: memorySession.tools,
+      skillsEnabled: toolset.skills !== undefined, checkpoints, shell, customMode: modes.customMode,
+      isPlanMode: modes.planMode, getPermissionMode: modes.permissionMode, onWarning,
     });
-    // Background children use an unattended gate so they never block waiting for interactive prompts.
-    const unattendedGate = buildSessionGate({
-      ...sharedGateBase,
-      mode: "unattended",
-      getCustomMode,
-    });
-    // A worktree child's gate and hooks: the session's, judged against the worktree (no checkpoints).
-    const worktreeHooks = (at: string) => {
-      const hooks = hooksIn(at);
-      const atWorktree = { ...sharedGateBase, cwd: at, mode: opts.mode, ask: opts.ask, gateObserver: opts.gateObserver, getCustomMode };
-      return { gate: buildSessionGate({ ...atWorktree, ...(hooks ? { preToolHook: hooks.preTool } : {}) }), postTool: hooks?.postTool };
-    };
     const providersFor = createContextProviderSet({
       cwd, additionalCwds: opts.additionalCwds, shellPath: config.bash.shell, env: deps.env, now: deps.now,
       platform: deps.platform, projectTrusted: trust.trusted, instructions: config.instructions,
       userInstructionsFile: userInstructionsPath(home), homedir: deps.homedir,
       memoryProvider: memorySession.contextProvider,
     });
-
-    const priced = (usage: Parameters<typeof costOf>[1]) => costOf(agentRef.agent?.model ?? model, usage, overrides);
 
     const system = buildSessionSystem({
       systemPrompt: opts.systemPrompt,
@@ -349,52 +148,30 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       config.compaction?.llmSummary === false
         ? undefined
         : buildCompactionSummarizer(resolveCompactionLlm({ config, chain, apiKey, mainModel: () => agentRef.agent?.model ?? model }));
-    const batches = createEditBatches();
-    // The same rule as the agent's: an explicit mode wins over `[limits] parallel_tools`.
-    let parallelTools =
-      currentMode === "parallel" || (opts.sessionMode === undefined && (config.limits.parallelTools ?? false));
-    const verifyHooks = buildVerifyHooks({
-      config, cwd, deps, hiddenEnv, trust, clientDelegatedFs: opts.clientDelegatedFs === true, fileState, batches,
-      parallel: () => parallelTools, onWarning, halted: shell.halted,
+    const hooks = buildToolHooks({
+      config, cwd, deps, hiddenEnv, trust, clientDelegatedFs: opts.clientDelegatedFs === true,
+      fileState: tools.fileState, parallel: modes.parallelTools, halted: shell.halted, gate,
+      postTool: userHooks?.postTool, onWarning,
     });
-    const verifyHook = verifyHooks.afterToolCall;
-    const gatedWithVerify: typeof gate = verifyHooks.beforeEdit
-      ? async (call, signal) => {
-          const decision = await gate(call, signal);
-          if (decision.decision === "allow") {
-            await verifyHooks.beforeEdit!(call, signal).catch(() => {});
-          }
-          return decision;
-        }
-      : gate;
-    const pathRules = createPathRules({ root: trust.root, cwd, trusted: trust.trusted, onWarning });
-    const nestedInstr = config.instructions.nested
-      ? createNestedInstructionsHook({ root: trust.root, cwd, trusted: trust.trusted, files: config.instructions.files, maxChars: config.instructions.maxChars })
-      : undefined;
-    const streamRules = compileStreamRules(pathRules.streamRules(), onWarning);
-    const spend = createSpendMeter({
-      home, sessionId, now: deps.now, onWarning,
-      surface: activeSurface,
-      caps: { day: config.limits.maxCostUsdPerDay, month: config.limits.maxCostUsdPerMonth },
-      priced: (m) => costOf(m, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, overrides) !== undefined,
+    const spend = createSessionSpend({
+      limits: config.limits, home, sessionId, surface: activeSurface, priceOverrides: overrides, model,
+      agent: () => agentRef.agent, now: deps.now, onWarning,
     });
-    let overCap: CapCheck | undefined;
-    let ledger: ReturnType<typeof spend.follow> | undefined;
-    const memoryToolNames = new Set(memorySession.tools.map((t) => t.name));
-    runSubagentImpl = buildSubagentRunner({
+    delegation.wire(buildSubagentRunner({
       config, subagent: subagentCfg, home, sessionDir: dir, outputsDir, trusted: trust.trusted,
       sessionId, cwd, system, parent: () => agentRef.agent, defaultModel: model,
       mainLlm: llm, primaryLlm: primary, wrapFallbacks,
       clientForModel: (m) => buildClient(buildVariantLlmConfig(config.llm, { model: m }), apiKey),
-      windowOf, childTools: () => toolset.childTools, memoryToolNames, ownFileTools, mode: () => currentMode,
-      gate: () => gate, unattendedGate: () => unattendedGate, worktreeHooks,
-      postTool: userHooks?.postTool, redactor, streamRules, maxWallS: opts.maxWallS, platform: deps.platform, homedir: deps.homedir,
-      overSpendCap: (childrenCost) => overCap?.((ledger?.pending() ?? 0) + childrenCost),
-      verifyHook, pathRules, batches, compactWith, priceOverrides: overrides, now: deps.now, onPlan: opts.onPlan, onWarning,
-    });
+      windowOf, childTools: () => toolset.childTools, memoryToolNames: new Set(memorySession.tools.map((t) => t.name)),
+      ownFileTools: tools.ownFileTools, mode: modes.mode, gate: () => gate, unattendedGate: () => unattendedGate,
+      worktreeHooks, postTool: userHooks?.postTool, redactor, streamRules: hooks.streamRules, maxWallS: opts.maxWallS,
+      platform: deps.platform, homedir: deps.homedir, overSpendCap: spend.overCapWith,
+      verifyHook: hooks.verify.afterToolCall, pathRules: hooks.pathRules, batches: hooks.batches, compactWith,
+      priceOverrides: overrides, now: deps.now, onPlan: opts.onPlan, onWarning,
+    }));
     const beforeStop = buildStopGate({
-      config: config.stopGate, messages: () => agentRef.agent?.messages ?? [], verifyFailure: verifyHooks.lastFailure,
-      userStop: userHooks?.stop, isPlanMode: () => planMode,
+      config: config.stopGate, messages: () => agentRef.agent?.messages ?? [], verifyFailure: hooks.verify.lastFailure,
+      userStop: userHooks?.stop, isPlanMode: modes.planMode,
     });
     const reviewKitRef: { kit?: ReviewKit } = {};
     const beforeCompaction = createCompactionFlush({
@@ -407,49 +184,25 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     let activeProviders = providersFor(toolset.skills);
     const agent = buildMainAgent({
       llm, model, system, compactWith, tools: toolset.offered, sessionId, cwd, config, contextWindow,
-      mode: currentMode, explicitMode: opts.sessionMode !== undefined, gate: gatedWithVerify, checkpoints,
-      afterToolCall: composeAfterToolCall(
-        onWarning,
-        verifyHook,
-        pathRules.afterToolCall,
-        nestedInstr?.afterToolCall as typeof pathRules.afterToolCall | undefined,
-        userHooks?.postTool,
-      ),
+      mode: modes.mode(), explicitMode: opts.sessionMode !== undefined, gate: hooks.gate, checkpoints,
+      afterToolCall: hooks.afterToolCall,
       memory: memorySession, providers: activeProviders, priceOverrides: overrides, now: deps.now, onWarning, resume,
       sink,
       ...(beforeCompaction ? { beforeCompaction } : {}),
       ...(beforeStop ? { beforeStop } : {}),
       ...(userHooks ? { onSessionStart: userHooks.sessionStart } : {}),
       ...(redactor ? { redactor } : {}),
-      ...(streamRules.length > 0 ? { streamRules } : {}),
+      ...(hooks.streamRules.length > 0 ? { streamRules: hooks.streamRules } : {}),
       ...(opts.maxWallS !== undefined ? { maxWallS: opts.maxWallS } : {}),
-      spendCheck: async () => {
-        overCap = await spend.load(agentRef.agent?.model ?? model);
-        const check = overCap;
-        return check && (() => check(ledger?.pending() ?? 0));
-      },
+      spendCheck: spend.spendCheck,
     });
     agentRef.agent = agent;
-    ledger = spend.follow(agent, "prompt");
-    const cacheMiss = createCacheMissWatcher(onWarning);
-    const historyRewritten = (): void => {
-      pathRules.reset();
-      nestedInstr?.reset();
-      cacheMiss.reset();
-    };
-    agent.subscribe((event) => {
-      if (event.type === "message_end" && event.message.role === "assistant") {
-        batches.note(event.message.content);
-        if (event.message.usage) cacheMiss.observe(agent.model, event.message.usage);
-      }
-      if (event.type === "compaction") historyRewritten();
-      if (event.type === "tool_execution_end") capSpill();
-      if (event.type === "agent_end") void checkpoints?.onTurnEnd();
-      // Cancelling the parent cancels its sub-agents, background ones included.
-      if (event.type === "agent_end" && event.stopReason === "cancelled") pool?.stop(undefined, { silent: true });
+    spend.follow(agent);
+    const historyRewritten = followAgentEvents({
+      agent, batches: hooks.batches, resetInjected: hooks.reset, capSpill, checkpoints, pool, onWarning,
     });
 
-    const readTool = ownFileTools().find((t) => t.name === "read");
+    const readTool = tools.ownFileTools().find((t) => t.name === "read");
     if (!readTool) throw new Error("internal: the read tool is missing");
     const reviewKit = buildReviewKit({
       config,
@@ -469,9 +222,13 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       priceOverrides: overrides,
       now: deps.now,
       onWarning,
-      spend,
+      spend: spend.meter,
     });
     reviewKitRef.kit = reviewKit;
+    const stop = createSessionStop({
+      lifecycle, pool, shell, stopMcp: () => stopMcpServers(started), memory: memorySession, agent, checkpoints,
+      flushSpend: spend.flush, capSpill, onWarning,
+    });
 
     return {
       agent,
@@ -481,16 +238,15 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       get model() {
         return agent.model; // live: ACP set_model switches the agent's model
       },
-      get mode() { return currentMode; },
-      get planMode() { return planMode; },
+      get mode() { return modes.mode(); },
+      get planMode() { return modes.planMode(); },
       checkpointing: checkpoints !== undefined,
       historyRewritten,
-      setPlanMode(on: boolean) { planMode = on; },
-      get permissionMode() { return currentPermissionMode; },
-      setPermissionMode(next: PermissionMode) { currentPermissionMode = next; },
+      setPlanMode: modes.setPlanMode,
+      get permissionMode() { return modes.permissionMode(); },
+      setPermissionMode: modes.setPermissionMode,
       setMode(next: SessionModeName) {
-        currentMode = next;
-        parallelTools = next === "parallel";
+        modes.switchMode(next);
         // A live switch is explicit: standard is sequential even if the config enabled parallel.
         agent.setParallelTools(next === "parallel");
         // Tool set recomputed purely for the new mode (skills rebuilt so `tools:` conditions follow).
@@ -516,39 +272,13 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       },
       reviewKit,
       resumedMessages: resume ? resume.replay.messages.length : 0,
-      costOf: priced,
+      costOf: spend.priced,
       ...(mcp.prompts ? { mcpPrompts: mcp.prompts } : {}),
-      overSpendCap: async () => (await spend.load(agent.model))?.(ledger?.pending() ?? 0),
-      recordSpend: (m, usage, cost) => spend.record({ model: m, usage, cost }, "prompt"),
-      flushSpend: async () => ledger?.flush(),
+      overSpendCap: () => spend.overSpendCap(agent.model),
+      recordSpend: spend.record,
+      flushSpend: spend.flush,
       describe: (name, args) => describeToolCall(toolset.all, name, args),
-      async stop() {
-        if (stopped) return;
-        stopped = true;
-        if (pool) {
-          pool.stopAll();
-          let poolTimer: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([
-            pool.wait().catch(() => {}),
-            new Promise<void>((r) => {
-              poolTimer = setTimeout(r, 2_000);
-              (poolTimer as { unref?: () => void }).unref?.();
-            }),
-          ]);
-          clearTimeout(poolTimer);
-        }
-        await shell?.close();
-        await stopMcp();
-        try {
-          await memorySession.stop();
-        } catch (e) {
-          onWarning(`memory stop failed: ${errorMessage(e)}`);
-        }
-        await agent.close();
-        await checkpoints?.settle();
-        await ledger?.flush();
-        capSpill();
-      },
+      stop,
       listCheckpoints: async () => (checkpoints ? checkpoints.list() : []),
       undo: async (opts) => {
         if (!checkpoints) throw checkpointsOffError(checkpointsOff);
@@ -558,8 +288,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   } catch (e) {
     // Do not leave a started memory session (and its child process) behind.
     await shell?.close();
-    await stopMcp();
-    if (memory) await memory.stop().catch(() => {});
+    await stopMcpServers(started);
+    if (started.memory) await started.memory.stop().catch(() => {});
     await sink.close().catch(() => {});
     throw e;
   }

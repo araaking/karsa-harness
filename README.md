@@ -338,6 +338,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[subagent] max_running` / `max_queued` / `background` / `max_wakes` | `3` / `8` / `false` / `5` | Anak batch dan latar belakang |
 | `[subagent] stall_idle_s` / `stall_tool_s` / `timeout_s` | `450` / `1200` / `0` | Watchdog anak (detik; `0` = mati) |
 | `[subagent] worktree` | `false` | Eksperimental: tawarkan `isolation: "worktree"` |
+| `[subagent] btw` | `false` | Eksperimental: daftarkan perintah `/btw` |
 | `[models] fast` / `strong` | tak diset | Model untuk `model: fast` / `strong` di profil agent |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Pengaturan bot Telegram |
 | `[web] enabled` / `max_chars` | `false` / `20000` | Tool `web_fetch` / batas teks per halaman atau hasil cari (min. 500). Lihat [Akses web](#id-web) |
@@ -728,7 +729,7 @@ Skema ACP v1: `mode`, `model`, dan `thinking` dikirim sebagai config option `sel
 - Profil agent: `~/.karsa/agents/*.md` (dan `.agents/agents/*.md` hanya di folder tepercaya) dengan frontmatter `name`, `description`, `groups` (`read`, `edit`, `command`, `mcp`), `edit_globs`, `model` (`fast`/`strong`, atau id untuk profil user), `max_turns`; dipakai lewat `agent: "<name>"`, didaftar oleh `/agent`. Profil hanya mempersempit: ia beririsan dengan `[modes]` sesi dan izin induk. `edit_globs` membatasi bash ke perintah read-only dan MCP ke tool read-only. Daftar kosong berarti tidak ada. Grup atau key yang tak dikenal membuat profil tidak dipakai (diberi tahu saat sesi mulai). Profil proyek tidak bisa menaikkan `max_turns`.
 - `[modes.<name>]` di config memakai field `groups` / `edit_globs` yang sama; saat ini hanya `minimal`, `standard`, dan `parallel` yang bisa dipilih.
 - **Worktree (eksperimental, bawaan mati).** `[subagent] worktree = true` menambah `isolation: "worktree"`: anak bekerja di `~/.karsa/worktrees/<sesi>/<id>` dari commit `HEAD` (perubahan yang belum di-commit tidak terlihat), hasilnya diff (termasuk isi berkas baru) yang tidak pernah di-merge, lalu worktree dihapus; bila diff gagal diambil, worktree dibiarkan. Batasan: hanya untuk satu `prompt` di latar depan; berkas yang di-ignore git hanya disebut namanya; tool yang menulis di luar worktree (mis. MCP) tidak diberikan; `[verify]` dan path rules tidak jalan. Tool berkas tidak bisa menulis di luar worktree, tetapi bash hanya diperiksa dari teks perintahnya — untuk batas yang sungguhan nyalakan `[sandbox]`.
-- `/btw <pertanyaan>`: satu pertanyaan sampingan tentang percakapan ini. Riwayat dan log tidak berubah, tidak ada tool yang dijalankan, biayanya masuk buku biaya dan tunduk pada pagu, Ctrl+C membatalkannya. Tidak tersedia saat turn berjalan.
+- `/btw <pertanyaan>`: satu pertanyaan sampingan tentang percakapan ini. Riwayat dan log tidak berubah, tidak ada tool yang dijalankan, biayanya masuk buku biaya dan tunduk pada pagu, Ctrl+C membatalkannya. Tidak tersedia saat turn berjalan. Mati secara bawaan: nyalakan dengan `[subagent] btw = true`.
 
 #### Kompaksi konteks
 
@@ -1131,6 +1132,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[subagent] max_running` / `max_queued` / `background` / `max_wakes` | `3` / `8` / `false` / `5` | Batch and background children |
 | `[subagent] stall_idle_s` / `stall_tool_s` / `timeout_s` | `450` / `1200` / `0` | Child watchdog (seconds; `0` = off) |
 | `[subagent] worktree` | `false` | Experimental: offer `isolation: "worktree"` |
+| `[subagent] btw` | `false` | Experimental: register the `/btw` command |
 | `[models] fast` / `strong` | unset | Models for `model: fast` / `strong` in agent profiles |
 | `[telegram] token_env` / `allowed_chat_ids` / `allowed_user_ids` / `cwd` | `"TELEGRAM_BOT_TOKEN"` / `[]` / `[]` / cwd | Telegram bot settings |
 | `[web] enabled` / `max_chars` | `false` / `20000` | The `web_fetch` tool / text limit per page or search result (min. 500). See [Web access](#en-web) |
@@ -1521,7 +1523,7 @@ ACP v1 schema: `mode`, `model` and `thinking` are sent as `select` config option
 - Agent profiles: `~/.karsa/agents/*.md` (and `.agents/agents/*.md` in trusted folders only) with frontmatter `name`, `description`, `groups` (`read`, `edit`, `command`, `mcp`), `edit_globs`, `model` (`fast`/`strong`, or an id in a user profile), `max_turns`; used with `agent: "<name>"`, listed by `/agent`. A profile only narrows: it intersects with the session's `[modes]` restriction and the parent's permissions. `edit_globs` limits bash to read-only commands and MCP to read-only tools. An empty list means none. An unknown group or key makes the profile unusable (said at session start). A project profile cannot raise `max_turns`.
 - `[modes.<name>]` in the config takes the same `groups` / `edit_globs` fields; today only `minimal`, `standard` and `parallel` can be selected.
 - **Worktree (experimental, off by default).** `[subagent] worktree = true` adds `isolation: "worktree"`: the child works in `~/.karsa/worktrees/<session>/<id>` from the `HEAD` commit (uncommitted changes are not visible), returns a diff (new files' contents included) that is never merged, and the worktree is then removed; if the diff cannot be taken, the worktree is kept. Limits: single foreground `prompt` only; files git ignores are only named; tools that could write outside the worktree (e.g. MCP) are withheld; `[verify]` and path rules do not run. File tools cannot write outside the worktree, but bash is checked by its text only — turn `[sandbox]` on for a real boundary.
-- `/btw <question>`: one side question about the current conversation. History and log stay unchanged, no tool is run, its cost goes to the spend ledger and obeys the caps, Ctrl+C cancels it. Not available while a turn runs.
+- `/btw <question>`: one side question about the current conversation. History and log stay unchanged, no tool is run, its cost goes to the spend ledger and obeys the caps, Ctrl+C cancels it. Not available while a turn runs. Off by default: turn it on with `[subagent] btw = true`.
 
 #### Context compaction
 

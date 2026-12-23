@@ -323,6 +323,7 @@ export function parseSubagent(root: Table): SubagentConfig | undefined {
     "stall_tool_s",
     "timeout_s",
     "worktree",
+    "btw",
   ]);
   const model = optString(t, "subagent", "model");
   if (model !== undefined && model.trim() === "") fail("subagent.model", "must not be empty.");
@@ -343,6 +344,7 @@ export function parseSubagent(root: Table): SubagentConfig | undefined {
   const stallToolS = optNumber(t, "subagent", "stall_tool_s", { min: 0, max: MAX_TIMEOUT_S });
   const timeoutS = optNumber(t, "subagent", "timeout_s", { min: 0, max: MAX_TIMEOUT_S });
   const worktree = optBool(t, "subagent", "worktree");
+  const btw = optBool(t, "subagent", "btw");
   return {
     enabled: optBool(t, "subagent", "enabled") ?? DEFAULT_SUBAGENT.enabled,
     ...(model !== undefined ? { model } : {}),
@@ -360,5 +362,6 @@ export function parseSubagent(root: Table): SubagentConfig | undefined {
     ...(stallToolS !== undefined ? { stallToolS } : {}),
     ...(timeoutS !== undefined ? { timeoutS } : {}),
     ...(worktree !== undefined ? { worktree } : {}),
+    ...(btw !== undefined ? { btw } : {}),
   };
 }
