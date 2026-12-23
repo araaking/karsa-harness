@@ -58,7 +58,8 @@ const COMMANDS: Record<string, () => Promise<CommandEntry>> = {
   },
   sessions: async () => {
     const m = await import("./commands/sessions");
-    return { run: m.sessionsCommand, help: m.SESSIONS_HELP };
+    const startChat: Command = async (args, deps) => (await import("./frontends/chat/chat")).chatCommand(args, deps);
+    return { run: (args, deps) => m.sessionsCommand(args, deps, startChat), help: m.SESSIONS_HELP };
   },
   run: async () => {
     const m = await import("./commands/run");

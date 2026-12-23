@@ -17,7 +17,6 @@ export const EPISODE_UNSUPPORTED_WARNING =
 /** A fact line or a document excerpt: what a reply adds over ids already shown and "no facts found". */
 const NEW_CONTENT_RE = /^(?:\[f_|Document excerpts \()/m;
 const DIRECTIVE_RE = /^(?:(?:remember|note|ingat(?:\s+ya)?|catat)\s*:|ingat\s+bahwa\s)\s*(\S.*)$/i;
-export const DISCONNECT_RE = /closed|epipe|econnreset|broken pipe|not connected|\beof\b|connection/i;
 
 export interface ParsedIngatanSettings {
   command: string;

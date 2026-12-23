@@ -1,13 +1,14 @@
 // A generic MCP client: connects to stdio, streamable-HTTP, or SSE servers, exposes their tools
-// (optionally deferred behind `tool_search` + `mcp_call` when there are many), supports lazy
-// single reconnect, frames untrusted results, and discovers optional resources/prompts.
+// (optionally deferred behind `tool_search` + `mcp_call` when there are many), restarts a lost
+// connection (lazily, bounded), frames untrusted results, and discovers optional resources/prompts.
 
 import type { Client, SSEClientTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { Content, Tool, ToolResult } from "../core";
 import { rankBm25 } from "../shared/bm25";
 import { errorMessage } from "../shared/errors";
-import { openManagedMcpClient } from "../shared/stdio-mcp";
+import { createLink, NotRepeatedError } from "../shared/reconnect";
+import { openManagedMcpClient, sdkLogger } from "../shared/stdio-mcp";
 import { frameUntrusted } from "../shared/untrusted";
 import { mcpToolName } from "./names";
 import { createMcpResourceTools, listServerPrompts, type McpPromptRef, type McpResourceServer } from "./resources";
@@ -65,12 +66,17 @@ export interface ConnectOptions {
   /** When enabled (`auto`), collapse large MCP tool sets into `tool_search` + `mcp_call` (F2-14). */
   deferred?: "off" | "auto";
   deferredThreshold?: number;
+  /** Restarts of a lost server connection per session, and the first backoff wait. */
+  reconnect?: { max?: number; backoffMs?: number };
 }
 
 export interface McpTools {
   tools: Tool[];
   /** Raw (un-deferred) MCP tools, kept for permission checks by `mcp_call` and tests. */
   allTools?: Tool[];
+  /** The servers' own tools and resource servers, so `mergeMcpTools` can combine two sets. */
+  mcpTools?: Tool[];
+  resourceServers?: McpResourceServer[];
   /** Optional MCP prompt descriptors (`/<server>:<prompt>`). */
   prompts?: McpPromptRef[];
   stop(): Promise<void>;
@@ -79,11 +85,6 @@ export interface McpTools {
 function oneLine(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
-}
-
-function looksDisconnected(err: unknown): boolean {
-  const msg = errorMessage(err).toLowerCase();
-  return /not connected|connection closed|closed|eof|broken pipe|epipe|transport/.test(msg);
 }
 
 interface Annotations {
@@ -101,7 +102,7 @@ interface Running {
 async function openTransportAndClient(server: McpServerInput, options: ConnectOptions, startTimeout: number, grace: number) {
   const { Client, SSEClientTransport, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
   const stdioMod = isRemote(server) ? undefined : await import("@modelcontextprotocol/client/stdio");
-  return openManagedMcpClient<SSEClientTransport | StreamableHTTPClientTransport | StdioClientTransport, Client>({
+  const opened = await openManagedMcpClient<SSEClientTransport | StreamableHTTPClientTransport | StdioClientTransport, Client>({
     startTimeoutMs: startTimeout,
     shutdownGraceMs: grace,
     stderrTailChars: STDERR_TAIL_CHARS,
@@ -132,9 +133,14 @@ async function openTransportAndClient(server: McpServerInput, options: ConnectOp
       });
       return { transport: stdio, child: stdio };
     },
-    createClient: () => new Client({ name: "karsa", version: options.clientVersion ?? "0.3.0" }),
+    createClient: () =>
+      new Client(
+        { name: "karsa", version: options.clientVersion ?? "0.3.0" },
+        { logger: sdkLogger((m) => options.onWarning(`MCP server "${server.name}": ${m}`)) },
+      ),
     formatError: (err, tail) => (tail ? `${errorMessage(err)} (server stderr: ${oneLine(tail, 300)})` : errorMessage(err)),
   });
+  return { ...opened, lost: (): boolean => opened.client.transport === undefined };
 }
 
 async function connectOne(server: McpServerInput, taken: Set<string>, options: ConnectOptions): Promise<Running> {
@@ -142,27 +148,17 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
   const callTimeout = server.timeoutMs ?? options.callTimeoutMs ?? CALL_TIMEOUT_MS;
   const grace = options.shutdownGraceMs ?? SHUTDOWN_GRACE_MS;
 
-  let active = await openTransportAndClient(server, options, startTimeout, grace);
-  let reconnecting: Promise<void> | undefined;
-  let closedByCaller = false;
-
-  const reconnectOnce = async (): Promise<void> => {
-    if (closedByCaller) throw new Error("MCP server is closed.");
-    if (!reconnecting) {
-      reconnecting = (async () => {
-        const old = active;
-        await old.close().catch(() => {});
-        active = await openTransportAndClient(server, options, startTimeout, grace);
-      })().finally(() => {
-        reconnecting = undefined;
-      });
-    }
-    return reconnecting;
-  };
+  const open = () => openTransportAndClient(server, options, startTimeout, grace);
+  const first = await open();
+  const link = createLink(first, open, {
+    label: `MCP server "${server.name}"`,
+    ...(options.reconnect?.max !== undefined ? { maxReconnects: options.reconnect.max } : {}),
+    ...(options.reconnect?.backoffMs !== undefined ? { backoffMs: options.reconnect.backoffMs } : {}),
+  });
 
   try {
-    const listed = await active.client.listTools(undefined, { timeout: startTimeout });
-    const caps = active.client.getServerCapabilities?.() as { resources?: unknown; prompts?: unknown } | undefined;
+    const listed = await first.client.listTools(undefined, { timeout: startTimeout });
+    const caps = first.client.getServerCapabilities?.() as { resources?: unknown; prompts?: unknown } | undefined;
     const trusted = server.trusted ?? options.trustAnnotations ?? false;
     const frameResults = options.frameResults ?? true;
 
@@ -214,35 +210,26 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
           if (typeof args !== "object" || args === null || Array.isArray(args)) {
             return { content: [{ type: "text", text: "The arguments must be a JSON object." }], isError: true };
           }
-          const callOnce = () =>
-            active.client.callTool(
-              { name: t.name, arguments: args as Record<string, unknown> },
-              { timeout: callTimeout, ...(signal ? { signal } : {}) },
-            );
           try {
-            const res = await callOnce();
+            // Only a read-only call may run a second time on a restarted server.
+            const res = await link.call(
+              (c) =>
+                c.client.callTool(
+                  { name: t.name, arguments: args as Record<string, unknown> },
+                  { timeout: callTimeout, ...(signal ? { signal } : {}) },
+                ),
+              { retry: readOnly, ...(signal ? { signal } : {}) },
+            );
             return await finalize(t.name, mapCallResult(res, options.maxImageBytes));
           } catch (err) {
-            if (!closedByCaller && looksDisconnected(err)) {
-              try {
-                await reconnectOnce();
-                if (readOnly) {
-                  const res = await callOnce();
-                  return await finalize(t.name, mapCallResult(res, options.maxImageBytes));
-                }
-                return {
-                  content: [{
-                    type: "text",
-                    text: `MCP server "${server.name}" restarted after losing its connection. Because "${t.name}" is not read-only it was NOT re-executed; retry if needed.`,
-                  }],
-                  isError: true,
-                };
-              } catch (reErr) {
-                return finalize(t.name, {
-                  content: [{ type: "text", text: `The MCP tool ${t.name} of "${server.name}" failed after reconnect attempt: ${errorMessage(reErr)}` }],
-                  isError: true,
-                });
-              }
+            if (err instanceof NotRepeatedError) {
+              return {
+                content: [{
+                  type: "text",
+                  text: `MCP server "${server.name}" restarted after losing its connection. Because "${t.name}" is not read-only it was NOT re-executed; retry if needed.`,
+                }],
+                isError: true,
+              };
             }
             return finalize(t.name, {
               content: [{ type: "text", text: `The MCP tool ${t.name} of "${server.name}" failed: ${errorMessage(err)}` }],
@@ -253,29 +240,28 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
       }];
     });
 
-    const resourceServer: McpResourceServer | undefined = caps?.resources
-      ? { name: server.name, client: active.client, callTimeoutMs: callTimeout }
-      : undefined;
+    // Reads go to whatever connection is live, so they survive a restart.
+    const reader: McpResourceServer = {
+      name: server.name,
+      callTimeoutMs: callTimeout,
+      request: (read, signal) => link.call((c) => read(c.client), { retry: true, ...(signal ? { signal } : {}) }),
+    };
     const prompts = caps?.prompts
-      ? await listServerPrompts(
-          { name: server.name, client: active.client, callTimeoutMs: callTimeout },
-          { injectionScan: options.injectionScan === true, ...(options.capText ? { capText: options.capText } : {}) },
-        )
+      ? await listServerPrompts(reader, {
+          injectionScan: options.injectionScan === true,
+          ...(options.capText ? { capText: options.capText } : {}),
+        })
       : [];
 
     return {
       tools,
       prompts,
-      ...(resourceServer ? { resourceServer } : {}),
-      async close() {
-        closedByCaller = true;
-        await active.close();
-      },
+      ...(caps?.resources ? { resourceServer: reader } : {}),
+      close: () => link.close(),
     };
   } catch (err) {
-    const tail = active.stderrTail().trim();
-    closedByCaller = true;
-    await active.close();
+    const tail = first.stderrTail().trim();
+    await link.close();
     throw new Error(tail ? `${errorMessage(err)} (server stderr: ${oneLine(tail, 300)})` : errorMessage(err));
   }
 }
@@ -378,28 +364,64 @@ export async function connectMcpServers(servers: readonly McpServerInput[], opti
     }),
   );
   const running = results.filter((r): r is Running => r !== undefined);
-  const rawTools = running.flatMap((r) => r.tools);
+  const mcpTools = running.flatMap((r) => r.tools);
   const resourceServers = running.flatMap((r) => (r.resourceServer ? [r.resourceServer] : []));
-  const resourceTools = createMcpResourceTools(resourceServers, {
-    ...(options.capText ? { capText: options.capText } : {}),
-    ...(options.injectionScan !== undefined ? { injectionScan: options.injectionScan } : {}),
-  });
   const prompts = running.flatMap((r) => r.prompts);
-  const allTools = [...rawTools, ...resourceTools];
-  const threshold = options.deferredThreshold ?? 20;
-  const exposedTools =
-    options.deferred === "auto" && rawTools.length >= threshold
-      ? [...buildDeferredMcpTools(rawTools), ...resourceTools]
-      : allTools;
 
   let stopped: Promise<void> | undefined;
   return {
-    tools: exposedTools,
-    allTools,
+    ...exposeTools(mcpTools, resourceServers, options),
     ...(prompts.length > 0 ? { prompts } : {}),
     stop() {
       stopped ??= Promise.all(running.map((r) => r.close().catch(() => {}))).then(() => undefined);
       return stopped;
+    },
+  };
+}
+
+export type ExposeOptions = Pick<ConnectOptions, "capText" | "injectionScan" | "deferred" | "deferredThreshold">;
+
+/** What the model is offered: the servers' tools (deferred when there are many) and one pair of resource tools. */
+function exposeTools(
+  mcpTools: Tool[],
+  resourceServers: McpResourceServer[],
+  options: ExposeOptions,
+): Required<Pick<McpTools, "tools" | "allTools" | "mcpTools" | "resourceServers">> {
+  const resourceTools = createMcpResourceTools(resourceServers, {
+    ...(options.capText ? { capText: options.capText } : {}),
+    ...(options.injectionScan !== undefined ? { injectionScan: options.injectionScan } : {}),
+  });
+  const allTools = [...mcpTools, ...resourceTools];
+  const threshold = options.deferredThreshold ?? 20;
+  const tools =
+    options.deferred === "auto" && mcpTools.length >= threshold
+      ? [...buildDeferredMcpTools(mcpTools), ...resourceTools]
+      : allTools;
+  return { tools, allTools, mcpTools, resourceServers };
+}
+
+/**
+ * Several connected sets (the configured servers, and the ones an ACP client handed over) as one:
+ * one `tool_search`/`mcp_call`, one pair of resource tools over every server, all the prompts.
+ */
+export function mergeMcpTools(
+  sets: readonly McpTools[],
+  options: ExposeOptions & Pick<ConnectOptions, "onWarning" | "takenNames">,
+): McpTools {
+  const taken = new Set<string>(options.takenNames);
+  const mcpTools = sets
+    .flatMap((s) => s.mcpTools ?? s.tools)
+    .filter((t) => {
+      if (!taken.has(t.name)) return taken.add(t.name), true;
+      options.onWarning(`MCP tool "${t.name}" was skipped: the session already has a tool with that name.`);
+      return false;
+    });
+  const prompts = sets.flatMap((s) => s.prompts ?? []);
+  return {
+    ...exposeTools(mcpTools, sets.flatMap((s) => s.resourceServers ?? []), options),
+    ...(prompts.length > 0 ? { prompts } : {}),
+    async stop() {
+      await Promise.all(sets.map((s) => s.stop().catch(() => {})));
     },
   };
 }

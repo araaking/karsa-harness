@@ -229,11 +229,15 @@ export interface SearchConfig {
   backend: SearchBackend;
 }
 
+/** When the session log is flushed to disk: at turn boundaries (default), after every entry, or only on close. */
+export const LOG_DURABILITY_MODES = ["turn", "entry", "close"] as const;
+
 export interface SessionsConfig {
   retentionDays: number;
   maxSpillMb: number;
   /** Offer the model the read-only `history` search over this project's sessions. Default false. */
   historyTool?: boolean;
+  durability?: (typeof LOG_DURABILITY_MODES)[number];
 }
 
 export interface CheckpointsConfig {
@@ -312,7 +316,6 @@ export interface Config {
   instructions: InstructionsConfig;
   memory: {
     provider: string;
-    upkeep?: boolean;
     /** Every `[memory.<name>]` table, opaque to this module; the CLI hands the active one to its provider. */
     settings: Record<string, Record<string, unknown>>;
   };

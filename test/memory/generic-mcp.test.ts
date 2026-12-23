@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createMemoryProvider } from "../../src/memory";
 import { createGenericMcpMemoryProvider, splitCommandLine } from "../../src/memory/mcp-provider";
 import type { MemoryProvider } from "../../src/memory";
+import { alive, serverState, STATEFUL_SERVER, until, type ServerState } from "../support/mcp-state";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "fake-memory-server.ts");
 const SETTINGS = { command: "bun", args: ["run", FIXTURE], context_tool: "brief" };
@@ -184,5 +185,59 @@ describe("generic MCP memory provider", () => {
   test("splitCommandLine handles quoting", () => {
     expect(splitCommandLine(`my server --token "a b" 'c d'`)).toEqual(["my", "server", "--token", "a b", "c d"]);
     expect(splitCommandLine("")).toEqual([]);
+  });
+});
+
+describe("generic MCP memory provider: a lost server is restarted (F1-19)", () => {
+  let state: ServerState | undefined;
+  afterEach(async () => {
+    await state?.cleanup();
+    state = undefined;
+  });
+
+  async function start(flags: string[] = []) {
+    state = await serverState();
+    const provider = createGenericMcpMemoryProvider({ command: process.execPath, args: [STATEFUL_SERVER, state.dir, ...flags] });
+    const session = await provider.start({ cwd: state.dir, sessionId: "s1" });
+    const run = (name: string) => session.tools.find((t) => t.name === `memory__${name}`)!.execute("c", {});
+    return { state, session, run };
+  }
+
+  test("after the server dies the next call works on a new process; a write under it is not repeated", async () => {
+    const { state, session, run } = await start();
+    try {
+      await state.kill();
+      expect(JSON.stringify(await run("append"))).toContain("appended");
+      expect(state.pids()).toHaveLength(2);
+
+      const died = await run("append_crash");
+      expect(died.isError).toBe(true);
+      expect(JSON.stringify(died.content)).toContain("not retried");
+      expect(state.executed()).toBe(2);
+      expect(JSON.stringify(await run("echo"))).toContain("echo:");
+      expect(state.pids()).toHaveLength(3);
+    } finally {
+      await session.stop();
+    }
+  });
+
+  test('an error reply that says "connection closed" does not restart the server (#30)', async () => {
+    const { state, session, run } = await start();
+    try {
+      expect((await run("dberr")).isError).toBe(true);
+      expect(state.pids()).toHaveLength(1);
+    } finally {
+      await session.stop();
+    }
+  });
+
+  test("stop() while a restart is in flight leaves no server behind", async () => {
+    const { state, session, run } = await start(["--slow-restart"]);
+    const call = run("crash");
+    expect(await until(() => state.pids().length === 2)).toBe(true);
+    await session.stop();
+    await call;
+    expect(state.pids().filter(alive)).toEqual([]);
+    expect(state.pids()).toHaveLength(2);
   });
 });

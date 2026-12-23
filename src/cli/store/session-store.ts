@@ -1,12 +1,13 @@
 // Finding and reading the session folders on disk (for `chat --resume` and `trajectory export`).
 
-import { mkdir, open, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdir, open, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pickSessionFolder, sessionDir, sessionLogPath, sessionsRoot, type SessionPick } from "../../config";
-import { replaySession, type LogEnvelope, type ReplayResult } from "../../core";
+import { createSessionLogParser, replayEntries, type LogEnvelope, type ReplayResult } from "../../core";
 import type { Usage } from "../../llm";
 import { stripTerminalControls } from "../../shared/terminal-text";
-import { CliError, errorMessage } from "../deps";
+import { CliError, errorMessage } from "../../shared/errors";
 
 export interface StoredSession {
   /** The session folder (holds `session.jsonl`, `outputs/` and `reviews/`). */
@@ -91,6 +92,19 @@ export async function resolveSessionRef(
   return { dir: dirname(abs), logPath: abs };
 }
 
+/** Feeds the log to the parser piece by piece, so a long log is never held as one string. */
+async function parseLogFile(path: string, tolerant: boolean) {
+  const parser = createSessionLogParser({ tolerant });
+  let rest = "";
+  for await (const chunk of createReadStream(path, { encoding: "utf8", highWaterMark: 1 << 20 })) {
+    const lines = (rest + (chunk as string)).split("\n");
+    rest = lines.pop()!;
+    for (const line of lines) parser.push(line);
+  }
+  if (rest !== "") parser.push(rest);
+  return parser.finish();
+}
+
 /**
  * Reads and replays one session log. Does not change it. User-facing loads are TOLERANT by default:
  * a corrupt line in the middle of the log is skipped (and listed in `skippedLines`) instead of making
@@ -101,18 +115,17 @@ export async function readStoredSession(
   logPath: string,
   opts: { strict?: boolean } = {},
 ): Promise<StoredSession> {
-  let text: string;
+  let parsed: Awaited<ReturnType<typeof parseLogFile>>;
   try {
-    text = await readFile(logPath, "utf8");
+    parsed = await parseLogFile(logPath, opts.strict !== true);
   } catch (e) {
     throw new CliError(`Cannot read the session log ${logPath}: ${errorMessage(e)}`);
   }
-  const parsed = replaySession(text, { tolerant: opts.strict !== true });
   if (!parsed.ok) throw new CliError(`${logPath}: ${parsed.error}`);
   return {
     dir,
     logPath,
-    replay: parsed.replay,
+    replay: replayEntries(parsed.log.header, parsed.log.entries),
     entries: parsed.log.entries,
     tornTail: parsed.log.tornTail,
     skippedLines: parsed.log.skippedLines,

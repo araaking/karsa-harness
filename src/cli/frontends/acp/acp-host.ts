@@ -12,8 +12,7 @@ import { findSessionFolder, findStoredSessionDirAnywhere, listStoredSessions, re
 import { deleteCheckpoints } from "../../store/checkpoints";
 import { errorMessage, type CliDeps } from "../../deps";
 import { imageByteLimitForConfig } from "../../session/llm";
-import { loadConfiguredMcpServers, mcpStartDir } from "../../session/mcp-config";
-import { createMcpTextCap } from "../../session/mcp-output";
+import { loadConfiguredMcpServers, mcpExposeOptions, mcpStartDir } from "../../session/mcp-config";
 import { EXIT_REVIEW_NOTICE } from "../../ui/notices";
 import { secretEnvNames, shellBaseEnv, type LoadedConfig } from "../../session/session";
 import { createSessionHost, type SessionHost as KarsaSessionHost } from "../../session/session-host";
@@ -128,7 +127,7 @@ export function createHost(ctx: HostContext): SessionHost {
             env: filterSecretEnv(shellBaseEnv(deps.env, secretEnvNames(loaded.config))),
             onWarning: sessionWarn,
             clientVersion: pkg.version,
-            capText: createMcpTextCap(() => outputsDir),
+            ...mcpExposeOptions(loaded.config, outputsDir),
             maxImageBytes: imageByteLimitForConfig(loaded.config),
             takenNames,
           }),

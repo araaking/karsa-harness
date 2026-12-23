@@ -40,6 +40,8 @@ export interface ReviewKit {
   cwd: string;
   /** The session folder; review logs go to `<dir>/reviews/<n>.jsonl`. */
   dir: string;
+  /** Gives each review log its own number when more than one reviewer numbers them. */
+  claimIndex?: (wanted: number) => number;
   sessionId: string;
   /** The user's skills folder; snapshotted before curator runs when set. */
   skillsDir?: string;
@@ -190,13 +192,14 @@ export function createReviewRun(
     }
   }
   const tools = unattended(reviewTools(kit, request.kind), options.autoAcceptSkills === true);
-  const logPath = reviewLogPath(kit.dir, request.index);
+  const index = kit.claimIndex?.(request.index) ?? request.index;
+  const logPath = reviewLogPath(kit.dir, index);
   const agent = new Agent({
     llm: kit.llm,
     model: kit.model,
     system: kit.system,
     tools,
-    sessionId: `${kit.sessionId}-review-${request.index}`,
+    sessionId: `${kit.sessionId}-review-${index}`,
     cwd: kit.cwd,
     limits: {
       maxTurns: kit.maxIterations,

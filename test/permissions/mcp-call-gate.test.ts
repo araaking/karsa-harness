@@ -138,7 +138,7 @@ describe("mcp_call is judged as the tool it runs", () => {
   test("a custom mode without the mcp group refuses mcp_call and the resource tools (F2-07)", async () => {
     const g = gate({ allowAll: true, extra: { getCustomMode: () => ({ groups: ["read"] }) } });
     expect((await g(viaMcpCall(HARMLESS), signal)).decision).toBe("deny");
-    for (const tool of createMcpResourceTools([{ name: "s", client: {} as never, callTimeoutMs: 1 }])) {
+    for (const tool of createMcpResourceTools([{ name: "s", request: () => Promise.reject(new Error("not used")), callTimeoutMs: 1 }])) {
       const args = { server: "s", uri: "file:///x" };
       const d = await g({ id: "r", name: tool.name, args, describe: tool.describe!(args) }, signal);
       expect([tool.name, d.decision]).toEqual([tool.name, "deny"]);

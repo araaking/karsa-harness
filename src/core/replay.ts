@@ -131,68 +131,99 @@ function parseAssistantMessage(raw: unknown): AssistantMessage | undefined {
   return msg;
 }
 
+function parseHeaderLine(text: string): { header: SessionHeader } | { error: string } {
+  let first: unknown;
+  try {
+    first = JSON.parse(text);
+  } catch {
+    return { error: "This is not a Karsa session log (the first line is not valid JSON)." };
+  }
+  if (!isRecord(first) || first.type !== "session") {
+    return { error: "This is not a Karsa session log (the first line is not a session header)." };
+  }
+  if (first.version !== SUPPORTED_LOG_VERSION) {
+    return {
+      error: `Unsupported session log version ${JSON.stringify(first.version)}; this Karsa reads version ${SUPPORTED_LOG_VERSION}.`,
+    };
+  }
+  const header = parseHeader(first);
+  return header ? { header } : { error: "The session log header is malformed." };
+}
+
+/**
+ * Parses a session log one line at a time (without its newline), so a long log need not be held as
+ * one string. `keepText` collects `validText`; without it that stays empty.
+ */
+export function createSessionLogParser(opts: ParseOptions & { keepText?: boolean } = {}): {
+  push(line: string): void;
+  finish(): ParseResult;
+} {
+  let n = 0;
+  let header: SessionHeader | undefined;
+  let error: string | undefined;
+  /** A line that does not parse: a torn tail if nothing follows it. */
+  let bad: { n: number; text: string } | undefined;
+  const entries: LogEnvelope[] = [];
+  const valid: string[] = [];
+  const skippedLines: number[] = [];
+  const keep = (text: string): void => {
+    if (opts.keepText) valid.push(text);
+  };
+
+  return {
+    push(line) {
+      n++;
+      const text = line.endsWith("\r") ? line.slice(0, -1) : line;
+      if (error !== undefined || text.trim() === "") return;
+      if (header === undefined) {
+        const first = parseHeaderLine(text);
+        if ("error" in first) error = first.error;
+        else {
+          header = first.header;
+          keep(text);
+        }
+        return;
+      }
+      if (bad !== undefined) {
+        if (!opts.tolerant) {
+          error = `Line ${bad.n} of the session log is not a valid entry.`;
+          return;
+        }
+        skippedLines.push(bad.n);
+        keep(bad.text);
+        bad = undefined;
+      }
+      let env: LogEnvelope | undefined;
+      try {
+        env = asEnvelope(JSON.parse(text));
+      } catch {
+        env = undefined;
+      }
+      if (!env) {
+        bad = { n, text };
+        return;
+      }
+      entries.push(env);
+      keep(text);
+    },
+    finish() {
+      if (error !== undefined) return { ok: false, error };
+      if (header === undefined) return { ok: false, error: "The session log is empty." };
+      const validText = opts.keepText ? `${valid.join("\n")}\n` : "";
+      return { ok: true, log: { header, entries, tornTail: bad !== undefined, validText, skippedLines } };
+    },
+  };
+}
+
 /**
  * Parses the JSONL text of a session log: the header, then envelopes.
  */
 export function parseSessionLog(text: string, opts: ParseOptions = {}): ParseResult {
-  const raw = text.split("\n");
-  if (raw[raw.length - 1] === "") raw.pop();
-  const lines: { n: number; text: string }[] = [];
-  raw.forEach((l, i) => {
-    const t = l.endsWith("\r") ? l.slice(0, -1) : l;
-    if (t.trim() !== "") lines.push({ n: i + 1, text: t });
-  });
-  if (lines.length === 0) return { ok: false, error: "The session log is empty." };
-
-  let header: SessionHeader;
-  try {
-    const first: unknown = JSON.parse(lines[0]!.text);
-    if (!isRecord(first) || first.type !== "session") {
-      return { ok: false, error: "This is not a Karsa session log (the first line is not a session header)." };
-    }
-    if (first.version !== SUPPORTED_LOG_VERSION) {
-      return {
-        ok: false,
-        error: `Unsupported session log version ${JSON.stringify(first.version)}; this Karsa reads version ${SUPPORTED_LOG_VERSION}.`,
-      };
-    }
-    const parsed = parseHeader(first);
-    if (!parsed) {
-      return { ok: false, error: "The session log header is malformed." };
-    }
-    header = parsed;
-  } catch {
-    return { ok: false, error: "This is not a Karsa session log (the first line is not valid JSON)." };
-  }
-
-  const entries: LogEnvelope[] = [];
-  const valid: string[] = [lines[0]!.text];
-  const skippedLines: number[] = [];
-  let tornTail = false;
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i]!;
-    let env: LogEnvelope | undefined;
-    try {
-      env = asEnvelope(JSON.parse(line.text));
-    } catch {
-      env = undefined;
-    }
-    if (!env) {
-      if (i === lines.length - 1) {
-        tornTail = true;
-        break;
-      }
-      if (opts.tolerant) {
-        skippedLines.push(line.n);
-        valid.push(line.text);
-        continue;
-      }
-      return { ok: false, error: `Line ${line.n} of the session log is not a valid entry.` };
-    }
-    entries.push(env);
-    valid.push(line.text);
-  }
-  return { ok: true, log: { header, entries, tornTail, validText: `${valid.join("\n")}\n`, skippedLines } };
+  const parser = createSessionLogParser({ ...opts, keepText: true });
+  const lines = text.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  for (const line of lines) parser.push(line);
+  return parser.finish();
 }
 
 function synthetic(id: string): Message {

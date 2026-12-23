@@ -19,6 +19,8 @@ describe("connectMcp failures explain themselves", () => {
 
 describe("P1-7 memory engine: auto-recall, skip_served, directives, flush, annotations, reconnect", () => {
   const okRunner = async () => ({ code: 0, stdout: "", stderr: "" });
+  /** A transport failure as the MCP SDK and Node report one: the code, not the text, says the connection is gone. */
+  const lost = (message: string, code: string) => Object.assign(new Error(message), { code });
 
   /** A session against the strict stand-in server, with what it warned about. */
   async function open(server: FakeIngatan, settings: Record<string, unknown> = {}) {
@@ -197,9 +199,9 @@ describe("P1-7 memory engine: auto-recall, skip_served, directives, flush, annot
       async callTool(name) {
         if (name === "brief") return { texts: ["# Ingatan brief: a / b"], isError: false };
         recalls++;
-        if (id === 1) throw new Error("connection closed");
+        if (id === 1) throw lost("connection closed", "CONNECTION_CLOSED");
         if (recalls === 2) return { texts: ["recovered"], isError: false };
-        throw new Error("EPIPE broken pipe");
+        throw lost("EPIPE broken pipe", "EPIPE");
       },
       async close() {},
     });
@@ -223,7 +225,7 @@ describe("P1-7 memory engine: auto-recall, skip_served, directives, flush, annot
     const failConn: McpConnection = {
       tools: [{ name: "recall", description: "r", inputSchema: { type: "object", properties: {} } }],
       async callTool() {
-        throw new Error("connection closed again");
+        throw lost("connection closed again", "CONNECTION_CLOSED");
       },
       async close() {},
     };
@@ -243,5 +245,58 @@ describe("P1-7 memory engine: auto-recall, skip_served, directives, flush, annot
     expect(failRes.content[0]?.type === "text" && failRes.content[0].text).toContain("Memory call failed");
     await session.stop();
     await s2.stop();
+  });
+
+  test("a server error that only says \"connection closed\" does not restart the memory server (#30)", async () => {
+    let connects = 0;
+    const provider = createIngatanProvider(
+      { auto_recall: false },
+      {
+        runner: okRunner,
+        connect: async () => {
+          connects++;
+          return {
+            tools: [{ name: "recall", description: "r", inputSchema: { type: "object", properties: {} } }],
+            async callTool(name: string) {
+              if (name === "brief") return { texts: ["# Ingatan brief: a / b"], isError: false };
+              // A protocol error carries the server's words and a numeric code.
+              throw Object.assign(new Error("database connection closed by upstream"), { code: -32603 });
+            },
+            async close() {},
+          };
+        },
+      },
+    );
+    const session = await provider.start({ cwd: process.cwd(), sessionId: "s5" });
+    const res = await session.tools[0]!.execute("1", { query: "q" });
+    expect(res.isError).toBe(true);
+    expect(connects).toBe(1);
+    await session.stop();
+  });
+
+  test("/memory maintain runs only the read-only preview, and says when it cannot (F2-12 AC3)", async () => {
+    const runs: string[][] = [];
+    let code = 0;
+    const server = fakeIngatan([]);
+    const provider = createIngatanProvider(
+      {},
+      {
+        runner: async (_command, args) => {
+          runs.push(args);
+          return args[0] === "consolidate"
+            ? { code, stdout: code === 0 ? "Work list: 2 possible duplicates" : "", stderr: code === 0 ? "" : "no database yet\nmore" }
+            : { code: 0, stdout: "", stderr: "" };
+        },
+        connect: async () => server.conn,
+      },
+    );
+    const session = await provider.start({ cwd: process.cwd(), sessionId: "s6" });
+    runs.length = 0;
+    expect(await session.maintain!()).toBe("Preview only, nothing was changed.\nWork list: 2 possible duplicates");
+    // No --start, --done or --llm (those open or close a pass), and no `sleep` (it decays memory).
+    expect(runs).toEqual([["consolidate"]]);
+    code = 1;
+    expect(await session.maintain!()).toBe("Memory upkeep is unavailable: no database yet");
+    await session.stop();
   });
 });

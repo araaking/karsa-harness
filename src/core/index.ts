@@ -18,6 +18,7 @@ export { classifyLengthStop, CONTEXT_LIMIT_FRACTION, estimateToolSpecsTokens, IN
 export { isProtectedPath, isSecretPath, realExistingSync, segmentKey } from "./paths";
 export {
   conversationItems,
+  createSessionLogParser,
   parseSessionLog,
   repairMessages,
   replayEntries,

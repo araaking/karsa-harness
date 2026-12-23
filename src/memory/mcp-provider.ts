@@ -24,6 +24,7 @@ import type { McpCwd } from "../config";
 import { filterSecretEnv } from "../core/secret-env";
 import type { Tool } from "../core/types";
 import { errorMessage } from "../shared/errors";
+import { createLink, NotRepeatedError } from "../shared/reconnect";
 import { openStdioMcp } from "./stdio-mcp";
 import type { Check, MemoryProvider, MemorySession, ServerFolders, SetupIO, SetupOptions, StartContext } from "./types";
 
@@ -94,10 +95,6 @@ interface Connection {
   close(): Promise<void>;
 }
 
-function looksClosedError(err: unknown): boolean {
-  return /not connected|connection closed|closed|eof|broken pipe|epipe|transport/i.test(errorMessage(err));
-}
-
 /**
  * The server's environment: Karsa's own env MINUS secret-shaped variables (LLM API keys,
  * web/telegram tokens, database URLs, …; the shared filter in `core/secret-env`). A configured
@@ -109,6 +106,7 @@ async function connect(
   settings: Required<Pick<GenericSettings, "command">> & GenericSettings,
   cwd: string,
   baseEnv: Record<string, string | undefined> = process.env,
+  onWarning?: (message: string) => void,
 ): Promise<Connection> {
   const openOne = () =>
     openStdioMcp({
@@ -117,23 +115,11 @@ async function connect(
       cwd,
       env: { ...filterSecretEnv(baseEnv), ...settings.env },
       startTimeoutMs: START_TIMEOUT_MS,
+      ...(onWarning ? { onWarning } : {}),
     });
-  let server = await openOne();
-  let closed = false;
-  let reconnecting: Promise<void> | undefined;
-  const reconnect = async (): Promise<void> => {
-    if (closed) throw new Error("Memory server is closed.");
-    if (!reconnecting) {
-      reconnecting = (async () => {
-        await server.close().catch(() => {});
-        server = await openOne();
-      })().finally(() => {
-        reconnecting = undefined;
-      });
-    }
-    return reconnecting;
-  };
-  const tools: ListedTool[] = server.tools.map((t) => {
+  const first = await openOne();
+  const link = createLink(first, openOne, { label: `Memory server "${settings.command}"` });
+  const tools: ListedTool[] = first.tools.map((t) => {
     const ann = (t.annotations ?? {}) as { readOnlyHint?: unknown; destructiveHint?: unknown };
     const readOnly = ann.readOnlyHint === true;
     return {
@@ -144,7 +130,7 @@ async function connect(
       destructive: ann.destructiveHint === true || (ann.destructiveHint === undefined && !readOnly),
     };
   });
-  const callOnce = async (name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
+  const callOnce = async (server: typeof first, name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
     const res = await server.client.callTool({ name, arguments: args }, { timeout: CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
     const texts: string[] = [];
     for (const part of Array.isArray(res.content) ? res.content : []) {
@@ -160,20 +146,18 @@ async function connect(
     tools,
     async call(name, args, opts) {
       try {
-        return await callOnce(name, args, opts?.signal);
+        return await link.call((server) => callOnce(server, name, args, opts?.signal), {
+          retry: opts?.readOnly === true,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        });
       } catch (err) {
-        if (!closed && looksClosedError(err)) {
-          await reconnect();
-          if (opts?.readOnly) return callOnce(name, args, opts?.signal);
+        if (err instanceof NotRepeatedError) {
           throw new Error(`Memory server "${settings.command}" restarted after closing; call was not retried because it is not read-only.`);
         }
         throw err;
       }
     },
-    async close() {
-      closed = true;
-      await server.close();
-    },
+    close: () => link.close(),
   };
 }
 
@@ -311,7 +295,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
     },
 
     async start(ctx: StartContext): Promise<MemorySession> {
-      const conn = await connect(requireCommand(), await startDir(ctx.cwd, ctx.folders), ctx.env);
+      const conn = await connect(requireCommand(), await startDir(ctx.cwd, ctx.folders), ctx.env, ctx.onWarning);
       const taken = new Set<string>();
       const prefix = cfg.toolPrefix;
       const exposed: { tool: Tool; raw: string }[] = [];

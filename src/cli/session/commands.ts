@@ -12,14 +12,48 @@ export interface SlashInput {
 }
 
 /**
- * `/word` or `/word args` at the start of a line. `name` is lower-cased (commands are not case
- * sensitive); `raw` is the word as typed. A line like `/tmp/x is broken` or `/etc/hosts` is NOT a
- * command shape (the word must end at whitespace or the end of the line) and goes to the model.
+ * `/word` or `/word args` at the start of a line; `word` may be `server:prompt` (an MCP prompt).
+ * `name` is lower-cased (commands are not case sensitive); `raw` is the word as typed. A line like
+ * `/tmp/x is broken` or `/etc/hosts` is NOT a command shape (the word must end at whitespace or the
+ * end of the line) and goes to the model.
  */
 export function parseSlashInput(text: string): SlashInput | undefined {
-  const m = /^\/([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  const m = /^\/([A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)?)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (!m) return undefined;
   return { name: (m[1] as string).toLowerCase(), raw: m[1] as string, args: (m[2] ?? "").trim() };
+}
+
+/** Splits command arguments at whitespace, honouring single and double quotes. */
+export function splitCommandArgs(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | undefined;
+  let inTok = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inTok = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inTok) {
+        out.push(cur);
+        cur = "";
+        inTok = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inTok = true;
+  }
+  if (inTok) out.push(cur);
+  return out;
 }
 
 /** Loads markdown commands and registers them onto `registry` without overriding built-ins. */

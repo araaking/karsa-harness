@@ -12,7 +12,6 @@ import { parseSessionFolder, resolveHome, sessionLogPath, sessionsRoot } from ".
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { parseAgeSpec, pruneSessions } from "../store/session-retention";
 import { formatListedSession, listStoredSessions } from "../store/session-list";
-import { chatCommand } from "../frontends/chat/chat";
 import { CliError, type CliDeps } from "../deps";
 import { branchStoredSession, loadSessionForChat, parseBranchAt } from "../store/session-store";
 
@@ -302,7 +301,12 @@ export function describeCoverage(c: SearchCoverage): string | undefined {
   return `searched ${c.searched} of ${c.total} sessions (skipped ${parts.join(", ")}); narrow the search with --cwd to cover more`;
 }
 
-export async function sessionsCommand(args: string[], deps: CliDeps): Promise<number> {
+/** `startChat` opens the chat for `--resume` and `--branch`; the router passes it (commands do not import front ends). */
+export async function sessionsCommand(
+  args: string[],
+  deps: CliDeps,
+  startChat: (args: string[], deps: CliDeps) => Promise<number>,
+): Promise<number> {
   if (args[0] === "prune") {
     const { values } = parseArgs({
       args: args.slice(1),
@@ -358,7 +362,7 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
     throw new CliError("--model, --mode, --allow and --allow-all only apply together with --resume or --branch.", 2);
   }
   if (values.resume !== undefined) {
-    return chatCommand(["--resume", values.resume, ...forward], deps);
+    return startChat(["--resume", values.resume, ...forward], deps);
   }
   if (values.branch !== undefined) {
     const source = await loadSessionForChat(home, deps.cwd, values.branch, out);
@@ -372,7 +376,7 @@ export async function sessionsCommand(args: string[], deps: CliDeps): Promise<nu
       `Branched ${source.replay.header.id} -> ${branched.replay.header.id} ` +
         `(copied up to seq ${branched.replay.header.branchFromSeq ?? 0}; log: ${branched.logPath})`,
     );
-    return chatCommand(["--resume", branched.replay.header.id, ...forward], deps);
+    return startChat(["--resume", branched.replay.header.id, ...forward], deps);
   }
   if (values.at !== undefined) throw new CliError("--at only makes sense together with --branch.", 2);
 

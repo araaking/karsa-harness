@@ -5,6 +5,7 @@ import { secretEnvNames, shellBaseEnv } from "../../src/cli/session/session";
 import type { Config } from "../../src/config";
 import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 import { textReply, toolCallTurn } from "../support/fake-llm";
+import { unframe } from "../support/mcp-frame";
 
 let sb: Sandbox;
 beforeEach(async () => {
@@ -80,10 +81,15 @@ describe("variables referenced by an MCP server's env stay with that server", ()
     });
     const allow = ["mcp__holder__who", "mcp__other__who", "echo"].flatMap((a) => ["--allow", a]);
     expect(await runCli(["run", "-p", "show env", ...allow], h.deps)).toBe(0);
-    const results = h.llm.requests.at(-1)!.messages.filter((m) => m.role === "tool").map((m) => JSON.stringify(m.content));
+    const results = h.llm.requests.at(-1)!.messages
+      .filter((m) => m.role === "tool")
+      .map((m) => m.content.map((c) => (c.type === "text" ? c.text : "")).join(""));
     expect(results).toHaveLength(3);
-    expect(results[0]).toContain('\\"value\\":\\"cred-value-only-for-holder\\"');
-    expect(results[1]).toContain('\\"value\\":null');
+    // The holder got the variable: only its exact value is replaced by this marker (F1-11); a server
+    // without it reports null.
+    expect(JSON.parse(unframe(results[0]!, "mcp:holder:who")).value).toBe("[REDACTED:MY_CRED]");
+    expect(JSON.parse(unframe(results[1]!, "mcp:other:who")).value).toBeNull();
     expect(results[2]).toContain("cred=[]");
+    expect(JSON.stringify(h.llm.requests)).not.toContain("cred-value-only-for-holder");
   }, 30_000);
 });

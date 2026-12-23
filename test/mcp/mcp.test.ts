@@ -12,6 +12,7 @@ import type { ServerFolders } from "../../src/memory";
 import { capture, configToml, fakeMemory, KEY_NAME, KEY_VALUE, makeHarness, makeSandbox, writeTestConfig } from "../cli/helpers";
 import { FakeLlmClient } from "../support/fake-llm";
 import { launcherTree, type LauncherTree } from "../support/launcher-tree";
+import { unframe } from "../support/mcp-frame";
 
 const SERVER = join(import.meta.dir, "fake-server.ts");
 
@@ -56,6 +57,11 @@ async function connect(servers: McpStdioServer[], over: Partial<Parameters<typeo
 }
 
 const byName = <T extends { name: string }>(tools: T[], name: string): T => tools.find((t) => t.name === name)!;
+
+/** What the fake server's `who` tool reported, out of its untrusted frame. */
+function report(result: { content: unknown[] }): { pid: number; cwd: string; value: string | null } {
+  return JSON.parse(unframe((result.content[0] as { text: string }).text));
+}
 
 describe("names", () => {
   test("sanitising keeps letters, digits, underscore and dash", () => {
@@ -167,7 +173,9 @@ describe("connecting to a stdio server", () => {
     expect(echo.description).toContain("Echoes the text back.");
     expect(echo.parameters).toMatchObject({ type: "object", required: ["text"] });
     const res = await echo.execute("c1", { text: "hi" });
-    expect(res).toEqual({ content: [{ type: "text", text: "echo: hi" }] });
+    expect(res.isError).toBeUndefined();
+    expect(res.content).toHaveLength(1);
+    expect(unframe((res.content[0] as { text: string }).text, "mcp:fake.srv:echo")).toBe("echo: hi");
   });
 
   test("an error result from the server is isError; the connection stays usable", async () => {
@@ -311,7 +319,7 @@ describe("connecting to a stdio server", () => {
       env: { ...process.env, FROM_BASE: "base-value", KARSA_TEST_KEY: "must-not-pass" },
     });
     const who = byName(tools, "mcp__s__who");
-    const out = async (name: string) => JSON.parse(((await who.execute("c", { env: name })).content[0] as { text: string }).text);
+    const out = async (name: string) => report(await who.execute("c", { env: name }));
     expect((await out("FROM_SERVER")).value).toBe("server-value");
     expect((await out("FROM_BASE")).value).toBe("base-value");
     expect((await out("FROM_SERVER")).cwd.toLowerCase()).toBe(dir.toLowerCase());
@@ -323,7 +331,7 @@ describe("connecting to a stdio server", () => {
     process.env.KARSA_PROBE_SECRET = "the-llm-key";
     try {
       const { tools } = await connect([server("s")], { env });
-      const res = JSON.parse(((await byName(tools, "mcp__s__who").execute("c", { env: "KARSA_PROBE_SECRET" })).content[0] as { text: string }).text);
+      const res = report(await byName(tools, "mcp__s__who").execute("c", { env: "KARSA_PROBE_SECRET" }));
       expect(res.value).toBeNull();
     } finally {
       delete process.env.KARSA_PROBE_SECRET;
@@ -334,7 +342,7 @@ describe("connecting to a stdio server", () => {
     const r = await connect([server("a"), server("b")]);
     const pids: number[] = [];
     for (const name of ["mcp__a__who", "mcp__b__who"]) {
-      pids.push(JSON.parse(((await byName(r.tools, name).execute("c", {})).content[0] as { text: string }).text).pid);
+      pids.push(report(await byName(r.tools, name).execute("c", {})).pid);
     }
     expect(pids.every(alive)).toBe(true);
     await r.stop();
@@ -351,7 +359,7 @@ describe("connecting to a stdio server", () => {
       env: {},
     };
     const r = await connect([stubborn], { shutdownGraceMs: 300 });
-    const pid = JSON.parse(((await byName(r.tools, "mcp__stubborn__who").execute("c", {})).content[0] as { text: string }).text).pid;
+    const pid = report(await byName(r.tools, "mcp__stubborn__who").execute("c", {})).pid;
     expect(alive(pid)).toBe(true);
     await r.stop();
     expect(await waitDead(pid)).toBe(true);
@@ -365,7 +373,7 @@ describe("connecting to a stdio server", () => {
       env: {},
     };
     const r = await connect([stubborn], { shutdownGraceMs: 300 });
-    const pid = JSON.parse(((await byName(r.tools, "mcp__stubborn__who").execute("c", {})).content[0] as { text: string }).text).pid;
+    const pid = report(await byName(r.tools, "mcp__stubborn__who").execute("c", {})).pid;
     const t = Date.now();
     await r.stop();
     // the client library alone would need ~4 s (stdin close wait + SIGTERM wait) before its own SIGKILL
@@ -413,8 +421,7 @@ describe("a server behind a launcher leaves no process behind (BUG-53)", () => {
 // A bun-based server started in an untrusted project would load that project's bunfig.toml and .env.
 describe("where a configured server starts", () => {
   const who = async (tools: McpTools["tools"], name: string, env?: string): Promise<{ cwd: string; value: string | null }> => {
-    const res = await byName(tools, name).execute("c", env === undefined ? {} : { env });
-    return JSON.parse((res.content[0] as { text: string }).text);
+    return report(await byName(tools, name).execute("c", env === undefined ? {} : { env }));
   };
   const roots: string[] = [];
   afterEach(async () => {

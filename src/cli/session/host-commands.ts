@@ -3,11 +3,12 @@
 
 import { DEFAULT_COMPACTION, MODES, sessionLogPath, type SessionModeName } from "../../config";
 import { contextReport, DEFAULT_COMPACTION_SETTINGS, estimateMessagesChars, minifyToolParameters, replayEntries } from "../../core";
-import { stripTerminalControls } from "../../shared/terminal-text";
+import { stripTerminalControls, stripTerminalControlsMultiline } from "../../shared/terminal-text";
 import { errorMessage, type CliDeps } from "../deps";
 import { isPromptLabel } from "../store/checkpoints";
 import { readStoredSession } from "../store/session-store";
 import { loadAgentProfiles } from "./agent-profiles";
+import { registerMcpPromptCommands } from "./mcp-prompt-command";
 import type { LoadedConfig, Session } from "./session";
 import type { UndoOptions, UndoResult } from "./session-checkpoints";
 import { noArgs, type CommandRegistry } from "./session-commands";
@@ -244,33 +245,21 @@ export function registerHostCommands(i: HostCommandInputs): void {
     "memory",
     async (args) => {
       const sub = args.trim().toLowerCase();
+      // Memory content is data from earlier sessions: cleaned before it reaches a terminal.
+      const show = (text: string) => ({ handled: true, output: stripTerminalControlsMultiline(text) });
       if (sub === "proposals") {
         if (!session.memory.proposals) return { handled: true, output: "The active memory provider does not support proposals." };
-        return { handled: true, output: await session.memory.proposals() };
+        return show(await session.memory.proposals());
       }
       if (sub === "maintain" || sub === "upkeep") {
         if (!session.memory.maintain) return { handled: true, output: "The active memory provider does not support upkeep." };
-        return { handled: true, output: await session.memory.maintain() };
+        return show(await session.memory.maintain());
       }
       return { handled: true, output: "Usage: /memory [proposals|maintain]" };
     },
     { description: "Inspect memory proposals or run non-destructive upkeep", argumentHint: "[proposals|maintain]", builtin: true },
   );
-  for (const promptRef of session.mcpPrompts ?? []) {
-    const cmdName = `${promptRef.server}:${promptRef.name}`;
-    registry.register(
-      cmdName,
-      async (rawArgs) => {
-        try {
-          const text = await promptRef.get(rawArgs.trim() ? { input: rawArgs.trim() } : undefined);
-          return { handled: true, output: `MCP prompt ${cmdName} (untrusted preview — review before sending):\n${text}` };
-        } catch (e) {
-          return { handled: true, output: `Failed loading MCP prompt ${cmdName}: ${stripTerminalControls(errorMessage(e))}` };
-        }
-      },
-      { description: promptRef.description ?? `MCP prompt from ${promptRef.server}`, builtin: false },
-    );
-  }
+  registerMcpPromptCommands(registry, session.mcpPrompts ?? []);
   registry.register(
     "rewind",
     async (args) => {

@@ -37,11 +37,15 @@ export interface MainAgentInputs {
   beforeStop?: Hooks["beforeStop"] | undefined;
   /** Optional extra hook run before compaction drops older messages (e.g. `reviewer.flush`). */
   beforeCompaction?: Hooks["beforeCompaction"] | undefined;
+  /** How long each pre-compaction step may take before it is aborted. */
+  flushTimeoutMs?: number | undefined;
   onSessionStart?: Hooks["onSessionStart"] | undefined;
   redactor?: SecretRedactor | undefined;
   streamRules?: CompiledStreamRule[] | undefined;
   maxWallS?: number | undefined;
 }
+
+const FLUSH_TIMEOUT_MS = 20_000;
 
 export function buildMainAgent(i: MainAgentInputs): Agent {
   const { config, resume } = i;
@@ -86,7 +90,7 @@ export function buildMainAgent(i: MainAgentInputs): Agent {
         ? {
             beforeCompaction: async (dropped, signal) => {
               if (i.memory.flush) {
-                const bounded = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+                const bounded = AbortSignal.any([signal, AbortSignal.timeout(i.flushTimeoutMs ?? FLUSH_TIMEOUT_MS)]);
                 try {
                   await i.memory.flush(dropped, bounded);
                 } catch (err) {
@@ -94,7 +98,7 @@ export function buildMainAgent(i: MainAgentInputs): Agent {
                 }
               }
               if (i.beforeCompaction) {
-                const bounded = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+                const bounded = AbortSignal.any([signal, AbortSignal.timeout(i.flushTimeoutMs ?? FLUSH_TIMEOUT_MS)]);
                 try {
                   await i.beforeCompaction(dropped, bounded);
                 } catch (err) {

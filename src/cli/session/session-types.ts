@@ -3,7 +3,7 @@
 import type { Config, PermissionMode, SessionModeName } from "../../config";
 import type { Agent, AskPermission, AskUser, FileStateStore, GateDecision, Tool, ToolCallInfo } from "../../core";
 import type { costOf } from "../../llm";
-import type { McpTools } from "../../mcp";
+import type { McpPromptRef, McpTools } from "../../mcp";
 import type { MemorySession } from "../../memory";
 import type { Skills } from "../../skills";
 import type { CliDeps } from "../deps";
@@ -92,7 +92,7 @@ export interface Session {
   /** Switches the session mode live: filters the agent's tools and its parallel setting. */
   setMode(mode: SessionModeName): void;
   /** Optional MCP prompt references (`/<server>:<prompt>`, F2-17). */
-  mcpPrompts?: { server: string; name: string; description?: string; get(args?: Record<string, string>, signal?: AbortSignal): Promise<string> }[];
+  mcpPrompts?: McpPromptRef[];
   /** When true, the permission gate refuses all mutating tool calls. */
   readonly planMode: boolean;
   setPlanMode(on: boolean): void;

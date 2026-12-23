@@ -13,6 +13,7 @@ import { isSecretPath } from "../core/paths";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { byteLength, sliceBytesStart, splitLines } from "./truncate";
 import { errnoCode, errorMessage } from "../shared/errors";
+import { gitignorePatterns } from "../shared/gitignore";
 import { compileGlob, type Matcher } from "../shared/glob";
 import { startRegexSearch, type LineHit, type RegexSearch, type RegexStop } from "./grep-regex";
 import { createRgMatcher, type RgMatcher } from "./grep-rg";
@@ -51,17 +52,13 @@ async function readIgnoreFile(dirAbs: string): Promise<IgnoreRule[]> {
   } catch {
     return [];
   }
-  const rules: IgnoreRule[] = [];
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (line === "" || line.startsWith("#") || line.startsWith("!")) continue;
-    const dirOnly = line.endsWith("/");
-    const anchored = line.startsWith("/");
-    const pattern = line.replace(/^\/+/, "").replace(/\/+$/, "");
-    if (pattern === "") continue;
-    rules.push({ dirAbs, match: compileGlob(pattern), hasSlash: pattern.includes("/"), dirOnly, anchored });
-  }
-  return rules;
+  return gitignorePatterns(text).map(({ pattern, dirOnly, anchored }) => ({
+    dirAbs,
+    match: compileGlob(pattern),
+    hasSlash: pattern.includes("/"),
+    dirOnly,
+    anchored,
+  }));
 }
 
 function findWalkRoot(start: string, cwd: string): string {

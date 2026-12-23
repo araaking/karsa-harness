@@ -9,7 +9,7 @@ import {
   type SubagentConfig,
 } from "../../config";
 import {
-  compileStreamRules, createFileSink, createFileStateStore, createSecretRedactor, type Agent, type FileSink, type FileStateStore, type Hooks, type Tool,
+  compileStreamRules, createFileSink, createFileStateStore, createSecretRedactor, type Agent, type FileSink, type FileStateStore, type Tool,
 } from "../../core";
 import { costOf } from "../../llm";
 import { startMemory, type MemorySession } from "../../memory";
@@ -29,12 +29,13 @@ import { createSessionShell, type SessionShell } from "./session-shell";
 import { makeMemoryProvider } from "./config-loader";
 import { CliError, errorMessage } from "../deps";
 import { imageByteLimitForConfig } from "./llm";
-import { connectConfiguredMcpServers } from "./mcp-config";
+import { connectConfiguredMcpServers, mergeSessionMcp } from "./mcp-config";
 import type { ReviewKit } from "./review";
 import { createSubagentTool, SUBAGENT_TOOL, type RunSubagent } from "./subagent";
 import { checkpointsOffError, createCheckpointController } from "./session-checkpoints";
 import { buildCompactionSummarizer, resolveCompactionLlm } from "./session-compaction";
 import { buildSessionSystem, createContextProviderSet } from "./session-context";
+import { createCompactionFlush } from "./session-flush";
 import { createSpendMeter, type CapCheck } from "../store/spend";
 import { resolveApiKey, secretEnvNames, shellBaseEnv } from "./session-env";
 import { buildSessionGate } from "./session-gate";
@@ -94,7 +95,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   const stopMcp = async (): Promise<void> => {
     await Promise.all([configuredMcp?.stop().catch(() => {}), extraMcp?.stop().catch(() => {})]);
   };
-  const sink: FileSink = createFileSink(sessionLogPath(dir));
+  const sink: FileSink = createFileSink(sessionLogPath(dir), { durability: config.sessions?.durability });
   let shell: SessionShell | undefined;
   try {
     // A resumed log that another process is writing must be refused now: its entries would be lost.
@@ -255,13 +256,8 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       ? [createHistoryTool({ home, cwd, currentSessionId: sessionId, ...(redactor ? { redactor } : {}), injectionScan: config.security?.injectionScan === "warn" })]
       : [];
 
-    // Both sets of servers connected at once, so a name can only clash now.
-    const names = new Set([...takenNames, ...mcpSession.tools.map((t) => t.name)]);
-    const extraMcpTools = (extraMcp?.tools ?? []).filter((t) => {
-      if (!names.has(t.name)) return names.add(t.name), true;
-      onWarning(`MCP tool "${t.name}" was skipped: the session already has a tool with that name.`);
-      return false;
-    });
+    // Both sets of servers connected at once, so they are combined (and a name clash settled) now.
+    const mcp = mergeSessionMcp([mcpSession, extraMcp], { config, outputsDir, takenNames, onWarning });
     const toolsetBuilder = createToolsetBuilder({
       config, home, cwd, platform: deps.platform, projectTrusted: trust.trusted, base,
       memoryTools: memorySession.tools,
@@ -270,8 +266,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
         ...patchTools,
         ...subagentStatusTools,
         ...historyTools,
-        ...mcpSession.tools,
-        ...extraMcpTools,
+        ...mcp.tools,
         ...(opts.askUser ? [createAskUserTool(opts.askUser)] : []),
         ...(opts.extraTools ?? []),
       ],
@@ -411,62 +406,13 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       userStop: userHooks?.stop, isPlanMode: () => planMode,
     });
     const reviewKitRef: { kit?: ReviewKit } = {};
-    let flushIndex = 0;
-    const beforeCompaction: Hooks["beforeCompaction"] | undefined =
-      config.review.memoryFlush === true && config.review.enabled && memorySession.tools.length > 0
-        ? async (dropped, signal) => {
-            const kit = reviewKitRef.kit;
-            const a = agentRef.agent;
-            if (!kit || !a || dropped.length === 0 || signal.aborted) return;
-            const { digestHistory, buildReviewPrompt } = await import("../../review");
-            const { createReviewRun, lastReviewIndex, formatReviewNotice } = await import("./review");
-            if (signal.aborted) return;
-            const fence = randomUUID().replaceAll("-", "").slice(0, 16);
-            const history = digestHistory(dropped, { fence });
-            flushIndex = Math.max(await lastReviewIndex(dir), flushIndex) + 1;
-            if (signal.aborted) return;
-            const run = createReviewRun(
-              kit,
-              { kind: "flush", index: flushIndex, history },
-              { autoAcceptSkills: config.review.autoAcceptSkills },
-            );
-            const onAbort = () => run.agent.abort();
-            signal.addEventListener("abort", onAbort, { once: true });
-            const toolCalls: string[] = [];
-            const saved: string[] = [];
-            const off = run.agent.subscribe((ev) => {
-              if (ev.type === "tool_execution_start") {
-                toolCalls.push(ev.toolName);
-              } else if (ev.type === "tool_execution_end" && !ev.isError) {
-                if (kit.memoryTools.some((t) => t.name === ev.toolName && !t.readOnly)) saved.push(ev.toolName);
-              }
-            });
-            try {
-              const res = await run.agent.prompt(buildReviewPrompt("flush", run.toolNames, { snapshotTaken: true, fence }));
-              await a
-                .logReview({
-                  kind: "flush",
-                  reason: res.stopReason,
-                  toolCalls,
-                  saved,
-                  logPath: run.logPath,
-                  ...(run.agent.cost !== undefined ? { costUsd: run.agent.cost } : {}),
-                })
-                .catch(() => {});
-              if (saved.length > 0) {
-                const note = formatReviewNotice(
-                  { kind: "flush", reason: res.stopReason, saved, toolCalls, costUsd: run.agent.cost },
-                  config.review.autoAcceptSkills,
-                );
-                if (note) onWarning(note);
-              }
-            } finally {
-              off();
-              signal.removeEventListener("abort", onAbort);
-              await run.agent.close?.().catch(() => {});
-            }
-          }
-        : undefined;
+    const beforeCompaction = createCompactionFlush({
+      config: config.review,
+      memoryTools: memorySession.tools,
+      agent: () => agentRef.agent,
+      kit: () => reviewKitRef.kit,
+      notice: onWarning,
+    });
     let activeProviders = providersFor(toolset.skills);
     const agent = buildMainAgent({
       llm, model, system, compactWith, tools: toolset.offered, sessionId, cwd, config, contextWindow,
@@ -574,7 +520,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       reviewKit,
       resumedMessages: resume ? resume.replay.messages.length : 0,
       costOf: priced,
-      ...(mcpSession.prompts ? { mcpPrompts: mcpSession.prompts } : {}),
+      ...(mcp.prompts ? { mcpPrompts: mcp.prompts } : {}),
       overSpendCap: async () => (await spend.load(agent.model))?.(ledger?.pending() ?? 0),
       recordSpend: (m, usage, cost) => spend.record({ model: m, usage, cost }, "prompt"),
       flushSpend: async () => ledger?.flush(),

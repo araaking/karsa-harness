@@ -2,8 +2,21 @@
 
 import { errorMessage } from "./errors";
 import { treeCloser, type ServerTransport } from "./process-tree";
+import { stripTerminalControls } from "./terminal-text";
 
 export const DEFAULT_STDIO_SHUTDOWN_GRACE_MS = 2_000;
+
+/**
+ * The logger to give an MCP SDK `Client`. Its default is the console, whose debug level writes to
+ * stdout, which is the protocol stream under `karsa acp`. Debug lines are dropped; warnings go to
+ * the caller.
+ */
+export function sdkLogger(onWarning?: (message: string) => void): { debug(): void; warn(...args: unknown[]): void } {
+  return {
+    debug: () => {},
+    warn: (...args) => onWarning?.(stripTerminalControls(`MCP client: ${args.map(errorMessage).join(" ")}`)),
+  };
+}
 
 export interface StdioStderrLike {
   on(event: "data", listener: (chunk: Buffer | string) => void): unknown;

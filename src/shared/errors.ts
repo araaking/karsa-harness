@@ -11,6 +11,17 @@ export class ConfigError extends Error {
   }
 }
 
+/** An error whose message is meant for the user; printed as `error: <message>`, exit code 1. */
+export class CliError extends Error {
+  constructor(
+    message: string,
+    readonly exitCode = 1,
+  ) {
+    super(message);
+    this.name = "CliError";
+  }
+}
+
 export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }

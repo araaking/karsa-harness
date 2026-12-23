@@ -5,6 +5,7 @@ import type { ContextProvider, TurnSnapshot } from "../../core/hooks";
 import type { Tool, ToolResult } from "../../core/types";
 import { errorMessage } from "../../shared/errors";
 import { isRecord } from "../../shared/is-record";
+import { createLink } from "../../shared/reconnect";
 import type { MemorySession, StartContext } from "../types";
 import { fetchBrief } from "./brief";
 import type { CliRunner } from "./cli-runner";
@@ -12,7 +13,6 @@ import { captureEpisode } from "./episode";
 import type { McpConnection, McpConnectOptions } from "./mcp";
 import {
   buildGuidance,
-  DISCONNECT_RE,
   EPISODE_UNSUPPORTED_WARNING,
   extractDirective,
   hasNewFacts,
@@ -44,50 +44,39 @@ export async function startIngatanSession(
   ctx: StartContext,
 ): Promise<MemorySession> {
   const warn = (m: string) => (ctx.onWarning ?? p.onWarning)?.(m);
-  let conn = await p.connect(p.mcpOptions(ctx.cwd, ctx.env));
-  let reconnecting: Promise<McpConnection> | undefined;
+  const open = () => p.connect(p.mcpOptions(ctx.cwd, ctx.env));
+  const first = await open();
   let reconnectWarned = false;
-  const reconnect = (): Promise<McpConnection> => {
-    reconnecting ??= (async () => {
-      const prev = conn;
-      await prev.close().catch(() => {});
-      const next = await p.connect(p.mcpOptions(ctx.cwd, ctx.env));
-      conn = next;
+  const link = createLink(
+    first,
+    async () => {
+      const next = await open();
       reconnectWarned = false;
       return next;
-    })().finally(() => {
-      reconnecting = undefined;
-    });
-    return reconnecting;
-  };
-  const callWithReconnect = async (
-    name: string,
-    args: Record<string, unknown>,
-    signal?: AbortSignal,
-  ) => {
-    try {
-      return await conn.callTool(name, args, signal);
-    } catch (e) {
-      if (signal?.aborted || !DISCONNECT_RE.test(errorMessage(e))) throw e;
-      if (!reconnectWarned) {
+    },
+    {
+      label: "Memory server",
+      onLost: (e) => {
+        if (reconnectWarned) return;
         reconnectWarned = true;
         warn(`Memory: connection lost (${errorMessage(e)}); reconnecting once.`);
-      }
-      const fresh = await reconnect();
-      return await fresh.callTool(name, args, signal);
-    }
-  };
+      },
+    },
+  );
+  const callWithReconnect = (name: string, args: Record<string, unknown>, signal?: AbortSignal) =>
+    link.call((conn) => conn.callTool(name, args, signal), { retry: true, ...(signal ? { signal } : {}) });
 
   let brief: Awaited<ReturnType<typeof fetchBrief>>;
   try {
     brief = await fetchBrief((name, args) => callWithReconnect(name, args));
   } catch (e) {
-    await conn.close();
+    await link.close();
     throw e;
   }
 
-  const recallTool = conn.tools.find((t) => t.name === "recall");
-  const rememberTool = conn.tools.find((t) => t.name === "remember");
+  const listed = link.current.tools;
+  const recallTool = listed.find((t) => t.name === "recall");
+  const rememberTool = listed.find((t) => t.name === "remember");
   const recallSupportsSkipServed = recallTool !== undefined && hasProperty(recallTool.inputSchema, "skip_served");
   const rememberedDirectives = new Set<string>();
   let briefServed = false;
@@ -96,7 +85,7 @@ export async function startIngatanSession(
   // The server counts a fact as shown once it has answered with it, whether the model got it or not.
   let reshow = false;
 
-  const tools: Tool[] = conn.tools
+  const tools: Tool[] = listed
     .filter((t) => t.name !== "brief")
     .map((t) => {
       const tool: Tool = {
@@ -222,7 +211,7 @@ export async function startIngatanSession(
   let captureChain: Promise<void> = Promise.resolve();
   const session: MemorySession = {
     label: brief.label,
-    guidance: buildGuidance(conn.tools.map((t) => t.name)),
+    guidance: buildGuidance(listed.map((t) => t.name)),
     contextProvider,
     tools,
     async flush(dropped: Message[], signal: AbortSignal) {
@@ -249,11 +238,16 @@ export async function startIngatanSession(
       return res.stdout.trim() || "No pending memory proposals.";
     },
     async maintain() {
+      // `consolidate` without --start, --done or --llm is the preview of the work list: it opens no
+      // pass and writes nothing. (`sleep` changes memory and has no dry run.)
       const res = await p
-        .runner(p.command, ["sleep", "--dry-run"], { cwd: ctx.cwd, env: p.env, ...(ctx.env ? { baseEnv: ctx.env } : {}), timeoutMs: 15_000 })
+        .runner(p.command, ["consolidate"], { cwd: ctx.cwd, env: p.env, ...(ctx.env ? { baseEnv: ctx.env } : {}), timeoutMs: 30_000 })
         .catch(() => undefined);
-      if (!res || res.code !== 0) return "Memory upkeep is unavailable for this memory CLI version.";
-      return res.stdout.trim() || "Memory upkeep check completed (no destructive changes made).";
+      if (!res || res.code !== 0) {
+        const why = res?.stderr.trim().split("\n")[0];
+        return `Memory upkeep is unavailable${why ? `: ${why}` : "."}`;
+      }
+      return `Preview only, nothing was changed.\n${res.stdout.trim()}`;
     },
     async onTurnEnd(snapshot: TurnSnapshot) {
       if (snapshot.stopReason !== "end_turn" || snapshot.userText.trim() === "") return;
@@ -279,7 +273,7 @@ export async function startIngatanSession(
         ]);
         if (timer) clearTimeout(timer);
       }
-      await conn.close();
+      await link.close();
     },
   };
   return session;

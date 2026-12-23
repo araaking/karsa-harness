@@ -68,7 +68,6 @@ export function toToml(config: Config): Table {
   if (config.bash.ringKb !== undefined) bash.ring_kb = config.bash.ringKb;
 
   const memory: Table = { provider: config.memory.provider };
-  if (config.memory.upkeep !== undefined) memory.upkeep = config.memory.upkeep;
   for (const [name, settings] of Object.entries(config.memory.settings)) memory[name] = settings;
 
   const out: Table = { llm: llmTable, limits, bash, memory };
@@ -251,6 +250,7 @@ export function toToml(config: Config): Table {
       retention_days: config.sessions.retentionDays,
       max_spill_mb: config.sessions.maxSpillMb,
       ...(config.sessions.historyTool !== undefined ? { history_tool: config.sessions.historyTool } : {}),
+      ...(config.sessions.durability !== undefined ? { durability: config.sessions.durability } : {}),
     };
   }
   if (config.checkpoints !== undefined) {

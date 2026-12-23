@@ -26,6 +26,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { checkpointsDir, DEFAULT_CHECKPOINTS } from "../../config";
 import { isSecretPath } from "../../core";
 import { findGitRoot } from "../../prompt";
+import { gitignorePatterns } from "../../shared/gitignore";
 import { atomicWriteFile, atomicWriteFileSync } from "../../shared/atomic-file";
 import { realExistingSync } from "../../shared/real-path";
 import {
@@ -374,13 +375,8 @@ function ancestorGitignores(cwd: string): string[] {
     const gi = join(cur, ".gitignore");
     if (existsSync(gi)) {
       try {
-        for (const raw of readFileSync(gi, "utf8").split("\n")) {
-          const line = raw.trim();
-          if (line !== "" && !line.startsWith("#") && !line.startsWith("!")) {
-            // Root/parent unanchored patterns apply inside child cwds as well.
-            if (!line.startsWith("/")) patterns.push(line);
-          }
-        }
+        // Root/parent unanchored patterns apply inside child cwds as well.
+        for (const p of gitignorePatterns(readFileSync(gi, "utf8"))) if (!p.anchored) patterns.push(p.line);
       } catch {
         // best effort
       }

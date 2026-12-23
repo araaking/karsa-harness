@@ -1,4 +1,5 @@
-// Glob matching over posix paths: `*`, `?`, `**`, character classes and `{a,b}`, in linear time.
+// The one glob compiler, in linear time. `compileGlob` matches posix paths (`*`, `?`, `**`, character
+// classes, `{a,b}`); `compileWildcard` matches any text where `*` is the only special character.
 
 /** Expand simple non-nested `{a,b}` alternatives into a list of patterns. */
 function expandBraces(pattern: string): string[] {
@@ -147,6 +148,24 @@ function matchGlobOps(ops: readonly GlobOp[], text: string): boolean {
 }
 
 export type Matcher = (text: string) => boolean;
+
+/** Case folding of one UTF-16 code unit, as a case-insensitive `RegExp` without the `u` flag does it. */
+function foldCase(ch: string): string {
+  const upper = ch.toUpperCase();
+  if (upper.length !== 1 || (ch.charCodeAt(0) >= 128 && upper.charCodeAt(0) < 128)) return ch;
+  return upper;
+}
+
+const foldAll = (text: string): string => text.split("").map(foldCase).join("");
+
+/** `*` matches any run of characters, `/` and newlines included; everything else is literal (permission rules). */
+export function compileWildcard(pattern: string, ignoreCase = false): Matcher {
+  const fold = ignoreCase ? foldAll : (text: string) => text;
+  const ops: GlobOp[] = fold(pattern)
+    .split("")
+    .map((ch) => (ch === "*" ? { kind: "globstar" } : { kind: "lit", ch }));
+  return (text) => matchGlobOps(ops, fold(text));
+}
 
 /** Compiles a glob (with `{a,b}`) once, for matching against many paths. */
 export function compileGlob(pattern: string): Matcher {

@@ -22,6 +22,8 @@ export interface McpConnection {
   callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpCallResult>;
   /** Closes the client (ends the child's stdin), then kills the process after a short grace period. */
   close(): Promise<void>;
+  /** The transport is known to be gone. */
+  lost?(): boolean;
 }
 
 export interface McpConnectOptions {
@@ -75,5 +77,6 @@ export async function connectMcp(options: McpConnectOptions): Promise<McpConnect
       return { texts, isError: res.isError === true };
     },
     close: server.close,
+    lost: server.lost,
   };
 }

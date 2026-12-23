@@ -4,12 +4,14 @@
 export {
   buildDeferredMcpTools,
   connectMcpServers,
+  mergeMcpTools,
   CALL_TIMEOUT_MS,
   MAX_DESCRIPTION_CHARS,
   MAX_SCHEMA_BYTES,
   SHUTDOWN_GRACE_MS,
   START_TIMEOUT_MS,
   type ConnectOptions,
+  type ExposeOptions,
   type McpRemoteServer,
   type McpServerInput,
   type McpStdioServer,
@@ -18,6 +20,7 @@ export {
 export {
   createMcpResourceTools,
   listServerPrompts,
+  type McpPromptArgument,
   type McpPromptRef,
   type McpResourceServer,
 } from "./resources";

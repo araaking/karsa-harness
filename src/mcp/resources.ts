@@ -5,20 +5,39 @@
 import type { Client } from "@modelcontextprotocol/client";
 import type { Tool, ToolDescription, ToolResult } from "../core";
 import { errorMessage } from "../shared/errors";
+import { revealInvisible, stripTerminalControls, stripTerminalControlsMultiline } from "../shared/terminal-text";
 import { frameUntrusted } from "../shared/untrusted";
+import { sanitizePart } from "./names";
+
+const MAX_PROMPT_DESCRIPTION_CHARS = 200;
 
 export interface McpResourceServer {
   name: string;
-  client: Client;
   callTimeoutMs: number;
+  /** Runs a read on the live connection: a lost one is restarted first, and the read repeated once. */
+  request<R>(read: (client: Client) => Promise<R>, signal?: AbortSignal): Promise<R>;
+}
+
+export interface McpPromptArgument {
+  /** As `prompts/get` takes it; the server chose it, so clean it before printing. */
+  name: string;
+  required?: boolean;
 }
 
 export interface McpPromptRef {
+  /** Server and prompt name as the two halves of the command `/<server>:<name>`. */
   server: string;
   name: string;
+  /** Safe to print: one line, no terminal control sequences. */
   description?: string;
+  arguments?: McpPromptArgument[];
   /** Returns the prompt text (already framed as untrusted), shown before sending as a user message. */
   get(args?: Record<string, string>, signal?: AbortSignal): Promise<string>;
+}
+
+/** A server-chosen name as one half of a slash command. */
+function commandPart(name: string, fallback: string): string {
+  return sanitizePart(stripTerminalControls(name)).replace(/^[^a-zA-Z0-9]+/, "") || fallback;
 }
 
 /** Creates generic `mcp_resource_list` and `mcp_resource_read` tools when `servers` is non-empty. */
@@ -60,7 +79,10 @@ export function createMcpResourceTools(
       const lines: string[] = [];
       for (const s of targets) {
         try {
-          const res = await s.client.listResources(undefined, { timeout: s.callTimeoutMs, ...(signal ? { signal } : {}) });
+          const res = await s.request(
+            (client) => client.listResources(undefined, { timeout: s.callTimeoutMs, ...(signal ? { signal } : {}) }),
+            signal,
+          );
           for (const r of res.resources ?? []) {
             lines.push(`- [${s.name}] ${r.uri}${r.name ? ` — ${r.name}` : ""}`);
           }
@@ -99,18 +121,22 @@ export function createMcpResourceTools(
       if (!target) {
         return { content: [{ type: "text", text: `Unknown MCP resource server: ${p.server}` }], isError: true };
       }
+      const uri = p.uri;
+      const framed = async (text: string): Promise<string> =>
+        frameUntrusted(`mcp:${target.name}:${uri}`, await cap(text), { scan: opts.injectionScan === true });
       try {
-        const res = await target.client.readResource({ uri: p.uri }, { timeout: target.callTimeoutMs, ...(signal ? { signal } : {}) });
+        const res = await target.request(
+          (client) => client.readResource({ uri }, { timeout: target.callTimeoutMs, ...(signal ? { signal } : {}) }),
+          signal,
+        );
         const parts = (res.contents ?? []).map((c) => {
           if ("text" in c && typeof c.text === "string") return c.text;
           return `[binary resource ${c.uri}]`;
         });
-        const body = await cap(parts.join("\n") || "(empty resource)");
-        return {
-          content: [{ type: "text", text: frameUntrusted(`mcp:${target.name}:${p.uri}`, body, { scan: opts.injectionScan === true }) }],
-        };
+        return { content: [{ type: "text", text: await framed(parts.join("\n") || "(empty resource)") }] };
       } catch (err) {
-        return { content: [{ type: "text", text: `Failed to read resource ${p.uri}: ${errorMessage(err)}` }], isError: true };
+        // The error text comes from the server too.
+        return { content: [{ type: "text", text: await framed(`Failed to read resource ${uri}: ${errorMessage(err)}`) }], isError: true };
       }
     },
   };
@@ -124,15 +150,24 @@ export async function listServerPrompts(
   opts: { injectionScan?: boolean; capText?: (t: string) => string | Promise<string> } = {},
 ): Promise<McpPromptRef[]> {
   try {
-    const listed = await server.client.listPrompts(undefined, { timeout: server.callTimeoutMs });
+    const listed = await server.request((client) => client.listPrompts(undefined, { timeout: server.callTimeoutMs }));
     return (listed.prompts ?? []).map((p) => ({
-      server: server.name,
-      name: p.name,
-      ...(p.description ? { description: p.description } : {}),
+      server: commandPart(server.name, "mcp"),
+      name: commandPart(p.name, "prompt"),
+      ...(p.description
+        ? { description: stripTerminalControls(revealInvisible(p.description.replace(/\s+/g, " "))).slice(0, MAX_PROMPT_DESCRIPTION_CHARS) }
+        : {}),
+      ...(p.arguments?.length
+        ? { arguments: p.arguments.map((a) => ({ name: a.name, ...(a.required ? { required: true } : {}) })) }
+        : {}),
       async get(args, signal) {
-        const res = await server.client.getPrompt(
-          { name: p.name, ...(args ? { arguments: args } : {}) },
-          { timeout: server.callTimeoutMs, ...(signal ? { signal } : {}) },
+        const res = await server.request(
+          (client) =>
+            client.getPrompt(
+              { name: p.name, ...(args ? { arguments: args } : {}) },
+              { timeout: server.callTimeoutMs, ...(signal ? { signal } : {}) },
+            ),
+          signal,
         );
         const raw = (res.messages ?? [])
           .map((m) => {
@@ -143,7 +178,8 @@ export async function listServerPrompts(
             return `[${m.role}] [non-text prompt content]`;
           })
           .join("\n\n");
-        const capped = opts.capText ? await opts.capText(raw) : raw;
+        const clean = stripTerminalControlsMultiline(raw);
+        const capped = opts.capText ? await opts.capText(clean) : clean;
         return frameUntrusted(`mcp_prompt:${server.name}:${p.name}`, capped, { scan: opts.injectionScan === true });
       },
     }));

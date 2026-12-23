@@ -315,6 +315,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[mcp.servers.<nama>] url`/`transport`/`headers` | — / `"http"` / — | Server jarak jauh (`http` atau `sse`); nilai header juga boleh `env:NAMA` |
 | `[mcp.servers.<nama>] enabled` / `timeout_s` | `true` / `60` | Nyala/mati per server / batas waktu satu permintaan |
 | `[mcp.servers.<nama>] cwd` | menurut trust | Folder awal server stdio: `"project"` (folder kerja) atau `"home"` (`<home>/mcp-cwd`, folder kosong). Tanpa key ini: folder kerja bila dipercaya, selain itu `<home>/mcp-cwd` |
+| `[sessions] durability` | `"turn"` | Kapan log sesi di-fsync: `"turn"` (prompt, akhir turn, kompaksi, penutupan), `"entry"` (setiap entri), `"close"` (hanya saat ditutup) |
 | `[pricing."<model-id>"]` | tabel bawaan kecil | `input`, `output` (USD/juta token, wajib), `cache_read`, `cache_write` |
 | `[skills] enabled` | `true` | `false` = tanpa indeks & tool skills |
 | `[review] enabled` | `true` | Review latar belakang & kurator |
@@ -324,6 +325,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[review] model` (+provider/base_url/dst.) | tak diset | Model review terpisah. `base_url` yang berbeda dari model utama wajib disertai `api_key_env` (`""` = tanpa key) |
 | `[review] curator_interval` | `5` | Setiap review skill ke-N menjadi run kurator; `0` = mati |
 | `[review] auto_accept_skills` | `false` | `true` = skill tulisan review langsung dipakai tanpa `karsa skills accept` |
+| `[review] memory_flush` | `false` | Simpan yang penting ke memori sebelum kompaksi membuang pesan (lihat Memori) |
 | `[compaction] enabled` / `threshold_fraction` / `keep_recent` / `llm` | `true` / `0.85` / `20` / `true` | Kompaksi konteks terstruktur oleh model (fallback deterministik) |
 | `[compaction] keep_recent_tokens` / `model` / `prune` | tak diset / model utama / `true` | Ekor yang dipertahankan dalam token (menang atas `keep_recent`) / model peringkas / jangan kirim ulang output tool lama secara utuh |
 | `[compaction]`, `[review]`, `[subagent]` `fallback` | `"inherit"` | `"none"` = peran itu tidak memakai rantai `[[llm.fallback]]` |
@@ -465,6 +467,7 @@ Di TTY interaktif, `karsa chat` menampilkan header logo pixel **K**, composer fu
 | `/context` | Apa yang mengisi jendela konteks, per kategori |
 | `/handoff [fokus]` | Sesi baru yang dimulai dari ringkasan sesi ini; sesi lama tetap utuh |
 | `/queue <teks>`, `/dequeue` | Antrekan prompt untuk setelah turn ini; kosongkan antrean |
+| `/memory [proposals\|maintain]`, `/<server>:<prompt>` | Usulan dan perapian memori; prompt dari server MCP |
 | `/plan [on\|off]`, `/perm [mode]` | Mode rencana (tanpa perubahan); mode izin |
 | `/new`, `/resume [id\|last]`, `/sessions` | Sesi baru, lanjutkan sesi, daftar sesi |
 | `/skills`, `/mcp`, `/paste`, `/help`, `/exit` | Skill, server MCP, gambar dari clipboard, bantuan, keluar |
@@ -565,6 +568,8 @@ Dengan `provider = "mcp"`, server MCP stdio apa pun menjadi provider memori: too
 
 Perintah seperti "ingat: …" disimpan langsung hanya bila ada di baris pertama prompt yang pendek (maks. 3 baris dan 400 karakter) dan tidak tampak berisi rahasia.
 
+`[review] memory_flush = true` menjalankan satu review memori singkat atas pesan yang akan dibuang, sebelum setiap kompaksi. Berlaku di semua front-end, juga `karsa run` (yang selain itu tidak pernah mereview), butuh `[review] enabled` dan provider yang punya tool; paling lama 20 detik, kegagalannya tidak membatalkan kompaksi, dan biayanya masuk ledger sebagai review. `/memory proposals` menampilkan usulan yang menunggu persetujuanmu. `/memory maintain` menampilkan daftar kerja perapian (`ingatan consolidate`) sebagai pratinjau: tidak ada yang diubah atau dihapus. Keduanya hanya untuk provider `ingatan`, dan tidak ada perapian otomatis.
+
 Catatan ingatan: Karsa mengidentifikasi diri sebagai agent `karsa`. `karsa setup` boleh menulis `.ingatan.toml` di folder proyek (hanya setelah peringatan; masukkan ke `.gitignore`). Perekaman episode butuh build ingatan dengan `episode capture`; bila tidak ada, dilewati dengan satu peringatan per proses.
 
 #### Skills
@@ -587,6 +592,10 @@ karsa mcp list | enable <nama> | disable <nama> | remove <nama>
 `mcp add` menolak nama yang sudah ada (pakai `--force` untuk menggantinya) dan opsi yang tidak berlaku (`--env` dengan `--url`, `--transport` tanpa `--url`). Tool-nya muncul sebagai `mcp__<server>__<tool>` di sesi berikutnya dan bertanya izin seperti tool lain. Proyek terpercaya boleh membawa `.agents/mcp.toml` dengan bentuk yang sama, tetapi nilai `env:NAMA` di berkas itu tidak dibaca. Hasil di atas 2.000 baris atau 50 KB dipotong untuk model; teks lengkapnya tersimpan di folder sesi.
 
 Di folder yang **tidak** dipercaya, server stdio (juga server dari klien ACP dan server memori `provider = "mcp"`) tidak dijalankan di folder kerja melainkan di `<home>/mcp-cwd`, karena server berbasis Bun atau dotenv akan memuat `bunfig.toml`/`.env` folder itu. Server yang butuh path relatif terhadap proyek (seperti `.` pada contoh di atas): `karsa trust <folder>`, atau set `cwd = "project"` di tabel server itu.
+
+**Server yang mati.** Koneksi yang putus dipasang ulang saat dibutuhkan, paling banyak 5 kali per server per sesi (yang pertama langsung, berikutnya menunggu 0,5 dtk, 1 dtk, 2 dtk, 4 dtk). Panggilan yang belum sempat terkirim dijalankan sekali di proses baru. Panggilan yang terputus di tengah jalan hanya diulang bila tool-nya read-only (`readOnlyHint` dari server di configmu); selain itu model diberi tahu bahwa panggilan itu tidak diulang. Server memori `provider = "mcp"` mengikuti aturan yang sama.
+
+**Resources dan prompts.** Bila ada server yang mendukung resources, muncul tool `mcp_resource_list` dan `mcp_resource_read` (satu pasang untuk semua server, termasuk yang dari klien ACP); hasil dan pesan errornya dibingkai sebagai data tak dipercaya dan dipotong seperti hasil tool lain. Prompt server menjadi perintah `/<server>:<prompt>` (karakter selain huruf, angka, `_`, dan `-` menjadi `_`) di chat, web, Telegram, dan ACP. Argumen ditulis `/docs:review topic=auth style=pendek`, atau berurutan `/docs:review auth pendek` (yang terakhir mengambil sisanya); prompt dengan satu argumen mengambil seluruh teks. Perintah itu hanya **menampilkan** isinya. `/docs:review --send` mengirim persis teks yang tadi tampil, masih di dalam bingkai tak dipercaya.
 
 #### Review latar belakang
 
@@ -1013,6 +1022,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[mcp.servers.<name>] url`/`transport`/`headers` | — / `"http"` / — | Remote server (`http` or `sse`); header values may be `env:NAME` too |
 | `[mcp.servers.<name>] enabled` / `timeout_s` | `true` / `60` | On/off per server / limit for one request |
 | `[mcp.servers.<name>] cwd` | by trust | Where a stdio server starts: `"project"` (the working folder) or `"home"` (`<home>/mcp-cwd`, an empty folder). Without it: the working folder when trusted, else `<home>/mcp-cwd` |
+| `[sessions] durability` | `"turn"` | When the session log is fsynced: `"turn"` (prompts, turn ends, compactions, close), `"entry"` (every entry), `"close"` (only on close) |
 | `[pricing."<model-id>"]` | small built-in table | `input`, `output` (USD per million tokens, required), `cache_read`, `cache_write` |
 | `[skills] enabled` | `true` | `false` removes the index and skill tools |
 | `[review] enabled` | `true` | Background review & curator |
@@ -1022,6 +1032,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[review] model` (+provider/base_url/…) | unset | Separate review model. A `base_url` other than the main one needs its own `api_key_env` (`""` = no key) |
 | `[review] curator_interval` | `5` | Every Nth skill review becomes a curator run; `0` = off |
 | `[review] auto_accept_skills` | `false` | `true` uses review-written skills at once, without `karsa skills accept` |
+| `[review] memory_flush` | `false` | Save what matters to memory before a compaction drops messages (see Memory) |
 | `[compaction] enabled` / `threshold_fraction` / `keep_recent` / `llm` | `true` / `0.85` / `20` / `true` | Structured LLM compaction (deterministic fallback) |
 | `[compaction] keep_recent_tokens` / `model` / `prune` | unset / main model / `true` | Kept tail in tokens (wins over `keep_recent`) / summarizer model / do not re-send old tool output in full |
 | `[compaction]`, `[review]`, `[subagent]` `fallback` | `"inherit"` | `"none"` keeps that role off the `[[llm.fallback]]` chain |
@@ -1163,6 +1174,7 @@ On an interactive TTY, `karsa chat` renders a pixel **K** logo header, a full-wi
 | `/context` | What fills the context window, by category |
 | `/handoff [focus]` | A new session that starts from a brief of this one; the old one is untouched |
 | `/queue <text>`, `/dequeue` | Queue a prompt for after this turn; empty the queue |
+| `/memory [proposals\|maintain]`, `/<server>:<prompt>` | Memory proposals and upkeep; prompts of MCP servers |
 | `/plan [on\|off]`, `/perm [mode]` | Plan mode (no changes); permission mode |
 | `/new`, `/resume [id\|last]`, `/sessions` | New session, continue a session, list sessions |
 | `/skills`, `/mcp`, `/paste`, `/help`, `/exit` | Skills, MCP servers, image from the clipboard, help, leave |
@@ -1263,6 +1275,8 @@ With `provider = "mcp"`, any MCP stdio server becomes the memory provider: its t
 
 An instruction such as "remember: …" is saved directly only when it is the first line of a short prompt (at most 3 lines and 400 characters) and does not look like it holds a secret.
 
+`[review] memory_flush = true` runs one short memory review over the messages that are about to be dropped, before each compaction. It works in every front end, `karsa run` included (which otherwise never reviews), needs `[review] enabled` and a provider with tools, takes at most 20 seconds, never stops the compaction when it fails, and its cost goes to the spend ledger as a review. `/memory proposals` lists the proposals waiting for your approval. `/memory maintain` shows the tidy-up work list (`ingatan consolidate`) as a preview: nothing is changed or deleted. Both exist only for the `ingatan` provider, and nothing is tidied automatically.
+
 Ingatan notes: Karsa identifies itself as agent `karsa`. `karsa setup` may write `.ingatan.toml` in your project folder (only after warning you; gitignore it). Episode recording needs an ingatan build with `episode capture`; without it, recording is skipped with one warning per run.
 
 #### Skills
@@ -1285,6 +1299,10 @@ karsa mcp list | enable <name> | disable <name> | remove <name>
 `mcp add` refuses a name that is already there (`--force` replaces it) and an option that does not apply (`--env` with `--url`, `--transport` without `--url`). Their tools appear as `mcp__<server>__<tool>` from the next session on and ask for permission like any other tool. A trusted project may carry an `.agents/mcp.toml` of the same shape, but `env:NAME` values in that file are not read. Results over 2,000 lines or 50 KB are cut for the model; the full text is kept in the session folder.
 
 In a folder that is **not** trusted, stdio servers (those an ACP client hands over and the `provider = "mcp"` memory server too) do not start in the working folder but in `<home>/mcp-cwd`, because a server run by Bun or using dotenv would load that folder's `bunfig.toml`/`.env`. For a server that needs paths relative to the project (like the `.` above): `karsa trust <folder>`, or set `cwd = "project"` in its table.
+
+**A server that dies.** A lost connection is restarted when it is next needed, at most 5 times per server in a session (the first at once, then after 0.5 s, 1 s, 2 s and 4 s). A call that was never sent runs once on the new process. A call cut off under way is repeated only when its tool is read-only (`readOnlyHint` from a server in your config); otherwise the model is told it was not repeated. The `provider = "mcp"` memory server follows the same rules.
+
+**Resources and prompts.** When a server supports resources, the tools `mcp_resource_list` and `mcp_resource_read` appear (one pair over all servers, those of an ACP client included); their results and errors are framed as untrusted data and cut like any tool result. A server prompt becomes the command `/<server>:<prompt>` (characters other than letters, digits, `_` and `-` become `_`) in chat, web, Telegram and ACP. Write the arguments as `/docs:review topic=auth style=short`, or in order, `/docs:review auth short` (the last one takes the rest); a prompt with one argument takes the whole text. The command only **shows** the text. `/docs:review --send` sends exactly what was shown, still inside its untrusted frame.
 
 #### Background review
 

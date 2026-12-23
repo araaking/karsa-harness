@@ -9,7 +9,7 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { mcpNeutralDir, parseMcpFile, projectMcpPath, type Config, type McpServerConfig } from "../../config";
 import { filterSecretEnv } from "../../core";
-import { connectMcpServers, type McpServerInput, type McpTools } from "../../mcp";
+import { connectMcpServers, mergeMcpTools, type ExposeOptions, type McpServerInput, type McpTools } from "../../mcp";
 import { isEnvVarName } from "../../shared/env-name";
 import { errnoCode } from "../../shared/errors";
 import { errorMessage } from "../deps";
@@ -153,6 +153,27 @@ export async function loadConfiguredMcpServers(opts: LoadMcpOptions): Promise<Mc
   return out;
 }
 
+/** How tool output of any MCP server is shown to the model: configured and client servers alike. */
+export function mcpExposeOptions(config: LoadMcpOptions["config"], outputsDir: string | undefined): ExposeOptions {
+  return {
+    capText: createMcpTextCap(() => outputsDir),
+    injectionScan: config.security?.injectionScan === "warn",
+    ...(config.mcp?.deferred !== undefined ? { deferred: config.mcp.deferred } : {}),
+    ...(config.mcp?.deferredThreshold !== undefined ? { deferredThreshold: config.mcp.deferredThreshold } : {}),
+  };
+}
+
+/** The configured servers and the ones a client handed over, as the one set the session offers. */
+export function mergeSessionMcp(
+  sets: readonly (McpTools | undefined)[],
+  opts: { config: LoadMcpOptions["config"]; outputsDir: string; takenNames: readonly string[]; onWarning: (message: string) => void },
+): McpTools {
+  return mergeMcpTools(
+    sets.filter((s): s is McpTools => s !== undefined),
+    { ...mcpExposeOptions(opts.config, opts.outputsDir), takenNames: opts.takenNames, onWarning: opts.onWarning },
+  );
+}
+
 export async function connectConfiguredMcpServers(
   opts: LoadMcpOptions & {
     home: string;
@@ -172,11 +193,8 @@ export async function connectConfiguredMcpServers(
     cwd: await mcpStartDir({ cwd: opts.cwd, home: opts.home, trusted: opts.trust.trusted }),
     env: safeEnv,
     onWarning: opts.onWarning,
-    capText: createMcpTextCap(() => opts.outputsDir),
+    ...mcpExposeOptions(opts.config, opts.outputsDir),
     ...(opts.maxImageBytes !== undefined ? { maxImageBytes: opts.maxImageBytes } : {}),
     ...(opts.takenNames !== undefined ? { takenNames: opts.takenNames } : {}),
-    ...(opts.config.mcp?.deferred !== undefined ? { deferred: opts.config.mcp.deferred } : {}),
-    ...(opts.config.mcp?.deferredThreshold !== undefined ? { deferredThreshold: opts.config.mcp.deferredThreshold } : {}),
-    injectionScan: opts.config.security?.injectionScan === "warn",
   });
 }

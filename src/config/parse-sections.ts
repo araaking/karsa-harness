@@ -51,6 +51,7 @@ import {
   DEFAULT_DEBUG,
   DEFAULT_SEARCH,
   DEFAULT_SESSIONS,
+  LOG_DURABILITY_MODES,
   DEFAULT_CHECKPOINTS,
   DEFAULT_SANDBOX,
   DEFAULT_WEB,
@@ -213,13 +214,10 @@ export function parseMemory(root: Table, options: ParseOptions): Config["memory"
   const defaultProvider = options.defaultMemoryProvider;
   const t = section(root, "memory");
   let provider = defaultProvider;
-  let upkeep: boolean | undefined;
   const settings: Record<string, Record<string, unknown>> = {};
   for (const [k, v] of Object.entries(t)) {
     if (k === "provider") {
       provider = reqString(t, "memory", "provider");
-    } else if (k === "upkeep") {
-      upkeep = optBool(t, "memory", "upkeep");
     } else if (isTable(v)) {
       const known = options.memoryKeys !== undefined && Object.hasOwn(options.memoryKeys, k) ? options.memoryKeys[k] : undefined;
       if (known) checkSettings(v, `memory.${k}`, known);
@@ -228,7 +226,7 @@ export function parseMemory(root: Table, options: ParseOptions): Config["memory"
       fail(`memory.${k}`, "is not a known key; provider settings go in a [memory.<name>] table.");
     }
   }
-  return { provider, ...(upkeep !== undefined ? { upkeep } : {}), settings };
+  return { provider, settings };
 }
 
 export function parsePermissions(root: Table): Config["permissions"] {
@@ -452,10 +450,12 @@ export function parseSearch(root: Table): SearchConfig | undefined {
 export function parseSessions(root: Table): SessionsConfig | undefined {
   if (root.sessions === undefined) return undefined;
   const t = section(root, "sessions");
-  rejectUnknown(t, "sessions", ["retention_days", "max_spill_mb", "history_tool"]);
+  rejectUnknown(t, "sessions", ["retention_days", "max_spill_mb", "history_tool", "durability"]);
   const historyTool = optBool(t, "sessions", "history_tool");
+  const durability = optEnum(t, "sessions", "durability", LOG_DURABILITY_MODES);
   return {
     ...(historyTool !== undefined ? { historyTool } : {}),
+    ...(durability !== undefined ? { durability } : {}),
     retentionDays: optNumber(t, "sessions", "retention_days", { integer: true, min: 0 }) ?? DEFAULT_SESSIONS.retentionDays,
     maxSpillMb: optNumber(t, "sessions", "max_spill_mb", { min: 1 }) ?? DEFAULT_SESSIONS.maxSpillMb,
   };

@@ -118,6 +118,32 @@ Everything here is off unless a config key turns it on; `grep` modes and `/conte
   `read` got an outline.
 - A permission wait was excluded from `max_wall_s` but an `ask_user` wait was not; the token budget ignored
   cached tokens.
+### Fixed — MCP restarts, resources and prompts, memory upkeep (Phase 1/2 revision: F1-19, F2-12, F2-17, F2-19)
+
+- **Stopping Karsa while a lost MCP or memory server was restarting left the new server running.** Closing now
+  waits for the restart and closes what it started. Restarts are lazy, capped at 5 per server per session,
+  with backoff; a call cut off under way is repeated only when read-only. One helper serves the `[mcp]` client
+  and both memory providers.
+- **A server's error reply that merely said "connection closed" restarted a healthy server.** Only the
+  transport's own state and error codes count now.
+- **The MCP SDK logged to the console**, whose debug level writes to stdout (`karsa run --json`, chat). Its
+  log now goes nowhere (debug) or to Karsa's warnings.
+- **Resources and prompts kept the dead connection after a restart.** They use the live one. Resource errors
+  are framed like results. The resources and prompts of servers handed over by an ACP client are no longer
+  dropped when a configured server has them too, and those servers get `[security] injection_scan` and
+  `[mcp] deferred` like the others.
+- **`/<server>:<prompt>` could not be typed** (the colon made it plain text for the model), only previewed,
+  and took one `{input}` argument. It now takes the prompt's declared arguments and sends the shown text
+  with `--send`. Names, descriptions and text are cleaned of terminal control sequences.
+- **`/memory maintain` ran `ingatan sleep --dry-run`, which does not exist.** It shows the read-only
+  `ingatan consolidate` preview. The `[memory] upkeep` key, which nothing read, was removed: there is no
+  automatic upkeep.
+- The pre-compaction memory flush (`[review] memory_flush`, off by default) now is `Reviewer.flush`, with one
+  numbering for review logs.
+- New: `[sessions] durability = "turn" | "entry" | "close"` (default `"turn"`, as before). Resume reads the
+  session log in pieces instead of as one string.
+- Cleanup: one glob compiler and one `.gitignore` reader in `shared`; `commands` no longer import a front
+  end; `store` and `ui` take only types from the CLI's shared files.
 
 ### Fixed — Telegram replies, commands and timeouts (F0-08: BUG-52, BUG-58, IMP-06)
 
