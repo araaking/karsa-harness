@@ -78,28 +78,49 @@ function mcpContent(content: readonly Content[], redact: (t: string) => string):
   });
 }
 
-function reply(res: ServerResponse, status: number, body?: unknown): void {
+function reply(res: ServerResponse, status: number, body?: unknown, closeConnection = false): void {
   if (res.headersSent || res.destroyed) return;
+  const headers: Record<string, string> = {};
+  if (closeConnection) headers.connection = "close";
   if (body === undefined) {
-    res.writeHead(status);
+    res.writeHead(status, headers);
     res.end();
     return;
   }
-  res.writeHead(status, { "content-type": "application/json" });
+  headers["content-type"] = "application/json";
+  res.writeHead(status, headers);
   res.end(JSON.stringify(body));
 }
 
-/** The body, or `undefined` once it is larger than `max` (the rest is read and dropped). */
+/** The body, or `undefined` as soon as it exceeds `max` (pauses the stream immediately instead of draining it). */
 function readBody(req: IncomingMessage, max: number): Promise<string | undefined> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    req.on("data", (chunk: Buffer) => {
+    let settled = false;
+    const onData = (chunk: Buffer): void => {
+      if (settled) return;
       size += chunk.length;
-      if (size <= max) chunks.push(chunk);
+      if (size > max) {
+        settled = true;
+        req.off("data", onData);
+        req.pause();
+        resolve(undefined);
+        return;
+      }
+      chunks.push(chunk);
+    };
+    req.on("data", onData);
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
     });
-    req.on("end", () => resolve(size > max ? undefined : Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -199,7 +220,12 @@ export async function startBridge(o: BridgeOptions): Promise<Bridge> {
     if (req.method !== "POST") return reply(res, 405);
     if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) return reply(res, 415);
     const body = await readBody(req, o.maxBodyBytes ?? MAX_BODY_BYTES);
-    if (body === undefined) return reply(res, 413);
+    if (body === undefined) {
+      res.once("finish", () => {
+        if (!req.destroyed) req.destroy();
+      });
+      return reply(res, 413, undefined, true);
+    }
     let msg: unknown;
     try {
       msg = JSON.parse(body);
@@ -208,10 +234,12 @@ export async function startBridge(o: BridgeOptions): Promise<Bridge> {
     }
     if (!isRecord(msg) || msg.jsonrpc !== "2.0") return reply(res, 400);
     if (msg.method === "notifications/cancelled" && isRecord(msg.params)) {
-      running.get(msg.params.requestId as string | number)?.abort();
+      const reqId = msg.params.requestId;
+      if (typeof reqId === "string" || typeof reqId === "number") running.get(reqId)?.abort();
     }
     // Notifications and responses get no answer.
     if (msg.id === undefined || msg.id === null || typeof msg.method !== "string") return reply(res, 202);
+    if (typeof msg.id !== "string" && typeof msg.id !== "number") return reply(res, 400);
     await rpc(msg, res);
   }
 

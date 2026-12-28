@@ -117,8 +117,8 @@ export interface LlmChain {
   primary: LlmClient;
   /** Validated fallback entries after the primary (missing env vars already warned once). */
   fallbackEntries: readonly FallbackEntry[];
-  /** Wraps a role's own client with the main fallback chain unless `policy === "none"`. */
-  wrapFallbacks: (client: LlmClient, policy?: FallbackPolicy) => LlmClient;
+  /** Wraps a role's own client with the main fallback chain unless `policy === "none"`. `skipProviderId` omits entries on that provider (avoids duplicating a manually selected provider). */
+  wrapFallbacks: (client: LlmClient, policy?: FallbackPolicy, skipProviderId?: string) => LlmClient;
   /** Builds one more client (for a role with its own model/provider) through the same seam. */
   buildClient: (llm: Config["llm"], apiKey: string) => LlmClient;
   /**
@@ -151,6 +151,7 @@ export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
     several || inputs.marked === true ? bindToProvider(client, providerId(llm), primaryId) : client;
   const primary: LlmClient = bind(buildClient(config.llm, apiKey), config.llm);
   const fallbackEntries: FallbackEntry[] = [];
+  const fallbackProviders: string[] = [];
   if (config.llm.fallbacks !== undefined && config.llm.fallbacks.length > 0) {
     for (const fb of config.llm.fallbacks) {
       const keyEnv = fb.apiKeyEnv ?? config.llm.apiKeyEnv;
@@ -163,10 +164,17 @@ export function buildLlmChain(inputs: LlmChainInputs): LlmChain {
       const client = bind(buildClient(variant, key), variant);
       const sameModel = variant.provider === config.llm.provider && variant.model === config.llm.model;
       fallbackEntries.push({ client: sameModel ? client : withOwnLimits(client, variant), model: fb.model });
+      fallbackProviders.push(providerId(variant));
     }
   }
-  const wrapFallbacks = (client: LlmClient, policy?: FallbackPolicy): LlmClient =>
-    policy === "none" || fallbackEntries.length === 0 ? client : createFallbackLlmClient([{ client }, ...fallbackEntries]);
+  const wrapFallbacks = (client: LlmClient, policy?: FallbackPolicy, skipProviderId?: string): LlmClient => {
+    if (policy === "none" || fallbackEntries.length === 0) return client;
+    const entries =
+      skipProviderId === undefined
+        ? fallbackEntries
+        : fallbackEntries.filter((_, i) => fallbackProviders[i] !== skipProviderId);
+    return entries.length === 0 ? client : createFallbackLlmClient([{ client }, ...entries]);
+  };
   const llm: LlmClient = fallbackEntries.length > 0 ? createFallbackLlmClient([{ client: primary }, ...fallbackEntries]) : primary;
   return { llm, primary, fallbackEntries, wrapFallbacks, buildClient, bind };
 }

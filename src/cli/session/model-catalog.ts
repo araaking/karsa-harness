@@ -8,8 +8,9 @@ import type { CliDeps, ListModelsQuery } from "../deps";
 import { readRegistryProviders } from "../store/models-cache";
 import { readProviderModels, writeProviderModels } from "../store/provider-models";
 import { readSpend } from "../store/spend";
+import { errorMessage } from "../../shared/errors";
 import { llmEndpoint } from "./session-llm";
-import { missingKey, type ProviderSlot } from "./session-providers";
+import { catalogProviderFor, missingKey, type ProviderSlot } from "./session-providers";
 
 export const PROVIDER_MODELS_TTL_MS = 24 * 60 * 60 * 1000;
 /** How long `/model` waits for a provider's list. */
@@ -18,19 +19,30 @@ const RECENT_MS = 30 * 24 * 60 * 60 * 1000;
 const RECENT_MAX = 8;
 const PROVIDER_MAX = 2000;
 
-/** The models.dev provider of endpoints whose catalog entry names no URL (or another path). */
-const CATALOG_HOSTS: Readonly<Record<string, string>> = {
-  "api.anthropic.com": "anthropic",
-  "api.openai.com": "openai",
-  "ai-gateway.vercel.sh": "vercel",
-  "openrouter.ai": "openrouter",
-  "api.deepseek.com": "deepseek",
-  "api.groq.com": "groq",
-  "api.mistral.ai": "mistral",
-  "api.x.ai": "xai",
-  "api.together.xyz": "togetherai",
-  "generativelanguage.googleapis.com": "google",
-};
+/** Safe category of a `/models` fetch failure (never holds headers, body, URL or keys). */
+export type ModelFetchFailure =
+  | { reason: "auth"; status: number }
+  | { reason: "unsupported"; status: number }
+  | { reason: "rate_limit" }
+  | { reason: "http"; status: number }
+  | { reason: "timeout" }
+  | { reason: "invalid_response" }
+  | { reason: "network" };
+
+function classifyModelFetchError(err: unknown): ModelFetchFailure {
+  const msg = errorMessage(err);
+  const statusMatch = /^HTTP\s+(\d{3})\b/.exec(msg);
+  if (statusMatch) {
+    const status = Number(statusMatch[1]);
+    if (status === 401 || status === 403) return { reason: "auth", status };
+    if (status === 404 || status === 405 || status === 501) return { reason: "unsupported", status };
+    if (status === 429) return { reason: "rate_limit" };
+    return { reason: "http", status };
+  }
+  if (/timed out|aborted|TimeoutError|AbortError/i.test(msg)) return { reason: "timeout" };
+  if (/not JSON/i.test(msg)) return { reason: "invalid_response" };
+  return { reason: "network" };
+}
 
 /**
  * The provider's own model list, as `karsa setup` and `/model` ask for it. With `timeoutMs` the
@@ -61,9 +73,9 @@ const offerable = (id: string): boolean => id !== "" && id.length <= 200 && !/[\
 
 /** What models.dev says a provider offers. */
 function catalogModels(endpoint: string, providers: RegistryProviders): string[] {
-  if (!URL.canParse(endpoint)) return [];
-  const known = CATALOG_HOSTS[new URL(endpoint).hostname];
+  const known = catalogProviderFor(endpoint);
   if (known !== undefined && providers[known]) return providers[known].models;
+  if (!URL.canParse(endpoint)) return [];
   const bare = (url: string) => url.replace(/\/+$/, "").replace(/\/v1$/, "");
   return Object.values(providers).find((p) => p.api !== undefined && bare(p.api) === bare(endpoint))?.models ?? [];
 }
@@ -80,6 +92,8 @@ export interface ProviderModelList {
   source: ModelSource;
   /** The key variable that is not set, so the provider was not asked and cannot be used. */
   missing?: string;
+  /** Safe failure category when fetching the provider's own list failed. */
+  fetchError?: ModelFetchFailure;
 }
 
 export interface ModelRef {
@@ -135,7 +149,7 @@ export function createModelCatalog(i: {
 
   const cached = (slot: ProviderSlot) => readProviderModels(home, slot.id);
 
-  const listOf = (slot: ProviderSlot, listed: string[], source: ModelSource): ProviderModelList => {
+  const listOf = (slot: ProviderSlot, listed: string[], source: ModelSource, fetchError?: ModelFetchFailure): ProviderModelList => {
     const current = i.current();
     const missing = missingKey(slot, deps.env);
     const own = current.provider === slot.id ? [current.model] : [];
@@ -145,6 +159,7 @@ export function createModelCatalog(i: {
       listed,
       source,
       ...(missing !== undefined ? { missing } : {}),
+      ...(fetchError !== undefined ? { fetchError } : {}),
     };
   };
 
@@ -153,6 +168,7 @@ export function createModelCatalog(i: {
     const known = cached(slot);
     if (known && deps.now() - known.fetchedAt < PROVIDER_MODELS_TTL_MS) return listOf(slot, known.models, "provider");
     const { provider, baseUrl, apiKeyEnv } = slot.llm;
+    let fetchError: ModelFetchFailure | undefined;
     try {
       // A provider's key only ever goes to that provider's own endpoint.
       const apiKey = apiKeyEnv === "" ? "" : (deps.env[apiKeyEnv] ?? "");
@@ -162,11 +178,12 @@ export function createModelCatalog(i: {
         writeProviderModels(home, slot.id, { fetchedAt: deps.now(), models: ids });
         return listOf(slot, ids, "provider");
       }
-    } catch {
-      // The error may quote the request: it is neither shown nor logged.
+    } catch (err) {
+      // Only a safe category is kept; raw error text may quote the request.
+      fetchError = classifyModelFetchError(err);
     }
     const ids = catalogModels(llmEndpoint(slot.llm), readRegistryProviders(home)).filter(offerable);
-    return listOf(slot, ids, ids.length > 0 ? "registry" : "configured");
+    return listOf(slot, ids, ids.length > 0 ? "registry" : "configured", fetchError);
   };
 
   /** The primary's extra configured ids (`[pricing]`) that only another provider offers are that one's. */

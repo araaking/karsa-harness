@@ -145,4 +145,29 @@ describe("karsa eval --live", () => {
     expect(r.results[0]).toEqual(expect.objectContaining({ passed: false, costUsd: 10 }));
     expect(r.code).toBe(1);
   });
+
+  test("rejects an empty --model override", async () => {
+    await evalCase("empty-model", { checks: [] });
+    const r = await run(["--replay", "--model", "   "]);
+    expect(r.code).toBe(2);
+    expect(r.err).toContain("--model");
+  });
+
+  test("supports --apply-patch and --anchors in --replay mode (F2-13)", async () => {
+    await recording("patch.jsonl", [
+      { name: "apply_patch", args: { files: [{ path: "patched.txt", op: "create", content: "from patch\n" }] } },
+    ]);
+    await evalCase("patch", {
+      recording: "patch.jsonl",
+      checks: [
+        { kind: "tool_called", name: "apply_patch" },
+        { kind: "file_contains", path: "patched.txt", text: "from patch" },
+      ],
+    });
+    const without = await run(["--replay", "--json"]);
+    expect(without.code).toBe(1);
+    const withPatch = await run(["--replay", "--apply-patch", "--anchors", "--json"]);
+    expect(withPatch.code).toBe(0);
+    expect(withPatch.results[0]).toEqual(expect.objectContaining({ id: "patch", passed: true }));
+  });
 });

@@ -1,7 +1,7 @@
 // The hub that owns the terminal input of an interactive chat.
 
 import { describe, expect, test } from "bun:test";
-import { nameReader, openTtyInput } from "../../src/cli/ui/tty-input";
+import { MAX_HELD_BYTES, nameReader, openTtyInput } from "../../src/cli/ui/tty-input";
 import type { InStream } from "../../src/cli/deps";
 import { delivered, windowsTty } from "./tty";
 
@@ -107,5 +107,30 @@ describe("tty input hub", () => {
     expect(openTtyInput(tty.stdin, { interrupt() {} })).toBeUndefined();
     expect(tty.stdin.listenerCount("data")).toBe(0);
     expect(tty.calls.resume).toBe(0);
+  });
+
+  test("caps held input while no reader is active", async () => {
+    const t = open();
+    t.read("composer").release();
+    await t.type("a".repeat(MAX_HELD_BYTES));
+    await t.type("b");
+    expect(t.log.some((line) => line.includes("held buffer full"))).toBe(true);
+    const next = t.read("steering");
+    await delivered();
+    expect(next.got.join("")).toBe("a".repeat(MAX_HELD_BYTES));
+    t.input.close();
+  });
+
+  test("recognizes a readable listener as an active reader", async () => {
+    const t = open();
+    const got: string[] = [];
+    t.input.stream.on("readable", () => {
+      let chunk: Buffer | string | null;
+      while ((chunk = t.input.stream.read()) !== null) got.push(chunk.toString());
+    });
+    await t.type("xyz");
+    expect(got.join("")).toBe("xyz");
+    expect(t.log.some((line) => line.includes("owner=none (held)"))).toBe(false);
+    t.input.close();
   });
 });

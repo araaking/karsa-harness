@@ -6,6 +6,7 @@ import { basename, join } from "node:path";
 import pkg from "../../../package.json";
 import { DEFAULT_ENGINE, type Config } from "../../config";
 import { writePrivateFile } from "../../shared/atomic-file";
+import { errorMessage } from "../../shared/errors";
 import { createAcpDriver } from "../engine/acp-agent";
 import { BRIDGE_SERVER_NAME, PERMISSION_TOOL_FULL, type Bridge } from "../engine/bridge-server";
 import { createClaudeCliDriver } from "../engine/claude-cli";
@@ -97,7 +98,7 @@ export async function createExternalDriver(i: ExternalDriverInputs): Promise<{ d
       requireApiAuth,
       // Through the front end's warnings: never a protocol stream, and never across a terminal UI's row.
       onNoise: noiseReporter(engineLabel(config, "acp"), onWarning),
-      ...(opts.onPlan ? { onPlan: (entries) => void Promise.resolve(opts.onPlan!(entries, "agent-plan")).catch((e) => onWarning(`plan update failed: ${String(e)}`)) } : {}),
+      ...(opts.onPlan ? { onPlan: (entries) => void Promise.resolve(opts.onPlan!(entries, "agent-plan")).catch((e) => onWarning(`plan update failed: ${errorMessage(e)}`)) } : {}),
     });
     return { driver, agent, remove: async () => {} };
   }

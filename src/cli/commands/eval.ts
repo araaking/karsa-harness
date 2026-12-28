@@ -23,6 +23,9 @@ plus what a case lists in "allow" (tool names or bash command prefixes). Run onl
 Options:
       --replay            Replay recorded session JSONL turns offline (no network)
       --live              Run against the configured live model (requires a cost cap)
+      --model <id>        Override the model id used for evaluation
+      --anchors           Enable anchored line edits ([edit] anchors)
+      --apply-patch       Offer the apply_patch tool ([edit] patch_models)
       --trials <n>        Number of trials per case in --live mode (default 1)
       --max-cost <usd>    Maximum cost per trial in --live mode
       --json              Print results as JSONL
@@ -35,6 +38,9 @@ export async function evalCommand(args: string[], deps: CliDeps): Promise<number
     options: {
       replay: { type: "boolean" },
       live: { type: "boolean" },
+      model: { type: "string" },
+      anchors: { type: "boolean" },
+      "apply-patch": { type: "boolean" },
       trials: { type: "string" },
       "max-cost": { type: "string" },
       json: { type: "boolean" },
@@ -52,6 +58,9 @@ export async function evalCommand(args: string[], deps: CliDeps): Promise<number
   if (Boolean(values.replay) === Boolean(values.live)) {
     throw new CliError("Specify exactly one of --replay or --live.", 2);
   }
+  if (values.model !== undefined && values.model.trim() === "") {
+    throw new CliError("--model must not be empty.", 2);
+  }
   const mode = values.live ? "live" : "replay";
   const trials = values.trials ? Number.parseInt(values.trials, 10) : 1;
   if (!Number.isInteger(trials) || trials < 1) throw new CliError("--trials must be a positive integer.", 2);
@@ -59,6 +68,8 @@ export async function evalCommand(args: string[], deps: CliDeps): Promise<number
   const home = resolveHome(deps.env, deps.homedir ?? homedir());
   const warn = (m: string): void => void deps.stderr.write(`warning: ${m}\n`);
   let live: Partial<EvalSuiteOptions> = {};
+  let editAnchors = values.anchors === true;
+  let applyPatch = values["apply-patch"] === true;
   if (mode === "live") {
     const loaded = await loadCliConfig(deps);
     const { config } = loaded;
@@ -66,7 +77,10 @@ export async function evalCommand(args: string[], deps: CliDeps): Promise<number
     if (parsedMax === undefined || !(parsedMax > 0) || !Number.isFinite(parsedMax)) {
       throw new CliError("--live eval requires a cost cap (--max-cost <usd> or [limits] max_cost_usd).", 2);
     }
-    const model = config.llm.model;
+    const model = values.model ?? config.llm.model;
+    const patchModels = config.edit?.patchModels ?? [];
+    editAnchors ||= config.edit?.anchors === true;
+    applyPatch ||= patchModels.includes("*") || patchModels.includes(model);
     const { overrides } = await resolveModelInfo({ config, home, deps: { now: deps.now }, model, onWarning: warn });
     const price = (m: string, usage: Parameters<typeof costOf>[1]) => costOf(m, usage, overrides);
     const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -92,10 +106,13 @@ export async function evalCommand(args: string[], deps: CliDeps): Promise<number
 
   const results = await runEvalSuite({
     ...live,
+    ...(values.model !== undefined && mode === "replay" ? { model: values.model } : {}),
     dir: resolve(deps.cwd, dir),
     mode,
     trials,
     env: deps.env,
+    editAnchors,
+    applyPatch,
     checkEstop: (call) => estopReasonFor(home, call.name, call.describe?.action),
   });
 

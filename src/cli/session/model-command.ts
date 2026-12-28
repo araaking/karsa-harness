@@ -5,7 +5,7 @@ import type { Config } from "../../config";
 import { errorMessage } from "../../shared/errors";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { readFavorites, setFavorite } from "../store/model-favorites";
-import type { Catalog, ModelCatalog } from "./model-catalog";
+import type { Catalog, ModelCatalog, ModelFetchFailure } from "./model-catalog";
 import { isIdLike, searchModels } from "./model-search";
 import { configuredModels } from "./model-switch";
 import { capRows, modelRows, rowKey, searchRows, type ModelRow } from "./model-view";
@@ -43,13 +43,42 @@ export interface ModelCompletion {
   hint: string;
 }
 
+function failureLabel(failure: ModelFetchFailure | undefined): string | undefined {
+  if (!failure) return undefined;
+  switch (failure.reason) {
+    case "auth":
+      return `HTTP ${failure.status}: check API key`;
+    case "unsupported":
+      return `HTTP ${failure.status}: listing unsupported`;
+    case "rate_limit":
+      return "HTTP 429: rate limited";
+    case "http":
+      return `HTTP ${failure.status}`;
+    case "timeout":
+      return "timed out";
+    case "invalid_response":
+      return "invalid JSON response";
+    case "network":
+      return "network error";
+  }
+}
+
 function sourceNote(catalog: Catalog): string {
   const several = catalog.providers.length > 1;
   return (["registry", "configured"] as const)
     .flatMap((source) => {
-      const failed = catalog.providers.filter((l) => l.source === source && l.missing === undefined).map((l) => l.slot.name);
+      const failed = catalog.providers.filter((l) => l.source === source && l.missing === undefined);
       if (failed.length === 0) return [];
-      const whose = several ? `The model list of ${failed.join(", ")}` : "The provider's model list";
+      const names = failed.map((l) => {
+        const why = failureLabel(l.fetchError);
+        return why ? `${l.slot.name} (${why})` : l.slot.name;
+      });
+      const singleWhy = failureLabel(failed[0]?.fetchError);
+      const whose = several
+        ? `The model list of ${names.join(", ")}`
+        : singleWhy
+          ? `The provider's model list (${singleWhy})`
+          : "The provider's model list";
       return source === "registry"
         ? [`${whose} could not be fetched: the rest comes from the models.dev catalog.`]
         : [`${whose} could not be fetched: showing configured and recently used models.`];
@@ -287,8 +316,12 @@ export function createModelCommand(i: {
       if (force) {
         if (words.length !== 1) return "Usage: /model [@provider] <id> --force";
         const named = providers.slots.filter((s) => filters.every((f) => s.name.toLowerCase().replace(/\s+/g, "").includes(f.slice(1).toLowerCase())));
-        const slot = filters.length === 0 ? providers.current() : named.length === 1 ? named[0] : undefined;
-        return slot ? switchTo(words[0]!, slot) : `No configured provider matches ${filters.join(" ")} (${providers.slots.map((s) => s.name).join(", ")}).`;
+        if (filters.length === 0) return switchTo(words[0]!, providers.current());
+        if (named.length === 1) return switchTo(words[0]!, named[0]!);
+        if (named.length > 1) {
+          return `Multiple configured providers match ${filters.join(" ")}: ${named.map((s) => s.name).join(", ")}. Narrow the @provider filter.`;
+        }
+        return `No configured provider matches ${filters.join(" ")} (${providers.slots.map((s) => s.name).join(", ")}).`;
       }
       if (filters.length === 0 && words.length === 1) {
         if (/^\d+$/.test(head)) {
@@ -313,7 +346,7 @@ export function createModelCommand(i: {
       if (exact < 0 && partial !== "" && session.knowsModel(partial)) return [];
       if (exact > 0) matches.unshift(...matches.splice(exact, 1));
       return matches.slice(0, MAX_COMPLETIONS).map((row) => {
-        const about = [...(isCurrent(row) ? ["current"] : []), ...(row.provider === providers.current() ? [] : [row.provider.name]), ...facts(row.model)];
+        const about = [...(isCurrent(row) ? ["current"] : []), ...(row.provider.id === providers.current().id ? [] : [row.provider.name]), ...facts(row.model)];
         return { id: row.model, hint: about.join(" · ") };
       });
     },

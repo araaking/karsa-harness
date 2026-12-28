@@ -7,20 +7,15 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { Content } from "../../core";
 import { errorMessage } from "../../shared/errors";
+import { createLineSource } from "../../shared/line-source";
 import { createLiveGroups, liveBashGroups, type LiveGroups } from "../../shared/live-groups";
-import { descendantPids, isPidAlive, killGroupNow, terminateTree } from "../../shared/process-tree";
 import { attachStderrTail, type StdioStderrTail } from "../../shared/stdio-mcp";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { createClaudeTranslator, type ClaudeTranslator, type TranslatorItem } from "./claude-stream";
 import type { EngineDriver, EngineDriverContext, EngineTurn, EngineTurnResult } from "./engine-types";
+import { ABORT_GRACE_MS, DRAIN_WAIT_MS, endEngineProc, listDescendantsBounded, STDERR_CHARS } from "./stdio-proc";
 
 const AUTH_TIMEOUT_MS = 20_000;
-const ABORT_GRACE_MS = 5_000;
-const EXIT_WAIT_MS = 1_500;
-const KILL_GRACE_MS = 2_000;
-const STDERR_CHARS = 2_000;
-/** A longer line is not a message of the protocol. */
-const MAX_LINE_CHARS = 64 * 1024 * 1024;
 
 const LOST = /No conversation found with session ID/i;
 const IN_USE = /Session ID \S+ is already in use/i;
@@ -198,7 +193,23 @@ export function createClaudeCliDriver(o: ClaudeCliOptions): EngineDriver {
       chain: Promise.resolve(),
       below: [],
     };
-    const closedStreams = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    const output = createLineSource(child.stdout);
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    p.chain = (async () => {
+      for await (const line of output.lines) {
+        let message: unknown;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        try {
+          for (const item of p.translator.push(message)) await handle(p, item);
+        } catch (err) {
+          waiting?.done({ kind: "result", result: { stopReason: "error", error: errorMessage(err), subtype: "driver_error", isError: true } });
+        }
+      }
+    })().finally(() => clearTimeout(drainTimer));
     p.exited = new Promise<void>((resolve) => {
       child.once("error", (err) => {
         spawnError = errorMessage(err);
@@ -209,8 +220,12 @@ export function createClaudeCliDriver(o: ClaudeCliOptions): EngineDriver {
     void p.exited.then(async () => {
       p.gone = true;
       // What it wrote last is still read; a grandchild holding the pipe open must not stall that.
-      await Promise.race([closedStreams, new Promise((r) => setTimeout(r, 500))]);
+      if (!output.ended) {
+        drainTimer = setTimeout(output.stop, DRAIN_WAIT_MS);
+        drainTimer.unref?.();
+      }
       await p.chain;
+      clearTimeout(drainTimer);
       if (p !== proc) return;
       const tail = stripTerminalControls(o.redact(p.stderr.text())).trim();
       const code = spawnError ?? `exit ${child.exitCode ?? child.signalCode}`;
@@ -218,45 +233,12 @@ export function createClaudeCliDriver(o: ClaudeCliOptions): EngineDriver {
       waiting?.done({ kind: "exit", why: tail === "" ? `Claude stopped (${code}).` : `Claude stopped (${code}): ${tail}` });
     });
     child.stdin?.on("error", () => {});
-    let buffer = "";
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      buffer += chunk;
-      if (buffer.length > MAX_LINE_CHARS && !buffer.includes("\n")) buffer = "";
-      let at = buffer.indexOf("\n");
-      while (at >= 0) {
-        const line = buffer.slice(0, at);
-        buffer = buffer.slice(at + 1);
-        at = buffer.indexOf("\n");
-        let message: unknown;
-        try {
-          message = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        p.chain = p.chain
-          .then(async () => {
-            for (const item of p.translator.push(message)) await handle(p, item);
-          })
-          .catch((err) => {
-            waiting?.done({ kind: "result", result: { stopReason: "error", error: errorMessage(err), subtype: "driver_error", isError: true } });
-          });
-      }
-    });
     return p;
   }
 
   /** Ends a process and everything it started; the descendants are listed before it can exit. */
-  async function end(p: Proc): Promise<void> {
-    const pid = p.child.pid;
-    if (pid === undefined) return;
-    const below = new Set([...p.below, ...(await descendantPids(pid))]);
-    p.child.stdin?.end();
-    await Promise.race([p.exited, new Promise((r) => setTimeout(r, EXIT_WAIT_MS))]);
-    await terminateTree(pid, KILL_GRACE_MS);
-    if (process.platform !== "win32") await killGroupNow(pid);
-    await Promise.all([...below].filter(isPidAlive).map((child) => terminateTree(child, KILL_GRACE_MS)));
-    groups.remove(pid);
+  function end(p: Proc): Promise<void> {
+    return endEngineProc({ child: p.child, exited: p.exited, groups, extraPids: p.below });
   }
 
   /** One attempt: the message goes to the running process (started when needed). */
@@ -267,11 +249,16 @@ export function createClaudeCliDriver(o: ClaudeCliOptions): EngineDriver {
       const uuid = randomUUID();
       let grace: ReturnType<typeof setTimeout> | undefined;
       const onAbort = (): void => {
-        void descendantPids(p.child.pid ?? 0)
-          .then((pids) => {
-            p.below = pids;
-          })
-          .finally(() => p.child.kill("SIGINT"));
+        const pid = p.child.pid;
+        if (pid !== undefined && !p.gone) {
+          void listDescendantsBounded(pid)
+            .then((pids) => {
+              p.below = pids;
+            })
+            .finally(() => {
+              if (!p.gone) p.child.kill("SIGINT");
+            });
+        }
         grace = setTimeout(() => done({ kind: "result", result: { stopReason: "cancelled", subtype: "cancelled", isError: true } }), o.abortGraceMs ?? ABORT_GRACE_MS);
       };
       const done = (ending: Ending): void => {

@@ -655,3 +655,99 @@ describe("external engines", () => {
     }
   }, 30_000);
 });
+
+describe("provider switching and error hints", () => {
+  test("switching to a fallback provider does not duplicate it in its own fallback chain", async () => {
+    const failing = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (req.method === "GET" && path === "/v1/models") return Response.json({ data: [{ id: "fb-model" }] });
+        failingPosts++;
+        return Response.json({ error: { message: "boom" } }, { status: 400 });
+      },
+    });
+    let failingPosts = 0;
+    try {
+      await writeToml(
+        toml({
+          fallbacks: [],
+          extra: `[[llm.fallback]]\nprovider = "anthropic"\nmodel = "fb-model"\nbase_url = "http://127.0.0.1:${failing.port}"\napi_key_env = "B_KEY"\n`,
+        }),
+      );
+      const s = await start();
+      await s.line("/model fb-model");
+      await s.host.prompt("hello");
+      expect(failingPosts).toBe(1);
+    } finally {
+      void failing.stop(true);
+    }
+  });
+
+  test("ambiguous @provider in /model --force reports multiple matches", async () => {
+    await writeToml(toml({ fallbacks: ["b", "c"] }));
+    const s = await start();
+    const out = await s.line("/model @127.0.0.1 custom-x --force");
+    expect(out).toContain("Multiple configured providers match @127.0.0.1");
+    expect(out).toContain(a.host);
+    expect(out).toContain(b.host);
+  });
+
+  test("failed /models fetch reports a safe category without leaking body text", async () => {
+    const secret = "SHOULD-NOT-APPEAR-IN-NOTE";
+    const denied = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response(JSON.stringify({ error: { message: secret } }), { status: 401 });
+      },
+    });
+    try {
+      await writeToml(
+        toml({
+          fallbacks: [],
+          extra: `[[llm.fallback]]\nprovider = "anthropic"\nmodel = "fb-auth"\nbase_url = "http://127.0.0.1:${denied.port}"\napi_key_env = "B_KEY"\n`,
+        }),
+      );
+      const s = await start();
+      const out = await s.line("/model");
+      expect(out).toContain("HTTP 401: check API key");
+      expect(out).not.toContain(secret);
+    } finally {
+      void denied.stop(true);
+    }
+  });
+
+  test("switching to a fallback provider does not retry that same provider on transient error", async () => {
+    let posts = 0;
+    const flaky = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (req.method === "GET" && path === "/v1/models") return Response.json({ data: [{ id: "flaky-model" }] });
+        posts++;
+        return Response.json(
+          { error: { message: "overloaded" } },
+          { status: 529, headers: { "retry-after": "0" } },
+        );
+      },
+    });
+    try {
+      await writeToml(
+        toml({
+          fallbacks: [],
+          extra: `[[llm.fallback]]\nprovider = "anthropic"\nmodel = "flaky-model"\nbase_url = "http://127.0.0.1:${flaky.port}"\napi_key_env = "B_KEY"\n`,
+        }),
+      );
+      const s = await start();
+      await s.line("/model flaky-model");
+      await s.host.prompt("hello");
+      // One retry cycle from the HTTP adapter (MAX_RETRIES + 1 = 5 attempts), never doubled by a duplicate fallback entry.
+      expect(posts).toBe(5);
+    } finally {
+      void flaky.stop(true);
+    }
+  });
+});

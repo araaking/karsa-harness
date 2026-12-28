@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { Agent, createMemorySink, replaySession, type Hooks, type StreamEvent, type Tool } from "../../core";
 import { costOf as builtInCostOf, type LlmClient } from "../../llm";
 import { createGate, createMemoryRuleStore } from "../../permissions";
-import { createTools } from "../../tools";
+import { createApplyPatchTool, createTools } from "../../tools";
 import type { Usage } from "../../llm";
 import type { SpendMeter } from "../store/spend";
 
@@ -201,6 +201,10 @@ export interface EvalSuiteOptions {
   checkEstop?: (call: { name: string; describe?: { action?: string } }) => string | undefined;
   /** Spend caps and ledger around the model calls (`--live`). */
   spend?: SpendMeter;
+  /** Enable anchored line edits (`[edit] anchors`, F2-13). */
+  editAnchors?: boolean;
+  /** Offer the `apply_patch` tool (`[edit] patch_models`, F2-13). */
+  applyPatch?: boolean;
 }
 
 export async function runEvalSuite(opts: EvalSuiteOptions): Promise<EvalCaseResult[]> {
@@ -233,7 +237,13 @@ export async function runEvalSuite(opts: EvalSuiteOptions): Promise<EvalCaseResu
         }
         model ??= "eval-model";
         const env = isolatedEnv(opts.env ?? process.env, home, temp);
-        const tools = createTools({ cwd: workDir, outputsDir: join(base, "outputs"), baseEnv: env });
+        const tools = createTools({
+          cwd: workDir,
+          outputsDir: join(base, "outputs"),
+          baseEnv: env,
+          ...(opts.editAnchors === true ? { editAnchors: true } : {}),
+        });
+        if (opts.applyPatch === true) tools.push(createApplyPatchTool({ cwd: workDir }));
         const called = new Set<string>();
         let turns = 0;
         let ledger: ReturnType<SpendMeter["follow"]> | undefined;

@@ -21,24 +21,30 @@ export interface ProviderSlot {
   configured: string[];
 }
 
-const NAMES: Readonly<Record<string, string>> = {
-  "openrouter.ai": "OpenRouter",
-  "api.deepseek.com": "DeepSeek",
-  "api.anthropic.com": "Anthropic",
-  "api.openai.com": "OpenAI",
-  "ai-gateway.vercel.sh": "Vercel AI Gateway",
-  "api.groq.com": "Groq",
-  "api.mistral.ai": "Mistral",
-  "api.x.ai": "xAI",
-  "api.together.xyz": "Together",
-  "generativelanguage.googleapis.com": "Google",
+const KNOWN_PROVIDERS: Readonly<Record<string, { name: string; catalog: string }>> = {
+  "openrouter.ai": { name: "OpenRouter", catalog: "openrouter" },
+  "api.deepseek.com": { name: "DeepSeek", catalog: "deepseek" },
+  "api.anthropic.com": { name: "Anthropic", catalog: "anthropic" },
+  "api.openai.com": { name: "OpenAI", catalog: "openai" },
+  "ai-gateway.vercel.sh": { name: "Vercel AI Gateway", catalog: "vercel" },
+  "api.groq.com": { name: "Groq", catalog: "groq" },
+  "api.mistral.ai": { name: "Mistral", catalog: "mistral" },
+  "api.x.ai": { name: "xAI", catalog: "xai" },
+  "api.together.xyz": { name: "Together", catalog: "togetherai" },
+  "generativelanguage.googleapis.com": { name: "Google", catalog: "google" },
 };
+
+/** The models.dev provider id for a known endpoint hostname, if any. */
+export function catalogProviderFor(endpoint: string): string | undefined {
+  if (!URL.canParse(endpoint)) return undefined;
+  return KNOWN_PROVIDERS[new URL(endpoint).hostname]?.catalog;
+}
 
 function providerName(llm: Config["llm"]): string {
   const endpoint = llmEndpoint(llm);
   if (!URL.canParse(endpoint)) return llm.provider;
   const { hostname, host } = new URL(endpoint);
-  return NAMES[hostname] ?? host;
+  return KNOWN_PROVIDERS[hostname]?.name ?? host;
 }
 
 /** The configured providers, the primary first. */
@@ -146,7 +152,8 @@ export function createProviderSwitch(i: {
     if (!clients) {
       const client = chain.bind(chain.buildClient(llm, llm.apiKeyEnv === "" ? "" : (env[llm.apiKeyEnv] ?? "")), llm);
       // Its own chain: what made the last provider cool down says nothing about this one.
-      built.set(kind, (clients = { client, chain: chain.wrapFallbacks(client) }));
+      // Omit this provider's fallback entries so a transient error does not retry the same provider twice.
+      built.set(kind, (clients = { client, chain: chain.wrapFallbacks(client, undefined, slot.id) }));
     }
     return clients;
   };

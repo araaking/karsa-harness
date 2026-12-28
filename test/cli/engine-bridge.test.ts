@@ -103,4 +103,13 @@ describe("engine bridge server", () => {
     const unknown = await send(bridge.url, { headers, body: rpc("tools/call", { name: "nope", arguments: {} }) });
     expect(unknown.body.error.message).toContain("nope");
   });
+
+  test("rejects non-string/number JSON-RPC ids with 400", async () => {
+    const { bridge, headers } = await start();
+    const bad = await send(bridge.url, {
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: { bad: true }, method: "ping" }),
+    });
+    expect(bad.status).toBe(400);
+  });
 });

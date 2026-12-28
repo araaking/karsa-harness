@@ -7,6 +7,9 @@ import { PassThrough } from "node:stream";
 import type { InStream } from "../deps";
 import { hasEnded, type RawInStream } from "./prompt-base";
 
+/** Caps typeahead buffered while no reader is active, preventing unbounded growth during long commands. */
+export const MAX_HELD_BYTES = 256 * 1024;
+
 export interface TtyInput {
   /** What every reader reads instead of stdin. */
   readonly stream: InStream;
@@ -65,21 +68,37 @@ export function openTtyInput(stdin: InStream, opts: TtyInputOptions): TtyInput |
     return pausePort();
   };
 
+  let heldBytes = 0;
+  let heldDropped = false;
   const onData = (chunk: Buffer | string): void => {
-    const size = `bytes=${Buffer.byteLength(chunk)}`;
-    if (port.listenerCount("data") > 0 && !port.isPaused()) {
+    const byteLen = Buffer.byteLength(chunk);
+    const size = `bytes=${byteLen}`;
+    const hasReader = (port.listenerCount("data") > 0 && !port.isPaused()) || port.listenerCount("readable") > 0;
+    if (hasReader) {
+      heldBytes = 0;
+      heldDropped = false;
       log(`${size} owner=${reader}`);
     } else if (chunk.includes("\x03")) {
       log("ctrl+c with no reader");
       // As a terminal does on Ctrl+C, forget what was typed ahead.
       while (port.read() !== null);
+      heldBytes = 0;
+      heldDropped = false;
       opts.interrupt();
       return;
     } else {
-      // The paused stream keeps it for the next reader, as a paused stdin would.
+      // The paused stream keeps it for the next reader, as a paused stdin would (up to MAX_HELD_BYTES).
+      if (heldBytes + byteLen > MAX_HELD_BYTES) {
+        if (!heldDropped) {
+          heldDropped = true;
+          log(`held buffer full (${MAX_HELD_BYTES} bytes): dropping excess input`);
+        }
+        return;
+      }
+      heldBytes += byteLen;
       log(`${size} owner=none (held)`);
     }
-    port.write(chunk);
+    if (!port.destroyed && !port.writableEnded) port.write(chunk);
   };
   const onEnd = (): void => {
     log("end of input");

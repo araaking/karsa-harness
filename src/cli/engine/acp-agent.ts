@@ -4,26 +4,19 @@
 // history stay its own.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import type { Readable } from "node:stream";
-import { AcpAuthRequiredError, createAcpClient, type AcpAskContext, type AcpClient, type McpServerSpec } from "../../acp";
+import { AcpAuthRequiredError, createAcpClient, type AcpAskContext, type AcpClient, type AvailableCommand, type McpServerSpec } from "../../acp";
 import type { AgentEvent, PermissionOutcome, PermissionRequest } from "../../core";
 import { errorMessage } from "../../shared/errors";
+import { createLineSource } from "../../shared/line-source";
 import { createLiveGroups, liveBashGroups, type LiveGroups } from "../../shared/live-groups";
-import { descendantPids, isPidAlive, killGroupNow, terminateTree } from "../../shared/process-tree";
 import { attachStderrTail, type StdioStderrTail } from "../../shared/stdio-mcp";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import type { EngineDriver, EngineDriverContext, EngineEvent, EnginePermissionHandler, EngineTurn, EngineTurnResult } from "./engine-types";
+import { ABORT_GRACE_MS, DRAIN_WAIT_MS, endEngineProc, EXIT_WAIT_MS, STDERR_CHARS, within } from "./stdio-proc";
 
 /** A first `npx` run downloads the adapter before it answers. */
 const START_TIMEOUT_MS = 180_000;
-/** How long a cancelled prompt may take to end. */
-const ABORT_GRACE_MS = 5_000;
 const CLOSE_WAIT_MS = 2_000;
-const EXIT_WAIT_MS = 1_500;
-const KILL_GRACE_MS = 2_000;
-const STDERR_CHARS = 2_000;
-/** A longer line is not a message of the protocol. */
-const MAX_LINE_CHARS = 64 * 1024 * 1024;
 
 export interface AcpDriverOptions extends EngineDriverContext {
   command: string;
@@ -41,6 +34,7 @@ export interface AcpDriverOptions extends EngineDriverContext {
   /** Output of the agent that is not protocol (`npx` messages) and protocol problems; goes to stderr. */
   onNoise(line: string): void;
   onPlan?: ((entries: { content: string; status: "pending" | "in_progress" | "completed"; priority?: "high" | "medium" | "low" }[]) => void) | undefined;
+  onCommands?: ((commands: AvailableCommand[]) => void) | undefined;
   startTimeoutMs?: number;
   abortGraceMs?: number;
 }
@@ -57,6 +51,7 @@ interface Proc {
   opened: boolean;
   /** It did not answer a cancel: it is not used again. */
   stuck: boolean;
+  stopOutput: () => void;
 }
 
 /** The running prompt: its events are handed over one after the other. */
@@ -70,47 +65,6 @@ class NotLoggedIn extends Error {}
 class StartTimeout extends Error {}
 
 const CANCELLED: EngineTurnResult = { stopReason: "cancelled", subtype: "cancelled", isError: true };
-
-/** Waits for `task`, at most `ms`; the timer does not outlive the wait. */
-async function within(task: Promise<unknown>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([task, new Promise((r) => (timer = setTimeout(r, ms)))]).catch(() => {});
-  clearTimeout(timer);
-}
-
-/** The agent's output, one line at a time, until `end` or the stream's own end. */
-function lineSource(stream: Readable | null): { lines: AsyncIterable<string>; end(): void } {
-  const queued: string[] = [];
-  let buffer = "";
-  let ended = false;
-  let wake: (() => void) | undefined;
-  const end = (): void => {
-    if (ended) return;
-    ended = true;
-    if (buffer !== "") queued.push(buffer);
-    wake?.();
-  };
-  stream?.setEncoding("utf8");
-  stream?.on("data", (chunk: string) => {
-    buffer += chunk;
-    if (buffer.length > MAX_LINE_CHARS && !buffer.includes("\n")) buffer = "";
-    for (let at = buffer.indexOf("\n"); at >= 0; at = buffer.indexOf("\n")) {
-      queued.push(buffer.slice(0, at));
-      buffer = buffer.slice(at + 1);
-    }
-    wake?.();
-  });
-  stream?.on("end", end);
-  stream?.on("error", end);
-  async function* lines(): AsyncGenerator<string> {
-    for (;;) {
-      if (queued.length > 0) yield queued.shift()!;
-      else if (ended) return;
-      else await new Promise<void>((resolve) => (wake = resolve));
-    }
-  }
-  return { lines: lines(), end };
-}
 
 /** Only what ExternalAgent does not derive itself: assistant messages and tool calls. */
 function engineEvent(event: AgentEvent): EngineEvent | undefined {
@@ -194,7 +148,9 @@ export function createAcpDriver(o: AcpDriverOptions): EngineDriver {
     if (child.pid !== undefined) groups.add(child.pid);
     child.stdin?.on("error", () => {});
     // A program that could not be started may have no pipes: its output ends when that is known.
-    const output = lineSource(child.stdout);
+    const output = createLineSource(child.stdout, {
+      onOversize: (max) => o.onNoise(clean(`${o.label}: dropped a protocol line exceeding ${max} characters`)),
+    });
     const client = createAcpClient({
       lines: output.lines,
       write: (line) => void child.stdin?.write(`${line}\n`),
@@ -205,6 +161,7 @@ export function createAcpDriver(o: AcpDriverOptions): EngineDriver {
       },
       ask,
       onPlan: (entries) => o.onPlan?.(entries),
+      onCommands: (commands) => o.onCommands?.(commands),
       onConfigOptions: () => {
         const model = client.configOptions.find((c) => c.category === "model" || c.id === "model")?.currentValue;
         if (model !== undefined) deliver({ type: "engine_info", model });
@@ -212,7 +169,20 @@ export function createAcpDriver(o: AcpDriverOptions): EngineDriver {
       onNoise: (line) => o.onNoise(clean(line)),
       onDiagnostic: (message) => o.onNoise(clean(`${o.label}: ${message}`)),
     });
-    const p: Proc = { child, client, stderr: attachStderrTail(child.stderr, STDERR_CHARS), exited: Promise.resolve(), opened: false, stuck: false };
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopOutput = (): void => {
+      clearTimeout(drainTimer);
+      output.stop();
+    };
+    const p: Proc = {
+      child,
+      client,
+      stderr: attachStderrTail(child.stderr, STDERR_CHARS),
+      exited: Promise.resolve(),
+      opened: false,
+      stuck: false,
+      stopOutput,
+    };
     p.exited = new Promise<void>((resolve) => {
       child.once("error", (err) => {
         p.spawnError = err;
@@ -225,22 +195,28 @@ export function createAcpDriver(o: AcpDriverOptions): EngineDriver {
       });
     });
     // What it wrote last is still read; a grandchild holding the pipe open must not stall that.
-    void p.exited.then(() => setTimeout(output.end, 500));
+    void p.exited.then(() => {
+      if (output.ended) return;
+      drainTimer = setTimeout(output.stop, DRAIN_WAIT_MS);
+      drainTimer.unref?.();
+    });
     return p;
   }
 
   /** Ends the process and everything it started; `session/close` first when the session is done with. */
   async function end(p: Proc, closeSession: boolean): Promise<void> {
-    const pid = p.child.pid;
-    if (pid === undefined) return;
-    const below = await descendantPids(pid);
-    if (closeSession && p.ended === undefined) await within(p.client.close(AbortSignal.timeout(CLOSE_WAIT_MS)), CLOSE_WAIT_MS);
-    p.child.stdin?.end();
-    await within(p.exited, EXIT_WAIT_MS);
-    await terminateTree(pid, KILL_GRACE_MS);
-    if (process.platform !== "win32") await killGroupNow(pid);
-    await Promise.all(below.filter(isPidAlive).map((child) => terminateTree(child, KILL_GRACE_MS)));
-    groups.remove(pid);
+    try {
+      await endEngineProc({
+        child: p.child,
+        exited: p.exited,
+        groups,
+        ...(closeSession && p.ended === undefined
+          ? { beforeEnd: () => within(p.client.close(AbortSignal.timeout(CLOSE_WAIT_MS)), CLOSE_WAIT_MS) }
+          : {}),
+      });
+    } finally {
+      p.stopOutput();
+    }
   }
 
   async function discard(closeSession = false): Promise<void> {
