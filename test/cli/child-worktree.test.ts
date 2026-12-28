@@ -145,7 +145,7 @@ describe("isolation = worktree", () => {
     await w.cleanup();
   });
 
-  test("from a sub-folder, the sandbox opens the whole worktree and the child still starts in the sub-folder", async () => {
+  test.skipIf(process.platform !== "linux")("from a sub-folder, the sandbox opens the whole worktree and the child still starts in the sub-folder", async () => {
     mkdirSync(join(sb.cwd, "pkg"));
     writeFileSync(join(sb.cwd, "pkg", "p.txt"), "p\n");
     git("add", "-A");

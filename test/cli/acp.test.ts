@@ -544,7 +544,7 @@ describe("acp: MCP servers from the client", () => {
     expect(text("w1").value).toBeNull(); // the key variable is not passed on
     expect(JSON.stringify(peer.messages)).not.toContain(KEY_VALUE);
     expect(text("w2").value).toBe("yes");
-    expect(text("w2").cwd.toLowerCase()).toBe(sb.cwd.toLowerCase());
+    expect(realpathSync(text("w2").cwd).toLowerCase()).toBe(realpathSync(sb.cwd).toLowerCase());
   });
 
   test("session/close stops the session's MCP servers", async () => {

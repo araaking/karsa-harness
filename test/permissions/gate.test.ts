@@ -1112,7 +1112,9 @@ describe.skipIf(process.platform === "win32")("built-in bash allow against the r
   });
 
   test("a path that shows it leads outside gets once or reject, with no link note", async () => {
-    for (const command of ["cat /etc/hostname", "ls ..", "cat .env"]) {
+    // On macOS /etc is a symlink to /private/etc, so /private/etc/hostname tests a direct path outside cwd.
+    const outsidePath = process.platform === "darwin" ? "/private/etc/hostname" : "/etc/hostname";
+    for (const command of [`cat ${outsidePath}`, "ls ..", "cat .env"]) {
       const request = await prompted(command);
       expect(request.options.map((o) => o.id)).toEqual(["allow_once", "reject_once"]);
       expect(request.summary).toBe(`run ${command}`);

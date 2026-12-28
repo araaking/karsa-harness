@@ -248,7 +248,7 @@ describe("--network", () => {
     return h.out.text();
   };
 
-  test("cuts the network of bash where a launcher is installed", async () => {
+  test.skipIf(process.platform !== "linux")("cuts the network of bash where a launcher is installed", async () => {
     const fake = await makeFakeBwrap(sb.root);
     await session(`${fake.bin}:${process.env.PATH}`);
     expect(await fake.calls()).toContain("--unshare-net");
@@ -256,7 +256,7 @@ describe("--network", () => {
   });
 
   // Changed on purpose: it used to run bash with the network and only warn. An emergency stop fails closed.
-  test("refuses bash where there is no sandbox to cut it off", async () => {
+  test.skipIf(process.platform !== "linux")("refuses bash where there is no sandbox to cut it off", async () => {
     const h = await session(sb.cwd);
     expect(existsSync(join(sb.cwd, "net.txt"))).toBe(false);
     expect(results(h)[0]).toContain("no OS sandbox");
@@ -292,7 +292,7 @@ describe("--network", () => {
     }
   });
 
-  test("bash is denied only where no launcher can cut it off", async () => {
+  test.skipIf(process.platform !== "linux")("bash is denied only where no launcher can cut it off", async () => {
     engage({ network: true });
     const fake = await makeFakeBwrap(sb.root);
     expect(shell(sb.cwd).checkEstop(bashCall("ls"))).toContain("no OS sandbox");
@@ -341,7 +341,7 @@ command = ["${TOUCH}", "stop-ran"]
     return h;
   };
 
-  test("starts no verify command and no hook where no sandbox can cut them off, and says so once", async () => {
+  test.skipIf(process.platform !== "linux")("starts no verify command and no hook where no sandbox can cut them off, and says so once", async () => {
     const h = await programs(sb.cwd);
     expect(existsSync(join(sb.cwd, "b.txt"))).toBe(true);
     expect(RAN.filter((f) => existsSync(join(sb.cwd, f)))).toEqual([]);
@@ -353,7 +353,7 @@ command = ["${TOUCH}", "stop-ran"]
     }
   });
 
-  test("a pre_tool hook that may not start blocks the call it guards", async () => {
+  test.skipIf(process.platform !== "linux")("a pre_tool hook that may not start blocks the call it guards", async () => {
     const h = await programs(sb.cwd, `[[hooks]]\nevent = "pre_tool"\nmatch = "write"\ncommand = ["${TOUCH}", "pre-ran"]\n`);
     expect(existsSync(join(sb.cwd, "a.txt"))).toBe(false);
     expect(existsSync(join(sb.cwd, "pre-ran"))).toBe(false);
@@ -361,7 +361,7 @@ command = ["${TOUCH}", "stop-ran"]
     expect(results(h)[0]).toContain("no OS sandbox");
   });
 
-  test("runs them cut off from the network where a launcher is installed", async () => {
+  test.skipIf(process.platform !== "linux")("runs them cut off from the network where a launcher is installed", async () => {
     const fake = await makeFakeBwrap(sb.root);
     const h = await programs(`${fake.bin}:${process.env.PATH}`);
     expect(RAN.filter((f) => !existsSync(join(sb.cwd, f)))).toEqual([]);

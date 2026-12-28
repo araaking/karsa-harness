@@ -96,7 +96,11 @@ describe("job manager", () => {
 
   test("kill reaches a child that left the job's process group", async () => {
     const m = manager();
-    const id = started(m, "setsid sh -c 'echo $$ > lone.pid; sleep 30' & wait");
+    const cmd =
+      process.platform === "darwin"
+        ? "perl -MPOSIX=setsid -e 'POSIX::setsid(); exec @ARGV' -- sh -c 'echo $$ > lone.pid; sleep 30' & wait"
+        : "setsid sh -c 'echo $$ > lone.pid; sleep 30' & wait";
+    const id = started(m, cmd);
     const pid = await pidFrom("lone.pid");
     await m.kill(id);
     expect(await dies(pid)).toBe(true);

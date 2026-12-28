@@ -5,6 +5,7 @@ import { homedir as osHomedir } from "node:os";
 import { resolve } from "node:path";
 import type { GateDecision, Hooks, ToolCallInfo } from "../../core";
 import { decide, isInsideCwd, type PolicyContext } from "../../permissions";
+import { realExistingSync } from "../../shared/real-path";
 
 export type ChildGate = NonNullable<Hooks["beforeToolCall"]>;
 
@@ -55,6 +56,28 @@ export function restrictedGate(gate: ChildGate, r: Restriction): ChildGate {
 /** git commands that change what the worktree shares with the main checkout (config, hooks, refs). */
 const SHARED_GIT = /\bgit\s+(?:(?:-[cC]\s+\S+|-\S+)\s+)*(?:config|worktree|update-ref)\b|--git-dir|--work-tree|\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG\w*)\b|\.git\/(?:config|hooks)\b/;
 
+function repoSpellings(repoRoot: string, home: string): string[] {
+  const realRoot = realExistingSync(repoRoot);
+  const bases = new Set<string>([repoRoot]);
+  if (realRoot !== undefined) bases.add(realRoot);
+  // On macOS, /var, /tmp and /etc are symlinks to /private/{var,tmp,etc}.
+  if (realRoot?.startsWith("/private/")) {
+    const alias = realRoot.slice("/private".length);
+    if (realExistingSync(alias) === realRoot) bases.add(alias);
+  }
+  const out = new Set<string>();
+  for (const base of bases) {
+    out.add(base);
+    if (base.startsWith(`${home}/`)) {
+      const rest = base.slice(home.length);
+      out.add(`~${rest}`);
+      out.add(`$HOME${rest}`);
+      out.add(`\${HOME}${rest}`);
+    }
+  }
+  return [...out];
+}
+
 /**
  * Writes outside the worktree are refused before any question or allow rule. For bash this reads only
  * the command's text: a real boundary for shell commands needs `[sandbox]`.
@@ -62,11 +85,9 @@ const SHARED_GIT = /\bgit\s+(?:(?:-[cC]\s+\S+|-\S+)\s+)*(?:config|worktree|updat
 export function isolationGate(gate: ChildGate, opts: { worktree: string; repoRoot: string; homedir?: string | undefined }): ChildGate {
   const { worktree, repoRoot } = opts;
   const home = opts.homedir ?? osHomedir();
-  const spellings = [repoRoot];
-  if (repoRoot.startsWith(`${home}/`)) {
-    const rest = repoRoot.slice(home.length);
-    spellings.push(`~${rest}`, `$HOME${rest}`, `\${HOME}${rest}`);
-  }
+  const spellings = repoSpellings(repoRoot, home);
+  const realWorktree = realExistingSync(worktree);
+  const worktreeSpellings = realWorktree && realWorktree !== worktree ? [worktree, realWorktree] : [worktree];
   return async (call, signal) => {
     for (const target of targetsOf(call)) {
       const { action = call.name, resource = "" } = target.describe ?? {};
@@ -74,7 +95,8 @@ export function isolationGate(gate: ChildGate, opts: { worktree: string; repoRoo
         return deny(`worktree isolation: writes must stay inside ${worktree}; use a path relative to it`);
       }
       if (action !== "bash") continue;
-      const outside = resource.split(worktree).join("");
+      let outside = resource;
+      for (const wt of worktreeSpellings) outside = outside.split(wt).join("");
       if (spellings.some((s) => outside.includes(s))) {
         return deny(`worktree isolation: the command names the main checkout; use paths relative to ${worktree}`);
       }

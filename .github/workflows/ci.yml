@@ -14,11 +14,11 @@ concurrency:
 
 jobs:
   test:
-    # Both platforms: 24 tests run only on POSIX and one only on Windows.
+    # Run all supported platforms: Linux, macOS (Seatbelt/launcher), and Windows.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         suite: [unit, e2e]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15

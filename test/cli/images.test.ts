@@ -340,11 +340,12 @@ describe("image tokens anywhere in the line (BUG-64)", () => {
 describe("what an image: token may attach", () => {
   let sb: Sandbox;
   const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const DENY = '[[permissions.rules]]\naction = "read"\nresource = "*private*"\neffect = "deny"\n';
+  // Avoid "*private*": on macOS temp folders live under /private/var/... and would deny every file.
+  const DENY = '[[permissions.rules]]\naction = "read"\nresource = "*forbidden*"\neffect = "deny"\n';
   beforeEach(async () => {
     sb = await makeSandbox();
     await writeTestConfig(sb, { extra: DENY });
-    for (const name of ["a.png", "b.png", "secrets.png", "private.png", ".git/x.png"]) await Bun.write(join(sb.cwd, name), PNG);
+    for (const name of ["a.png", "b.png", "secrets.png", "forbidden.png", ".git/x.png"]) await Bun.write(join(sb.cwd, name), PNG);
     await Bun.write(join(sb.cwd, "image.png"), "API_KEY=not an image at all");
   });
   afterEach(async () => {
@@ -389,7 +390,7 @@ describe("what an image: token may attach", () => {
 
   test("nor is one in .git, or one a read rule denies", async () => {
     await refused("see image:.git/x.png", "protected");
-    await refused("see image:private.png", "denied");
+    await refused("see image:forbidden.png", "denied");
   });
 
   test.skipIf(process.platform === "win32")("nor is one reached through a link", async () => {

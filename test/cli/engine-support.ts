@@ -2,6 +2,7 @@
 // the fake (test/support/fake-claude.ts). PATH holds only the fake's folder and the system tools, so the
 // real `claude` can never be started from a test.
 
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadCliConfig } from "../../src/cli/session/config-loader";
@@ -137,8 +138,15 @@ export function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     // A zombie still answers signal 0: it has ended all the same.
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    return stat.slice(stat.lastIndexOf(")") + 2)[0] !== "Z";
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(")") + 2)[0] !== "Z";
+    }
+    if (process.platform !== "win32") {
+      const state = execFileSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).trim();
+      return state !== "" && !state.startsWith("Z");
+    }
+    return true;
   } catch {
     return false;
   }

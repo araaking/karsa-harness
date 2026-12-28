@@ -26,13 +26,19 @@ function findExecutable(name: string, pathEnv: string): string | undefined {
   return undefined;
 }
 
+const SEATBELT_BIN = "/usr/bin/sandbox-exec";
+
+function seatbeltCommand(): string {
+  return existsSync(SEATBELT_BIN) ? SEATBELT_BIN : "sandbox-exec";
+}
+
 /** Detects whether a supported sandbox launcher exists for the platform and PATH. */
 export function detectSandbox(platform: NodeJS.Platform, pathEnv = ""): SandboxKind | undefined {
   if (platform === "linux") {
     return findExecutable("bwrap", pathEnv) ? "bwrap" : undefined;
   }
   if (platform === "darwin") {
-    return existsSync("/usr/bin/sandbox-exec") || findExecutable("sandbox-exec", pathEnv) ? "seatbelt" : undefined;
+    return existsSync(SEATBELT_BIN) || findExecutable("sandbox-exec", pathEnv) ? "seatbelt" : undefined;
   }
   return undefined;
 }
@@ -121,7 +127,7 @@ export function wrapCommand(
     out.push("--", ...argv);
     return out;
   }
-  return ["sandbox-exec", "-p", buildSeatbeltProfile(policy), "--", ...argv];
+  return [seatbeltCommand(), "-p", buildSeatbeltProfile(policy), "--", ...argv];
 }
 
 /**
@@ -130,7 +136,7 @@ export function wrapCommand(
  */
 export function isolateNetwork(kind: SandboxKind, argv: readonly string[]): string[] {
   if (kind === "bwrap") return ["bwrap", "--die-with-parent", "--unshare-net", "--dev-bind", "/", "/", "--", ...argv];
-  return ["sandbox-exec", "-p", "(version 1)\n(allow default)\n(deny network*)", "--", ...argv];
+  return [seatbeltCommand(), "-p", "(version 1)\n(allow default)\n(deny network*)", "--", ...argv];
 }
 
 export function sandboxInstallHint(platform: NodeJS.Platform): string {

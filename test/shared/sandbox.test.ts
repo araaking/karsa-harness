@@ -34,8 +34,8 @@ describe("bwrap argv", () => {
     expect(argv).toContain("--unshare-pid");
     expect(argv).toContain("--die-with-parent");
     expect(after(argv, "--bind")).toEqual([sb.cwd]);
-    expect(after(argv, "--tmpfs")).toEqual(["/tmp", secret]);
-    expect(argv.join(" ")).toContain(`--ro-bind /dev/null ${file}`);
+    expect(after(argv, "--tmpfs")).toEqual(["/tmp", realpathSync(secret)]);
+    expect(argv.join(" ")).toContain(`--ro-bind /dev/null ${realpathSync(file)}`);
     expect(argv.slice(argv.indexOf("--"))).toEqual(["--", "bash", "-c", "true"]);
     expect(wrapCommand("bwrap", ["x"], { writable: [], masked: [], network: true })).not.toContain("--unshare-net");
   });
@@ -53,7 +53,7 @@ describe("bwrap argv", () => {
     await mkdir(real);
     await symlink(real, join(sb.root, ".ssh"));
     const argv = wrapCommand("bwrap", ["true"], { writable: [], masked: [join(sb.root, ".ssh")], network: true });
-    expect(after(argv, "--tmpfs")).toEqual(["/tmp", real]);
+    expect(after(argv, "--tmpfs")).toEqual(["/tmp", realpathSync(real)]);
   });
 
   test("network-only isolation", () => {
@@ -61,7 +61,11 @@ describe("bwrap argv", () => {
     expect(argv).toContain("--unshare-net");
     expect(argv.join(" ")).toContain("--dev-bind / /");
     expect(argv.slice(argv.indexOf("--"))).toEqual(["--", "bash", "-c", "true"]);
-    expect(isolateNetwork("seatbelt", ["true"]).join(" ")).toContain("(deny network*)");
+    const seatbelt = isolateNetwork("seatbelt", ["true"]);
+    expect(seatbelt.join(" ")).toContain("(deny network*)");
+    if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+      expect(seatbelt[0]).toBe("/usr/bin/sandbox-exec");
+    }
   });
 
   test("detection needs the launcher on PATH", async () => {
@@ -72,7 +76,8 @@ describe("bwrap argv", () => {
   });
 });
 
-describe("[sandbox] mode in a session", () => {
+// Session tests below exercise fake `bwrap` and missing-launcher behavior via PATH, which cannot hide /usr/bin/sandbox-exec on macOS.
+describe.skipIf(process.platform !== "linux")("[sandbox] mode in a session", () => {
   const turns = () => [
     toolCallTurn([{ id: "c1", name: "bash", args: { command: "echo one > one.txt" } }]),
     toolCallTurn([{ id: "c2", name: "bash", args: { command: "echo two > two.txt" } }]),
