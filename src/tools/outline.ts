@@ -1,7 +1,9 @@
-// Regex-based symbol outline extractor (TS/JS, Python, Go, Rust) for truncated reads and `repo_map` (F2-11).
-// Zero native dependencies; explicitly marked as partial heuristic output.
+// Symbol outline extractor (TS/JS, Python, Go, Rust) for truncated reads and `repo_map` (F2-11).
+// Backed by Blood's linear-time scanner in `karsa_search.wasm`, with a pure-TS regex fallback;
+// explicitly marked as partial heuristic output.
 
 import { extname } from "node:path";
+import { extractWasmOutline } from "../shared/search-wasm";
 
 export interface OutlineSymbol {
   name: string;
@@ -36,24 +38,26 @@ const RUST_PATTERNS: readonly [string, RegExp][] = [
   ["fn", /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)/],
 ];
 
-function patternsFor(filePath: string): readonly [string, RegExp][] | undefined {
+function langCodeFor(filePath: string): 1 | 2 | 3 | 4 | undefined {
   const ext = extname(filePath).toLowerCase();
   if (ext === ".ts" || ext === ".tsx" || ext === ".js" || ext === ".jsx" || ext === ".mjs" || ext === ".cjs") {
-    return TS_JS_PATTERNS;
+    return 1;
   }
-  if (ext === ".py") return PY_PATTERNS;
-  if (ext === ".go") return GO_PATTERNS;
-  if (ext === ".rs") return RUST_PATTERNS;
+  if (ext === ".py") return 2;
+  if (ext === ".go") return 3;
+  if (ext === ".rs") return 4;
   return undefined;
 }
 
-/**
- * Extracts top-level / obvious symbol declarations with 1-based line numbers (partial heuristic).
- * Only declarations after line `afterLine` are listed (a truncated read has shown the earlier ones).
- */
-export function extractOutline(filePath: string, text: string, maxSymbols = 40, afterLine = 0): OutlineSymbol[] {
-  const patterns = patternsFor(filePath);
-  if (!patterns) return [];
+function patternsForCode(code: 1 | 2 | 3 | 4): readonly [string, RegExp][] {
+  if (code === 1) return TS_JS_PATTERNS;
+  if (code === 2) return PY_PATTERNS;
+  if (code === 3) return GO_PATTERNS;
+  return RUST_PATTERNS;
+}
+
+function extractOutlineTs(code: 1 | 2 | 3 | 4, text: string, maxSymbols: number, afterLine: number): OutlineSymbol[] {
+  const patterns = patternsForCode(code);
   const lines = text.split(/\r?\n/);
   const out: OutlineSymbol[] = [];
   for (let i = afterLine; i < lines.length && out.length < maxSymbols; i++) {
@@ -67,6 +71,17 @@ export function extractOutline(filePath: string, text: string, maxSymbols = 40, 
     }
   }
   return out;
+}
+
+/**
+ * Extracts top-level / obvious symbol declarations with 1-based line numbers (partial heuristic).
+ * Only declarations after line `afterLine` are listed (a truncated read has shown the earlier ones).
+ */
+export function extractOutline(filePath: string, text: string, maxSymbols = 40, afterLine = 0): OutlineSymbol[] {
+  const code = langCodeFor(filePath);
+  if (code === undefined || maxSymbols <= 0) return [];
+  const start = Math.max(0, afterLine);
+  return extractWasmOutline(code, text, maxSymbols, start) ?? extractOutlineTs(code, text, maxSymbols, start);
 }
 
 /** Compact one-block footer listing extracted symbols for truncated `read` responses. */

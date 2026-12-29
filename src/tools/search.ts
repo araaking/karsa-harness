@@ -1,9 +1,10 @@
 // Read-only search over the working directory: grep (content), glob (paths), ls (one folder).
 // Implemented in-process (no ripgrep/fd dependency): the walk skips .git/node_modules, secret files,
 // and .gitignore rules (including ancestors up to the git/project root), binary and oversized files
-// are skipped, glob matching is linear-time (no ReDoS), a regex never runs on the main thread (it runs
-// in a process that abort or a time budget kills), and output is byte-capped. With `[search] backend =
-// "auto"` ripgrep does the matching over the same files.
+// are skipped, glob matching is linear-time via Blood WASM (no ReDoS), regex matching uses Blood's
+// linear-time `pkg/regex` in WASM (with an isolated child-process fallback for JS-only features or
+// when WASM is unavailable), and output is byte-capped. With `[search] backend = "auto"` ripgrep
+// does the matching over the same files.
 
 import { existsSync } from "node:fs";
 import { open, readFile, readdir, stat } from "node:fs/promises";
@@ -14,7 +15,8 @@ import type { Tool, ToolDescription, ToolResult } from "../core/types";
 import { byteLength, sliceBytesStart, splitLines } from "./truncate";
 import { errnoCode, errorMessage } from "../shared/errors";
 import { gitignorePatterns } from "../shared/gitignore";
-import { compileGlob, type Matcher } from "../shared/glob";
+import { compileGlob, disposeMatcher, type Matcher } from "../shared/glob";
+import { grepWasmLiteral } from "../shared/search-wasm";
 import { startRegexSearch, type LineHit, type RegexSearch, type RegexStop } from "./grep-regex";
 import { createRgMatcher, type RgMatcher } from "./grep-rg";
 import { errorResult, looksBinary, resolvePath, textResult, validate } from "./util";
@@ -59,6 +61,10 @@ async function readIgnoreFile(dirAbs: string): Promise<IgnoreRule[]> {
     dirOnly,
     anchored,
   }));
+}
+
+function disposeIgnoreRules(rules: readonly IgnoreRule[]): void {
+  for (const r of rules) disposeMatcher(r.match);
 }
 
 function findWalkRoot(start: string, cwd: string): string {
@@ -128,37 +134,45 @@ async function walkFiles(
     if (signal?.aborted) return;
     const here = await readIgnoreFile(dir);
     const active = here.length > 0 ? [...rules, ...here] : rules;
-    let entries;
     try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const e of entries) {
-      if (signal?.aborted) return;
-      if (out.length >= MAX_WALK_FILES) {
-        truncated = true;
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
         return;
       }
-      const abs = join(dir, e.name);
-      const rel = toPosix(relative(base, abs));
-      if (e.isDirectory()) {
-        if (SKIP_DIRS.has(e.name)) continue;
-        if (isIgnored(abs, true, active)) continue;
-        await walk(abs, active);
-      } else if (e.isFile()) {
-        if (isSecretPath(abs)) continue;
-        if (!filter.accept(rel, abs) || isIgnored(abs, false, active)) continue;
-        if (filter.maxBytes !== undefined) {
-          const size = await stat(abs).then((s) => s.size, () => undefined);
-          if (size === undefined || size > filter.maxBytes) continue;
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const e of entries) {
+        if (signal?.aborted) return;
+        if (out.length >= MAX_WALK_FILES) {
+          truncated = true;
+          return;
         }
-        out.push({ abs, rel });
+        const abs = join(dir, e.name);
+        const rel = toPosix(relative(base, abs));
+        if (e.isDirectory()) {
+          if (SKIP_DIRS.has(e.name)) continue;
+          if (isIgnored(abs, true, active)) continue;
+          await walk(abs, active);
+        } else if (e.isFile()) {
+          if (isSecretPath(abs)) continue;
+          if (!filter.accept(rel, abs) || isIgnored(abs, false, active)) continue;
+          if (filter.maxBytes !== undefined) {
+            const size = await stat(abs).then((s) => s.size, () => undefined);
+            if (size === undefined || size > filter.maxBytes) continue;
+          }
+          out.push({ abs, rel });
+        }
       }
+    } finally {
+      disposeIgnoreRules(here);
     }
   };
-  await walk(base, baseRules);
+  try {
+    await walk(base, baseRules);
+  } finally {
+    disposeIgnoreRules(baseRules);
+  }
   return { files: out, truncated };
 }
 
@@ -274,16 +288,20 @@ export function createGrepTool(options: {
 
       let files: WalkedFile[];
       let walkTruncated = false;
-      if (st.isDir) {
-        const walked = await walkFiles(base, options.cwd, { accept: included, maxBytes: MAX_FILE_BYTES }, signal);
-        files = walked.files;
-        walkTruncated = walked.truncated;
-      } else {
-        if (st.size > MAX_FILE_BYTES) {
-          return errorResult(`${base} is too large to search (${st.size} bytes; limit ${MAX_FILE_BYTES}).`);
+      try {
+        if (st.isDir) {
+          const walked = await walkFiles(base, options.cwd, { accept: included, maxBytes: MAX_FILE_BYTES }, signal);
+          files = walked.files;
+          walkTruncated = walked.truncated;
+        } else {
+          if (st.size > MAX_FILE_BYTES) {
+            return errorResult(`${base} is too large to search (${st.size} bytes; limit ${MAX_FILE_BYTES}).`);
+          }
+          const rel = toPosix(v.value.path ?? base.split(sep).pop() ?? base);
+          files = included(rel, base) ? [{ abs: base, rel }] : [];
         }
-        const rel = toPosix(v.value.path ?? base.split(sep).pop() ?? base);
-        files = included(rel, base) ? [{ abs: base, rel }] : [];
+      } finally {
+        if (includeGlob) disposeMatcher(includeGlob);
       }
 
       const context = Math.min(5, Math.max(0, v.value.context ?? 0));
@@ -346,19 +364,29 @@ export function createGrepTool(options: {
             continue;
           }
           const showPath = st.isDir ? f.rel : f.abs;
-          const textLines = splitLines(buf.toString("utf8")).map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+          let textLines: string[] | undefined;
+          const getLines = (): string[] =>
+            (textLines ??= splitLines(buf.toString("utf8")).map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l)));
+
           let found: LineHit[] | RegexStop;
-          if (rg) found = rgHits.get(f.abs) ?? [];
-          else if (regex) {
+          if (rg) {
+            found = rgHits.get(f.abs) ?? [];
+          } else if (regex) {
             search ??= startRegexSearch(regex.source, multiline ? `${regex.flags}m` : regex.flags, budgetMs, signal);
-            found = await search.match(textLines, multiline);
-          } else found = literalHits(textLines, v.value.pattern, caseSensitive);
+            const direct = search.matchBytes?.(buf, multiline);
+            found = direct !== undefined ? await direct : await search.match(getLines(), multiline);
+          } else {
+            found = grepWasmLiteral(buf, v.value.pattern, caseSensitive) ?? literalHits(getLines(), v.value.pattern, caseSensitive);
+          }
           if (typeof found === "string") {
             stopped = found;
             break;
           }
-          found = found.filter((hit) => hit.line < textLines.length);
           if (found.length === 0) continue;
+          if (textLines !== undefined) {
+            found = found.filter((hit) => hit.line < textLines!.length);
+            if (found.length === 0) continue;
+          }
           if (outputMode === "files") {
             const cost = byteLength(showPath) + 1;
             if (bytes + cost > MAX_MATCH_BYTES || lines.length >= MAX_MATCHES) {
@@ -380,14 +408,17 @@ export function createGrepTool(options: {
             bytes += cost;
             continue;
           }
+          const fileLines = getLines();
+          found = found.filter((hit) => hit.line < fileLines.length);
+          if (found.length === 0) continue;
           const matched = new Map(found.map((hit) => [hit.line, hit]));
           let next = 0; // the first line not shown yet
           for (const { line: i } of found) {
             const lo = Math.max(next, i - context);
-            const hi = Math.min(textLines.length - 1, i + context);
+            const hi = Math.min(fileLines.length - 1, i + context);
             for (let ln = lo; ln <= hi; ln++) {
               next = ln + 1;
-              const line = textLines[ln]!;
+              const line = fileLines[ln]!;
               // A line of this window that matches too is shown as a match.
               const hitHere = matched.get(ln);
               const displayLine = hitHere
@@ -468,7 +499,15 @@ export function createGlobTool(options: { cwd: string }): Tool {
       if (!st.isDir) return errorResult(`${base} is not a folder.`);
       const pattern = v.value.pattern.replace(/\\/g, "/");
       const matches = compileGlob(pattern);
-      const { files, truncated: walkTruncated } = await walkFiles(base, options.cwd, { accept: matches }, signal);
+      let files: WalkedFile[];
+      let walkTruncated: boolean;
+      try {
+        const walked = await walkFiles(base, options.cwd, { accept: matches }, signal);
+        files = walked.files;
+        walkTruncated = walked.truncated;
+      } finally {
+        disposeMatcher(matches);
+      }
       const hits = files.map((f) => f.rel);
       hits.sort();
       const shown = hits.slice(0, MAX_GLOB_RESULTS);

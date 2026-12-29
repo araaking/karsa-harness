@@ -3,8 +3,37 @@
  * command text the way a careful human would, and when in doubt it answers "ask".
  */
 
+import { isSecretPath } from "../core";
+import {
+  wasmChangesNoFile,
+  wasmClearsEstop,
+  wasmCommandHasPrefix,
+  wasmCommandVariants,
+  wasmCommandWords,
+  wasmExtractPrefix,
+  wasmFileWords,
+  wasmFolderMoves,
+  wasmGitPrintsContent,
+  wasmHardDeny,
+  wasmIsCompound,
+  wasmIsReadOnlyCommand,
+  wasmListedOperands,
+  wasmMayPrintGitContent,
+  wasmMentionsSecretPath,
+  wasmReadOnlyOperands,
+  wasmRedirectsGit,
+  wasmRunsGit,
+  wasmSplitSegments,
+  wasmTokenize,
+  wasmWritingText,
+} from "./perms-wasm";
 import { isProtected } from "./protected";
 import { commandBase, ENV_ASSIGNMENT, unwrapCommand, WRAPPERS } from "./wrappers";
+
+export interface FolderMove {
+  cd: boolean;
+  to?: string[];
+}
 
 /** Commands whose first TWO words identify what is being run (`git status`, `npm test`). */
 export const TWO_WORD_COMMANDS: ReadonlySet<string> = new Set([
@@ -27,6 +56,10 @@ export const MAX_CHECKED_COMMAND = 131_072;
 
 /** True when the command contains a shell operator: `;` `|` `&` `>` `<` `$(` backtick or a newline. */
 export function isCompound(command: string): boolean {
+  return wasmIsCompound(command) ?? isCompoundFallback(command);
+}
+
+function isCompoundFallback(command: string): boolean {
   return /[;|&><`\n\r]|\$\(/.test(command);
 }
 
@@ -45,6 +78,12 @@ function dqEscape(s: string, i: number): boolean {
 
 /** Splits into words, honouring simple quotes. Returns null when a quote is left open. */
 export function tokenize(command: string): string[] | null {
+  const wasm = wasmTokenize(command);
+  if (wasm !== undefined) return wasm.value;
+  return tokenizeFallback(command);
+}
+
+function tokenizeFallback(command: string): string[] | null {
   const words: string[] = [];
   let cur = "";
   let inWord = false;
@@ -84,7 +123,9 @@ export function tokenize(command: string): string[] | null {
 
 /** The prefix words a saved/explicit prefix rule would hold for this command, or null if none is safe to derive. */
 export function extractPrefix(command: string): string[] | null {
-  const words = tokenize(command);
+  const wasm = wasmExtractPrefix(command);
+  if (wasm !== undefined) return wasm.value;
+  const words = tokenizeFallback(command);
   if (!words || words.length === 0) return null;
   const first = words[0] as string;
   if (ENV_ASSIGNMENT.test(first)) return null;
@@ -105,9 +146,11 @@ export function prefixMatches(words: readonly string[], prefix: readonly string[
 
 /** Does this (non-compound) command start with the prefix string? */
 export function commandHasPrefix(command: string, prefix: string): boolean {
-  if (isCompound(command)) return false;
-  const words = tokenize(command);
-  const p = tokenize(prefix);
+  const wasm = wasmCommandHasPrefix(command, prefix);
+  if (wasm !== undefined) return wasm;
+  if (isCompoundFallback(command)) return false;
+  const words = tokenizeFallback(command);
+  const p = tokenizeFallback(prefix);
   if (!words || !p) return false;
   return prefixMatches(words, p);
 }
@@ -437,8 +480,8 @@ function shellReadsOtherWords(command: string): boolean {
 
 /** A command and options the built-in list knows, before its arguments are judged. */
 function listed(command: string): (ReadOnly & { args: string[] }) | undefined {
-  if (isCompound(command) || hasUnquotedGlob(command) || shellReadsOtherWords(command)) return undefined;
-  const words = tokenize(command);
+  if (isCompoundFallback(command) || hasUnquotedGlob(command) || shellReadsOtherWords(command)) return undefined;
+  const words = tokenizeFallback(command);
   if (!words || words.length === 0) return undefined;
   const first = words[0] as string;
   let args = words.slice(1);
@@ -466,16 +509,20 @@ function readOnly(command: string): ReadOnly | undefined {
  * operands lead and, for `gitPrintsContent`, what the repository tracks.
  */
 export function isReadOnlyCommand(command: string): boolean {
-  return readOnly(command) !== undefined;
+  return wasmIsReadOnlyCommand(command) ?? readOnly(command) !== undefined;
 }
 
 /** The words a command on the built-in list may read as files; undefined when it is not on the list. */
 export function readOnlyOperands(command: string): string[] | undefined {
+  const wasm = wasmReadOnlyOperands(command);
+  if (wasm !== undefined) return wasm.value;
   return readOnly(command)?.operands;
 }
 
 /** The same words for any command the list knows by name and options, risky arguments included. */
 export function listedOperands(command: string): string[] | undefined {
+  const wasm = wasmListedOperands(command);
+  if (wasm !== undefined) return wasm.value;
   return listed(command)?.operands;
 }
 
@@ -500,15 +547,19 @@ const NO_FILE_REDIRECT = /\d?>&\d(?![^\s;&|()])|(?:\d|&)?>>?\s*\/dev\/null(?![^\
  * list of writers": anything unknown counts as writing. Where the words lead is not judged here.
  */
 export function changesNoFile(command: string): boolean {
+  return wasmChangesNoFile(command) ?? changesNoFileFallback(command);
+}
+
+function changesNoFileFallback(command: string): boolean {
   // Judged for the whole line: a substitution is split off from the command it feeds.
   const expands = /[$`{]/.test(command);
-  return splitSegments(joinLines(command).replace(NO_FILE_REDIRECT, " ")).every((part) => {
+  return splitSegmentsFallback(joinLines(command).replace(NO_FILE_REDIRECT, " ")).every((part) => {
     const segment = part.replace(LEADING_KEYWORDS, "");
     if (segment === "") return true;
-    if (expands && NEEDS_LITERAL_WORDS.has(tokenize(segment)?.[0] ?? "")) return false;
+    if (expands && NEEDS_LITERAL_WORDS.has(tokenizeFallback(segment)?.[0] ?? "")) return false;
     if (listed(segment) !== undefined) return true;
-    if (isCompound(segment)) return false; // a redirect
-    const [first, ...args] = tokenize(segment) ?? [];
+    if (isCompoundFallback(segment)) return false; // a redirect
+    const [first, ...args] = tokenizeFallback(segment) ?? [];
     if (first !== undefined && PURE_READERS.has(first)) return true;
     if (hasUnquotedGlob(segment) || shellReadsOtherWords(segment)) return false;
     if (first === undefined || !CHANGES_NOTHING.has(first)) return false;
@@ -555,7 +606,7 @@ function withoutFileHeredocs(command: string): string {
   }
   if (headers.length === 0) return command;
   const rest = lines.slice(i).join("\n");
-  return changesNoFile(rest) ? [...headers, rest].join("\n") : command;
+  return changesNoFileFallback(rest) ? [...headers, rest].join("\n") : command;
 }
 
 /** A `tar` or `rsync` statement. */
@@ -565,12 +616,12 @@ const EXCLUDED = /(?<=[ \t])--exclude(?:-dir)?(?:=|[ \t]+)(?:'[^'\n]*'|"[^"$`\\\
 
 /** The part of a command whose words may be written to. */
 export function writingText(command: string): string {
-  return withoutFileHeredocs(command).replace(EXCLUDING, (_, head: string, args: string) => head + args.replace(EXCLUDED, ""));
+  return wasmWritingText(command) ?? withoutFileHeredocs(command).replace(EXCLUDING, (_, head: string, args: string) => head + args.replace(EXCLUDED, ""));
 }
 
 /** A git command on the built-in list whose output can hold the contents of tracked files. */
 export function gitPrintsContent(command: string): boolean {
-  return readOnly(command)?.printsContent === true;
+  return wasmGitPrintsContent(command) ?? readOnly(command)?.printsContent === true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -631,6 +682,10 @@ function splitSegmentsScan(command: string): { segments: string[]; uncertain: bo
 
 /** Command segments (text between separators). Falls back to a quote-blind split when the scan is unsure. */
 export function splitSegments(command: string): string[] {
+  return wasmSplitSegments(command) ?? splitSegmentsFallback(command);
+}
+
+function splitSegmentsFallback(command: string): string[] {
   const { segments, uncertain } = splitSegmentsScan(command);
   if (!uncertain) return segments;
   const naive = command
@@ -688,7 +743,7 @@ function reachable(command: string): Reachable {
   const addText = (text: string, depth: number): void => {
     if (depth > MAX_NESTING || texts.has(text)) return;
     texts.add(text);
-    for (const segment of splitSegments(text)) addArgv(tokenize(segment) ?? segment.split(/\s+/).filter(Boolean), depth);
+    for (const segment of splitSegmentsFallback(text)) addArgv(tokenizeFallback(segment) ?? segment.split(/\s+/).filter(Boolean), depth);
   };
   const addArgv = (raw: readonly string[], depth: number): void => {
     const { words, wrappers, payloads } = unwrapCommand(raw);
@@ -762,19 +817,23 @@ const joinLines = (command: string): string => command.replace(/(?<!\\)((?:\\\\)
  * files? Broader than `gitPrintsContent` on purpose: it guards the allows that cover any spelling.
  */
 export function mayPrintGitContent(command: string): boolean {
-  return reachable(joinLines(command)).argvs.some((argv) => commandBase(argv[0] as string) === "git" && gitArgvMayPrint(argv));
+  return wasmMayPrintGitContent(command) ?? reachable(joinLines(command)).argvs.some((argv) => commandBase(argv[0] as string) === "git" && gitArgvMayPrint(argv));
 }
 
 /** Does the command point git at another repository than the folder it runs in? */
 export function redirectsGit(command: string): boolean {
+  const wasm = wasmRedirectsGit(command);
+  if (wasm !== undefined) return wasm;
   const variables = /\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_\w+|CONFIG\w*)=/;
   const options = /--git-dir|--work-tree|\benv\b[^;&|\n]*\s(?:-C|--chdir)/;
   return variables.test(command) || options.test(command) || /core\.worktree/i.test(command);
 }
 
 /** Where a command line moves (`cd`, `git -C`), in order; `to` is absent when that cannot be told statically. */
-export function folderMoves(command: string): { cd: boolean; to?: string[] }[] {
-  const moves: { cd: boolean; to?: string[] }[] = [];
+export function folderMoves(command: string): FolderMove[] {
+  const wasm = wasmFolderMoves(command);
+  if (wasm !== undefined) return wasm;
+  const moves: FolderMove[] = [];
   for (const argv of reachable(joinLines(command)).argvs) {
     const name = commandBase(argv[0] as string);
     const cd = name === "cd" || name === "pushd";
@@ -789,17 +848,21 @@ export function folderMoves(command: string): { cd: boolean; to?: string[] }[] {
 
 /** Every word that could name a file, as typed and as the shell reads it, inside wrappers and payloads too. */
 export function fileWords(command: string): string[] {
-  const words = [...commandWords(command), ...reachable(joinLines(command)).argvs.flat(), ...(listedOperands(command) ?? [])];
+  const wasm = wasmFileWords(command);
+  if (wasm !== undefined) return wasm;
+  const words = [...commandWordsFallback(command), ...reachable(joinLines(command)).argvs.flat(), ...(listed(command)?.operands ?? [])];
   return words.flatMap((w) => (w.includes("\\") ? [w, w.replace(/\\(.)/g, "$1")] : [w]));
 }
 
 /** Each segment of a command, plus every command it would really run (wrappers removed); used to match deny rules. */
 export function commandVariants(command: string): string[] {
+  const wasm = wasmCommandVariants(command);
+  if (wasm !== undefined) return wasm;
   const { texts, argvs } = reachable(command);
   const out = new Set<string>([command.trim()]);
   for (const text of texts) {
     out.add(text.trim());
-    for (const segment of splitSegments(text)) out.add(segment);
+    for (const segment of splitSegmentsFallback(text)) out.add(segment);
   }
   for (const argv of argvs) out.add(argv.join(" "));
   return [...out];
@@ -807,7 +870,7 @@ export function commandVariants(command: string): string[] {
 
 /** Does anything this command would run go through `git`? */
 export function runsGit(command: string): boolean {
-  return reachable(command).argvs.some((argv) => commandBase(argv[0] as string) === "git");
+  return wasmRunsGit(command) ?? reachable(command).argvs.some((argv) => commandBase(argv[0] as string) === "git");
 }
 
 /** `estop resume`, options between the two included. */
@@ -820,19 +883,19 @@ const ESTOP_RESUME = /\bestop(?:\s+-\S+(?:\s+[^\s;&|<>-]\S*)?)*\s+resume\b/;
  * another project's own "estop" stays usable. A command that only reads or prints is not one.
  */
 export function clearsEstop(command: string): boolean {
+  const wasm = wasmClearsEstop(command);
+  if (wasm !== undefined) return wasm;
   const flat = joinLines(command).replace(/["'\\]/g, "").toLowerCase();
   const karsa = flat.includes("karsa") && flat.includes("estop");
   // `echo resume | xargs karsa estop`, `karsa estop $word`.
   const lifts = ESTOP_RESUME.test(flat) || (karsa && /\bresume\b|\bestop\b[^\n;&|]*[$`]/.test(flat));
-  return (lifts || (karsa && flat.includes("estop.json"))) && !changesNoFile(command);
+  return (lifts || (karsa && flat.includes("estop.json"))) && !changesNoFileFallback(command);
 }
 
 /**
  * Secret-looking files, by base name (case-insensitive). They never ride on the built-in allows.
  * Convenience guard only: recursive or glob reads (`grep -r x .`, `cat *`) can still reach them.
  */
-// Re-exported above from `../core`.
-import { isSecretPath } from "../core";
 export { isSecretPath };
 
 const HOME_VAR = String.raw`(?:~|\$home|\$\{home\}|\$env:userprofile|\$userprofile|\$\{userprofile\}|%userprofile%)`;
@@ -888,6 +951,8 @@ function hardDenyWords(words: string[]): string | null {
  * case-insensitively. Returns a short description of what matched, or null.
  */
 export function hardDeny(command: string): string | null {
+  const wasm = wasmHardDeny(command);
+  if (wasm !== undefined) return wasm.value;
   const { texts, argvs } = reachable(command);
   for (const text of texts) {
     if (text.replace(/\s+/g, "").includes(":(){:|:&};:")) return "fork bomb";
@@ -925,9 +990,13 @@ const ENV_OBJECT = /^(?:process|import\.meta|meta|bun|deno)\.env$/i;
 
 /** Every word of a command, compound or not, that could name a file. */
 export function commandWords(command: string): string[] {
+  return wasmCommandWords(command) ?? commandWordsFallback(command);
+}
+
+function commandWordsFallback(command: string): string[] {
   // Both a crude split and the shell's own words: `".e"nv` is one word to a shell, and so is `.e\nv`.
   const joined = joinLines(command);
-  return [...joined.split(/[\s;&|<>()'"`=]+/), ...(tokenize(joined) ?? [])];
+  return [...joined.split(/[\s;&|<>()'"`=]+/), ...(tokenizeFallback(joined) ?? [])];
 }
 
 /**
@@ -935,7 +1004,9 @@ export function commandWords(command: string): string[] {
  * whitespace, shell operators, quotes and `=`, and may over-report. Used so a session grant never covers it.
  */
 export function mentionsSecretPath(command: string): boolean {
-  const words = commandWords(command);
+  const wasm = wasmMentionsSecretPath(command);
+  if (wasm !== undefined) return wasm;
+  const words = commandWordsFallback(command);
   const secret = (w: string): boolean => !ENV_OBJECT.test(w) && (isSecretPath(w) || globReachesSecret(w));
   return words.some((w) => w !== "" && (secret(w) || (w.includes("\\") && secret(w.replace(/\\(.)/g, "$1")))));
 }

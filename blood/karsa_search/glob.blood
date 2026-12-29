@@ -1,0 +1,414 @@
+namespace karsa_search
+
+@derive(Copy, Eq)
+priv struct CharRange {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+priv struct CharClass {
+    pub negate: bool,
+    pub singles: Vec<u32>,
+    pub ranges: Vec<CharRange>,
+}
+
+priv enum GlobOp {
+    Lit { ch: u32 },
+    Q,
+    Star,
+    Globstar,
+    GlobstarSlash,
+    Cls { cls: CharClass },
+}
+
+priv struct GlobAlt {
+    pub ops: Vec<GlobOp>,
+}
+
+pub struct CompiledGlob {
+    pub alts: Vec<GlobAlt>,
+}
+
+pub struct CompiledWildcard {
+    pub ops: Vec<GlobOp>,
+    pub ignore_case: bool,
+}
+
+priv const U_LOWER_A: u32 = 'a'
+priv const U_LOWER_Z: u32 = 'z'
+priv const U_LBRACE: u32 = '{'
+priv const U_RBRACE: u32 = '}'
+priv const U_COMMA: u32 = ','
+priv const U_BANG: u32 = '!'
+priv const U_CARET: u32 = '^'
+priv const U_RBRACKET: u32 = ']'
+priv const U_LBRACKET: u32 = '['
+priv const U_BSLASH: u32 = '\\'
+priv const U_DASH: u32 = '-'
+priv const U_STAR: u32 = '*'
+priv const U_QMARK: u32 = '?'
+priv const U_SLASH: u32 = '/'
+
+/// Decode UTF-8 bytes into UTF-16 code units (matching JS string code units).
+/// Invalid UTF-8 sequences map to U+FFFD, astral scalars encode as surrogate pairs.
+priv fn decode_utf16_units(bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(bytes.len())
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            out.push(b.to_u32())
+            i += 1u64
+            continue
+        }
+        let dec = try {
+            std.bytes.decode_utf8_at(bytes, i)?
+        } catch {
+            std.Malformed { .. } => {
+                out.push(0xFFFDu32)
+                i += 1u64
+                continue
+            }
+        }
+        let cp = dec.c.to_u64().to_u32()
+        if cp < 0x10000u32 {
+            out.push(cp)
+        } else {
+            let v = cp - 0x10000u32
+            out.push(0xD800u32 + (v >> 10u32))
+            out.push(0xDC00u32 + (v & 0x3FFu32))
+        }
+        i += dec.len
+    }
+    out
+}
+
+/// Matches JS `foldCase(ch)` in `src/shared/glob.ts`:
+/// `upper = ch.toUpperCase(); if (upper.length !== 1 || (ch >= 128 && upper < 128)) return ch; return upper;`
+priv fn fold_case_unit(unit: u32) -> u32 {
+    if unit >= U_LOWER_A && unit <= U_LOWER_Z {
+        return unit - 32u32
+    }
+    if unit < 128u32 {
+        return unit
+    }
+    // Characters whose JS `.toUpperCase()` expands to length > 1 (or differs from 1:1 UCD simple upper):
+    // U+00DF 'ß' -> "SS", U+0130 'İ' -> "İ", U+0149 'ŉ' -> "ʼN", U+01F0 'ǰ' -> "J̌",
+    // U+0390 -> "Ϊ́", U+03B0 -> "Ϋ́", U+0587 -> "ԵՒ", U+1E96..U+1E9A, U+1F50..U+1FB7, U+FB00..U+FB17
+    if unit == 0x00DFu32 || unit == 0x0149u32 || unit == 0x01F0u32 || unit == 0x0390u32 || unit == 0x03B0u32 || unit == 0x0587u32 {
+        return unit
+    }
+    if unit >= 0x1E96u32 && unit <= 0x1E9Au32 {
+        return unit
+    }
+    if unit >= 0xFB00u32 && unit <= 0xFB17u32 {
+        return unit
+    }
+    let .Some(ch) = std.text.Char.check(unit) else { return unit }
+    let u = std.text.upper_char(ch).to_u64().to_u32()
+    if u < 128u32 {
+        return unit
+    }
+    u
+}
+
+priv fn replace_backslashes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push(if b == '\\' { '/' } else { b })
+    }
+    out
+}
+
+priv fn find_byte_in_slice(units: [u32], from: u64, target: u32) -> Option<u64> {
+    for i in from..units.len() {
+        if units[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn expand_braces_units(units: [u32]) -> Vec<Vec<u32>> {
+    let .Some(open) = find_byte_in_slice(units, 0u64, U_LBRACE) else {
+        let single: Vec<u32> = Vec.with_capacity<u32>(units.len())
+        for i in 0..units.len() { single.push(units[i]) }
+        let res: Vec<Vec<u32>> = []
+        res.push(move single)
+        return res
+    }
+    let .Some(close) = find_byte_in_slice(units, open + 1u64, U_RBRACE) else {
+        let single: Vec<u32> = Vec.with_capacity<u32>(units.len())
+        for i in 0..units.len() { single.push(units[i]) }
+        let res: Vec<Vec<u32>> = []
+        res.push(move single)
+        return res
+    }
+    // Check for nested `{` inside `{...}`.
+    if find_byte_in_slice(units[open + 1u64..close], 0u64, U_LBRACE) is .Some(_) {
+        let single: Vec<u32> = Vec.with_capacity<u32>(units.len())
+        for i in 0..units.len() { single.push(units[i]) }
+        let res: Vec<Vec<u32>> = []
+        res.push(move single)
+        return res
+    }
+    // Split alternatives on `,`.
+    let alts: Vec<Vec<u32>> = []
+    let start: u64 = open + 1u64
+    let i: u64 = start
+    while i <= close {
+        if i == close || units[i] == U_COMMA {
+            let part: Vec<u32> = Vec.with_capacity<u32>(i - start)
+            for k in start..i { part.push(units[k]) }
+            alts.push(move part)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let rest_list = expand_braces_units(units[close + 1u64..units.len()])
+    let out: Vec<Vec<u32>> = []
+    for ai in 0..alts.len() {
+        let alt_v = alts[ai].view_of()
+        for ri in 0..rest_list.len() {
+            let rest_v = rest_list[ri].view_of()
+            let combined: Vec<u32> = Vec.with_capacity<u32>(open + alt_v.len() + rest_v.len())
+            for p in 0..open { combined.push(units[p]) }
+            for a in 0..alt_v.len() { combined.push(alt_v[a]) }
+            for r in 0..rest_v.len() { combined.push(rest_v[r]) }
+            out.push(move combined)
+        }
+    }
+    if out.len() == 0u64 {
+        let single: Vec<u32> = Vec.with_capacity<u32>(units.len())
+        for j in 0..units.len() { single.push(units[j]) }
+        out.push(move single)
+    }
+    out
+}
+
+priv fn parse_char_class(units: [u32], start: u64) -> Option<(CharClass, u64)> {
+    let n = units.len()
+    let i = start + 1u64
+    if i >= n { return .None }
+    let negate = false
+    if units[i] == U_BANG || units[i] == U_CARET {
+        negate = true
+        i += 1u64
+    }
+    let singles: Vec<u32> = []
+    let ranges: Vec<CharRange> = []
+    let first = true
+    while i < n {
+        let c = units[i]
+        if c == U_RBRACKET && !first {
+            return .Some((CharClass { negate, singles, ranges }, i))
+        }
+        first = false
+        if c == U_BSLASH && i + 1u64 < n {
+            i += 1u64
+            singles.push(units[i])
+            i += 1u64
+            continue
+        }
+        if i + 2u64 < n && units[i + 1u64] == U_DASH && units[i + 2u64] != U_RBRACKET {
+            ranges.push(CharRange { lo: c, hi: units[i + 2u64] })
+            i += 3u64
+            continue
+        }
+        singles.push(c)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn class_matches(cls: CharClass, ch: u32) -> bool {
+    let in_singles = for i in 0..cls.singles.len() {
+        if cls.singles[i] == ch { break true }
+    } else {
+        false
+    }
+    let matched = if in_singles {
+        true
+    } else {
+        for i in 0..cls.ranges.len() {
+            let r = cls.ranges[i]
+            if r.lo <= r.hi && ch >= r.lo && ch <= r.hi {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    if cls.negate { !matched } else { matched }
+}
+
+priv fn compile_glob_ops(units: [u32]) -> Vec<GlobOp> {
+    let ops: Vec<GlobOp> = []
+    let n = units.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = units[i]
+        if c == U_STAR {
+            if i + 1u64 < n && units[i + 1u64] == U_STAR {
+                while i + 1u64 < n && units[i + 1u64] == U_STAR {
+                    i += 1u64
+                }
+                if i + 1u64 < n && units[i + 1u64] == U_SLASH {
+                    ops.push(GlobOp.GlobstarSlash)
+                    i += 1u64
+                } else {
+                    ops.push(GlobOp.Globstar)
+                }
+            } else {
+                ops.push(GlobOp.Star)
+            }
+        } else if c == U_QMARK {
+            ops.push(GlobOp.Q)
+        } else if c == U_LBRACKET {
+            match parse_char_class(units, i) {
+                .Some((cls, end_idx)) => {
+                    ops.push(GlobOp.Cls { cls })
+                    i = end_idx
+                },
+                .None => ops.push(GlobOp.Lit { ch: U_LBRACKET }),
+            }
+        } else {
+            ops.push(GlobOp.Lit { ch: c })
+        }
+        i += 1u64
+    }
+    ops
+}
+
+priv fn add_eps(ops: [GlobOp], state: u64, accept: u64, mut set: Vec<u64>, mut seen: Vec<u32>, gen: u32) {
+    let stack: Vec<u64> = []
+    stack.push(state)
+    while stack.len() > 0u64 {
+        let s = stack.pop() catch { NotFound => break }
+        if seen[s] == gen { continue }
+        seen[s] = gen
+        set.push(s)
+        if s == accept || (s & 1u64) == 1u64 { continue }
+        match ops[s >> 1u64] {
+            GlobOp.Star | GlobOp.Globstar | GlobOp.GlobstarSlash => stack.push(s + 2u64),
+            _ => (),
+        }
+    }
+}
+
+priv fn match_glob_ops_units(ops: [GlobOp], text_units: [u32]) -> bool {
+    let accept = ops.len() * 2u64
+    let n_states = accept + 1u64
+    let seen: Vec<u32> = Vec.filled<u32>(n_states, 0u32)
+    let gen: u32 = 1u32
+    let cur: Vec<u64> = []
+    let next: Vec<u64> = []
+    add_eps(ops, 0u64, accept, mut cur, mut seen, gen)
+    let slash: u32 = U_SLASH
+
+    for ti in 0..text_units.len() {
+        let ch = text_units[ti]
+        gen += 1u32
+        next.clear()
+        for ci in 0..cur.len() {
+            let s = cur[ci]
+            if s == accept { continue }
+            if (s & 1u64) == 1u64 {
+                if ch == slash {
+                    add_eps(ops, s - 1u64, accept, mut next, mut seen, gen)
+                } else if seen[s] != gen {
+                    seen[s] = gen
+                    next.push(s)
+                }
+                continue
+            }
+            match ops[s >> 1u64] {
+                GlobOp.Globstar => add_eps(ops, s, accept, mut next, mut seen, gen),
+                GlobOp.GlobstarSlash => {
+                    if ch == slash {
+                        add_eps(ops, s, accept, mut next, mut seen, gen)
+                    } else if seen[s + 1u64] != gen {
+                        seen[s + 1u64] = gen
+                        next.push(s + 1u64)
+                    }
+                },
+                GlobOp.Star => {
+                    if ch != slash {
+                        add_eps(ops, s, accept, mut next, mut seen, gen)
+                    }
+                },
+                GlobOp.Q => {
+                    if ch != slash {
+                        add_eps(ops, s + 2u64, accept, mut next, mut seen, gen)
+                    }
+                },
+                GlobOp.Cls { cls } => {
+                    if ch != slash && class_matches(cls, ch) {
+                        add_eps(ops, s + 2u64, accept, mut next, mut seen, gen)
+                    }
+                },
+                GlobOp.Lit { ch: expected } => {
+                    if ch == expected {
+                        add_eps(ops, s + 2u64, accept, mut next, mut seen, gen)
+                    }
+                },
+            }
+        }
+        if next.len() == 0u64 { return false }
+        let tmp = move cur
+        cur = move next
+        next = move tmp
+    }
+    for ci in 0..cur.len() {
+        if cur[ci] == accept { return true }
+    }
+    false
+}
+
+pub fn glob_compile(pattern: [u8]) -> CompiledGlob {
+    let norm = replace_backslashes(pattern)
+    let units = decode_utf16_units(norm.view_of())
+    let expanded = expand_braces_units(units.view_of())
+    let alts: Vec<GlobAlt> = []
+    for i in 0..expanded.len() {
+        alts.push(GlobAlt { ops: compile_glob_ops(expanded[i].view_of()) })
+    }
+    CompiledGlob { alts }
+}
+
+pub fn glob_matches(g: CompiledGlob, text: [u8]) -> bool {
+    let units = decode_utf16_units(text)
+    for i in 0..g.alts.len() {
+        if match_glob_ops_units(g.alts[i].ops.view_of(), units.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn wildcard_compile(pattern: [u8], ignore_case: bool) -> CompiledWildcard {
+    let units = decode_utf16_units(pattern)
+    let ops: Vec<GlobOp> = Vec.with_capacity<GlobOp>(units.len())
+    let star: u32 = U_STAR
+    for i in 0..units.len() {
+        let u = if ignore_case { fold_case_unit(units[i]) } else { units[i] }
+        if u == star {
+            ops.push(GlobOp.Globstar)
+        } else {
+            ops.push(GlobOp.Lit { ch: u })
+        }
+    }
+    CompiledWildcard { ops, ignore_case }
+}
+
+pub fn wildcard_matches(w: CompiledWildcard, text: [u8]) -> bool {
+    let units = decode_utf16_units(text)
+    if w.ignore_case {
+        for i in 0..units.len() {
+            units[i] = fold_case_unit(units[i])
+        }
+    }
+    match_glob_ops_units(w.ops.view_of(), units.view_of())
+}

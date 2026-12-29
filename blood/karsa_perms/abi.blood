@@ -1,0 +1,876 @@
+namespace karsa_perms
+
+// ---------------------------------------------------------------------------
+// Binary wire codec for wasm32-unknown-unknown C-ABI
+// ---------------------------------------------------------------------------
+
+priv fn decode_utf8(b: [u8]) -> Option<str> {
+    match try std.bytes.to_str(b) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn read_u8(b: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= b.len() { return .None }
+    let v = b[pos]
+    pos = pos + 1u64
+    .Some(v)
+}
+
+priv fn read_bool(b: [u8], mut pos: u64) -> Option<bool> {
+    let .Some(v) = read_u8(b, mut pos) else { return .None }
+    .Some(v != 0u8)
+}
+
+priv fn read_u32(b: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > b.len() { return .None }
+    let v = std.bytes.load_u32_le(b, pos)
+    pos = pos + 4u64
+    .Some(v)
+}
+
+priv fn read_str(b: [u8], mut pos: u64) -> Option<str> {
+    let .Some(len32) = read_u32(b, mut pos) else { return .None }
+    let len = len32.to_u64()
+    if pos + len > b.len() { return .None }
+    let .Some(s) = decode_utf8(b[pos..(pos + len)]) else { return .None }
+    pos = pos + len
+    .Some(s)
+}
+
+priv fn read_opt_str(b: [u8], mut pos: u64) -> Option<Option<str>> {
+    let .Some(tag) = read_u8(b, mut pos) else { return .None }
+    if tag == 0u8 { return .Some(Option.None) }
+    if tag != 1u8 { return .None }
+    let .Some(s) = read_str(b, mut pos) else { return .None }
+    .Some(Option.Some(s))
+}
+
+priv fn read_strs(b: [u8], mut pos: u64) -> Option<Vec<str>> {
+    let .Some(cnt32) = read_u32(b, mut pos) else { return .None }
+    let cnt = cnt32.to_u64()
+    let out: Vec<str> = []
+    for _i in 0..cnt {
+        let .Some(s) = read_str(b, mut pos) else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn read_opt_strs(b: [u8], mut pos: u64) -> Option<Vec<Option<str>>> {
+    let .Some(cnt32) = read_u32(b, mut pos) else { return .None }
+    let cnt = cnt32.to_u64()
+    let out: Vec<Option<str>> = []
+    for _i in 0..cnt {
+        let .Some(s) = read_opt_str(b, mut pos) else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn read_platform(b: [u8], mut pos: u64) -> Option<Platform> {
+    let .Some(tag) = read_u8(b, mut pos) else { return .None }
+    if tag == 0u8 { return .Some(Platform.Posix) }
+    if tag == 1u8 { return .Some(Platform.Win32) }
+    .None
+}
+
+priv fn read_rule(b: [u8], mut pos: u64) -> Option<Rule> {
+    let .Some(action) = read_str(b, mut pos) else { return .None }
+    let .Some(resource) = read_str(b, mut pos) else { return .None }
+    let .Some(eff_tag) = read_u8(b, mut pos) else { return .None }
+    let effect = if eff_tag == 0u8 {
+        RuleEffect.Allow
+    } else if eff_tag == 1u8 {
+        RuleEffect.Deny
+    } else if eff_tag == 2u8 {
+        RuleEffect.Ask
+    } else {
+        return .None
+    }
+    .Some(Rule { action, resource, effect })
+}
+
+priv fn read_rules(b: [u8], mut pos: u64) -> Option<Vec<Rule>> {
+    let .Some(cnt32) = read_u32(b, mut pos) else { return .None }
+    let cnt = cnt32.to_u64()
+    let out: Vec<Rule> = []
+    for _i in 0..cnt {
+        let .Some(r) = read_rule(b, mut pos) else { return .None }
+        out.push(r)
+    }
+    .Some(out)
+}
+
+priv fn read_saved_rules(b: [u8], mut pos: u64) -> Option<Vec<SavedRule>> {
+    let .Some(cnt32) = read_u32(b, mut pos) else { return .None }
+    let cnt = cnt32.to_u64()
+    let out: Vec<SavedRule> = []
+    for _i in 0..cnt {
+        let .Some(tag) = read_u8(b, mut pos) else { return .None }
+        if tag == 0u8 {
+            let .Some(prefix) = read_str(b, mut pos) else { return .None }
+            out.push(SavedRule.BashPrefix { prefix })
+        } else if tag == 1u8 {
+            let .Some(tool) = read_str(b, mut pos) else { return .None }
+            out.push(SavedRule.Tool { tool })
+        } else if tag == 2u8 {
+            let .Some(tool) = read_str(b, mut pos) else { return .None }
+            let .Some(resource) = read_str(b, mut pos) else { return .None }
+            out.push(SavedRule.ToolResource { tool, resource })
+        } else if tag == 3u8 {
+            let .Some(tool) = read_str(b, mut pos) else { return .None }
+            let .Some(cwd) = read_str(b, mut pos) else { return .None }
+            out.push(SavedRule.ToolInCwd { tool, cwd })
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn read_policy_call(b: [u8], mut pos: u64) -> Option<PolicyCall> {
+    let .Some(name) = read_str(b, mut pos) else { return .None }
+    let .Some(action) = read_str(b, mut pos) else { return .None }
+    let .Some(resource) = read_str(b, mut pos) else { return .None }
+    let .Some(has_describe) = read_bool(b, mut pos) else { return .None }
+    let .Some(destructive) = read_bool(b, mut pos) else { return .None }
+    let .Some(is_guarded_skill) = read_bool(b, mut pos) else { return .None }
+    let .Some(has_delegate) = read_bool(b, mut pos) else { return .None }
+    let .Some(delegate_name) = read_str(b, mut pos) else { return .None }
+    let .Some(delegate_is_guarded_skill) = read_bool(b, mut pos) else { return .None }
+    let .Some(delegate_irreversible) = read_bool(b, mut pos) else { return .None }
+    let .Some(delegate_read_only) = read_bool(b, mut pos) else { return .None }
+    .Some(PolicyCall {
+        name,
+        action,
+        resource,
+        has_describe,
+        destructive,
+        is_guarded_skill,
+        has_delegate,
+        delegate_name,
+        delegate_is_guarded_skill,
+        delegate_irreversible,
+        delegate_read_only,
+    })
+}
+
+priv fn read_host_facts(b: [u8], mut pos: u64) -> Option<HostFacts> {
+    let .Some(real_cwd) = read_opt_str(b, mut pos) else { return .None }
+    let .Some(real_resource) = read_opt_str(b, mut pos) else { return .None }
+    let .Some(real_additional_cwds) = read_opt_strs(b, mut pos) else { return .None }
+    let .Some(realized_rule_patterns) = read_strs(b, mut pos) else { return .None }
+    let .Some(real_saved_cwds) = read_opt_strs(b, mut pos) else { return .None }
+    let .Some(guarded_bash_paths) = read_strs(b, mut pos) else { return .None }
+    let .Some(link_cnt32) = read_u32(b, mut pos) else { return .None }
+    let bash_links: Vec<HostLinkedWord> = []
+    for _i in 0..(link_cnt32.to_u64()) {
+        let .Some(word) = read_str(b, mut pos) else { return .None }
+        let .Some(source) = read_str(b, mut pos) else { return .None }
+        let .Some(target) = read_opt_str(b, mut pos) else { return .None }
+        bash_links.push(HostLinkedWord { word, source, target })
+    }
+    let .Some(op_cnt32) = read_u32(b, mut pos) else { return .None }
+    let bash_op_facts: Vec<OperandFact> = []
+    for _i in 0..(op_cnt32.to_u64()) {
+        let .Some(operand) = read_str(b, mut pos) else { return .None }
+        let .Some(real_target) = read_opt_str(b, mut pos) else { return .None }
+        let .Some(is_dir) = read_bool(b, mut pos) else { return .None }
+        bash_op_facts.push(OperandFact { operand, real_target, is_dir })
+    }
+    let .Some(candidate_allow_realized) = read_str(b, mut pos) else { return .None }
+    .Some(HostFacts {
+        real_cwd,
+        real_resource,
+        real_additional_cwds,
+        realized_rule_patterns,
+        real_saved_cwds,
+        guarded_bash_paths,
+        bash_links,
+        bash_op_facts,
+        candidate_allow_realized,
+    })
+}
+
+priv fn read_policy_config(b: [u8], mut pos: u64) -> Option<PolicyConfig> {
+    let .Some(cwd) = read_str(b, mut pos) else { return .None }
+    let .Some(additional_cwds) = read_strs(b, mut pos) else { return .None }
+    let .Some(platform) = read_platform(b, mut pos) else { return .None }
+    let .Some(rules) = read_rules(b, mut pos) else { return .None }
+    let .Some(allow) = read_strs(b, mut pos) else { return .None }
+    let .Some(allow_all) = read_bool(b, mut pos) else { return .None }
+    let .Some(saved) = read_saved_rules(b, mut pos) else { return .None }
+    let .Some(irreversible_tools) = read_strs(b, mut pos) else { return .None }
+    let .Some(default_allow_tools) = read_strs(b, mut pos) else { return .None }
+    let .Some(known_tools) = read_strs(b, mut pos) else { return .None }
+    let .Some(read_only_tools) = read_strs(b, mut pos) else { return .None }
+    let .Some(plan_mode) = read_bool(b, mut pos) else { return .None }
+    let .Some(pm_tag) = read_u8(b, mut pos) else { return .None }
+    let permission_mode: Option<PermissionMode> = if pm_tag == 0u8 {
+        .None
+    } else if pm_tag == 1u8 {
+        .Some(.Strict)
+    } else if pm_tag == 2u8 {
+        .Some(.Ask)
+    } else if pm_tag == 3u8 {
+        .Some(.AutoEdit)
+    } else if pm_tag == 4u8 {
+        .Some(.Auto)
+    } else {
+        return .None
+    }
+    let .Some(session_grants) = read_strs(b, mut pos) else { return .None }
+    let .Some(repo_config_touched) = read_bool(b, mut pos) else { return .None }
+    let .Some(repo_exec_config) = read_bool(b, mut pos) else { return .None }
+    let .Some(git_content_safe) = read_bool(b, mut pos) else { return .None }
+    let .Some(instruction_files) = read_strs(b, mut pos) else { return .None }
+    let .Some(has_cm) = read_bool(b, mut pos) else { return .None }
+    let custom_mode: Option<CustomMode> = if !has_cm {
+        .None
+    } else {
+        let .Some(has_groups) = read_bool(b, mut pos) else { return .None }
+        let groups: Option<Vec<str>> = if !has_groups {
+            .None
+        } else {
+            let .Some(g) = read_strs(b, mut pos) else { return .None }
+            .Some(g)
+        }
+        let .Some(has_globs) = read_bool(b, mut pos) else { return .None }
+        let edit_globs: Option<Vec<str>> = if !has_globs {
+            .None
+        } else {
+            let .Some(g) = read_strs(b, mut pos) else { return .None }
+            .Some(g)
+        }
+        .Some(CustomMode { groups, edit_globs })
+    }
+    .Some(PolicyConfig {
+        cwd,
+        additional_cwds,
+        platform,
+        rules,
+        allow,
+        allow_all,
+        saved,
+        irreversible_tools,
+        default_allow_tools,
+        known_tools,
+        read_only_tools,
+        plan_mode,
+        permission_mode,
+        session_grants,
+        repo_config_touched,
+        repo_exec_config,
+        git_content_safe,
+        instruction_files,
+        custom_mode,
+    })
+}
+
+priv fn write_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn write_opt_str(mut out: std.bytes.Bytes, o: Option<str>) {
+    match o {
+        .None => out.push_byte(0u8),
+        .Some(s) => {
+            out.push_byte(1u8)
+            write_str(mut out, s)
+        },
+    }
+}
+
+priv fn write_strs(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_u32_le(xs.len().to_u32())
+    for s in xs {
+        write_str(mut out, s)
+    }
+}
+
+priv fn write_opt_strs(mut out: std.bytes.Bytes, o: Option<Vec<str>>) {
+    match o {
+        .None => out.push_byte(0u8),
+        .Some(xs) => {
+            out.push_byte(1u8)
+            write_strs(mut out, xs)
+        },
+    }
+}
+
+priv fn write_rule(mut out: std.bytes.Bytes, r: Rule) {
+    write_str(mut out, r.action)
+    write_str(mut out, r.resource)
+    let eff: u8 = match r.effect {
+        RuleEffect.Allow => 0u8,
+        RuleEffect.Deny => 1u8,
+        RuleEffect.Ask => 2u8,
+    }
+    out.push_byte(eff)
+}
+
+priv fn write_verdict(mut out: std.bytes.Bytes, v: Verdict) {
+    match v {
+        Verdict.Allow { step } => {
+            out.push_byte(0u8)
+            let s: u8 = match step {
+                AllowStep.Explicit => 0u8,
+                AllowStep.Saved => 1u8,
+                AllowStep.Session => 2u8,
+                AllowStep.Builtin => 3u8,
+            }
+            out.push_byte(s)
+        },
+        Verdict.Deny { reason } => {
+            out.push_byte(1u8)
+            write_str(mut out, reason)
+        },
+        Verdict.Ask { by_rule, reason } => {
+            out.push_byte(2u8)
+            out.push_byte(if by_rule { 1u8 } else { 0u8 })
+            write_opt_str(mut out, reason)
+        },
+    }
+}
+
+priv fn step_code(step: DecidingStep) -> u8 {
+    match step {
+        DecidingStep.HardDeny => 0u8,
+        DecidingStep.ShellScan => 1u8,
+        DecidingStep.PlanMode => 2u8,
+        DecidingStep.ConfigRule => 3u8,
+        DecidingStep.AllowFlag => 4u8,
+        DecidingStep.Mode => 5u8,
+        DecidingStep.SavedRule => 6u8,
+        DecidingStep.SessionGrant => 7u8,
+        DecidingStep.BuiltIn => 8u8,
+        DecidingStep.DefaultTool => 9u8,
+        DecidingStep.Default => 10u8,
+    }
+}
+
+priv fn write_decision(mut out: std.bytes.Bytes, d: Decision) {
+    write_verdict(mut out, d.verdict)
+    out.push_byte(step_code(d.step))
+    match d.rule {
+        .None => out.push_byte(0u8),
+        .Some(r) => {
+            out.push_byte(1u8)
+            write_rule(mut out, r)
+        },
+    }
+}
+
+priv fn write_saved_rule(mut out: std.bytes.Bytes, r: SavedRule) {
+    match r {
+        SavedRule.BashPrefix { prefix } => {
+            out.push_byte(0u8)
+            write_str(mut out, prefix)
+        },
+        SavedRule.Tool { tool } => {
+            out.push_byte(1u8)
+            write_str(mut out, tool)
+        },
+        SavedRule.ToolResource { tool, resource } => {
+            out.push_byte(2u8)
+            write_str(mut out, tool)
+            write_str(mut out, resource)
+        },
+        SavedRule.ToolInCwd { tool, cwd } => {
+            out.push_byte(3u8)
+            write_str(mut out, tool)
+            write_str(mut out, cwd)
+        },
+    }
+}
+
+priv fn finish_out(b: std.bytes.Bytes, mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let n = b.len()
+    out_len = n.to_u32()
+    if n > out_bytes.len() { return 1i32 }
+    for i in 0..n {
+        out_bytes[i] = b.byte(i)
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Boolean / i32 @export entrypoints
+// ---------------------------------------------------------------------------
+
+@export("karsa_perms_is_compound")
+pub fn abi_is_compound(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if is_compound(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_is_read_only")
+pub fn abi_is_read_only(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if is_read_only_command(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_changes_no_file")
+pub fn abi_changes_no_file(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if changes_no_file(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_git_prints_content")
+pub fn abi_git_prints_content(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if git_prints_content(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_may_print_git_content")
+pub fn abi_may_print_git_content(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if may_print_git_content(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_redirects_git")
+pub fn abi_redirects_git(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if redirects_git(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_runs_git")
+pub fn abi_runs_git(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if runs_git(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_clears_estop")
+pub fn abi_clears_estop(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if clears_estop(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_mentions_secret_path")
+pub fn abi_mentions_secret_path(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if mentions_secret_path(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_has_scan_findings")
+pub fn abi_has_scan_findings(cmd: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    if has_scan_findings(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_is_secret_path")
+pub fn abi_is_secret_path(path: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(path) else { return -1i32 }
+    if is_secret_path(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_is_protected")
+pub fn abi_is_protected(path: [u8]) -> i32 {
+    let .Some(s) = decode_utf8(path) else { return -1i32 }
+    if is_protected(s) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_command_has_prefix")
+pub fn abi_command_has_prefix(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(cmd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(prefix) = read_str(in_bytes, mut pos) else { return -1i32 }
+    if command_has_prefix(cmd, prefix) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_glob_match")
+pub fn abi_glob_match(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(pat) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(txt) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(ignore_case) = read_bool(in_bytes, mut pos) else { return -1i32 }
+    if glob_match(pat, txt, ignore_case) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_compile_glob_match")
+pub fn abi_compile_glob_match(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(pat) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(txt) = read_str(in_bytes, mut pos) else { return -1i32 }
+    if compile_glob_match(pat, txt) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_is_agent_config_path")
+pub fn abi_is_agent_config_path(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(p) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(names) = read_strs(in_bytes, mut pos) else { return -1i32 }
+    if is_agent_config_path(p, names) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_names_protected")
+pub fn abi_names_protected(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(file) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(cwd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    if names_protected(file, cwd, platform) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_names_agent_config")
+pub fn abi_names_agent_config(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(file) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(cwd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    let .Some(names) = read_strs(in_bytes, mut pos) else { return -1i32 }
+    if names_agent_config(file, cwd, platform, names) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_is_protected_target_resolved")
+pub fn abi_is_protected_target_resolved(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(res) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(cwd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    let .Some(rb) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(rf) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    if target_matches_resolved(res, cwd, platform, rb, rf, false, []) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_is_agent_config_target_resolved")
+pub fn abi_is_agent_config_target_resolved(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(res) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(cwd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    let .Some(rb) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(rf) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(names) = read_strs(in_bytes, mut pos) else { return -1i32 }
+    if target_matches_resolved(res, cwd, platform, rb, rf, true, names) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_is_resolved_inside_cwd")
+pub fn abi_is_resolved_inside_cwd(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(base) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(full) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    if is_resolved_inside_cwd(base, full, platform) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_rule_matches_broad")
+pub fn abi_rule_matches_broad(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(rule) = read_rule(in_bytes, mut pos) else { return -1i32 }
+    let .Some(rpat) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(action) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(resource) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(cwd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    let .Some(real_res) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(tool_name) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    if rule_matches_broad_pure(rule, rpat, action, resource, cwd, platform, real_res, tool_name) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_rule_matches_allow")
+pub fn abi_rule_matches_allow(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(rule) = read_rule(in_bytes, mut pos) else { return -1i32 }
+    let .Some(rpat) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(action) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(resource) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(cwd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    let .Some(real_res) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(tool_name) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    if rule_matches_allow_pure(rule, rpat, action, resource, cwd, platform, real_res, tool_name) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_policy_session_grant_applies")
+pub fn abi_policy_session_grant_applies(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(call) = read_policy_call(in_bytes, mut pos) else { return -1i32 }
+    let .Some(ctx) = read_policy_config(in_bytes, mut pos) else { return -1i32 }
+    let .Some(host) = read_host_facts(in_bytes, mut pos) else { return -1i32 }
+    if session_grant_applies_pure(call, ctx.irreversible_tools, ctx, host) { 1i32 } else { 0i32 }
+}
+
+@export("karsa_perms_policy_guarded_write")
+pub fn abi_policy_guarded_write(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(call) = read_policy_call(in_bytes, mut pos) else { return -1i32 }
+    let .Some(ctx) = read_policy_config(in_bytes, mut pos) else { return -1i32 }
+    let .Some(host) = read_host_facts(in_bytes, mut pos) else { return -1i32 }
+    match guarded_write_pure(call, ctx, host) {
+        .None => 0i32,
+        .Some(.Protected) => 1i32,
+        .Some(.AgentConfig) => 2i32,
+    }
+}
+
+@export("karsa_perms_policy_touches_repo_config")
+pub fn abi_policy_touches_repo_config(in_bytes: [u8]) -> i32 {
+    let pos = 0u64
+    let .Some(call) = read_policy_call(in_bytes, mut pos) else { return -1i32 }
+    let .Some(cwd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    let .Some(host) = read_host_facts(in_bytes, mut pos) else { return -1i32 }
+    if touches_repo_config_pure(call, cwd, platform, host) { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Buffer-returning @export entrypoints
+// ---------------------------------------------------------------------------
+
+@export("karsa_perms_command_base")
+pub fn abi_command_base(word: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(word) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_str(mut out, command_base(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_unwrap_command")
+pub fn abi_unwrap_command(in_bytes: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let pos = 0u64
+    let .Some(words) = read_strs(in_bytes, mut pos) else { return -1i32 }
+    let u = unwrap_command(words)
+    let out = std.bytes.Bytes.new()
+    write_strs(mut out, u.words)
+    write_strs(mut out, u.wrappers)
+    write_strs(mut out, u.payloads)
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_tokenize")
+pub fn abi_tokenize(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_opt_strs(mut out, tokenize(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_extract_prefix")
+pub fn abi_extract_prefix(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_opt_strs(mut out, extract_prefix(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_read_only_operands")
+pub fn abi_read_only_operands(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_opt_strs(mut out, read_only_operands(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_listed_operands")
+pub fn abi_listed_operands(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_opt_strs(mut out, listed_operands(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_writing_text")
+pub fn abi_writing_text(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_str(mut out, writing_text(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_split_segments")
+pub fn abi_split_segments(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_strs(mut out, split_segments(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_folder_moves")
+pub fn abi_folder_moves(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let moves = folder_moves(s)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(moves.len().to_u32())
+    for m in moves {
+        out.push_byte(if m.cd { 1u8 } else { 0u8 })
+        write_opt_strs(mut out, m.to)
+    }
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_file_words")
+pub fn abi_file_words(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_strs(mut out, file_words(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_command_variants")
+pub fn abi_command_variants(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_strs(mut out, command_variants(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_command_words")
+pub fn abi_command_words(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_strs(mut out, command_words(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_hard_deny")
+pub fn abi_hard_deny(cmd: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_opt_str(mut out, hard_deny(s))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_scan_bash")
+pub fn abi_scan_bash(cmd: [u8], depth: u32, mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let .Some(s) = decode_utf8(cmd) else { return -1i32 }
+    let findings = scan_bash(s, depth.to_u64())
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(findings.len().to_u32())
+    for f in findings {
+        write_str(mut out, f.rule)
+        out.push_byte(match f.severity { ShellSeverity.Block => 0u8, ShellSeverity.Warn => 1u8 })
+        write_str(mut out, f.detail)
+    }
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_guarded_names")
+pub fn abi_guarded_names(in_bytes: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let pos = 0u64
+    let .Some(names) = read_strs(in_bytes, mut pos) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_strs(mut out, guarded_names(names))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_normalize_path")
+pub fn abi_normalize_path(in_bytes: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let pos = 0u64
+    let .Some(target) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(cwd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    write_str(mut out, normalize_path(target, cwd, platform))
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_resolve_config_rules")
+pub fn abi_resolve_config_rules(in_bytes: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let pos = 0u64
+    let .Some(rules) = read_rules(in_bytes, mut pos) else { return -1i32 }
+    let .Some(real_res) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(rpats) = read_strs(in_bytes, mut pos) else { return -1i32 }
+    let .Some(action) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(resource) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(cwd) = read_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(platform) = read_platform(in_bytes, mut pos) else { return -1i32 }
+    let .Some(exact_action) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    let .Some(tool_name) = read_opt_str(in_bytes, mut pos) else { return -1i32 }
+    let host = RuleHostPaths { real_resource: real_res, realized_patterns: rpats }
+    let out = std.bytes.Bytes.new()
+    match resolve_config_rules_pure(rules, host, action, resource, cwd, platform, exact_action, tool_name) {
+        .None => out.push_byte(0u8),
+        .Some(cv) => {
+            out.push_byte(1u8)
+            let eff: u8 = match cv.effect {
+                RuleEffect.Allow => 0u8,
+                RuleEffect.Deny => 1u8,
+                RuleEffect.Ask => 2u8,
+            }
+            out.push_byte(eff)
+            write_rule(mut out, cv.rule)
+        },
+    }
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_policy_decide")
+pub fn abi_policy_decide(in_bytes: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let pos = 0u64
+    let .Some(call) = read_policy_call(in_bytes, mut pos) else { return -1i32 }
+    let .Some(ctx) = read_policy_config(in_bytes, mut pos) else { return -1i32 }
+    let .Some(host) = read_host_facts(in_bytes, mut pos) else { return -1i32 }
+    let dec = decide_pure(call, ctx, host)
+    let out = std.bytes.Bytes.new()
+    write_decision(mut out, dec)
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_policy_evaluate_targets")
+pub fn abi_policy_evaluate_targets(in_bytes: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let pos = 0u64
+    let .Some(t_cnt32) = read_u32(in_bytes, mut pos) else { return -1i32 }
+    let targets: Vec<PolicyCall> = []
+    for _i in 0..(t_cnt32.to_u64()) {
+        let .Some(c) = read_policy_call(in_bytes, mut pos) else { return -1i32 }
+        targets.push(c)
+    }
+    let .Some(ctx) = read_policy_config(in_bytes, mut pos) else { return -1i32 }
+    let .Some(h_cnt32) = read_u32(in_bytes, mut pos) else { return -1i32 }
+    let hosts: Vec<HostFacts> = []
+    for _i in 0..(h_cnt32.to_u64()) {
+        let .Some(h) = read_host_facts(in_bytes, mut pos) else { return -1i32 }
+        hosts.push(h)
+    }
+    let v = evaluate_targets_pure(targets, ctx, hosts)
+    let out = std.bytes.Bytes.new()
+    write_verdict(mut out, v)
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_policy_explain")
+pub fn abi_policy_explain(in_bytes: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let pos = 0u64
+    let .Some(call) = read_policy_call(in_bytes, mut pos) else { return -1i32 }
+    let .Some(t_cnt32) = read_u32(in_bytes, mut pos) else { return -1i32 }
+    let targets: Vec<PolicyCall> = []
+    for _i in 0..(t_cnt32.to_u64()) {
+        let .Some(c) = read_policy_call(in_bytes, mut pos) else { return -1i32 }
+        targets.push(c)
+    }
+    let .Some(ctx) = read_policy_config(in_bytes, mut pos) else { return -1i32 }
+    let .Some(host) = read_host_facts(in_bytes, mut pos) else { return -1i32 }
+    let .Some(h_cnt32) = read_u32(in_bytes, mut pos) else { return -1i32 }
+    let thosts: Vec<HostFacts> = []
+    for _i in 0..(h_cnt32.to_u64()) {
+        let .Some(h) = read_host_facts(in_bytes, mut pos) else { return -1i32 }
+        thosts.push(h)
+    }
+    let exp = explain_pure(call, targets, ctx, host, thosts)
+    let out = std.bytes.Bytes.new()
+    write_decision(mut out, exp.decision)
+    write_opt_str(mut out, exp.allow_with)
+    finish_out(out, mut out_bytes, mut out_len)
+}
+
+@export("karsa_perms_policy_saved_rule")
+pub fn abi_policy_saved_rule(in_bytes: [u8], mut out_bytes: [u8], mut out_len: u32) -> i32 {
+    let pos = 0u64
+    let .Some(call) = read_policy_call(in_bytes, mut pos) else { return -1i32 }
+    let .Some(ctx) = read_policy_config(in_bytes, mut pos) else { return -1i32 }
+    let .Some(host) = read_host_facts(in_bytes, mut pos) else { return -1i32 }
+    let out = std.bytes.Bytes.new()
+    match saved_rule_for_pure(call, ctx, host) {
+        .None => out.push_byte(0u8),
+        .Some(sr) => {
+            out.push_byte(1u8)
+            write_saved_rule(mut out, sr)
+        },
+    }
+    finish_out(out, mut out_bytes, mut out_len)
+}

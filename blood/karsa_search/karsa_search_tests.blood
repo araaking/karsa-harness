@@ -1,0 +1,201 @@
+namespace karsa_search
+
+test "glob_compile basic, globstar, braces, char classes, and pathological stars" {
+    let g_ts = glob_compile(b"**/*.ts")
+    assert glob_matches(g_ts, b"a.ts")
+    assert glob_matches(g_ts, b"src/a.ts")
+    assert glob_matches(g_ts, b"src/sub/b.ts")
+    assert !glob_matches(g_ts, b"src/a.md")
+
+    let g_bar = glob_compile(b"**/bar.ts")
+    assert glob_matches(g_bar, b"bar.ts")
+    assert glob_matches(g_bar, b"src/bar.ts")
+    assert !glob_matches(g_bar, b"src/xbar.ts")
+
+    let g_brace = glob_compile(b"*.{md,ts}")
+    assert glob_matches(g_brace, b"a.ts")
+    assert glob_matches(g_brace, b"b.md")
+    assert !glob_matches(g_brace, b"c.env")
+
+    // Reversed range [z-a] and unclosed [ must not error
+    let g_rev = glob_compile(b"[z-a].txt")
+    assert !glob_matches(g_rev, b"m.txt")
+    let g_open = glob_compile(b"[abc")
+    assert glob_matches(g_open, b"[abc")
+
+    // Negated class and escaped literal
+    let g_neg = glob_compile(b"[!a]*.txt")
+    assert glob_matches(g_neg, b"b1.txt")
+    assert !glob_matches(g_neg, b"a1.txt")
+    assert !glob_matches(g_neg, b"/1.txt")
+
+    // Backslash normalization in compileGlob
+    let g_bs = glob_compile(b"src\\**\\*.ts")
+    assert glob_matches(g_bs, b"src/sub/a.ts")
+}
+
+test "wildcard_compile matches JS RegExp ignoreCase semantics and avoids blowup" {
+    let w_ci = wildcard_compile(std.bytes.of_str("Ünïcode*"), true)
+    assert wildcard_matches(w_ci, std.bytes.of_str("ünïCODE!"))
+
+    // Kelvin sign U+212A stays unmatched against K*
+    let w_k = wildcard_compile(b"K*", true)
+    assert wildcard_matches(w_k, b"kelvin")
+    assert !wildcard_matches(w_k, std.bytes.of_str("\u{212A}elvin"))
+
+    // Backslash is literal in compileWildcard
+    let w_win = wildcard_compile(b"C:\\Users\\*", true)
+    assert wildcard_matches(w_win, b"c:\\users\\me")
+
+    // Linear-time safety on many stars
+    let evil_hay: Vec<u8> = Vec.filled<u8>(10000u64, 'a')
+    evil_hay.push('!')
+    let w_evil = wildcard_compile(b"*a*a*a*a*b", false)
+    assert !wildcard_matches(w_evil, evil_hay.view_of())
+}
+
+test "gitignore_parse handles comments, blanks, negations, anchored, dirOnly" {
+    let rules = gitignore_parse(b"# c\n\n!keep\n  dist/  \r\n/build\na/b\n//\n")
+    assert rules.len() == 3u64
+    assert rules[0].line == "dist/"
+    assert rules[0].pattern == "dist"
+    assert !rules[0].anchored
+    assert rules[0].dir_only
+
+    assert rules[1].line == "/build"
+    assert rules[1].pattern == "build"
+    assert rules[1].anchored
+    assert !rules[1].dir_only
+
+    assert rules[2].line == "a/b"
+    assert rules[2].pattern == "a/b"
+    assert !rules[2].anchored
+    assert !rules[2].dir_only
+}
+
+test "extract_outline_bytes parses TS/JS, Python, Go, Rust with after_line and max_symbols" {
+    let ts = b"export class A {}\nexport default abstract class B {}\ninterface C {}\nexport type D = number\nexport type NoEq\nenum E {}\nexport default async function* gen() {}\nexport const X = 1\nexport let Y = 2\n"
+    let syms = extract_outline_bytes(.TsJs, ts, 40u64, 0u64)
+    assert syms.len() == 8u64
+    assert syms[0].kind is .Class && syms[0].name == "A" && syms[0].line == 1u64
+    assert syms[1].kind is .Class && syms[1].name == "B" && syms[1].line == 2u64
+    assert syms[2].kind is .Interface && syms[2].name == "C" && syms[2].line == 3u64
+    assert syms[3].kind is .Type && syms[3].name == "D" && syms[3].line == 4u64
+    assert syms[4].kind is .Enum && syms[4].name == "E" && syms[4].line == 6u64
+    assert syms[5].kind is .Fn && syms[5].name == "gen" && syms[5].line == 7u64
+    assert syms[6].kind is .Const && syms[6].name == "X" && syms[6].line == 8u64
+    assert syms[7].kind is .Const && syms[7].name == "Y" && syms[7].line == 9u64
+
+    let tail = extract_outline_bytes(.TsJs, ts, 2u64, 5u64)
+    assert tail.len() == 2u64
+    assert tail[0].name == "E" && tail[0].line == 6u64
+    assert tail[1].name == "gen" && tail[1].line == 7u64
+
+    let py = b"class PyCls:\n    async def run():\n        pass\n"
+    let py_s = extract_outline_bytes(.Python, py, 40u64, 0u64)
+    assert py_s.len() == 2u64
+    assert py_s[0].kind is .Class && py_s[0].name == "PyCls"
+    assert py_s[1].kind is .Def && py_s[1].name == "run"
+
+    let go = b"type Config struct {}\nfunc (s *Srv) Serve() {}\nfunc () invalid() {}\n  func indented() {}\n"
+    let go_s = extract_outline_bytes(.Go, go, 40u64, 0u64)
+    assert go_s.len() == 2u64
+    assert go_s[0].kind is .Type && go_s[0].name == "Config"
+    assert go_s[1].kind is .Fn && go_s[1].name == "Serve"
+
+    let rs = b"pub(crate) struct Item {}\npub enum Kind {}\npub trait Show {}\nimpl<T> Vec<T> {}\npub async fn go() {}\n"
+    let rs_s = extract_outline_bytes(.Rust, rs, 40u64, 0u64)
+    assert rs_s.len() == 5u64
+    assert rs_s[0].kind is .Struct && rs_s[0].name == "Item"
+    assert rs_s[1].kind is .Enum && rs_s[1].name == "Kind"
+    assert rs_s[2].kind is .Trait && rs_s[2].name == "Show"
+    assert rs_s[3].kind is .Impl && rs_s[3].name == "Vec<T>"
+    assert rs_s[4].kind is .Fn && rs_s[4].name == "go"
+}
+
+test "grep literal and regex: CRLF $, multiline, UTF-16 columns, and linear-time ReDoS immunity" {
+    // UTF-16 column offset: 🚀 is 4 UTF-8 bytes / 2 UTF-16 units
+    let hay_u = std.bytes.of_str("🚀 NEEDLE\n")
+    let .Some(lit_hits) = grep_literal_bytes(hay_u, b"NEEDLE", true) else { assert false; return }
+    assert lit_hits.len() == 1u64
+    assert lit_hits[0].line == 0u32 && lit_hits[0].col_utf16 == 3u32
+
+    // Single-line regex CRLF $
+    let .Some(cr1) = compile_js_parity_regex(b"needle$", RegexCompileOpts { case_sensitive: true, multiline: false }) else { assert false; return }
+    let .Some(h1) = grep_regex_bytes(cr1, b"alpha needle\r\n") else { assert false; return }
+    assert h1.len() == 1u64 && h1[0].line == 0u32 && h1[0].col_utf16 == 6u32
+
+    // Multiline regex CRLF $ and multi-line span + alternation anchors
+    let .Some(cr2) = compile_js_parity_regex(b"alpha$", RegexCompileOpts { case_sensitive: true, multiline: true }) else { assert false; return }
+    let .Some(h2) = grep_regex_bytes(cr2, b"alpha\r\nbeta\r\n") else { assert false; return }
+    assert h2.len() == 1u64 && h2[0].line == 0u32 && h2[0].col_utf16 == 0u32
+
+    let .Some(cr3) = compile_js_parity_regex(b"function \\w\\([^)]*\\)", RegexCompileOpts { case_sensitive: true, multiline: true }) else { assert false; return }
+    let .Some(h3) = grep_regex_bytes(cr3, b"x\nfunction f(\n  a,\n) {}\ny\nfunction g(\n) {}\n") else { assert false; return }
+    assert h3.len() == 2u64
+    assert h3[0].line == 1u32 && h3[0].col_utf16 == 0u32
+    assert h3[1].line == 5u32 && h3[1].col_utf16 == 0u32
+
+    let .Some(cr_alt) = compile_js_parity_regex(b"^a|b$", RegexCompileOpts { case_sensitive: true, multiline: true }) else { assert false; return }
+    let .Some(h_alt) = grep_regex_bytes(cr_alt, b"xx\na\nxxb\n") else { assert false; return }
+    assert h_alt.len() == 2u64 && h_alt[0].line == 1u32 && h_alt[1].line == 2u32
+
+    // Empty file has 0 lines
+    let .Some(cr_empty) = compile_js_parity_regex(b"^", RegexCompileOpts { case_sensitive: true, multiline: true }) else { assert false; return }
+    let .Some(h_empty) = grep_regex_bytes(cr_empty, b"") else { assert false; return }
+    assert h_empty.len() == 0u64
+
+    // Zero-width multiline matches must strictly advance (no infinite loop)
+    let .Some(cr_lazy) = compile_js_parity_regex(b"a*?", RegexCompileOpts { case_sensitive: true, multiline: true }) else { assert false; return }
+    let .Some(h_lazy) = grep_regex_bytes(cr_lazy, b"xxa\nb") else { assert false; return }
+    assert h_lazy.len() == 2u64 && h_lazy[0].line == 0u32 && h_lazy[0].col_utf16 == 0u32 && h_lazy[1].line == 1u32 && h_lazy[1].col_utf16 == 0u32
+
+    let .Some(cr_xstar) = compile_js_parity_regex(b"x*", RegexCompileOpts { case_sensitive: true, multiline: true }) else { assert false; return }
+    let .Some(h_xstar) = grep_regex_bytes(cr_xstar, b"xxa\nb") else { assert false; return }
+    assert h_xstar.len() == 2u64 && h_xstar[0].line == 0u32 && h_xstar[1].line == 1u32
+
+    let .Some(cr_blank) = compile_js_parity_regex(b"^$", RegexCompileOpts { case_sensitive: true, multiline: true }) else { assert false; return }
+    let .Some(h_blank) = grep_regex_bytes(cr_blank, b"a\n\nb\n") else { assert false; return }
+    assert h_blank.len() == 1u64 && h_blank[0].line == 1u32 && h_blank[0].col_utf16 == 0u32
+
+    let .Some(cr_caret) = compile_js_parity_regex(b"^", RegexCompileOpts { case_sensitive: true, multiline: true }) else { assert false; return }
+    let .Some(h_caret) = grep_regex_bytes(cr_caret, b"a\nb\n") else { assert false; return }
+    assert h_caret.len() == 2u64 && h_caret[0].line == 0u32 && h_caret[1].line == 1u32
+
+    // Zero-width match on multibyte UTF-8 advances past the full scalar
+    let .Some(h_utf8_empty) = grep_regex_bytes(cr_lazy, std.bytes.of_str("🚀a\né")) else { assert false; return }
+    assert h_utf8_empty.len() == 2u64 && h_utf8_empty[0].line == 0u32 && h_utf8_empty[1].line == 1u32
+
+    // Lookahead and Rust-regex bracket set ops / nested classes fall back cleanly (.None)
+    assert compile_js_parity_regex(b"M(?=ARK)", RegexCompileOpts { case_sensitive: true, multiline: false }) is .None
+    assert compile_js_parity_regex(b"[a&&b]", RegexCompileOpts { case_sensitive: true, multiline: false }) is .None
+    assert compile_js_parity_regex(b"[[a]]", RegexCompileOpts { case_sensitive: true, multiline: false }) is .None
+    assert compile_js_parity_regex(b"[a~~b]", RegexCompileOpts { case_sensitive: true, multiline: false }) is .None
+    assert compile_js_parity_regex(b"[a--b]", RegexCompileOpts { case_sensitive: true, multiline: false }) is .None
+
+    // Pathological patterns finish safely in linear time
+    let .Some(cr_redos) = compile_js_parity_regex(b"(a+)+$", RegexCompileOpts { case_sensitive: true, multiline: false }) else { assert false; return }
+    let evil: Vec<u8> = Vec.filled<u8>(600u64, 'a')
+    evil.push('!')
+    let .Some(h_redos) = grep_regex_bytes(cr_redos, evil.view_of()) else { assert false; return }
+    assert h_redos.len() == 0u64
+
+    // Binary probe
+    assert looks_binary_bytes(b"hello\x00world")
+    assert !looks_binary_bytes(b"hello world")
+}
+
+test "property: glob wildcard linear-time and outline/gitignore never panic on arbitrary inputs" {
+    verify.property(verify.TrialOptions { seed: 42u64, trials: 120u64 }) { mut t =>
+        let p = t.bytes(24u64)
+        let s = t.bytes(64u64)
+        let g = glob_compile(p.view_of())
+        let _m1 = glob_matches(g, s.view_of())
+        let w = wildcard_compile(p.view_of(), t.bool())
+        let _m2 = wildcard_matches(w, s.view_of())
+        let _gi = gitignore_parse(s.view_of())
+        let _o1 = extract_outline_bytes(.TsJs, s.view_of(), 40u64, 0u64)
+        let _o2 = extract_outline_bytes(.Rust, s.view_of(), 40u64, 0u64)
+        true
+    }
+}

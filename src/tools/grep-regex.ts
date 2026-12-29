@@ -1,7 +1,10 @@
-// Runs grep's regular expression where it can be stopped (see grep-regex-child.ts): the event loop
-// stays free, and an abort or a used-up time budget kills the search.
+// Runs grep's regular expression: prefers Blood's linear-time `pkg/regex` in WASM (zero ReDoS,
+// no child process needed), and falls back to an isolated child process (`grep-regex-child.ts`) for
+// JS-only regex features (lookarounds, backreferences) or when WASM is unavailable so the event loop
+// stays free and an abort or used-up time budget kills the search.
 
 import { join } from "node:path";
+import { compileWasmRegex, type WasmCompiledRegex } from "../shared/search-wasm";
 
 const CHILD = join(import.meta.dir, "grep-regex-child.ts");
 // As the launcher does: Bun must not read the `.env` or `bunfig.toml` of any folder.
@@ -21,6 +24,8 @@ export interface RegexSearch {
    * are searched as one text and a hit is the line where a match starts. Once stopped it stays stopped.
    */
   match(lines: string[], multiline?: boolean): Promise<LineHit[] | RegexStop>;
+  /** Matches raw UTF-8 file bytes directly when Blood linear-time regex handles the pattern. */
+  matchBytes?(buf: Uint8Array, multiline?: boolean): Promise<LineHit[] | RegexStop> | undefined;
   close(): void;
 }
 
@@ -32,51 +37,124 @@ interface Reply {
 
 /** `budgetMs` covers the matching of all calls together, not the reading or passing of the files. */
 export function startRegexSearch(source: string, flags: string, budgetMs: number, signal?: AbortSignal): RegexSearch {
+  const caseSensitive = !flags.includes("i");
+  let wasmSingle: WasmCompiledRegex | undefined | "unsupported";
+  let wasmMulti: WasmCompiledRegex | undefined | "unsupported";
+
+  let child: Bun.Subprocess<"ignore", "ignore", "ignore"> | undefined;
   let answer: ((reply: Reply | RegexStop) => void) | undefined;
   let stopped: RegexStop | undefined;
   let spent = 0;
-  const child = Bun.spawn(
-    [process.execPath, "--no-env-file", `--config=${NO_CONFIG}`, "run", CHILD, String(process.pid)],
-    {
-      cwd: import.meta.dir,
-      env: {},
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-      ipc: (reply) => answer?.(reply as Reply),
-    },
-  );
+
   const stop = (why: RegexStop): void => {
     stopped ??= why;
-    child.kill("SIGKILL");
+    child?.kill("SIGKILL");
     answer?.(stopped);
   };
   const onAbort = (): void => stop("cancelled");
   signal?.addEventListener("abort", onAbort, { once: true });
-  void child.exited.then(() => stop("failed"));
+
+  const ensureChild = (): Bun.Subprocess<"ignore", "ignore", "ignore"> => {
+    if (child) return child;
+    const spawned = Bun.spawn(
+      [process.execPath, "--no-env-file", `--config=${NO_CONFIG}`, "run", CHILD, String(process.pid)],
+      {
+        cwd: import.meta.dir,
+        env: {},
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+        ipc: (reply) => answer?.(reply as Reply),
+      },
+    );
+    child = spawned;
+    void spawned.exited.then(() => stop("failed"));
+    return spawned;
+  };
+
+  const getWasm = (multiline: boolean): WasmCompiledRegex | undefined => {
+    if (multiline) {
+      if (wasmMulti === "unsupported") return undefined;
+      if (wasmMulti === undefined) {
+        wasmMulti = compileWasmRegex(source, caseSensitive, true) ?? "unsupported";
+      }
+      return wasmMulti === "unsupported" ? undefined : wasmMulti;
+    }
+    if (wasmSingle === "unsupported") return undefined;
+    if (wasmSingle === undefined) {
+      wasmSingle = compileWasmRegex(source, caseSensitive, false) ?? "unsupported";
+    }
+    return wasmSingle === "unsupported" ? undefined : wasmSingle;
+  };
+
+  const matchInChild = (lines: string[], multiline: boolean): Promise<LineHit[] | RegexStop> => {
+    if (signal?.aborted) stop("cancelled");
+    if (stopped !== undefined) return Promise.resolve(stopped);
+    const proc = ensureChild();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => stop("budget"), Math.max(0, budgetMs - spent));
+      answer = (reply) => {
+        answer = undefined;
+        clearTimeout(timer);
+        if (typeof reply === "string") return resolve(reply);
+        spent += reply.ms;
+        resolve(reply.hits.map((line, i) => ({ line, column: () => reply.columns[i] ?? 0 })));
+      };
+      try {
+        proc.send({ source, flags, text: lines.join("\n"), multiline });
+      } catch {
+        stop("failed");
+      }
+    });
+  };
+
+  const runWasmBytes = (bytes: Uint8Array, multiline: boolean): LineHit[] | RegexStop | undefined => {
+    if (signal?.aborted) {
+      stop("cancelled");
+      return "cancelled";
+    }
+    if (stopped !== undefined) return stopped;
+    if (spent >= budgetMs) {
+      stopped = "budget";
+      return "budget";
+    }
+    const compiled = getWasm(multiline);
+    if (!compiled) return undefined;
+    const t0 = performance.now();
+    const hits = compiled.matchBytes(bytes);
+    spent += performance.now() - t0;
+    if (hits === undefined) return undefined;
+    if (signal?.aborted) {
+      stop("cancelled");
+      return "cancelled";
+    }
+    if (spent > budgetMs) {
+      stopped = "budget";
+      return "budget";
+    }
+    return hits;
+  };
+
   return {
     match(lines, multiline = false) {
       if (signal?.aborted) stop("cancelled");
       if (stopped !== undefined) return Promise.resolve(stopped);
-      return new Promise((resolve) => {
-        const timer = setTimeout(() => stop("budget"), budgetMs - spent);
-        answer = (reply) => {
-          answer = undefined;
-          clearTimeout(timer);
-          if (typeof reply === "string") return resolve(reply);
-          spent += reply.ms;
-          resolve(reply.hits.map((line, i) => ({ line, column: () => reply.columns[i] ?? 0 })));
-        };
-        try {
-          child.send({ source, flags, text: lines.join("\n"), multiline });
-        } catch {
-          stop("failed");
-        }
-      });
+      if (lines.length === 0) return Promise.resolve([]);
+      const raw = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+      const fast = runWasmBytes(raw, multiline);
+      if (fast !== undefined) return Promise.resolve(fast);
+      return matchInChild(lines, multiline);
+    },
+    matchBytes(buf, multiline = false) {
+      const fast = runWasmBytes(buf, multiline);
+      if (fast !== undefined) return Promise.resolve(fast);
+      return undefined;
     },
     close() {
       signal?.removeEventListener("abort", onAbort);
-      child.kill("SIGKILL");
+      if (wasmSingle !== undefined && wasmSingle !== "unsupported") wasmSingle.close();
+      if (wasmMulti !== undefined && wasmMulti !== "unsupported") wasmMulti.close();
+      child?.kill("SIGKILL");
     },
   };
 }

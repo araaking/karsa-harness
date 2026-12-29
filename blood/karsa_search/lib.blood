@@ -1,0 +1,280 @@
+namespace karsa_search
+
+priv struct GlobSlot {
+    pub gen: u32,
+    pub item: Option<CompiledGlob>,
+}
+
+priv struct WildcardSlot {
+    pub gen: u32,
+    pub item: Option<CompiledWildcard>,
+}
+
+priv struct RegexSlot {
+    pub gen: u32,
+    pub item: Option<CompiledRegex>,
+}
+
+pub struct SearchStore {
+    pub globs: Vec<GlobSlot>,
+    pub free_globs: Vec<u64>,
+    pub wildcards: Vec<WildcardSlot>,
+    pub free_wildcards: Vec<u64>,
+    pub regexes: Vec<RegexSlot>,
+    pub free_regexes: Vec<u64>,
+}
+
+priv fn pack_handle(idx: u64, gen: u32) -> u64 {
+    (gen.to_u64() << 32u64) | (idx + 1u64)
+}
+
+priv fn unpack_idx(handle: u64) -> Option<(u64, u32)> {
+    let low = handle & 0xFFFF_FFFFu64
+    if low == 0u64 { return .None }
+    let gen = (handle >> 32u64).to_u32()
+    .Some((low - 1u64, gen))
+}
+
+priv fn write_bytes_output(data: std.bytes.Bytes, mut out: [u8], mut out_len: u32) -> i32 {
+    let needed = data.len()
+    out_len = needed.to_u32()
+    if needed > out.len() {
+        return 1i32
+    }
+    if needed > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0..needed], data.view_of())
+    }
+    0i32
+}
+
+@export("bsrch_ping")
+pub fn karsa_ping() -> u32 {
+    42u32
+}
+
+@export("bsrch_store_new")
+pub fn karsa_store_new() -> u64 {
+    let store = SearchStore {
+        globs: [],
+        free_globs: [],
+        wildcards: [],
+        free_wildcards: [],
+        regexes: [],
+        free_regexes: [],
+    }
+    match std.hot.try_box_new<SearchStore>(move store) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+@export("bsrch_store_free")
+pub fn karsa_store_free(store: u64) -> i32 {
+    if std.hot.try_box_drop<SearchStore>(store) { 1i32 } else { 0i32 }
+}
+
+@export("bsrch_glob_compile")
+pub fn karsa_glob_compile(store: u64, pattern: [u8]) -> u64 {
+    let g = glob_compile(pattern)
+    let .Some(st) = std.hot.try_box_take<SearchStore>(store) else { return 0u64 }
+    let handle = if st.free_globs.len() > 0u64 {
+        let idx = st.free_globs.pop() catch { NotFound => 0u64 }
+        let gen = st.globs[idx].gen + 1u32
+        st.globs[idx].gen = gen
+        st.globs[idx].item = .Some(move g)
+        pack_handle(idx, gen)
+    } else {
+        let idx = st.globs.len()
+        st.globs.push(GlobSlot { gen: 1u32, item: .Some(move g) })
+        pack_handle(idx, 1u32)
+    }
+    let _ = std.hot.try_box_put<SearchStore>(store, move st)
+    handle
+}
+
+@export("bsrch_glob_match")
+pub fn karsa_glob_match(store: u64, handle: u64, text: [u8]) -> i32 {
+    let .Some((idx, gen)) = unpack_idx(handle) else { return -1i32 }
+    let res = std.hot.try_with_box<SearchStore, i32>(store) { st =>
+        if idx >= st.globs.len() || st.globs[idx].gen != gen { return -1i32 }
+        match st.globs[idx].item {
+            .Some(g) => if glob_matches(g, text) { 1i32 } else { 0i32 },
+            .None => -1i32,
+        }
+    }
+    res ?? -1i32
+}
+
+@export("bsrch_glob_free")
+pub fn karsa_glob_free(store: u64, handle: u64) -> i32 {
+    let .Some((idx, gen)) = unpack_idx(handle) else { return 0i32 }
+    let res = std.hot.try_with_box_mut<SearchStore, i32>(store) { mut st =>
+        if idx >= st.globs.len() || st.globs[idx].gen != gen || st.globs[idx].item is .None {
+            return 0i32
+        }
+        st.globs[idx].gen += 1u32
+        st.globs[idx].item = .None
+        st.free_globs.push(idx)
+        1i32
+    }
+    res ?? 0i32
+}
+
+@export("bsrch_wildcard_compile")
+pub fn karsa_wildcard_compile(store: u64, pattern: [u8], ignore_case: i32) -> u64 {
+    let w = wildcard_compile(pattern, ignore_case != 0i32)
+    let .Some(st) = std.hot.try_box_take<SearchStore>(store) else { return 0u64 }
+    let handle = if st.free_wildcards.len() > 0u64 {
+        let idx = st.free_wildcards.pop() catch { NotFound => 0u64 }
+        let gen = st.wildcards[idx].gen + 1u32
+        st.wildcards[idx].gen = gen
+        st.wildcards[idx].item = .Some(move w)
+        pack_handle(idx, gen)
+    } else {
+        let idx = st.wildcards.len()
+        st.wildcards.push(WildcardSlot { gen: 1u32, item: .Some(move w) })
+        pack_handle(idx, 1u32)
+    }
+    let _ = std.hot.try_box_put<SearchStore>(store, move st)
+    handle
+}
+
+@export("bsrch_wildcard_match")
+pub fn karsa_wildcard_match(store: u64, handle: u64, text: [u8]) -> i32 {
+    let .Some((idx, gen)) = unpack_idx(handle) else { return -1i32 }
+    let res = std.hot.try_with_box<SearchStore, i32>(store) { st =>
+        if idx >= st.wildcards.len() || st.wildcards[idx].gen != gen { return -1i32 }
+        match st.wildcards[idx].item {
+            .Some(w) => if wildcard_matches(w, text) { 1i32 } else { 0i32 },
+            .None => -1i32,
+        }
+    }
+    res ?? -1i32
+}
+
+@export("bsrch_wildcard_free")
+pub fn karsa_wildcard_free(store: u64, handle: u64) -> i32 {
+    let .Some((idx, gen)) = unpack_idx(handle) else { return 0i32 }
+    let res = std.hot.try_with_box_mut<SearchStore, i32>(store) { mut st =>
+        if idx >= st.wildcards.len() || st.wildcards[idx].gen != gen || st.wildcards[idx].item is .None {
+            return 0i32
+        }
+        st.wildcards[idx].gen += 1u32
+        st.wildcards[idx].item = .None
+        st.free_wildcards.push(idx)
+        1i32
+    }
+    res ?? 0i32
+}
+
+@export("bsrch_gitignore_parse")
+pub fn karsa_gitignore_parse(text: [u8], mut out: [u8], mut out_len: u32) -> i32 {
+    let rules = gitignore_parse(text)
+    let encoded = encode_gitignore_rules(rules.view_of())
+    write_bytes_output(encoded, mut out, mut out_len)
+}
+
+@export("bsrch_extract_outline")
+pub fn karsa_extract_outline(
+    lang_code: u32,
+    text: [u8],
+    max_symbols: u32,
+    after_line: u32,
+    mut out: [u8],
+    mut out_len: u32,
+) -> i32 {
+    let lang = outline_lang_from_code(lang_code)
+    let syms = extract_outline_bytes(lang, text, max_symbols.to_u64(), after_line.to_u64())
+    let encoded = encode_outline_symbols(syms.view_of())
+    write_bytes_output(encoded, mut out, mut out_len)
+}
+
+@export("bsrch_looks_binary")
+pub fn karsa_looks_binary(buf: [u8]) -> i32 {
+    if looks_binary_bytes(buf) { 1i32 } else { 0i32 }
+}
+
+@export("bsrch_grep_literal")
+pub fn karsa_grep_literal(
+    hay: [u8],
+    needle: [u8],
+    case_sensitive: i32,
+    mut out: [u8],
+    mut out_len: u32,
+) -> i32 {
+    let .Some(hits) = grep_literal_bytes(hay, needle, case_sensitive != 0i32) else {
+        out_len = 0u32
+        return -2i32
+    }
+    let encoded = encode_line_hits(hits.view_of())
+    write_bytes_output(encoded, mut out, mut out_len)
+}
+
+@export("bsrch_regex_compile")
+pub fn karsa_regex_compile(store: u64, pat: [u8], case_sensitive: i32, multiline: i32) -> u64 {
+    let opts = RegexCompileOpts {
+        case_sensitive: case_sensitive != 0i32,
+        multiline: multiline != 0i32,
+    }
+    let .Some(cr) = compile_js_parity_regex(pat, opts) else {
+        return 0u64
+    }
+    let .Some(st) = std.hot.try_box_take<SearchStore>(store) else { return 0u64 }
+    let handle = if st.free_regexes.len() > 0u64 {
+        let idx = st.free_regexes.pop() catch { NotFound => 0u64 }
+        let gen = st.regexes[idx].gen + 1u32
+        st.regexes[idx].gen = gen
+        st.regexes[idx].item = .Some(move cr)
+        pack_handle(idx, gen)
+    } else {
+        let idx = st.regexes.len()
+        st.regexes.push(RegexSlot { gen: 1u32, item: .Some(move cr) })
+        pack_handle(idx, 1u32)
+    }
+    let _ = std.hot.try_box_put<SearchStore>(store, move st)
+    handle
+}
+
+@export("bsrch_regex_grep")
+pub fn karsa_regex_grep(store: u64, handle: u64, hay: [u8], mut out: [u8], mut out_len: u32) -> i32 {
+    let .Some((idx, gen)) = unpack_idx(handle) else {
+        out_len = 0u32
+        return -1i32
+    }
+    let res = std.hot.try_with_box<SearchStore, Option<Vec<LineHitEntry>>>(store) { st =>
+        if idx >= st.regexes.len() || st.regexes[idx].gen != gen { return .None }
+        match st.regexes[idx].item {
+            .Some(cr) => grep_regex_bytes(cr, hay),
+            .None => .None,
+        }
+    }
+    match res {
+        .Some(.Some(hits)) => {
+            let encoded = encode_line_hits(hits.view_of())
+            write_bytes_output(encoded, mut out, mut out_len)
+        },
+        .Some(.None) => {
+            out_len = 0u32
+            -2i32
+        },
+        .None => {
+            out_len = 0u32
+            -1i32
+        },
+    }
+}
+
+@export("bsrch_regex_free")
+pub fn karsa_regex_free(store: u64, handle: u64) -> i32 {
+    let .Some((idx, gen)) = unpack_idx(handle) else { return 0i32 }
+    let res = std.hot.try_with_box_mut<SearchStore, i32>(store) { mut st =>
+        if idx >= st.regexes.len() || st.regexes[idx].gen != gen || st.regexes[idx].item is .None {
+            return 0i32
+        }
+        st.regexes[idx].gen += 1u32
+        st.regexes[idx].item = .None
+        st.free_regexes.push(idx)
+        1i32
+    }
+    res ?? 0i32
+}

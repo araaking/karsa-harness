@@ -1,0 +1,520 @@
+namespace karsa_perms
+
+@derive(Copy, Eq, Hash)
+pub enum Platform {
+    Posix,
+    Win32,
+}
+
+pub const KARSA_DATA_SEGMENT: str = ".karsa"
+
+priv fn slice_bytes_str(b: [u8], from: u64, to: u64) -> str {
+    std.text.from_utf8_lossy(b[from..to])
+}
+
+pub fn split_path_segments_raw(p: str) -> Vec<str> {
+    let bytes: [u8] = p
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let n = bytes.len()
+    for i in 0..n {
+        let c = bytes[i]
+        if c == '/' || c == '\\' {
+            out.push(slice_bytes_str(bytes, start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(slice_bytes_str(bytes, start, n))
+    out
+}
+
+/// Lowercased, trailing dots/spaces removed (Windows ignores them), to compare one path segment.
+pub fn segment_key(seg: str) -> str {
+    let bytes: [u8] = seg
+    let end = bytes.len()
+    while end > 0u64 {
+        let c = bytes[end - 1u64]
+        if c == '.' || c == ' ' {
+            end = end - 1u64
+        } else {
+            break ()
+        }
+    }
+    std.text.lower(slice_bytes_str(bytes, 0u64, end))
+}
+
+priv fn is_tilde_short(key: str, prefix: str) -> bool {
+    if !key.starts_with(prefix) { return false }
+    let bytes: [u8] = key
+    let plen = prefix.len()
+    if bytes.len() <= plen { return false }
+    for i in plen..bytes.len() {
+        let c = bytes[i]
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn is_sample_sep(c: u8) -> bool {
+    c == '.' || c == '_' || c == '-'
+}
+
+/// Matches /(?:^|[._-])(?:example|sample|template|dist)(?=$|[._-])/.
+priv fn has_sample_name(base: str) -> bool {
+    let bytes: [u8] = base
+    let n = bytes.len()
+    let words = ["example", "sample", "template", "dist"]
+    for i in 0..n {
+        let ok_before = i == 0u64 || is_sample_sep(bytes[i - 1u64])
+        if !ok_before { continue }
+        for w in words {
+            let wlen = w.len()
+            if i + wlen <= n && base.matches_at(i, w) {
+                let end = i + wlen
+                if end == n || is_sample_sep(bytes[end]) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Secret-looking files, by base name (case-insensitive; a few well-known ones by folder too).
+pub fn is_secret_path(p: str) -> bool {
+    let lower = std.text.lower(p)
+    let segments = split_path_segments_raw(lower)
+    let n = segments.len()
+    let base = if n > 0u64 { segments[n - 1u64] } else { "" }
+    if base.is_empty() { return false }
+    if base == ".env" || base == ".envrc" { return true }
+    let dot_env_pref = base.len() >= 5u64 && base.starts_with(".env") && is_sample_sep(base.byte(4u64))
+    let secret_ext = base.ends_with(".env") || base.ends_with(".tfvars") || base.ends_with(".tfstate") || base.ends_with(".tfstate.backup")
+    if dot_env_pref || secret_ext {
+        return !has_sample_name(base)
+    }
+    if base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.ends_with(".p12")
+        || base.ends_with(".pfx")
+        || base.ends_with(".jks")
+        || base.ends_with(".keystore")
+        || base.ends_with(".secret")
+    {
+        return true
+    }
+    if base.starts_with("id_rsa")
+        || base.starts_with("id_dsa")
+        || base.starts_with("id_ecdsa")
+        || base.starts_with("id_ed25519")
+    {
+        return true
+    }
+    if base == ".npmrc"
+        || base == ".netrc"
+        || base == ".pypirc"
+        || base == ".git-credentials"
+        || base == ".pgpass"
+        || base == ".htpasswd"
+        || base == "credentials"
+    {
+        return true
+    }
+    let folder = if n >= 2u64 { segments[n - 2u64] } else { "" }
+    if (folder == ".kube" && base == "config") || (folder == ".docker" && base == "config.json") {
+        return true
+    }
+    base.starts_with("credentials.") || base.starts_with("secrets.")
+}
+
+pub fn is_protected_path(p: str, extra_segments: [str]) -> bool {
+    let extras: Vec<str> = []
+    for seg in extra_segments {
+        extras.push(segment_key(seg))
+    }
+    let raw = split_path_segments_raw(p)
+    for seg in raw {
+        let key = segment_key(seg)
+        if key.is_empty() { continue }
+        if key == ".git" || is_tilde_short(key, "git~") { return true }
+        for ex in extras {
+            if key == ex { return true }
+        }
+    }
+    false
+}
+
+pub fn is_protected(p: str) -> bool {
+    is_protected_path(p, [KARSA_DATA_SEGMENT])
+}
+
+priv fn segments_of(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in split_path_segments_raw(p) {
+        let key = segment_key(seg)
+        if !key.is_empty() {
+            out.push(key)
+        }
+    }
+    out
+}
+
+pub fn in_agents_folder(p: str) -> bool {
+    for seg in segments_of(p) {
+        if seg == ".agents" || is_tilde_short(seg, "agents~") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_instruction_file(p: str, instruction_names: [str]) -> bool {
+    let file = segments_of(p)
+    let flen = file.len()
+    let all_names: Vec<str> = ["AGENTS.md", "CLAUDE.md"]
+    for name in instruction_names {
+        all_names.push(name.clone())
+    }
+    for name in all_names {
+        let tail = segments_of(name)
+        let tlen = tail.len()
+        if tlen > 0u64 && flen >= tlen {
+            let offset = flen - tlen
+            let ok = true
+            for i in 0..tlen {
+                if file[offset + i] != tail[i] {
+                    ok = false
+                    break ()
+                }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+pub fn is_agent_config_path(p: str, instruction_names: [str]) -> bool {
+    in_agents_folder(p) || is_instruction_file(p, instruction_names)
+}
+
+pub fn guarded_names(instruction_names: [str]) -> Vec<str> {
+    let out: Vec<str> = [".git", KARSA_DATA_SEGMENT, ".agents"]
+    let all_names: Vec<str> = ["AGENTS.md", "CLAUDE.md"]
+    for name in instruction_names {
+        all_names.push(name.clone())
+    }
+    for name in all_names {
+        let parts = split_path_segments_raw(name)
+        if parts.len() > 0u64 {
+            let last = parts[parts.len() - 1u64]
+            if !last.is_empty() {
+                out.push(last.clone())
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure lexical POSIX & Win32 path operations (parity with node:path)
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn is_path_sep(c: u8, platform: Platform) -> bool {
+    match platform {
+        Platform.Posix => c == '/',
+        Platform.Win32 => c == '/' || c == '\\',
+    }
+}
+
+priv fn normalize_segments_array(parts: [str], allow_above_root: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if out.len() > 0u64 && out[out.len() - 1u64] != ".." {
+                out.truncate(out.len() - 1u64)
+            } else if allow_above_root {
+                out.push("..")
+            }
+        } else {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn split_posix(p: str) -> Vec<str> {
+    let bytes: [u8] = p
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            out.push(slice_bytes_str(bytes, start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(slice_bytes_str(bytes, start, bytes.len()))
+    out
+}
+
+pub fn posix_resolve2(cwd: str, target: str) -> str {
+    let combined = if target.starts_with("/") {
+        target.clone()
+    } else if cwd.starts_with("/") {
+        if target.is_empty() { cwd.clone() } else { "${cwd}/${target}" }
+    } else {
+        // Fallback when cwd itself isn't rooted
+        let base = if cwd.is_empty() { "/" } else { "/${cwd}" }
+        if target.is_empty() { base } else { "${base}/${target}" }
+    }
+    let parts = normalize_segments_array(split_posix(combined), false)
+    if parts.is_empty() { return "/" }
+    let joined = std.text.join(parts, "/")
+    "/${joined}"
+}
+
+pub fn posix_is_abs(p: str) -> bool {
+    p.starts_with("/")
+}
+
+pub fn posix_relative(from: str, to: str) -> str {
+    let f = posix_resolve2("/", from)
+    let t = posix_resolve2("/", to)
+    if f == t { return "" }
+    let f_parts = normalize_segments_array(split_posix(f), false)
+    let t_parts = normalize_segments_array(split_posix(t), false)
+    let min_len = if f_parts.len() < t_parts.len() { f_parts.len() } else { t_parts.len() }
+    let same = 0u64
+    while same < min_len && f_parts[same] == t_parts[same] {
+        same = same + 1u64
+    }
+    let out: Vec<str> = []
+    for _i in same..f_parts.len() {
+        out.push("..")
+    }
+    for j in same..t_parts.len() {
+        out.push(t_parts[j].clone())
+    }
+    std.text.join(out, "/")
+}
+
+priv struct WinParts {
+    device: str,
+    rooted: bool,
+    tail: str,
+}
+
+priv fn split_win_parts(p: str) -> WinParts {
+    let bytes: [u8] = p
+    let n = bytes.len()
+    if n == 0u64 {
+        return WinParts { device: "", rooted: false, tail: "" }
+    }
+    // Check UNC: \\server\share or //server/share
+    if n >= 2u64 && is_path_sep(bytes[0], .Win32) && is_path_sep(bytes[1], .Win32) {
+        // Scan server
+        let i = 2u64
+        while i < n && is_path_sep(bytes[i], .Win32) { i = i + 1u64 }
+        let s_start = i
+        while i < n && !is_path_sep(bytes[i], .Win32) { i = i + 1u64 }
+        if i > s_start && i < n {
+            while i < n && is_path_sep(bytes[i], .Win32) { i = i + 1u64 }
+            let sh_start = i
+            while i < n && !is_path_sep(bytes[i], .Win32) { i = i + 1u64 }
+            if i > sh_start {
+                let s_end = s_start
+                while s_end < n && !is_path_sep(bytes[s_end], .Win32) { s_end = s_end + 1u64 }
+                let srv = slice_bytes_str(bytes, s_start, s_end)
+                let shr = slice_bytes_str(bytes, sh_start, i)
+                let tail = if i < n { slice_bytes_str(bytes, i + 1u64, n) } else { "" }
+                return WinParts { device: "\\\\${srv}\\${shr}", rooted: true, tail }
+            }
+        }
+        return WinParts { device: "", rooted: true, tail: slice_bytes_str(bytes, 1u64, n) }
+    }
+    // Drive prefix C:...
+    if n >= 2u64 && is_ascii_alpha(bytes[0]) && bytes[1] == ':' {
+        let dev = slice_bytes_str(bytes, 0u64, 2u64)
+        let rooted = n >= 3u64 && is_path_sep(bytes[2], .Win32)
+        let rest_start = if rooted { 3u64 } else { 2u64 }
+        return WinParts { device: dev, rooted, tail: slice_bytes_str(bytes, rest_start, n) }
+    }
+    if is_path_sep(bytes[0], .Win32) {
+        return WinParts { device: "", rooted: true, tail: slice_bytes_str(bytes, 1u64, n) }
+    }
+    WinParts { device: "", rooted: false, tail: p.clone() }
+}
+
+pub fn win32_is_abs(p: str) -> bool {
+    let wp = split_win_parts(p)
+    wp.rooted
+}
+
+pub fn win32_resolve2(cwd: str, target: str) -> str {
+    let args = [cwd.clone(), target.clone()]
+    let resolved_device = ""
+    let resolved_tail = ""
+    let resolved_abs = false
+    // Walk right-to-left like node:path win32.resolve
+    let idx: i64 = 1i64
+    while idx >= 0i64 && !resolved_abs {
+        let p = args[idx.to_u64()]
+        if !p.is_empty() {
+            let wp = split_win_parts(p)
+            let dev_lower = std.text.ascii_lower_str(wp.device)
+            let cur_lower = std.text.ascii_lower_str(resolved_device)
+            if !wp.device.is_empty() && !resolved_device.is_empty() && dev_lower != cur_lower {
+                idx = idx - 1i64
+                continue
+            }
+            if resolved_device.is_empty() && !wp.device.is_empty() {
+                resolved_device = wp.device
+            }
+            if !resolved_abs {
+                if resolved_tail.is_empty() {
+                    resolved_tail = wp.tail
+                } else if !wp.tail.is_empty() {
+                    resolved_tail = "${wp.tail}\\${resolved_tail}"
+                }
+                resolved_abs = wp.rooted
+            }
+        }
+        idx = idx - 1i64
+    }
+    let norm = normalize_segments_array(split_path_segments_raw(resolved_tail), !resolved_abs)
+    let body = std.text.join(norm, "\\")
+    if resolved_device.is_empty() {
+        if resolved_abs { "\\${body}" } else if body.is_empty() { "." } else { body }
+    } else if resolved_abs {
+        "${resolved_device}\\${body}"
+    } else if body.is_empty() {
+        resolved_device
+    } else {
+        "${resolved_device}${body}"
+    }
+}
+
+pub fn win32_relative(from: str, to: str) -> str {
+    let f = win32_resolve2("C:\\", from)
+    let t = win32_resolve2("C:\\", to)
+    if f == t { return "" }
+    let fp = split_win_parts(f)
+    let tp = split_win_parts(t)
+    if std.text.ascii_lower_str(fp.device) != std.text.ascii_lower_str(tp.device) {
+        return t
+    }
+    let f_parts = normalize_segments_array(split_path_segments_raw(fp.tail), false)
+    let t_parts = normalize_segments_array(split_path_segments_raw(tp.tail), false)
+    let min_len = if f_parts.len() < t_parts.len() { f_parts.len() } else { t_parts.len() }
+    let same = 0u64
+    while same < min_len && std.text.ascii_lower_str(f_parts[same]) == std.text.ascii_lower_str(t_parts[same]) {
+        same = same + 1u64
+    }
+    let out: Vec<str> = []
+    for _i in same..f_parts.len() {
+        out.push("..")
+    }
+    for j in same..t_parts.len() {
+        out.push(t_parts[j].clone())
+    }
+    std.text.join(out, "\\")
+}
+
+pub fn resolve_path(cwd: str, target: str, platform: Platform) -> str {
+    match platform {
+        Platform.Posix => posix_resolve2(cwd, target),
+        Platform.Win32 => win32_resolve2(cwd, target),
+    }
+}
+
+pub fn relative_path(from: str, to: str, platform: Platform) -> str {
+    match platform {
+        Platform.Posix => posix_relative(from, to),
+        Platform.Win32 => win32_relative(from, to),
+    }
+}
+
+pub fn is_abs_path(p: str, platform: Platform) -> bool {
+    match platform {
+        Platform.Posix => posix_is_abs(p),
+        Platform.Win32 => win32_is_abs(p),
+    }
+}
+
+pub fn normalize_path(target: str, cwd: str, platform: Platform) -> str {
+    let resolved = resolve_path(cwd, target, platform)
+    match platform {
+        Platform.Posix => resolved,
+        Platform.Win32 => std.text.lower(resolved.replace("\\", "/")),
+    }
+}
+
+pub fn below_root(target: str, root: str, platform: Platform) -> str {
+    let rel = relative_path(root, target, platform)
+    let sep = match platform { Platform.Posix => "/", Platform.Win32 => "\\" }
+    if rel.is_empty() || rel == ".." || rel.starts_with("..${sep}") || is_abs_path(rel, platform) {
+        target.clone()
+    } else {
+        rel
+    }
+}
+
+priv fn fold_platform(s: str, platform: Platform) -> str {
+    match platform {
+        Platform.Posix => s.clone(),
+        Platform.Win32 => std.text.lower(s),
+    }
+}
+
+pub fn is_resolved_inside_cwd(base: str, full: str, platform: Platform) -> bool {
+    let rel = relative_path(fold_platform(base, platform), fold_platform(full, platform), platform)
+    if rel.is_empty() { return true }
+    if is_abs_path(rel, platform) { return false }
+    let sep = match platform { Platform.Posix => "/", Platform.Win32 => "\\" }
+    rel != ".." && !rel.starts_with("..${sep}")
+}
+
+pub fn names_protected(file: str, cwd: str, platform: Platform) -> bool {
+    if file.trim().is_empty() { return false }
+    let base = resolve_path(cwd, ".", platform)
+    let full = resolve_path(base, file, platform)
+    is_protected(below_root(full, base, platform))
+}
+
+pub fn names_agent_config(file: str, cwd: str, platform: Platform, instruction_names: [str]) -> bool {
+    if file.trim().is_empty() { return false }
+    let base = resolve_path(cwd, ".", platform)
+    let full = resolve_path(base, file, platform)
+    let rel = below_root(full, base, platform)
+    in_agents_folder(rel) || is_instruction_file(full, instruction_names)
+}
+
+pub fn target_matches_resolved(
+    resource: str,
+    cwd: str,
+    platform: Platform,
+    real_base: Option<str>,
+    real_full: Option<str>,
+    check_agent: bool,
+    instruction_names: [str],
+) -> bool {
+    if resource.trim().is_empty() { return false }
+    let lex = if check_agent {
+        names_agent_config(resource, cwd, platform, instruction_names)
+    } else {
+        names_protected(resource, cwd, platform)
+    }
+    if lex { return true }
+    let .Some(rb) = real_base else { return false }
+    let .Some(rf) = real_full else { return true }
+    let rel = below_root(rf, rb, platform)
+    if check_agent {
+        in_agents_folder(rel) || is_instruction_file(rf, instruction_names)
+    } else {
+        is_protected(rel)
+    }
+}

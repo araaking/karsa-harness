@@ -1,0 +1,197 @@
+namespace karsa_compute
+
+@export("karsa_fold_typographic")
+pub fn c_fold_typographic(input: [u8], mut out: [u8]) -> u32 {
+    let (res, _) = fold_typographic_bytes(input)
+    write_out(res.view_of(), mut out)
+}
+
+@export("karsa_edit_match")
+pub fn c_edit_match(input: [u8], mut out: [u8]) -> u32 {
+    let r = std.bytes.Reader.new(input)
+    let .Some(flags) = r.u8() else { return std.u32.MAX }
+    let .Some((cs, ce)) = read_len_span(mut r) else { return std.u32.MAX }
+    let .Some((os, oe)) = read_len_span(mut r) else { return std.u32.MAX }
+    let replace_all = (flags & 1u8) != 0u8
+    let res = run_edit_match(input[cs..ce], input[os..oe], replace_all)
+    write_out(res.view_of(), mut out)
+}
+
+@export("karsa_edit_replacement")
+pub fn c_edit_replacement(input: [u8], mut out: [u8]) -> u32 {
+    let r = std.bytes.Reader.new(input)
+    let .Some((ns, ne)) = read_len_span(mut r) else { return std.u32.MAX }
+    let .Some(has_indent_u8) = r.u8() else { return std.u32.MAX }
+    let has_indent = has_indent_u8 != 0u8
+    if !has_indent {
+        let res = run_replacement_for(input[ns..ne], false, b"", b"", 0u64, 0u64)
+        return write_out(res.view_of(), mut out)
+    }
+    let .Some((ois, oie)) = read_len_span(mut r) else { return std.u32.MAX }
+    let .Some((ais, aie)) = read_len_span(mut r) else { return std.u32.MAX }
+    let .Some(lead) = r.u32_le() else { return std.u32.MAX }
+    let .Some(trail) = r.u32_le() else { return std.u32.MAX }
+    let res = run_replacement_for(input[ns..ne], true, input[ois..oie], input[ais..aie], lead.to_u64(), trail.to_u64())
+    write_out(res.view_of(), mut out)
+}
+
+priv fn parse_diff_sections_from_input(input: [u8], apply_cap: bool) -> Option<(u64, Vec<DiffSection>)> {
+    let r = std.bytes.Reader.new(input)
+    let max_lines = r.u32_le()?.to_u64()
+    let context = r.u32_le()?.to_u64()
+    let file_count = r.u32_le()?.to_u64()
+    let sections: Vec<DiffSection> = Vec.with_capacity<DiffSection>(file_count)
+    for _ in 0u64..file_count {
+        let flags = r.u8()?
+        let created = (flags & 1u8) != 0u8
+        let deleted = (flags & 2u8) != 0u8
+        let has_note = (flags & 4u8) != 0u8
+        let (ls, le) = read_len_span(mut r)?
+        let (os, oe) = read_len_span(mut r)?
+        let (ns, ne) = read_len_span(mut r)?
+        let note: Option<[u8]> = if has_note {
+            let (nts, nte) = read_len_span(mut r)?
+            .Some(input[nts..nte])
+        } else {
+            .None
+        }
+        sections.push(section_of(input[ls..le], input[os..oe], input[ns..ne], created, deleted, note, context, apply_cap))
+    }
+    .Some((max_lines, sections))
+}
+
+@export("karsa_diff_patch")
+pub fn c_diff_patch(input: [u8], mut out: [u8]) -> u32 {
+    let .Some((max_lines, sections)) = parse_diff_sections_from_input(input, true) else {
+        return std.u32.MAX
+    }
+    let (diff_str, truncated) = render_sections(sections.view_of(), max_lines, false)
+    let buf = std.bytes.Bytes.with_capacity(1u64 + diff_str.len())
+    buf.push_byte(if truncated { 1u8 } else { 0u8 })
+    buf.push_str(diff_str)
+    write_out(buf.view_of(), mut out)
+}
+
+@export("karsa_diff_hunks")
+pub fn c_diff_hunks(input: [u8], mut out: [u8]) -> u32 {
+    let .Some((_, sections)) = parse_diff_sections_from_input(input, false) else {
+        return std.u32.MAX
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(sections.len().to_u32())
+    for sec in sections {
+        buf.push_u32_le(sec.header.len().to_u32())
+        for h in sec.header {
+            push_len_bytes(mut buf, std.bytes.of_str(h).view_of())
+        }
+        buf.push_u32_le(sec.hunks.len().to_u32())
+        for hk in sec.hunks {
+            push_len_bytes(mut buf, std.bytes.of_str(hk.header).view_of())
+            buf.push_u32_le(hk.lines.len().to_u32())
+            for op in hk.lines {
+                let kb: u8 = match op.kind {
+                    .Same => ' ',
+                    .Remove => '-',
+                    .Add => '+',
+                }
+                buf.push_byte(kb)
+                push_len_bytes(mut buf, std.bytes.of_str(op.text).view_of())
+            }
+        }
+    }
+    write_out(buf.view_of(), mut out)
+}
+
+@export("karsa_diff_render")
+pub fn c_diff_render(input: [u8], mut out: [u8]) -> u32 {
+    let r = std.bytes.Reader.new(input)
+    let .Some(max_lines_u32) = r.u32_le() else { return std.u32.MAX }
+    let .Some(apply_cap_u8) = r.u8() else { return std.u32.MAX }
+    let .Some(sec_count_u32) = r.u32_le() else { return std.u32.MAX }
+    let sec_count = sec_count_u32.to_u64()
+    let apply_cap = apply_cap_u8 != 0u8
+    let sections: Vec<DiffSection> = Vec.with_capacity<DiffSection>(sec_count)
+    for _ in 0u64..sec_count {
+        let .Some(hdr_count) = r.u32_le() else { return std.u32.MAX }
+        let header: Vec<str> = Vec.with_capacity<str>(hdr_count.to_u64())
+        for _ in 0u64..hdr_count.to_u64() {
+            let .Some((hs, he)) = read_len_span(mut r) else { return std.u32.MAX }
+            header.push(bytes_to_str(input[hs..he]))
+        }
+        let .Some(hunk_count) = r.u32_le() else { return std.u32.MAX }
+        let hunks: Vec<DiffHunk> = Vec.with_capacity<DiffHunk>(hunk_count.to_u64())
+        for _ in 0u64..hunk_count.to_u64() {
+            let .Some((hhs, hhe)) = read_len_span(mut r) else { return std.u32.MAX }
+            let .Some(op_count) = r.u32_le() else { return std.u32.MAX }
+            let lines: Vec<DiffOp> = Vec.with_capacity<DiffOp>(op_count.to_u64())
+            for _ in 0u64..op_count.to_u64() {
+                let .Some(kb) = r.u8() else { return std.u32.MAX }
+                let kind: DiffOpKind = if kb == '-' {
+                    .Remove
+                } else if kb == '+' {
+                    .Add
+                } else {
+                    .Same
+                }
+                let .Some((ts, te)) = read_len_span(mut r) else { return std.u32.MAX }
+                let text = bytes_to_str(input[ts..te])
+                let shown = if apply_cap { cap_line_str(text) } else { text }
+                lines.push(DiffOp { kind: kind, text: shown })
+            }
+            hunks.push(DiffHunk { header: bytes_to_str(input[hhs..hhe]), lines: move lines })
+        }
+        sections.push(DiffSection { header: move header, hunks: move hunks })
+    }
+    let (diff_str, truncated) = render_sections(sections.view_of(), max_lines_u32.to_u64(), false)
+    let buf = std.bytes.Bytes.with_capacity(1u64 + diff_str.len())
+    buf.push_byte(if truncated { 1u8 } else { 0u8 })
+    buf.push_str(diff_str)
+    write_out(buf.view_of(), mut out)
+}
+
+@export("karsa_bm25_tokenize")
+pub fn c_bm25_tokenize(input: [u8], mut out: [u8]) -> u32 {
+    let tokens = tokenize_bytes(input)
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(tokens.len().to_u32())
+    for t in tokens {
+        push_len_bytes(mut buf, std.bytes.of_str(t).view_of())
+    }
+    write_out(buf.view_of(), mut out)
+}
+
+@export("karsa_bm25_rank")
+pub fn c_bm25_rank(input: [u8], mut out: [u8]) -> u32 {
+    let r = std.bytes.Reader.new(input)
+    let .Some(limit_u32) = r.u32_le() else { return std.u32.MAX }
+    let .Some(title_weight) = read_f64_le(mut r) else { return std.u32.MAX }
+    let .Some(exact_bonus) = read_f64_le(mut r) else { return std.u32.MAX }
+    let .Some((qs, qe)) = read_len_span(mut r) else { return std.u32.MAX }
+    let .Some(doc_count_u32) = r.u32_le() else { return std.u32.MAX }
+    let doc_count = doc_count_u32.to_u64()
+    let docs: Vec<Bm25InputDoc> = Vec.with_capacity<Bm25InputDoc>(doc_count)
+    for _ in 0u64..doc_count {
+        let .Some((is, ie)) = read_len_span(mut r) else { return std.u32.MAX }
+        let .Some((ts, te)) = read_len_span(mut r) else { return std.u32.MAX }
+        let .Some((bs, be)) = read_len_span(mut r) else { return std.u32.MAX }
+        docs.push(Bm25InputDoc {
+            id: bytes_to_str(input[is..ie]),
+            title: bytes_to_str(input[ts..te]),
+            body: bytes_to_str(input[bs..be]),
+        })
+    }
+    let hits = rank_bm25_core(input[qs..qe], limit_u32.to_u64(), title_weight, exact_bonus, docs.view_of())
+    let buf = std.bytes.Bytes.with_capacity(4u64 + hits.len() * 12u64)
+    buf.push_u32_le(hits.len().to_u32())
+    for h in hits {
+        buf.push_u32_le(h.doc_idx)
+        buf.push_u64_le(std.f64.to_bits(h.score))
+    }
+    write_out(buf.view_of(), mut out)
+}
+
+@export("karsa_redact_secrets")
+pub fn c_redact_secrets(input: [u8], mut out: [u8]) -> u32 {
+    let res = redact_secrets_bytes(input)
+    write_out(res.view_of(), mut out)
+}

@@ -1,0 +1,258 @@
+namespace karsa_perms
+
+pub struct Unwrapped {
+    pub words: Vec<str>,
+    pub wrappers: Vec<str>,
+    pub payloads: Vec<str>,
+}
+
+priv fn wrapper_positionals(name: str) -> Option<u64> {
+    match name {
+        "sudo" | "doas" | "env" | "command" | "builtin" | "nohup" | "time" | "exec" | "nice"
+        | "stdbuf" | "xargs" | "watch" | "setsid" | "ionice" | "unbuffer" | "busybox" | "toybox" => .Some(0u64),
+        "timeout" | "chrt" | "taskset" | "flock" => .Some(1u64),
+        _ => .None,
+    }
+}
+
+priv fn wrapper_has_value_opt(name: str, opt: str) -> bool {
+    match name {
+        "sudo" => match opt {
+            "-u" | "--user" | "-g" | "--group" | "-h" | "--host" | "-p" | "--prompt"
+            | "-C" | "--close-from" | "-T" | "--command-timeout" | "-t" | "--type"
+            | "-r" | "--role" | "-D" | "--chdir" => true,
+            _ => false,
+        },
+        "doas" => opt == "-u" || opt == "-C" || opt == "-t",
+        "env" => opt == "-u" || opt == "--unset" || opt == "-C" || opt == "--chdir",
+        "time" => opt == "-o" || opt == "--output" || opt == "-f" || opt == "--format",
+        "exec" => opt == "-a",
+        "nice" => opt == "-n" || opt == "--adjustment",
+        "timeout" => opt == "-k" || opt == "--kill-after" || opt == "-s" || opt == "--signal",
+        "stdbuf" => opt == "-i" || opt == "--input" || opt == "-o" || opt == "--output" || opt == "-e" || opt == "--error",
+        "xargs" => match opt {
+            "-I" | "-n" | "-P" | "-L" | "-s" | "-d" | "-E" | "-a" | "-J" | "-R" | "-S"
+            | "--max-args" | "--max-procs" | "--max-lines" | "--max-chars" | "--delimiter" | "--arg-file" => true,
+            _ => false,
+        },
+        "watch" => opt == "-n" || opt == "--interval" || opt == "-q" || opt == "--equexit",
+        "ionice" => opt == "-c" || opt == "--class" || opt == "-n" || opt == "--classdata" || opt == "-p" || opt == "--pid" || opt == "-P" || opt == "--pgid" || opt == "-u" || opt == "--uid",
+        "chrt" => opt == "-T" || opt == "--sched-runtime" || opt == "-P" || opt == "--sched-period" || opt == "-D" || opt == "--sched-deadline",
+        "flock" => opt == "-w" || opt == "--wait" || opt == "--timeout" || opt == "-E" || opt == "--conflict-exit-code",
+        _ => false,
+    }
+}
+
+priv fn wrapper_accepts_value_opts(name: str) -> bool {
+    match name {
+        "sudo" | "doas" | "env" | "time" | "exec" | "nice" | "timeout" | "stdbuf"
+        | "xargs" | "watch" | "ionice" | "chrt" | "flock" => true,
+        _ => false,
+    }
+}
+
+pub fn is_wrapper_name(name: str) -> bool {
+    wrapper_positionals(name) is .Some(_)
+}
+
+priv fn is_keyword(name: str) -> bool {
+    name == "then" || name == "do" || name == "else" || name == "elif" || name == "if" || name == "while" || name == "until"
+}
+
+pub fn is_env_assignment(w: str) -> bool {
+    let bytes: [u8] = w
+    let n = bytes.len()
+    if n == 0u64 { return false }
+    let c0 = bytes[0]
+    let start_ok = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_'
+    if !start_ok { return false }
+    for i in 1..n {
+        let c = bytes[i]
+        if c == '=' { return true }
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    false
+}
+
+/// The command name of a word, the way a shell reads it: `s\h`, `"sh"`, `(sh`, `/bin/sh` are all `sh`.
+pub fn command_base(word: str) -> str {
+    let bytes: [u8] = word
+    let n = bytes.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = bytes[i]
+        if c == '\\' && i + 1u64 < n && bytes[i + 1u64] != '\n' && bytes[i + 1u64] != '\r' {
+            let next = bytes[i + 1u64]
+            if next != '"' && next != '\'' {
+                buf.push_byte(next)
+            }
+            i = i + 2u64
+        } else if c == '"' || c == '\'' {
+            i = i + 1u64
+        } else {
+            buf.push_byte(c)
+            i = i + 1u64
+        }
+    }
+    let cleaned = buf.into_str_lossy()
+    let c_bytes: [u8] = cleaned
+    let last_slash: Option<u64> = .None
+    for idx in 0..c_bytes.len() {
+        if c_bytes[idx] == '/' || c_bytes[idx] == '\\' {
+            last_slash = .Some(idx)
+        }
+    }
+    let name = match last_slash {
+        .Some(pos) => std.text.from_utf8_lossy(c_bytes[(pos + 1u64)..c_bytes.len()]),
+        .None => cleaned,
+    }
+    let n_bytes: [u8] = name
+    let s = 0u64
+    let e = n_bytes.len()
+    while s < e {
+        let c = n_bytes[s]
+        if c == '(' || c == '{' || c == '!' || c == '&' {
+            s = s + 1u64
+        } else {
+            break ()
+        }
+    }
+    while e > s {
+        let c = n_bytes[e - 1u64]
+        if c == ')' || c == '}' || c == ';' {
+            e = e - 1u64
+        } else {
+            break ()
+        }
+    }
+    let trimmed = std.text.from_utf8_lossy(n_bytes[s..e])
+    let lower = std.text.lower(trimmed)
+    if lower.ends_with(".exe") || lower.ends_with(".com") || lower.ends_with(".bat") || lower.ends_with(".cmd") {
+        let lb: [u8] = lower
+        return std.text.from_utf8_lossy(lb[0u64..(lb.len() - 4u64)])
+    }
+    lower
+}
+
+priv fn is_ascii_letter(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn takes_value(name: str, word: str) -> bool {
+    if !wrapper_accepts_value_opts(name) { return false }
+    if wrapper_has_value_opt(name, word) { return true }
+    let bytes: [u8] = word
+    if bytes.len() < 3u64 || bytes[0] != '-' { return false }
+    for idx in 1..bytes.len() {
+        if !is_ascii_letter(bytes[idx]) { return false }
+    }
+    for idx in 1..(bytes.len() - 1u64) {
+        let b = bytes[idx]
+        if b >= 128u8 { return false }
+        let flag = "-"
+        flag.push_byte(b)
+        if wrapper_has_value_opt(name, flag) { return false }
+    }
+    let last_b = bytes[bytes.len() - 1u64]
+    if last_b >= 128u8 { return false }
+    let last = "-"
+    last.push_byte(last_b)
+    wrapper_has_value_opt(name, last)
+}
+
+/// `^-[pvV]*[vV]`
+priv fn is_command_lookup_flag(arg: str) -> bool {
+    let bytes: [u8] = arg
+    if bytes.len() < 2u64 || bytes[0] != '-' { return false }
+    let idx = 1u64
+    while idx < bytes.len() {
+        let c = bytes[idx]
+        if c == 'v' || c == 'V' { return true }
+        if c != 'p' { return false }
+        idx = idx + 1u64
+    }
+    false
+}
+
+priv fn is_short_split_attached(arg: str) -> bool {
+    let bytes: [u8] = arg
+    bytes.len() >= 3u64 && bytes[0] == '-' && bytes[1] == 'S'
+}
+
+pub fn unwrap_command(words: [str]) -> Unwrapped {
+    let wrappers: Vec<str> = []
+    let payloads: Vec<str> = []
+    let i = 0u64
+    let n = words.len()
+    while i < n {
+        let w = words[i]
+        let name = command_base(w)
+        if name.is_empty() || is_keyword(name) || is_env_assignment(w) {
+            i = i + 1u64
+            continue
+        }
+        let .Some(positionals) = wrapper_positionals(name) else { break () }
+        if name == "command" && i + 1u64 < n && is_command_lookup_flag(words[i + 1u64]) {
+            break ()
+        }
+        wrappers.push(name.clone())
+        i = i + 1u64
+        while i < n {
+            let arg = words[i]
+            if arg == "--" {
+                i = i + 1u64
+                break ()
+            }
+            if name == "env" && is_env_assignment(arg) {
+                i = i + 1u64
+                continue
+            }
+            if !arg.starts_with("-") || (arg == "-" && name != "env") {
+                break ()
+            }
+            if name == "env" && (arg == "-S" || arg == "--split-string") {
+                let next_val = if i + 1u64 < n { words[i + 1u64].clone() } else { "" }
+                payloads.push(next_val)
+            } else if name == "env" && arg.starts_with("--split-string=") {
+                let ab: [u8] = arg
+                payloads.push(std.text.from_utf8_lossy(ab[15u64..ab.len()]))
+            } else if name == "env" && is_short_split_attached(arg) {
+                let ab: [u8] = arg
+                payloads.push(std.text.from_utf8_lossy(ab[2u64..ab.len()]))
+            }
+            let step = if takes_value(name, arg) || (name == "env" && (arg == "-S" || arg == "--split-string")) { 2u64 } else { 1u64 }
+            i = i + step
+        }
+        i = i + positionals
+        if name == "flock" && i < n && (words[i] == "-c" || words[i] == "--command") {
+            let next_val = if i + 1u64 < n { words[i + 1u64].clone() } else { "" }
+            payloads.push(next_val)
+            i = i + 2u64
+        }
+        if name == "watch" && i < n {
+            let first_watch = true
+            for idx in 0..wrappers.len() {
+                if wrappers[idx] == "watch" && idx + 1u64 < wrappers.len() {
+                    first_watch = false
+                    break ()
+                }
+            }
+            if first_watch {
+                let rest: Vec<str> = []
+                for idx in i..n {
+                    rest.push(words[idx].clone())
+                }
+                payloads.push(std.text.join(rest, " "))
+            }
+        }
+    }
+    let out_words: Vec<str> = []
+    if i < n {
+        for idx in i..n {
+            out_words.push(words[idx].clone())
+        }
+    }
+    Unwrapped { words: out_words, wrappers, payloads }
+}

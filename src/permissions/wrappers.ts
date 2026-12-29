@@ -1,3 +1,5 @@
+import { wasmCommandBase, wasmUnwrapCommand } from "./perms-wasm";
+
 // Commands that only run another command (`sudo`, `timeout`, `xargs`, …). One list for the hard deny,
 // the deny rules and the shell scan, so a wrapper known to one is known to all.
 
@@ -37,8 +39,7 @@ export const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map<string, Wrapper>([
 const KEYWORDS: ReadonlySet<string> = new Set(["then", "do", "else", "elif", "if", "while", "until"]);
 export const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-/** The command name of a word, the way a shell reads it: `s\h`, `"sh"`, `(sh`, `/bin/sh` are all `sh`. */
-export function commandBase(word: string): string {
+function commandBaseFallback(word: string): string {
   const unescaped = word.replace(/\\(.)/g, "$1").replace(/["']/g, "");
   const name = unescaped.replace(/\\/g, "/").split("/").pop() ?? unescaped;
   return name
@@ -46,6 +47,11 @@ export function commandBase(word: string): string {
     .replace(/[)};]+$/, "")
     .replace(/\.(exe|com|bat|cmd)$/i, "")
     .toLowerCase();
+}
+
+/** The command name of a word, the way a shell reads it: `s\h`, `"sh"`, `(sh`, `/bin/sh` are all `sh`. */
+export function commandBase(word: string): string {
+  return wasmCommandBase(word) ?? commandBaseFallback(word);
 }
 
 export interface Unwrapped {
@@ -67,14 +73,14 @@ function takesValue(word: string, valueOpts: ReadonlySet<string> | undefined): b
   return valueOpts.has(`-${word[word.length - 1]}`);
 }
 
-export function unwrapCommand(words: readonly string[]): Unwrapped {
+function unwrapCommandFallback(words: readonly string[]): Unwrapped {
   const wrappers: string[] = [];
   const payloads: string[] = [];
   let i = 0;
   for (;;) {
     const w = words[i];
     if (w === undefined) break;
-    const name = commandBase(w);
+    const name = commandBaseFallback(w);
     if (name === "" || KEYWORDS.has(name) || ENV_ASSIGNMENT.test(w)) {
       i++;
       continue;
@@ -111,4 +117,8 @@ export function unwrapCommand(words: readonly string[]): Unwrapped {
     }
   }
   return { words: words.slice(i), wrappers, payloads };
+}
+
+export function unwrapCommand(words: readonly string[]): Unwrapped {
+  return wasmUnwrapCommand(words) ?? unwrapCommandFallback(words);
 }

@@ -1,0 +1,180 @@
+namespace karsa_compute
+
+test "edit_match_five_tiers_and_crlf" {
+    let content = std.bytes.of_str("a\r\nb\nc\r\nd\r\ne\r\n")
+    let res = run_edit_match(content.view_of(), std.bytes.of_str("c\nd\n").view_of(), false)
+    let r = std.bytes.Reader.new(res.view_of())
+    assert r.u8() == .Some(0u8)
+    assert r.u8() == .Some(1u8) // lf tier
+    assert r.u32_le() == .Some(1u32)
+    let start_u16 = r.u32_le() ?? 0u32
+    let end_u16 = r.u32_le() ?? 0u32
+    let start_line = r.u32_le() ?? 0u32
+    assert start_u16 == 5u32
+    assert end_u16 == 11u32
+    assert start_line == 3u32
+}
+
+test "edit_match_typographic_and_indent" {
+    let typ = std.bytes.of_str("say \u{201C}hi\u{201D} now\n")
+    let r1 = run_edit_match(typ.view_of(), std.bytes.of_str("say \"hi\"").view_of(), false)
+    let rd1 = std.bytes.Reader.new(r1.view_of())
+    assert rd1.u8() == .Some(0u8)
+    assert rd1.u8() == .Some(2u8) // typographic tier
+
+    let ind = std.bytes.of_str("{\n    a();\n}\n")
+    let r2 = run_edit_match(ind.view_of(), std.bytes.of_str("\ta();").view_of(), false)
+    let rd2 = std.bytes.Reader.new(r2.view_of())
+    assert rd2.u8() == .Some(0u8)
+    assert rd2.u8() == .Some(4u8) // indent tier
+
+    let rep = run_replacement_for(std.bytes.of_str("\tb();").view_of(), true, std.bytes.of_str("\t").view_of(), std.bytes.of_str("    ").view_of(), 0u64, 0u64)
+    assert rep.view_of().eq(b"    b();")
+}
+
+test "edit_match_utf16_offsets_with_emoji" {
+    let content = std.bytes.of_str("🚀 alpha\r\nbeta\r\n")
+    let res = run_edit_match(content.view_of(), std.bytes.of_str("beta").view_of(), false)
+    let r = std.bytes.Reader.new(res.view_of())
+    assert r.u8() == .Some(0u8)
+    assert r.u8() == .Some(0u8) // exact
+    assert r.u32_le() == .Some(1u32)
+    // "🚀 alpha\r\n" in UTF-16: 2 (emoji) + 1 (' ') + 5 ('alpha') + 2 ('\r\n') = 10
+    assert r.u32_le() == .Some(10u32)
+    assert r.u32_le() == .Some(14u32)
+}
+
+test "edit_match_typographic_folding_1to1_property" (seed: u64, mut t: std.Tape) {
+    let pool: [str; 12] = [
+        "\u{2018}", "\u{2019}", "\u{201C}", "\u{201D}", "\u{2013}", "\u{2014}",
+        "\u{00A0}", "\u{3000}", "a", "b", "🚀", "\n",
+    ]
+    let s = std.bytes.Bytes.new()
+    let len = t.uint_span(0u64, 40u64)
+    for _ in 0u64..len {
+        let idx = t.pick(12u64)
+        s.push_str(pool[idx])
+    }
+    let orig_u16 = utf16_len(s.view_of())
+    let (folded, _) = fold_typographic_bytes(s.view_of())
+    assert utf16_len(folded.view_of()) == orig_u16
+}
+
+test "unified_diff_budget_property" {
+    verify.property(verify.TrialOptions { seed: 77, trials: 40 }) { mut t =>
+        let n_lines = t.uint_span(20u64, 120u64)
+        let a_b = std.bytes.Bytes.new()
+        let b_b = std.bytes.Bytes.new()
+        for i in 0u64..n_lines {
+            a_b.push_str("line_${i}\n")
+            if t.pick(4u64) == 0u64 {
+                b_b.push_str("changed_${i}\n")
+            } else {
+                b_b.push_str("line_${i}\n")
+            }
+        }
+        let max_lines = t.uint_span(10u64, 45u64)
+        let sec = section_of(b"f.txt", a_b.view_of(), b_b.view_of(), false, false, .None, 3u64, true)
+        let secs: Vec<DiffSection> = []
+        secs.push(move sec)
+        let (diff_str, _truncated) = render_sections(secs.view_of(), max_lines, false)
+        let line_cnt = if diff_str == "" { 0u64 } else { diff_str.split("\n").len() }
+        line_cnt <= max_lines
+    }
+}
+
+test "bm25_tokenize_and_determinism_property" (seed: u64, mut t: std.Tape) {
+    let toks = tokenize_bytes(std.bytes.of_str("create_issue getX-y v1.2.3 don't").view_of())
+    assert toks.len() == 6u64
+    assert toks[0] == "create"
+    assert toks[1] == "issue"
+    assert toks[2] == "getx"
+    assert toks[3] == "y"
+    assert toks[4] == "v1.2.3"
+    assert toks[5] == "don't"
+
+    let docs: Vec<Bm25InputDoc> = [
+        Bm25InputDoc { id: "b", title: "issue list", body: "list open issues" },
+        Bm25InputDoc { id: "a", title: "issue list", body: "list open issues" },
+        Bm25InputDoc { id: "c", title: "create_issue", body: "open a new issue" },
+    ]
+    let rev: Vec<Bm25InputDoc> = [
+        Bm25InputDoc { id: "c", title: "create_issue", body: "open a new issue" },
+        Bm25InputDoc { id: "a", title: "issue list", body: "list open issues" },
+        Bm25InputDoc { id: "b", title: "issue list", body: "list open issues" },
+    ]
+    let h1 = rank_bm25_core(b"list issues", 10u64, 3.0, 4.0, docs.view_of())
+    let h2 = rank_bm25_core(b"list issues", 10u64, 3.0, 4.0, rev.view_of())
+    assert h1.len() == 2u64
+    assert h2.len() == 2u64
+    assert docs[h1[0].doc_idx.to_u64()].id == "a"
+    assert docs[h1[1].doc_idx.to_u64()].id == "b"
+    assert rev[h2[0].doc_idx.to_u64()].id == "a"
+    assert rev[h2[1].doc_idx.to_u64()].id == "b"
+    let _ = t.pick(2u64)
+}
+
+test "redact_secrets_shapes_and_idempotence_property" {
+    let sample = "Authorization: Bearer abcdefgh123456\npassword: correct horse battery\nhttps://user:s3cret@db.test/x\n"
+    let once = bytes_to_str(redact_secrets_bytes(std.bytes.of_str(sample).view_of()).view_of())
+    assert !once.contains("abcdefgh123456")
+    assert !once.contains("horse battery")
+    assert !once.contains("s3cret")
+    let twice = bytes_to_str(redact_secrets_bytes(std.bytes.of_str(once).view_of()).view_of())
+    assert once == twice
+
+    // Regression: (?:proj-)? backtracks when < 8 chars follow `proj-`
+    assert bytes_to_str(redact_secrets_bytes(b"key sk-proj-1234567 end").view_of()) == "key [REDACTED] end"
+    assert bytes_to_str(redact_secrets_bytes(b"key pk-proj-1234567 end").view_of()) == "key [REDACTED] end"
+    assert bytes_to_str(redact_secrets_bytes(b"key rk-proj-1234567 end").view_of()) == "key [REDACTED] end"
+    assert bytes_to_str(redact_secrets_bytes(b"key sk-proj-12 end").view_of()) == "key sk-proj-12 end"
+
+    // Regression: 3-byte UTF-8 BMP chars in URL creds (1201 UTF-8 bytes / 401 UTF-16 units)
+    let bmp_run = std.bytes.Bytes.new()
+    for _ in 0u64..200u64 {
+        bmp_run.push_str("\u{4E2D}")
+    }
+    let bmp_url = std.bytes.Bytes.new()
+    bmp_url.push_str("https://")
+    bmp_url.push_bytes(bmp_run.view_of())
+    bmp_url.push_byte(':')
+    bmp_url.push_bytes(bmp_run.view_of())
+    bmp_url.push_str("@host.test/x")
+    assert bytes_to_str(redact_secrets_bytes(bmp_url.view_of()).view_of()) == "https://[REDACTED]@host.test/x"
+
+    let bmp_slash = std.bytes.Bytes.new()
+    bmp_slash.push_str("https://")
+    bmp_slash.push_bytes(bmp_run.view_of())
+    bmp_slash.push_byte(':')
+    bmp_slash.push_bytes(bmp_run.view_of())
+    bmp_slash.push_str("/p@host.test/x")
+    assert bytes_to_str(redact_secrets_bytes(bmp_slash.view_of()).view_of()) == "https://[REDACTED]@host.test/x"
+
+    // Regression: standalone \r followed by text is not a line terminator for phrase_lookahead_ok
+    assert bytes_to_str(redact_secrets_bytes(b"password: one two\rfoo").view_of()) == "password: [REDACTED] two\rfoo"
+    assert bytes_to_str(redact_secrets_bytes(b"password: one two\r").view_of()) == "password: [REDACTED]\r"
+    assert bytes_to_str(redact_secrets_bytes(b"password: one two\r\nfoo").view_of()) == "password: [REDACTED]\r\nfoo"
+
+    verify.property(verify.TrialOptions { seed: 2026, trials: 50 }) { mut t =>
+        let frags: [str; 10] = [
+            "normal text ",
+            "Bearer abcdefgh1234 ",
+            "password=hunter2 ",
+            "https://u:pw@host.test/p ",
+            "DB_PASS=secret99 ",
+            "x-custom-auth: tok123456\n",
+            "mysql -u root -pHunter2 db ",
+            "npm_abcdefghijklmnopqrstuvwxyz012345 ",
+            "key=val&token=abc123456789 ",
+            "-----BEGIN KEY-----\nabc\n-----END KEY-----\n",
+        ]
+        let b = std.bytes.Bytes.new()
+        let count = t.uint_span(1u64, 8u64)
+        for _ in 0u64..count {
+            b.push_str(frags[t.pick(10u64)])
+        }
+        let r1 = redact_secrets_bytes(b.view_of())
+        let r2 = redact_secrets_bytes(r1.view_of())
+        std.bytes.eq(r1.view_of(), r2.view_of())
+    }
+}

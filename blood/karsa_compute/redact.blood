@@ -1,0 +1,2755 @@
+namespace karsa_compute
+
+priv const REDACTED_BYTES: [u8; 10] = b"[REDACTED]"
+
+priv fn is_ascii_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '+' || b == '.' || b == '-'
+}
+
+priv fn is_b64url(b: u8) -> bool {
+    is_ascii_word(b) || b == '-'
+}
+
+priv fn is_b64_token(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '+' || b == '/' || b == '='
+}
+
+priv fn is_bearer_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '=' || b == '-'
+}
+
+priv fn is_assign_name_char(b: u8) -> bool {
+    is_ascii_word(b) || b == '.' || b == '-'
+}
+
+priv fn is_hex_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_aws_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '/' || b == '+'
+}
+
+priv fn starts_icase_at(d: [u8], at: u64, lit: str) -> bool {
+    let n = lit.len()
+    at + n <= d.len && std.bytes.eq_ignore_ascii_case(d, at, at + n, lit)
+}
+
+priv fn starts_exact_at(d: [u8], at: u64, lit: [u8]) -> bool {
+    at + lit.len <= d.len && std.bytes.eq(d[at..at + lit.len], lit)
+}
+
+priv fn word_boundary_before(d: [u8], pos: u64) -> bool {
+    pos == 0u64 || !is_ascii_word(d[pos - 1u64])
+}
+
+priv fn word_boundary_after(d: [u8], pos: u64) -> bool {
+    pos >= d.len || !is_ascii_word(d[pos])
+}
+
+priv fn find_icase_word(d: [u8], from: u64, lit: str) -> u64 {
+    let n = lit.len()
+    if n == 0u64 || d.len < n || from + n > d.len {
+        return d.len
+    }
+    let b0_lo = std.text.ascii_lower(lit.byte(0u64))
+    let b0_hi = std.text.ascii_upper(lit.byte(0u64))
+    let i = from
+    let limit = d.len - n
+    while i <= limit {
+        let c = d[i]
+        if (c == b0_lo || c == b0_hi) && std.bytes.eq_ignore_ascii_case(d, i, i + n, lit) {
+            return i
+        }
+        i += 1u64
+    }
+    d.len
+}
+
+/// Scans `1..=max_u16` chars satisfying `!stop_pred`, or returns `from` if fails.
+priv fn scan_pem_label(d: [u8], from: u64) -> Option<u64> {
+    let i = from
+    let units: u64 = 0
+    while i < d.len && units < 60u64 {
+        let b = d[i]
+        if b == '-' || b == '\r' || b == '\n' {
+            break
+        }
+        if b < 0x80u8 {
+            i += 1u64
+            units += 1u64
+        } else {
+            let (_, len) = decode_cp(d, i)
+            let w = if len == 4u64 { 2u64 } else { 1u64 }
+            if units + w > 60u64 {
+                break
+            }
+            i += len
+            units += w
+        }
+    }
+    if units >= 1u64 && starts_exact_at(d, i, b"-----") {
+        .Some(i + 5u64)
+    } else {
+        .None
+    }
+}
+
+priv fn pass_pem(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let first = std.bytes.find(d, 0u64, d.len, b"-----BEGIN ")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search < d.len {
+        let hit = std.bytes.find(d, search, d.len, b"-----BEGIN ")
+        if hit >= d.len {
+            break
+        }
+        let .Some(h_end) = scan_pem_label(d, hit + 11u64) else {
+            search = hit + 11u64
+            continue
+        }
+        let rep_end = d.len
+        let e_search = h_end
+        while e_search < d.len {
+            let eh = std.bytes.find(d, e_search, d.len, b"-----END ")
+            if eh >= d.len {
+                break
+            }
+            if scan_pem_label(d, eh + 9u64) is .Some(end_pos) {
+                rep_end = end_pos
+                break
+            }
+            e_search = eh + 9u64
+        }
+        if !copied {
+            out.reserve(d.len)
+            copied = true
+        }
+        out.push_bytes(d[last..hit])
+        out.push_bytes(REDACTED_BYTES)
+        last = rep_end
+        search = rep_end
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn find_scheme_start(d: [u8], sep: u64, min_pos: u64) -> Option<u64> {
+    if sep == 0u64 {
+        return .None
+    }
+    let s = sep
+    while s > min_pos && is_scheme_char(d[s - 1u64]) {
+        s -= 1u64
+    }
+    if s > 0u64 && is_scheme_char(d[s - 1u64]) {
+        // Lookbehind (?<![A-Za-z0-9+.-]) failed because a scheme char preceded `min_pos`
+        return .None
+    }
+    let len = sep - s
+    if len >= 1u64 && len <= 31u64 && std.text.is_ascii_alpha(d[s]) {
+        .Some(s)
+    } else {
+        .None
+    }
+}
+
+priv fn pass_url_creds(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let next_at = std.bytes.find_byte(d, 0u64, d.len, '@')
+    if next_at >= d.len {
+        return cur
+    }
+    let first = std.bytes.find(d, 0u64, d.len, b"://")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search + 3u64 <= d.len {
+        let sep = std.bytes.find(d, search, d.len, b"://")
+        if sep + 3u64 > d.len {
+            break
+        }
+        let u_start = sep + 3u64
+        if next_at < u_start {
+            next_at = std.bytes.find_byte(d, u_start, d.len, '@')
+            if next_at >= d.len {
+                break
+            }
+        }
+        if next_at - u_start > 1537u64 {
+            search = u_start
+            continue
+        }
+        let .Some(s) = find_scheme_start(d, sep, last) else {
+            search = sep + 3u64
+            continue
+        }
+        let matched_at: Option<u64> = .None
+        if u_start < d.len && d[u_start] == ':' {
+            let i = u_start + 1u64
+            let units: u64 = 0
+            while i < d.len && units < 256u64 {
+                let (cp, clen) = decode_cp(d, i)
+                if cp == '/' || cp == '@' || is_js_space(cp) {
+                    break
+                }
+                let w = if clen == 4u64 { 2u64 } else { 1u64 }
+                if units + w > 256u64 {
+                    break
+                }
+                i += clen
+                units += w
+            }
+            if units >= 1u64 && i < d.len && d[i] == '@' {
+                matched_at = .Some(i)
+            }
+        } else {
+            let i = u_start
+            let units: u64 = 0
+            while i < d.len && units < 256u64 {
+                let (cp, clen) = decode_cp(d, i)
+                if cp == '/' || cp == ':' || cp == '@' || is_js_space(cp) {
+                    break
+                }
+                let w = if clen == 4u64 { 2u64 } else { 1u64 }
+                if units + w > 256u64 {
+                    break
+                }
+                i += clen
+                units += w
+            }
+            if units >= 1u64 && i < d.len {
+                if d[i] == '@' {
+                    matched_at = .Some(i)
+                } else if d[i] == ':' {
+                    let j = i + 1u64
+                    let punits: u64 = 0
+                    while j < d.len && punits < 256u64 {
+                        let (cp, clen) = decode_cp(d, j)
+                        if cp == '/' || cp == '@' || is_js_space(cp) {
+                            break
+                        }
+                        let w = if clen == 4u64 { 2u64 } else { 1u64 }
+                        if punits + w > 256u64 {
+                            break
+                        }
+                        j += clen
+                        punits += w
+                    }
+                    if punits >= 1u64 && j < d.len && d[j] == '@' {
+                        matched_at = .Some(j)
+                    }
+                }
+            }
+        }
+        match matched_at {
+            .Some(at_pos) => {
+                if !copied {
+                    out.reserve(d.len)
+                    copied = true
+                }
+                out.push_bytes(d[last..u_start])
+                out.push_bytes(REDACTED_BYTES)
+                out.push_byte('@')
+                last = at_pos + 1u64
+                search = last
+            }
+            .None => {
+                search = sep + 3u64
+            }
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn is_url_user_stop(cp: u32) -> bool {
+    cp == '/'
+        || cp == ':'
+        || cp == '@'
+        || cp == '?'
+        || cp == '#'
+        || cp == '['
+        || cp == ']'
+        || cp == '"'
+        || cp == '\''
+        || cp == '<'
+        || cp == '>'
+        || is_js_space(cp)
+}
+
+priv fn is_url_pass_stop(cp: u32) -> bool {
+    cp == '@'
+        || cp == '?'
+        || cp == '#'
+        || cp == '"'
+        || cp == '\''
+        || cp == '<'
+        || cp == '>'
+        || is_js_space(cp)
+}
+
+priv fn url_slash_neg_lookahead_ok(d: [u8], p_start: u64) -> bool {
+    if p_start >= d.len {
+        return true
+    }
+    if starts_exact_at(d, p_start, b"//") {
+        return false
+    }
+    if d[p_start] == '{' || starts_exact_at(d, p_start, b"${") {
+        return false
+    }
+    let k = p_start
+    let digits: u64 = 0
+    while k < d.len && digits < 5u64 && std.text.is_ascii_digit(d[k]) {
+        k += 1u64
+        digits += 1u64
+    }
+    if digits >= 1u64 && k < d.len && (d[k] == '/' || d[k] == '?' || d[k] == '#') {
+        return false
+    }
+    true
+}
+
+priv fn pass_url_slash_creds(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let next_at = std.bytes.find_byte(d, 0u64, d.len, '@')
+    if next_at >= d.len {
+        return cur
+    }
+    let first = std.bytes.find(d, 0u64, d.len, b"://")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search + 3u64 <= d.len {
+        let sep = std.bytes.find(d, search, d.len, b"://")
+        if sep + 3u64 > d.len {
+            break
+        }
+        let u_start = sep + 3u64
+        if next_at < u_start {
+            next_at = std.bytes.find_byte(d, u_start, d.len, '@')
+            if next_at >= d.len {
+                break
+            }
+        }
+        if next_at - u_start > 1537u64 {
+            search = u_start
+            continue
+        }
+        let .Some(_) = find_scheme_start(d, sep, last) else {
+            search = sep + 3u64
+            continue
+        }
+        let i = u_start
+        let units: u64 = 0
+        while i < d.len && units < 256u64 {
+            let (cp, clen) = decode_cp(d, i)
+            if is_url_user_stop(cp) {
+                break
+            }
+            let w = if clen == 4u64 { 2u64 } else { 1u64 }
+            if units + w > 256u64 {
+                break
+            }
+            i += clen
+            units += w
+        }
+        if i >= d.len || d[i] != ':' {
+            search = sep + 3u64
+            continue
+        }
+        let p_start = i + 1u64
+        if !url_slash_neg_lookahead_ok(d, p_start) {
+            search = sep + 3u64
+            continue
+        }
+        let j = p_start
+        let punits: u64 = 0
+        while j < d.len && punits < 256u64 {
+            let (cp, clen) = decode_cp(d, j)
+            if is_url_pass_stop(cp) {
+                break
+            }
+            let w = if clen == 4u64 { 2u64 } else { 1u64 }
+            if punits + w > 256u64 {
+                break
+            }
+            j += clen
+            punits += w
+        }
+        if punits >= 1u64 && j < d.len && d[j] == '@' {
+            if !copied {
+                out.reserve(d.len)
+                copied = true
+            }
+            out.push_bytes(d[last..u_start])
+            out.push_bytes(REDACTED_BYTES)
+            out.push_byte('@')
+            last = j + 1u64
+            search = last
+        } else {
+            search = sep + 3u64
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn pass_slack_webhook(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let first = std.bytes.find(d, 0u64, d.len, b"hooks.slack.com/")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search < d.len {
+        let hit = std.bytes.find(d, search, d.len, b"hooks.slack.com/")
+        if hit >= d.len {
+            break
+        }
+        if !word_boundary_before(d, hit) {
+            search = hit + 16u64
+            continue
+        }
+        let p = hit + 16u64
+        let kind_len: u64 = if starts_exact_at(d, p, b"services/") {
+            9u64
+        } else if starts_exact_at(d, p, b"workflows/") {
+            10u64
+        } else if starts_exact_at(d, p, b"triggers/") {
+            9u64
+        } else {
+            0u64
+        }
+        if kind_len == 0u64 {
+            search = p
+            continue
+        }
+        let tail = p + kind_len
+        let k = tail
+        while k < d.len && (k - tail) < 512u64 && (is_b64url(d[k]) || d[k] == '/') {
+            k += 1u64
+        }
+        if k - tail >= 8u64 {
+            if !copied {
+                out.reserve(d.len)
+                copied = true
+            }
+            out.push_bytes(d[last..tail])
+            out.push_bytes(REDACTED_BYTES)
+            last = k
+            search = k
+        } else {
+            search = p
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn pass_discord_webhook(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let first = std.bytes.find(d, 0u64, d.len, b".com/api/webhooks/")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search < d.len {
+        let hit = std.bytes.find(d, search, d.len, b".com/api/webhooks/")
+        if hit >= d.len {
+            break
+        }
+        let start_opt: Option<u64> = if hit >= 10u64 + last && starts_exact_at(d, hit - 10u64, b"discordapp") && word_boundary_before(d, hit - 10u64) {
+            .Some(hit - 10u64)
+        } else if hit >= 7u64 + last && starts_exact_at(d, hit - 7u64, b"discord") && word_boundary_before(d, hit - 7u64) {
+            .Some(hit - 7u64)
+        } else {
+            .None
+        }
+        let .Some(m_start) = start_opt else {
+            search = hit + 18u64
+            continue
+        }
+        let p = hit + 18u64
+        let dig = p
+        while dig < d.len && (dig - p) < 25u64 && std.text.is_ascii_digit(d[dig]) {
+            dig += 1u64
+        }
+        if dig - p < 5u64 || dig >= d.len || d[dig] != '/' {
+            search = hit + 18u64
+            continue
+        }
+        let tok_s = dig + 1u64
+        let tok_e = tok_s
+        while tok_e < d.len && (tok_e - tok_s) < 512u64 && is_b64url(d[tok_e]) {
+            tok_e += 1u64
+        }
+        if tok_e - tok_s >= 20u64 {
+            if !copied {
+                out.reserve(d.len)
+                copied = true
+            }
+            out.push_bytes(d[last..m_start])
+            out.push_str("discord.com/api/webhooks/")
+            out.push_bytes(REDACTED_BYTES)
+            last = tok_e
+            search = tok_e
+        } else {
+            search = hit + 18u64
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn pass_auth_header(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let first = find_icase_word(d, 0u64, "authorization")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search < d.len {
+        let hit = find_icase_word(d, search, "authorization")
+        if hit >= d.len {
+            break
+        }
+        let ok_prefix = if hit >= 6u64 + last && starts_icase_at(d, hit - 6u64, "proxy-") && word_boundary_before(d, hit - 6u64) {
+            true
+        } else {
+            word_boundary_before(d, hit)
+        }
+        if !ok_prefix {
+            search = hit + 13u64
+            continue
+        }
+        let p = hit + 13u64
+        if p < d.len && (d[p] == '"' || d[p] == '\'') {
+            p += 1u64
+        }
+        let sp: u64 = 0
+        while p < d.len && sp < 8u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp += 1u64
+        }
+        if p >= d.len || (d[p] != ':' && d[p] != '=') {
+            search = hit + 13u64
+            continue
+        }
+        p += 1u64
+        sp = 0u64
+        while p < d.len && sp < 8u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp += 1u64
+        }
+        if p < d.len && (d[p] == '"' || d[p] == '\'') {
+            p += 1u64
+        }
+        let val_end = p
+        while val_end < d.len && d[val_end] != '\r' && d[val_end] != '\n' && d[val_end] != '"' && d[val_end] != '\'' {
+            val_end += 1u64
+        }
+        if val_end > p {
+            if !copied {
+                out.reserve(d.len)
+                copied = true
+            }
+            out.push_bytes(d[last..p])
+            out.push_bytes(REDACTED_BYTES)
+            last = val_end
+            search = val_end
+        } else {
+            search = hit + 13u64
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn pass_cookie_header(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let first = find_icase_word(d, 0u64, "cookie")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search < d.len {
+        let hit = find_icase_word(d, search, "cookie")
+        if hit >= d.len {
+            break
+        }
+        let ok_prefix = if hit >= 4u64 + last && starts_icase_at(d, hit - 4u64, "set-") && word_boundary_before(d, hit - 4u64) {
+            true
+        } else {
+            word_boundary_before(d, hit)
+        }
+        if !ok_prefix {
+            search = hit + 6u64
+            continue
+        }
+        let p = hit + 6u64
+        let sp: u64 = 0
+        while p < d.len && sp < 8u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp += 1u64
+        }
+        if p >= d.len || d[p] != ':' {
+            search = hit + 6u64
+            continue
+        }
+        p += 1u64
+        sp = 0u64
+        while p < d.len && sp < 8u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp += 1u64
+        }
+        let val_end = p
+        while val_end < d.len && d[val_end] != '\r' && d[val_end] != '\n' {
+            val_end += 1u64
+        }
+        if val_end > p {
+            if !copied {
+                out.reserve(d.len)
+                copied = true
+            }
+            out.push_bytes(d[last..p])
+            out.push_bytes(REDACTED_BYTES)
+            last = val_end
+            search = val_end
+        } else {
+            search = hit + 6u64
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn pass_x_auth_header(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let first = find_icase_word(d, 0u64, "auth")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search < d.len {
+        let hit = find_icase_word(d, search, "auth")
+        if hit >= d.len {
+            break
+        }
+        // Check `-` immediately before `auth` and walk backwards 0..=6 `[a-z0-9]{1,32}-` segments to `\bx-`
+        if hit < 2u64 + last || d[hit - 1u64] != '-' {
+            search = hit + 4u64
+            continue
+        }
+        let cur_dash = hit - 1u64
+        let found_x = false
+        for seg_count in 0u64..=6u64 {
+            if cur_dash >= 1u64 + last && (d[cur_dash - 1u64] == 'x' || d[cur_dash - 1u64] == 'X') && word_boundary_before(d, cur_dash - 1u64) {
+                found_x = true
+            }
+            if seg_count == 6u64 {
+                break
+            }
+            // Step back across `[a-z0-9]{1,32}` and a `-`
+            let s = cur_dash
+            let slen: u64 = 0
+            while s > last && slen < 32u64 && is_ascii_alnum(d[s - 1u64]) {
+                s -= 1u64
+                slen += 1u64
+            }
+            if slen >= 1u64 && s > last && d[s - 1u64] == '-' {
+                cur_dash = s - 1u64
+            } else {
+                break
+            }
+        }
+        if !found_x {
+            search = hit + 4u64
+            continue
+        }
+        let p = hit + 4u64
+        if p < d.len && (d[p] == '"' || d[p] == '\'') {
+            p += 1u64
+        }
+        let sp: u64 = 0
+        while p < d.len && sp < 8u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp += 1u64
+        }
+        if p >= d.len || d[p] != ':' {
+            search = hit + 4u64
+            continue
+        }
+        let colon = p
+        let la = colon + 1u64
+        let la_sp: u64 = 0
+        while la < d.len && la_sp < 10u64 && (d[la] == ' ' || d[la] == '\t' || d[la] == '"' || d[la] == '\'') {
+            la += 1u64
+            la_sp += 1u64
+        }
+        if starts_icase_at(d, la, "[REDACTED]") {
+            search = hit + 4u64
+            continue
+        }
+        p = colon + 1u64
+        sp = 0u64
+        while p < d.len && sp < 8u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp += 1u64
+        }
+        if p < d.len && (d[p] == '"' || d[p] == '\'') {
+            p += 1u64
+        }
+        if p >= d.len {
+            search = hit + 4u64
+            continue
+        }
+        let fc = d[p]
+        if fc == '\r' || fc == '\n' || fc == '"' || fc == '\'' || fc == '`' {
+            search = hit + 4u64
+            continue
+        }
+        let val_end = p + 1u64
+        while val_end < d.len && d[val_end] != '\r' && d[val_end] != '\n' && d[val_end] != '"' && d[val_end] != '\'' {
+            val_end += 1u64
+        }
+        if !copied {
+            out.reserve(d.len)
+            copied = true
+        }
+        out.push_bytes(d[last..p])
+        out.push_bytes(REDACTED_BYTES)
+        last = val_end
+        search = val_end
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn redact_mysql_glued_p(cmd: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let last: u64 = 0
+    while i + 3u64 <= cmd.len {
+        if (cmd[i] == ' ' || cmd[i] == '\t') && cmd[i + 1u64] == '-' && cmd[i + 2u64] == 'p' {
+            let p_start = i + 3u64
+            if p_start >= cmd.len {
+                break
+            }
+            let c = cmd[p_start]
+            let pass_end: Option<u64> = if c == '"' || c == '\'' {
+                let q = p_start + 1u64
+                let units: u64 = 0
+                while q < cmd.len && units < 256u64 {
+                    let (cp, clen) = decode_cp(cmd, q)
+                    if cp == c.to_u32() || cp == '\r' || cp == '\n' {
+                        break
+                    }
+                    let w = if clen == 4u64 { 2u64 } else { 1u64 }
+                    if units + w > 256u64 {
+                        break
+                    }
+                    q += clen
+                    units += w
+                }
+                if q < cmd.len && cmd[q] == c { .Some(q + 1u64) } else { .None }
+            } else {
+                let q = p_start
+                let units: u64 = 0
+                while q < cmd.len && units < 256u64 {
+                    let (cp, clen) = decode_cp(cmd, q)
+                    if is_js_space(cp) || cp == '"' || cp == '\'' || cp == '`' {
+                        break
+                    }
+                    let w = if clen == 4u64 { 2u64 } else { 1u64 }
+                    if units + w > 256u64 {
+                        break
+                    }
+                    q += clen
+                    units += w
+                }
+                if units >= 1u64 { .Some(q) } else { .None }
+            }
+            match pass_end {
+                .Some(pe) => {
+                    out.push_bytes(cmd[last..p_start])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = pe
+                    i = pe
+                }
+                .None => {
+                    i += 1u64
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    out.push_bytes(cmd[last..cmd.len])
+}
+
+priv fn match_mysql_head(d: [u8], pos: u64) -> Option<u64> {
+    if !word_boundary_before(d, pos) {
+        return .None
+    }
+    let p = if starts_exact_at(d, pos, b"mysql") {
+        pos + 5u64
+    } else if starts_exact_at(d, pos, b"mariadb") {
+        pos + 7u64
+    } else {
+        return .None
+    }
+    if p < d.len && d[p] == '-' {
+        p += 1u64
+    }
+    let sub_len: u64 = if starts_exact_at(d, p, b"admin") {
+        5u64
+    } else if starts_exact_at(d, p, b"import") {
+        6u64
+    } else if starts_exact_at(d, p, b"check") {
+        5u64
+    } else if starts_exact_at(d, p, b"dump") {
+        4u64
+    } else {
+        // If `-` was consumed without suffix, backtrack? In JS `-?(?:dump|admin|import|check)` is optional together.
+        0u64
+    }
+    let after = if sub_len > 0u64 {
+        p + sub_len
+    } else {
+        if starts_exact_at(d, pos, b"mysql") { pos + 5u64 } else { pos + 7u64 }
+    }
+    if after < d.len && (d[after] == ' ' || d[after] == '\t') {
+        .Some(after + 1u64)
+    } else {
+        .None
+    }
+}
+
+priv fn pass_mysql(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let pm = std.bytes.find(d, 0u64, d.len, b"mysql")
+    let pd = std.bytes.find(d, 0u64, d.len, b"mariadb")
+    if pm >= d.len && pd >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = if pm < pd { pm } else { pd }
+    while search < d.len {
+        if pm < search {
+            pm = std.bytes.find(d, search, d.len, b"mysql")
+        }
+        if pd < search {
+            pd = std.bytes.find(d, search, d.len, b"mariadb")
+        }
+        let hit = if pm < pd { pm } else { pd }
+        if hit >= d.len {
+            break
+        }
+        let .Some(body_s) = match_mysql_head(d, hit) else {
+            search = hit + 5u64
+            continue
+        }
+        let i = body_s
+        let atoms: u64 = 0
+        while i < d.len && atoms < 300u64 {
+            let c = d[i]
+            if c == '"' || c == '\'' {
+                let q = i + 1u64
+                let units: u64 = 0
+                while q < d.len && units < 256u64 {
+                    let (cp, clen) = decode_cp(d, q)
+                    if cp == c.to_u32() || cp == '\r' || cp == '\n' {
+                        break
+                    }
+                    let w = if clen == 4u64 { 2u64 } else { 1u64 }
+                    if units + w > 256u64 {
+                        break
+                    }
+                    q += clen
+                    units += w
+                }
+                if q < d.len && d[q] == c {
+                    i = q + 1u64
+                    atoms += 1u64
+                } else {
+                    break
+                }
+            } else if c == '\r' || c == '\n' || c == '|' || c == ';' || c == '&' {
+                break
+            } else if c < 0x80u8 {
+                i += 1u64
+                atoms += 1u64
+            } else {
+                let (_, clen) = decode_cp(d, i)
+                let w = if clen == 4u64 { 2u64 } else { 1u64 }
+                if atoms + w > 300u64 {
+                    break
+                }
+                i += clen
+                atoms += w
+            }
+        }
+        let cmd = d[hit..i]
+        // Only copy/rewrite if `cmd` actually contains ` -p` or `\t-p`
+        if std.bytes.find(cmd, 0u64, cmd.len, b" -p") < cmd.len || std.bytes.find(cmd, 0u64, cmd.len, b"\t-p") < cmd.len {
+            if !copied {
+                out.reserve(d.len)
+                copied = true
+            }
+            out.push_bytes(d[last..hit])
+            redact_mysql_glued_p(cmd, mut out)
+            last = i
+        }
+        search = i
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn pass_curl_u(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let pu = std.bytes.find(d, 0u64, d.len, b"-u")
+    let puser = std.bytes.find(d, 0u64, d.len, b"--user")
+    if pu >= d.len && puser >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let last_match_end: u64 = 0
+    let search = if pu < puser { pu } else { puser }
+    while search < d.len {
+        if pu < search {
+            pu = std.bytes.find(d, search, d.len, b"-u")
+        }
+        if puser < search {
+            puser = std.bytes.find(d, search, d.len, b"--user")
+        }
+        let (opt_pos, opt_len) = if pu < puser { (pu, 2u64) } else { (puser, 6u64) }
+        if opt_pos >= d.len {
+            break
+        }
+        // Check whitespace immediately before `-u` / `--user`
+        if opt_pos == 0u64 || opt_pos <= last_match_end {
+            search = opt_pos + opt_len
+            continue
+        }
+        let ws_s = opt_pos - 1u64
+        while ws_s > last_match_end && (d[ws_s] & 0xc0u8) == 0x80u8 {
+            ws_s -= 1u64
+        }
+        let (ws_cp, ws_len) = decode_cp(d, ws_s)
+        if ws_s + ws_len != opt_pos || !is_js_space(ws_cp) {
+            search = opt_pos + opt_len
+            continue
+        }
+        // Check `(?:[ \t]+|=)` immediately after `-u` / `--user`
+        let after_opt = opt_pos + opt_len
+        if after_opt >= d.len {
+            break
+        }
+        let sep_end = after_opt
+        if d[sep_end] == '=' {
+            sep_end += 1u64
+        } else if d[sep_end] == ' ' || d[sep_end] == '\t' {
+            while sep_end < d.len && (d[sep_end] == ' ' || d[sep_end] == '\t') {
+                sep_end += 1u64
+            }
+        } else {
+            search = opt_pos + opt_len
+            continue
+        }
+        if sep_end >= d.len {
+            break
+        }
+        // Find earliest `\bcurl\b` within 300 UTF-16 units before `ws_s` (not crossing `\n`, >= `last_match_end`)
+        let scan_lo = ws_s
+        let u16_back: u64 = 0
+        while scan_lo > last_match_end && u16_back < 300u64 {
+            let p = scan_lo - 1u64
+            if d[p] == '\n' {
+                break
+            }
+            if d[p] < 0x80u8 {
+                scan_lo = p
+                u16_back += 1u64
+            } else {
+                while p > last_match_end && (d[p] & 0xc0u8) == 0x80u8 {
+                    p -= 1u64
+                }
+                let (_, clen) = decode_cp(d, p)
+                let w = if clen == 4u64 { 2u64 } else { 1u64 }
+                if u16_back + w > 300u64 {
+                    break
+                }
+                scan_lo = p
+                u16_back += w
+            }
+        }
+        let curl_found = false
+        let cs = scan_lo
+        while cs + 4u64 <= ws_s {
+            let ch = std.bytes.find(d, cs, ws_s, b"curl")
+            if ch + 4u64 > ws_s {
+                break
+            }
+            if word_boundary_before(d, ch) && word_boundary_after(d, ch + 4u64) {
+                curl_found = true
+                break
+            }
+            cs = ch + 4u64
+        }
+        if !curl_found {
+            search = opt_pos + opt_len
+            continue
+        }
+        // Match cred: `"[^"\n]*"` | `'[^'\n]*'` | `\S+`
+        let cred_s = sep_end
+        let cred_e = cred_s
+        let c0 = d[cred_s]
+        if c0 == '"' || c0 == '\'' {
+            let q = cred_s + 1u64
+            while q < d.len && d[q] != c0 && d[q] != '\n' {
+                q += 1u64
+            }
+            if q < d.len && d[q] == c0 {
+                cred_e = q + 1u64
+            } else {
+                // Fall back to `\S+`
+                let k = cred_s
+                while k < d.len {
+                    let (cp, clen) = decode_cp(d, k)
+                    if is_js_space(cp) {
+                        break
+                    }
+                    k += clen
+                }
+                cred_e = k
+            }
+        } else {
+            let k = cred_s
+            while k < d.len {
+                let (cp, clen) = decode_cp(d, k)
+                if is_js_space(cp) {
+                    break
+                }
+                k += clen
+            }
+            cred_e = k
+        }
+        if cred_e == cred_s {
+            search = opt_pos + opt_len
+            continue
+        }
+        let cred = d[cred_s..cred_e]
+        if std.bytes.find_byte(cred, 0u64, cred.len, ':') < cred.len {
+            if !copied {
+                out.reserve(d.len)
+                copied = true
+            }
+            out.push_bytes(d[last..cred_s])
+            out.push_bytes(REDACTED_BYTES)
+            last = cred_e
+        }
+        last_match_end = cred_e
+        search = cred_e
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn pass_bearer(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let first = find_icase_word(d, 0u64, "bearer")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search < d.len {
+        let hit = find_icase_word(d, search, "bearer")
+        if hit >= d.len {
+            break
+        }
+        if !word_boundary_before(d, hit) {
+            search = hit + 6u64
+            continue
+        }
+        let p = hit + 6u64
+        let sp: u64 = 0
+        while p < d.len && sp < 20u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp += 1u64
+        }
+        if sp < 1u64 {
+            search = hit + 6u64
+            continue
+        }
+        let cs = p
+        let ce = cs
+        let has_digit = false
+        while ce < d.len && (ce - cs) < 2048u64 && is_bearer_char(d[ce]) {
+            if std.text.is_ascii_digit(d[ce]) {
+                has_digit = true
+            }
+            ce += 1u64
+        }
+        let clen = ce - cs
+        if clen >= 4u64 {
+            if clen >= 8u64 || has_digit {
+                if !copied {
+                    out.reserve(d.len)
+                    copied = true
+                }
+                out.push_bytes(d[last..hit])
+                out.push_str("Bearer ")
+                out.push_bytes(REDACTED_BYTES)
+                last = ce
+            }
+            search = ce
+        } else {
+            search = hit + 6u64
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn pass_basic(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let first = find_icase_word(d, 0u64, "basic")
+    if first >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = first
+    while search < d.len {
+        let hit = find_icase_word(d, search, "basic")
+        if hit >= d.len {
+            break
+        }
+        if !word_boundary_before(d, hit) {
+            search = hit + 5u64
+            continue
+        }
+        let p = hit + 5u64
+        let sp: u64 = 0
+        while p < d.len && sp < 20u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp += 1u64
+        }
+        if sp < 1u64 {
+            search = hit + 5u64
+            continue
+        }
+        let cs = p
+        let ce = cs
+        let has_sig = false
+        while ce < d.len && (ce - cs) < 2048u64 && is_b64_token(d[ce]) {
+            let b = d[ce]
+            if std.text.is_ascii_digit(b) || b == '+' || b == '/' || b == '=' || (ce > cs && b >= 'A' && b <= 'Z') {
+                has_sig = true
+            }
+            ce += 1u64
+        }
+        if ce - cs >= 8u64 {
+            if has_sig {
+                if !copied {
+                    out.reserve(d.len)
+                    copied = true
+                }
+                out.push_bytes(d[last..hit])
+                out.push_str("Basic ")
+                out.push_bytes(REDACTED_BYTES)
+                last = ce
+            }
+            search = ce
+        } else {
+            search = hit + 5u64
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn is_secret_query_param_name(name: [u8]) -> bool {
+    let n = name.len
+    if n == 0u64 || n > 53u64 {
+        return false
+    }
+    if std.bytes.eq_ignore_ascii_case(name, 0u64, n, "x-amz-signature")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "x-amz-credential")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "x-amz-security-token")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "x-goog-signature")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "sig")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "signature")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "key")
+        || std.bytes.eq_ignore_ascii_case(name, 0u64, n, "apikey")
+    {
+        return true
+    }
+    let suffix_len: u64 = if n >= 8u64 && std.bytes.eq_ignore_ascii_case(name, n - 8u64, n, "password") {
+        8u64
+    } else if n >= 6u64 && (
+        std.bytes.eq_ignore_ascii_case(name, n - 6u64, n, "secret")
+            || std.bytes.eq_ignore_ascii_case(name, n - 6u64, n, "passwd")
+    ) {
+        6u64
+    } else if n >= 5u64 && std.bytes.eq_ignore_ascii_case(name, n - 5u64, n, "token") {
+        5u64
+    } else if n >= 7u64 && (
+        std.bytes.eq_ignore_ascii_case(name, n - 7u64, n, "api_key")
+            || std.bytes.eq_ignore_ascii_case(name, n - 7u64, n, "api-key")
+    ) {
+        7u64
+    } else if n >= 6u64 && std.bytes.eq_ignore_ascii_case(name, n - 6u64, n, "apikey") {
+        6u64
+    } else {
+        0u64
+    }
+    suffix_len > 0u64 && (n - suffix_len) <= 40u64
+}
+
+priv fn is_query_val_stop(cp: u32) -> bool {
+    cp == '&'
+        || cp == '#'
+        || cp == '"'
+        || cp == '\''
+        || cp == '<'
+        || cp == '>'
+        || cp == ')'
+        || cp == ']'
+        || is_js_space(cp)
+}
+
+priv fn pass_query_params(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let has_eq = std.bytes.find_byte(d, 0u64, d.len, '=')
+    if has_eq >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search: u64 = 0
+    while search < d.len {
+        let eq = std.bytes.find_byte(d, search, d.len, '=')
+        if eq >= d.len {
+            break
+        }
+        // Walk back up to 53 bytes of `[\w-]` to find `?` or `&`
+        let p = eq
+        let nlen: u64 = 0
+        while p > last && nlen < 54u64 && (is_ascii_word(d[p - 1u64]) || d[p - 1u64] == '-') {
+            p -= 1u64
+            nlen += 1u64
+        }
+        if p <= last || (d[p - 1u64] != '?' && d[p - 1u64] != '&') {
+            search = eq + 1u64
+            continue
+        }
+        if !is_secret_query_param_name(d[p..eq]) {
+            search = eq + 1u64
+            continue
+        }
+        let vs = eq + 1u64
+        if starts_icase_at(d, vs, "[REDACTED]") {
+            search = eq + 1u64
+            continue
+        }
+        let ve = vs
+        let units: u64 = 0
+        while ve < d.len && units < 2048u64 {
+            let (cp, clen) = decode_cp(d, ve)
+            if is_query_val_stop(cp) {
+                break
+            }
+            let w = if clen == 4u64 { 2u64 } else { 1u64 }
+            if units + w > 2048u64 {
+                break
+            }
+            ve += clen
+            units += w
+        }
+        if units >= 1u64 {
+            if !copied {
+                out.reserve(d.len)
+                copied = true
+            }
+            out.push_bytes(d[last..vs])
+            out.push_bytes(REDACTED_BYTES)
+            last = ve
+            search = ve
+        } else {
+            search = eq + 1u64
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+/// Scans `min_len..=max_len` bytes satisfying `mode` (`0`: alnum, `1`: alnum+`_-`, `2`: alnum+`-`, `3`: alnum+`_`).
+priv fn scan_ascii_run(d: [u8], from: u64, max_len: u64, mode: u8) -> u64 {
+    let i = from
+    while i < d.len && (i - from) < max_len {
+        let b = d[i]
+        let ok = match mode {
+            0u8 => is_ascii_alnum(b),
+            1u8 => is_b64url(b),
+            2u8 => is_ascii_alnum(b) || b == '-',
+            _ => is_ascii_word(b),
+        }
+        if !ok {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn pass_vendor_simple(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    // 1. \b(?:sk|rk|pk)-(?:proj-)?[A-Za-z0-9_-]{8,1024}
+    let d = cur.view_of()
+    let has_dash = std.bytes.find_byte(d, 0u64, d.len, '-')
+    if has_dash < d.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i = if has_dash >= 2u64 { has_dash - 2u64 } else { 0u64 }
+        while i + 11u64 <= d.len {
+            let p = std.bytes.find_byte(d, i + 2u64, d.len, '-')
+            if p >= d.len {
+                break
+            }
+            if p >= 2u64 + last && word_boundary_before(d, p - 2u64) && d[p - 1u64] == 'k' {
+                let c0 = d[p - 2u64]
+                if c0 == 's' || c0 == 'r' || c0 == 'p' {
+                    let s = p + 1u64
+                    let e = if starts_exact_at(d, s, b"proj-") {
+                        let ep = scan_ascii_run(d, s + 5u64, 1024u64, 1u8)
+                        if ep - (s + 5u64) >= 8u64 {
+                            ep
+                        } else {
+                            scan_ascii_run(d, s, 1024u64, 1u8)
+                        }
+                    } else {
+                        scan_ascii_run(d, s, 1024u64, 1u8)
+                    }
+                    if e - s >= 8u64 {
+                        if !copied {
+                            out.reserve(d.len)
+                            copied = true
+                        }
+                        out.push_bytes(d[last..p - 2u64])
+                        out.push_bytes(REDACTED_BYTES)
+                        last = e
+                        i = e
+                        continue
+                    }
+                }
+            }
+            i = p - 1u64
+        }
+        if copied {
+            out.push_bytes(d[last..d.len])
+            cur = move out
+        }
+    }
+
+    // 2. (?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,1024}
+    let d2 = cur.view_of()
+    let p2_live = std.bytes.find(d2, 0u64, d2.len, b"_live_")
+    let p2_test = std.bytes.find(d2, 0u64, d2.len, b"_test_")
+    if p2_live < d2.len || p2_test < d2.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i = if p2_live < p2_test { p2_live } else { p2_test }
+        while i + 24u64 <= d2.len {
+            if p2_live < i {
+                p2_live = std.bytes.find(d2, i, d2.len, b"_live_")
+            }
+            if p2_test < i {
+                p2_test = std.bytes.find(d2, i, d2.len, b"_test_")
+            }
+            let p = if p2_live < p2_test { p2_live } else { p2_test }
+            if p >= d2.len {
+                break
+            }
+            if p >= 2u64 + last && (p == 2u64 || !is_ascii_alnum(d2[p - 3u64])) && d2[p - 1u64] == 'k' && (d2[p - 2u64] == 's' || d2[p - 2u64] == 'r') {
+                let s = p + 6u64
+                let e = scan_ascii_run(d2, s, 1024u64, 0u8)
+                if e - s >= 16u64 {
+                    if !copied {
+                        out.reserve(d2.len)
+                        copied = true
+                    }
+                    out.push_bytes(d2[last..p - 2u64])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 6u64
+        }
+        if copied {
+            out.push_bytes(d2[last..d2.len])
+            cur = move out
+        }
+    }
+
+    // 3. whsec_
+    let d3 = cur.view_of()
+    if std.bytes.find(d3, 0u64, d3.len, b"whsec_") < d3.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i < d3.len {
+            let p = std.bytes.find(d3, i, d3.len, b"whsec_")
+            if p >= d3.len {
+                break
+            }
+            if p == 0u64 || !is_ascii_alnum(d3[p - 1u64]) {
+                let s = p + 6u64
+                let e = scan_ascii_run(d3, s, 1024u64, 0u8)
+                if e - s >= 16u64 {
+                    if !copied {
+                        out.reserve(d3.len)
+                        copied = true
+                    }
+                    out.push_bytes(d3[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 6u64
+        }
+        if copied {
+            out.push_bytes(d3[last..d3.len])
+            cur = move out
+        }
+    }
+
+    // 4. \b(?:AKIA|ASIA)[0-9A-Z]{16}\b
+    let d4 = cur.view_of()
+    let p4_a = std.bytes.find(d4, 0u64, d4.len, b"AKIA")
+    let p4_s = std.bytes.find(d4, 0u64, d4.len, b"ASIA")
+    if p4_a < d4.len || p4_s < d4.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i = if p4_a < p4_s { p4_a } else { p4_s }
+        while i + 20u64 <= d4.len {
+            if p4_a < i {
+                p4_a = std.bytes.find(d4, i, d4.len, b"AKIA")
+            }
+            if p4_s < i {
+                p4_s = std.bytes.find(d4, i, d4.len, b"ASIA")
+            }
+            let p = if p4_a < p4_s { p4_a } else { p4_s }
+            if p + 20u64 > d4.len {
+                break
+            }
+            if word_boundary_before(d4, p) && word_boundary_after(d4, p + 20u64) {
+                let ok = for k in (p + 4u64)..(p + 20u64) {
+                    let b = d4[k]
+                    if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z')) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    if !copied {
+                        out.reserve(d4.len)
+                        copied = true
+                    }
+                    out.push_bytes(d4[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = p + 20u64
+                    i = p + 20u64
+                    continue
+                }
+            }
+            i = p + 4u64
+        }
+        if copied {
+            out.push_bytes(d4[last..d4.len])
+            cur = move out
+        }
+    }
+
+    // 5. \bgh[pousr]_[A-Za-z0-9]{20,1024}\b
+    let d5 = cur.view_of()
+    if std.bytes.find(d5, 0u64, d5.len, b"gh") < d5.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 24u64 <= d5.len {
+            let p = std.bytes.find(d5, i, d5.len, b"gh")
+            if p + 24u64 > d5.len {
+                break
+            }
+            let c2 = d5[p + 2u64]
+            if word_boundary_before(d5, p) && d5[p + 3u64] == '_' && (c2 == 'p' || c2 == 'o' || c2 == 'u' || c2 == 's' || c2 == 'r') {
+                let s = p + 4u64
+                let e = scan_ascii_run(d5, s, 1024u64, 0u8)
+                if e - s >= 20u64 && word_boundary_after(d5, e) {
+                    if !copied {
+                        out.reserve(d5.len)
+                        copied = true
+                    }
+                    out.push_bytes(d5[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 2u64
+        }
+        if copied {
+            out.push_bytes(d5[last..d5.len])
+            cur = move out
+        }
+    }
+
+    // 6. \bgithub_pat_[A-Za-z0-9_]{20,1024}\b
+    let d6 = cur.view_of()
+    if std.bytes.find(d6, 0u64, d6.len, b"github_pat_") < d6.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 31u64 <= d6.len {
+            let p = std.bytes.find(d6, i, d6.len, b"github_pat_")
+            if p + 31u64 > d6.len {
+                break
+            }
+            if word_boundary_before(d6, p) {
+                let s = p + 11u64
+                let e = scan_ascii_run(d6, s, 1024u64, 3u8)
+                if e - s >= 20u64 && word_boundary_after(d6, e) {
+                    if !copied {
+                        out.reserve(d6.len)
+                        copied = true
+                    }
+                    out.push_bytes(d6[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 11u64
+        }
+        if copied {
+            out.push_bytes(d6[last..d6.len])
+            cur = move out
+        }
+    }
+
+    // 7. glpat-
+    let d7 = cur.view_of()
+    if std.bytes.find(d7, 0u64, d7.len, b"glpat-") < d7.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 26u64 <= d7.len {
+            let p = std.bytes.find(d7, i, d7.len, b"glpat-")
+            if p + 26u64 > d7.len {
+                break
+            }
+            if p == 0u64 || !is_ascii_alnum(d7[p - 1u64]) {
+                let s = p + 6u64
+                let e = scan_ascii_run(d7, s, 1024u64, 1u8)
+                if e - s >= 20u64 {
+                    if !copied {
+                        out.reserve(d7.len)
+                        copied = true
+                    }
+                    out.push_bytes(d7[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 6u64
+        }
+        if copied {
+            out.push_bytes(d7[last..d7.len])
+            cur = move out
+        }
+    }
+
+    // 8. npm_
+    let d8 = cur.view_of()
+    if std.bytes.find(d8, 0u64, d8.len, b"npm_") < d8.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 34u64 <= d8.len {
+            let p = std.bytes.find(d8, i, d8.len, b"npm_")
+            if p + 34u64 > d8.len {
+                break
+            }
+            if p == 0u64 || !is_ascii_alnum(d8[p - 1u64]) {
+                let s = p + 4u64
+                let e = scan_ascii_run(d8, s, 1024u64, 0u8)
+                if e - s >= 30u64 {
+                    if !copied {
+                        out.reserve(d8.len)
+                        copied = true
+                    }
+                    out.push_bytes(d8[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 4u64
+        }
+        if copied {
+            out.push_bytes(d8[last..d8.len])
+            cur = move out
+        }
+    }
+
+    // 9. SG.<16..256>.<16..256>
+    let d9 = cur.view_of()
+    if std.bytes.find(d9, 0u64, d9.len, b"SG.") < d9.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 36u64 <= d9.len {
+            let p = std.bytes.find(d9, i, d9.len, b"SG.")
+            if p + 36u64 > d9.len {
+                break
+            }
+            if p == 0u64 || !is_ascii_alnum(d9[p - 1u64]) {
+                let s1 = p + 3u64
+                let e1 = scan_ascii_run(d9, s1, 256u64, 1u8)
+                if e1 - s1 >= 16u64 && e1 < d9.len && d9[e1] == '.' {
+                    let s2 = e1 + 1u64
+                    let e2 = scan_ascii_run(d9, s2, 256u64, 1u8)
+                    if e2 - s2 >= 16u64 {
+                        if !copied {
+                            out.reserve(d9.len)
+                            copied = true
+                        }
+                        out.push_bytes(d9[last..p])
+                        out.push_bytes(REDACTED_BYTES)
+                        last = e2
+                        i = e2
+                        continue
+                    }
+                }
+            }
+            i = p + 3u64
+        }
+        if copied {
+            out.push_bytes(d9[last..d9.len])
+            cur = move out
+        }
+    }
+
+    // 10. ya29.
+    let d10 = cur.view_of()
+    if std.bytes.find(d10, 0u64, d10.len, b"ya29.") < d10.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 25u64 <= d10.len {
+            let p = std.bytes.find(d10, i, d10.len, b"ya29.")
+            if p + 25u64 > d10.len {
+                break
+            }
+            if p == 0u64 || !is_ascii_alnum(d10[p - 1u64]) {
+                let s = p + 5u64
+                let e = scan_ascii_run(d10, s, 1024u64, 1u8)
+                if e - s >= 20u64 {
+                    if !copied {
+                        out.reserve(d10.len)
+                        copied = true
+                    }
+                    out.push_bytes(d10[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 5u64
+        }
+        if copied {
+            out.push_bytes(d10[last..d10.len])
+            cur = move out
+        }
+    }
+
+    // 11. \bxox[baprs]-[A-Za-z0-9-]{10,1024}\b
+    let d11 = cur.view_of()
+    if std.bytes.find(d11, 0u64, d11.len, b"xox") < d11.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 15u64 <= d11.len {
+            let p = std.bytes.find(d11, i, d11.len, b"xox")
+            if p + 15u64 > d11.len {
+                break
+            }
+            let c3 = d11[p + 3u64]
+            if word_boundary_before(d11, p) && d11[p + 4u64] == '-' && (c3 == 'b' || c3 == 'a' || c3 == 'p' || c3 == 'r' || c3 == 's') {
+                let s = p + 5u64
+                let e = scan_ascii_run(d11, s, 1024u64, 2u8)
+                while e - s >= 10u64 && !(is_ascii_word(d11[e - 1u64]) != (e < d11.len && is_ascii_word(d11[e]))) {
+                    e -= 1u64
+                }
+                if e - s >= 10u64 {
+                    if !copied {
+                        out.reserve(d11.len)
+                        copied = true
+                    }
+                    out.push_bytes(d11[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 3u64
+        }
+        if copied {
+            out.push_bytes(d11[last..d11.len])
+            cur = move out
+        }
+    }
+
+    // 12. \bAIza[A-Za-z0-9_-]{20,1024}\b
+    let d12 = cur.view_of()
+    if std.bytes.find(d12, 0u64, d12.len, b"AIza") < d12.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 24u64 <= d12.len {
+            let p = std.bytes.find(d12, i, d12.len, b"AIza")
+            if p + 24u64 > d12.len {
+                break
+            }
+            if word_boundary_before(d12, p) {
+                let s = p + 4u64
+                let e = scan_ascii_run(d12, s, 1024u64, 1u8)
+                if e - s >= 20u64 && word_boundary_after(d12, e) {
+                    if !copied {
+                        out.reserve(d12.len)
+                        copied = true
+                    }
+                    out.push_bytes(d12[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 4u64
+        }
+        if copied {
+            out.push_bytes(d12[last..d12.len])
+            cur = move out
+        }
+    }
+
+    // 13. \bhf_[A-Za-z0-9]{20,1024}\b
+    let d13 = cur.view_of()
+    if std.bytes.find(d13, 0u64, d13.len, b"hf_") < d13.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 23u64 <= d13.len {
+            let p = std.bytes.find(d13, i, d13.len, b"hf_")
+            if p + 23u64 > d13.len {
+                break
+            }
+            if word_boundary_before(d13, p) {
+                let s = p + 3u64
+                let e = scan_ascii_run(d13, s, 1024u64, 0u8)
+                if e - s >= 20u64 && word_boundary_after(d13, e) {
+                    if !copied {
+                        out.reserve(d13.len)
+                        copied = true
+                    }
+                    out.push_bytes(d13[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = e
+                    i = e
+                    continue
+                }
+            }
+            i = p + 3u64
+        }
+        if copied {
+            out.push_bytes(d13[last..d13.len])
+            cur = move out
+        }
+    }
+
+    // 14. (?<![A-Za-z0-9])SK[0-9a-fA-F]{32}(?![A-Za-z0-9])
+    let d14 = cur.view_of()
+    if std.bytes.find(d14, 0u64, d14.len, b"SK") < d14.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 34u64 <= d14.len {
+            let p = std.bytes.find(d14, i, d14.len, b"SK")
+            if p + 34u64 > d14.len {
+                break
+            }
+            if (p == 0u64 || !is_ascii_alnum(d14[p - 1u64])) && (p + 34u64 >= d14.len || !is_ascii_alnum(d14[p + 34u64])) {
+                let ok = for k in (p + 2u64)..(p + 34u64) {
+                    if !is_hex_char(d14[k]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    if !copied {
+                        out.reserve(d14.len)
+                        copied = true
+                    }
+                    out.push_bytes(d14[last..p])
+                    out.push_bytes(REDACTED_BYTES)
+                    last = p + 34u64
+                    i = p + 34u64
+                    continue
+                }
+            }
+            i = p + 2u64
+        }
+        if copied {
+            out.push_bytes(d14[last..d14.len])
+            cur = move out
+        }
+    }
+    cur
+}
+
+priv fn pass_vendor_complex(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    // 15. Discord bot token: (?<![A-Za-z0-9_-])[MNO][A-Za-z0-9_-]{22,27}\.[A-Za-z0-9_-]{6}\.([A-Za-z0-9_-]{27,64})(?![A-Za-z0-9_-])
+    let d15 = cur.view_of()
+    let first_dot = std.bytes.find_byte(d15, 0u64, d15.len, '.')
+    if first_dot < d15.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i = first_dot
+        while i + 35u64 <= d15.len {
+            let dot1 = std.bytes.find_byte(d15, i, d15.len, '.')
+            if dot1 + 35u64 > d15.len {
+                break
+            }
+            if d15[dot1 + 7u64] == '.' && dot1 >= 23u64 + last {
+                let mid_ok = for k in (dot1 + 1u64)..(dot1 + 7u64) {
+                    if !is_b64url(d15[k]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if mid_ok {
+                    let s = dot1
+                    while s > last && (dot1 - s) < 28u64 && is_b64url(d15[s - 1u64]) {
+                        s -= 1u64
+                    }
+                    let pre_len = dot1 - s
+                    let lead = d15[s]
+                    if pre_len >= 23u64 && pre_len <= 28u64 && (s == 0u64 || !is_b64url(d15[s - 1u64])) && (lead == 'M' || lead == 'N' || lead == 'O') {
+                        let sig_s = dot1 + 8u64
+                        let sig_e = sig_s
+                        let has_dig = false
+                        while sig_e < d15.len && (sig_e - sig_s) < 64u64 && is_b64url(d15[sig_e]) {
+                            if std.text.is_ascii_digit(d15[sig_e]) {
+                                has_dig = true
+                            }
+                            sig_e += 1u64
+                        }
+                        if sig_e - sig_s >= 27u64 && has_dig && (sig_e >= d15.len || !is_b64url(d15[sig_e])) {
+                            if !copied {
+                                out.reserve(d15.len)
+                                copied = true
+                            }
+                            out.push_bytes(d15[last..s])
+                            out.push_bytes(REDACTED_BYTES)
+                            last = sig_e
+                            i = sig_e
+                            continue
+                        }
+                    }
+                }
+            }
+            i = dot1 + 1u64
+        }
+        if copied {
+            out.push_bytes(d15[last..d15.len])
+            cur = move out
+        }
+    }
+
+    // 16. Telegram bot token: (?<!\d)\d{8,10}:[A-Za-z0-9_-]{30,50}(?![A-Za-z0-9_-])
+    let d16 = cur.view_of()
+    let first_col = std.bytes.find_byte(d16, 0u64, d16.len, ':')
+    if first_col < d16.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i = first_col
+        while i + 31u64 <= d16.len {
+            let col = std.bytes.find_byte(d16, i, d16.len, ':')
+            if col + 31u64 > d16.len {
+                break
+            }
+            if col >= 8u64 + last {
+                let ds = col
+                while ds > last && (col - ds) < 10u64 && std.text.is_ascii_digit(d16[ds - 1u64]) {
+                    ds -= 1u64
+                }
+                if col - ds >= 8u64 && (ds == 0u64 || !std.text.is_ascii_digit(d16[ds - 1u64])) {
+                    let ts = col + 1u64
+                    let te = scan_ascii_run(d16, ts, 50u64, 1u8)
+                    if te - ts >= 30u64 && (te >= d16.len || !is_b64url(d16[te])) {
+                        if !copied {
+                            out.reserve(d16.len)
+                            copied = true
+                        }
+                        out.push_bytes(d16[last..ds])
+                        out.push_bytes(REDACTED_BYTES)
+                        last = te
+                        i = te
+                        continue
+                    }
+                }
+            }
+            i = col + 1u64
+        }
+        if copied {
+            out.push_bytes(d16[last..d16.len])
+            cur = move out
+        }
+    }
+
+    // 17. JWT: (?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{0,4096}
+    let d17 = cur.view_of()
+    if std.bytes.find(d17, 0u64, d17.len, b"eyJ") < d17.len {
+        let out = std.bytes.Bytes.new()
+        let copied = false
+        let last: u64 = 0
+        let i: u64 = 0
+        while i + 7u64 <= d17.len {
+            let p = std.bytes.find(d17, i, d17.len, b"eyJ")
+            if p + 7u64 > d17.len {
+                break
+            }
+            if p == 0u64 || !is_b64url(d17[p - 1u64]) {
+                let s1 = p + 3u64
+                let e1 = scan_ascii_run(d17, s1, 4096u64, 1u8)
+                if e1 - s1 >= 1u64 && e1 < d17.len && d17[e1] == '.' {
+                    let s2 = e1 + 1u64
+                    let e2 = scan_ascii_run(d17, s2, 4096u64, 1u8)
+                    if e2 - s2 >= 1u64 && e2 < d17.len && d17[e2] == '.' {
+                        let s3 = e2 + 1u64
+                        let e3 = scan_ascii_run(d17, s3, 4096u64, 1u8)
+                        if !copied {
+                            out.reserve(d17.len)
+                            copied = true
+                        }
+                        out.push_bytes(d17[last..p])
+                        out.push_bytes(REDACTED_BYTES)
+                        last = e3
+                        i = e3
+                        continue
+                    }
+                }
+            }
+            i = p + 3u64
+        }
+        if copied {
+            out.push_bytes(d17[last..d17.len])
+            cur = move out
+        }
+    }
+    cur
+}
+
+priv fn looks_aws_secret(run: [u8]) -> bool {
+    if run.len != 40u64 || run[0] == '/' {
+        return false
+    }
+    let all_hex = true
+    let has_lo = false
+    let has_hi = false
+    let has_dig = false
+    let lo_run: u64 = 0
+    let long_lo_runs: u64 = 0
+    let transitions: u64 = 0
+    // Class: 0=none, 1=lo, 2=hi, 3=dig, 4=other('/' or '+')
+    let prev_cls: u8 = 0
+    for i in 0u64..40u64 {
+        let b = run[i]
+        if !is_hex_char(b) {
+            all_hex = false
+        }
+        let cls: u8 = if b >= 'a' && b <= 'z' {
+            has_lo = true
+            lo_run += 1u64
+            if lo_run >= 8u64 {
+                return false
+            }
+            1u8
+        } else {
+            if lo_run >= 5u64 {
+                long_lo_runs += 1u64
+                if long_lo_runs > 1u64 {
+                    return false
+                }
+            }
+            lo_run = 0u64
+            if b >= 'A' && b <= 'Z' {
+                has_hi = true
+                2u8
+            } else if b >= '0' && b <= '9' {
+                has_dig = true
+                3u8
+            } else {
+                4u8
+            }
+        }
+        if cls == 4u8 || cls != prev_cls {
+            transitions += 1u64
+        }
+        prev_cls = cls
+    }
+    if lo_run >= 5u64 {
+        long_lo_runs += 1u64
+        if long_lo_runs > 1u64 {
+            return false
+        }
+    }
+    if all_hex || !has_lo || !has_hi || !has_dig {
+        return false
+    }
+    transitions >= 15u64
+}
+
+priv fn pass_aws_secret(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    if d.len < 40u64 {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < d.len {
+        if !is_aws_char(d[i]) {
+            i += 1u64
+            continue
+        }
+        let s = i
+        while i < d.len && is_aws_char(d[i]) {
+            i += 1u64
+        }
+        if i - s == 40u64 {
+            let prev_ok = s == 0u64 || (!is_aws_char(d[s - 1u64]) && d[s - 1u64] != '_' && d[s - 1u64] != '.' && d[s - 1u64] != '-')
+            let next_ok = if i >= d.len {
+                true
+            } else {
+                let nb = d[i]
+                if is_aws_char(nb) || nb == '=' || nb == '_' || nb == '-' {
+                    false
+                } else if nb == '.' && i + 1u64 < d.len && is_ascii_alnum(d[i + 1u64]) {
+                    false
+                } else {
+                    true
+                }
+            }
+            if prev_ok && next_ok && looks_aws_secret(d[s..i]) {
+                if !copied {
+                    out.reserve(d.len)
+                    copied = true
+                }
+                out.push_bytes(d[last..s])
+                out.push_bytes(REDACTED_BYTES)
+                last = i
+            }
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn pass_hex64(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    if d.len < 64u64 {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < d.len {
+        if !is_ascii_alnum(d[i]) {
+            i += 1u64
+            continue
+        }
+        let s = i
+        let all_hex = true
+        while i < d.len && is_ascii_alnum(d[i]) {
+            if !is_hex_char(d[i]) {
+                all_hex = false
+            }
+            i += 1u64
+        }
+        if all_hex && i - s >= 64u64 {
+            if !copied {
+                out.reserve(d.len)
+                copied = true
+            }
+            out.push_bytes(d[last..s])
+            out.push_bytes(REDACTED_BYTES)
+            last = i
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn is_sep_opt(b: u8) -> bool {
+    b == '_' || b == '-'
+}
+
+priv fn secret_word_match_end(name: [u8], pos: u64) -> Option<u64> {
+    let n = name.len
+    if starts_icase_at(name, pos, "api") {
+        let p = pos + 3u64
+        if p < n && is_sep_opt(name[p]) {
+            p += 1u64
+        }
+        if starts_icase_at(name, p, "key") {
+            return .Some(p + 3u64)
+        }
+    }
+    if starts_icase_at(name, pos, "access") {
+        let p = pos + 6u64
+        if p < n && is_sep_opt(name[p]) {
+            p += 1u64
+        }
+        if starts_icase_at(name, p, "key") {
+            return .Some(p + 3u64)
+        }
+    }
+    if starts_icase_at(name, pos, "account") {
+        let p = pos + 7u64
+        if p < n && is_sep_opt(name[p]) {
+            p += 1u64
+        }
+        if starts_icase_at(name, p, "key") {
+            return .Some(p + 3u64)
+        }
+    }
+    if starts_icase_at(name, pos, "shared") {
+        let p = pos + 6u64
+        if p < n && is_sep_opt(name[p]) {
+            p += 1u64
+        }
+        if starts_icase_at(name, p, "access") {
+            p += 6u64
+            if p < n && is_sep_opt(name[p]) {
+                p += 1u64
+            }
+            if starts_icase_at(name, p, "key") {
+                return .Some(p + 3u64)
+            }
+            if starts_icase_at(name, p, "signature") {
+                return .Some(p + 9u64)
+            }
+        }
+    }
+    if starts_icase_at(name, pos, "token") {
+        return .Some(pos + 5u64)
+    }
+    if starts_icase_at(name, pos, "secret") {
+        let p = pos + 6u64
+        if p < n && (name[p] == 's' || name[p] == 'S') {
+            p += 1u64
+        }
+        return .Some(p)
+    }
+    if starts_icase_at(name, pos, "password") {
+        let p = pos + 8u64
+        if p < n && (name[p] == 's' || name[p] == 'S') {
+            p += 1u64
+        }
+        return .Some(p)
+    }
+    if starts_icase_at(name, pos, "passwd") {
+        return .Some(pos + 6u64)
+    }
+    if starts_icase_at(name, pos, "passphrase") {
+        return .Some(pos + 10u64)
+    }
+    if starts_icase_at(name, pos, "credential") {
+        let p = pos + 10u64
+        if p < n && (name[p] == 's' || name[p] == 'S') {
+            p += 1u64
+        }
+        return .Some(p)
+    }
+    if starts_icase_at(name, pos, "private") {
+        let p = pos + 7u64
+        if p < n && is_sep_opt(name[p]) {
+            p += 1u64
+        }
+        if starts_icase_at(name, p, "key") {
+            return .Some(p + 3u64)
+        }
+    }
+    .None
+}
+
+priv fn looks_secret_name(name: [u8]) -> bool {
+    if name.len > 128u64 || std.bytes.eq(name, b"PWD") {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len {
+        if secret_word_match_end(name, i) is .Some(end_pos) {
+            if end_pos >= name.len || !(name[end_pos] >= 'a' && name[end_pos] <= 'z') {
+                return true
+            }
+            i = end_pos
+        } else {
+            i += 1u64
+        }
+    }
+    // SECRET_SEGMENT checks
+    let n = name.len
+    // (?:^|[_-])pwd(?:$|[_-])
+    for k in 0u64..n {
+        if starts_icase_at(name, k, "pwd") && (k == 0u64 || is_sep_opt(name[k - 1u64])) && (k + 3u64 == n || is_sep_opt(name[k + 3u64])) {
+            return true
+        }
+    }
+    // [_-]pass$
+    if n >= 5u64 && is_sep_opt(name[n - 5u64]) && starts_icase_at(name, n - 4u64, "pass") {
+        return true
+    }
+    // (?:^|[_-])authorization$
+    if n >= 13u64 && starts_icase_at(name, n - 13u64, "authorization") && (n == 13u64 || is_sep_opt(name[n - 14u64])) {
+        return true
+    }
+    // (?:^|[_-])cookies?$
+    if n >= 6u64 && starts_icase_at(name, n - 6u64, "cookie") && (n == 6u64 || is_sep_opt(name[n - 7u64])) {
+        return true
+    }
+    if n >= 7u64 && starts_icase_at(name, n - 7u64, "cookies") && (n == 7u64 || is_sep_opt(name[n - 8u64])) {
+        return true
+    }
+    // ^x-(?:[a-z0-9]+-)*auth$
+    if n >= 6u64 && starts_icase_at(name, 0u64, "x-") && starts_icase_at(name, n - 4u64, "auth") {
+        let p: u64 = 2
+        let ok = true
+        let seg_start = p
+        while p < n - 4u64 {
+            let b = name[p]
+            if b == '-' {
+                if p == seg_start {
+                    ok = false
+                    break
+                }
+                seg_start = p + 1u64
+            } else if !is_ascii_alnum(b) {
+                ok = false
+                break
+            }
+            p += 1u64
+        }
+        if ok && (n - 4u64 == 2u64 || name[n - 5u64] == '-') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn looks_secret_env_name(name: [u8]) -> bool {
+    if name.len == 0u64 {
+        return false
+    }
+    for i in 0u64..name.len {
+        let b = name[i]
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+            return false
+        }
+    }
+    if std.bytes.find(name, 0u64, name.len, b"KEY") < name.len
+        || std.bytes.find(name, 0u64, name.len, b"SECRET") < name.len
+        || std.bytes.find(name, 0u64, name.len, b"PASSWORD") < name.len
+        || std.bytes.find(name, 0u64, name.len, b"PASSPHRASE") < name.len
+    {
+        return true
+    }
+    let from: u64 = 0
+    while from < name.len {
+        let p = std.bytes.find(name, from, name.len, b"TOKEN")
+        if p >= name.len {
+            break
+        }
+        let after = p + 5u64
+        let blocked = after < name.len && name[after] == 'S' && (after + 1u64 == name.len || is_sep_opt(name[after + 1u64]))
+        if !blocked {
+            return true
+        }
+        from = after
+    }
+    false
+}
+
+priv fn is_password_name(name: [u8]) -> bool {
+    let n = name.len
+    (n >= 8u64 && starts_icase_at(name, n - 8u64, "password"))
+        || (n >= 6u64 && starts_icase_at(name, n - 6u64, "passwd"))
+        || (n >= 10u64 && starts_icase_at(name, n - 10u64, "passphrase"))
+        || (n >= 3u64 && starts_icase_at(name, n - 3u64, "pwd"))
+        || (n >= 5u64 && is_sep_opt(name[n - 5u64]) && starts_icase_at(name, n - 4u64, "pass"))
+}
+
+priv fn at_line_start(d: [u8], pos: u64) -> bool {
+    let min_ls = if pos > 42u64 { pos - 42u64 } else { 0u64 }
+    let ls = pos
+    while ls > min_ls && d[ls - 1u64] != '\n' {
+        ls -= 1u64
+    }
+    if ls > 0u64 && d[ls - 1u64] != '\n' {
+        return false
+    }
+    let p = ls
+    let sp1: u64 = 0
+    while p < pos && sp1 < 32u64 && (d[p] == ' ' || d[p] == '\t') {
+        p += 1u64
+        sp1 += 1u64
+    }
+    if p == pos {
+        return true
+    }
+    if d[p] == '-' {
+        p += 1u64
+        let sp2: u64 = 0
+        while p < pos && sp2 < 8u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp2 += 1u64
+        }
+        return p == pos
+    }
+    false
+}
+
+priv fn is_phrase_word_stop(cp: u32) -> bool {
+    if is_js_space(cp) {
+        return true
+    }
+    cp == '"'
+        || cp == '\''
+        || cp == '`'
+        || cp == ','
+        || cp == ';'
+        || cp == '('
+        || cp == ')'
+        || cp == '['
+        || cp == ']'
+        || cp == '{'
+        || cp == '}'
+        || cp == '<'
+        || cp == '>'
+        || cp == '='
+        || cp == '|'
+        || cp == '&'
+        || cp == '#'
+}
+
+priv fn scan_phrase_word(d: [u8], from: u64) -> Option<u64> {
+    let i = from
+    let units: u64 = 0
+    while i < d.len && units < 128u64 {
+        let (cp, clen) = decode_cp(d, i)
+        if is_phrase_word_stop(cp) {
+            break
+        }
+        let w = if clen == 4u64 { 2u64 } else { 1u64 }
+        if units + w > 128u64 {
+            break
+        }
+        i += clen
+        units += w
+    }
+    if units >= 1u64 { .Some(i) } else { .None }
+}
+
+priv fn phrase_lookahead_ok(d: [u8], pos: u64) -> bool {
+    let p = pos
+    let sp: u64 = 0
+    while p < d.len && sp < 16u64 && (d[p] == ' ' || d[p] == '\t') {
+        p += 1u64
+        sp += 1u64
+    }
+    if p == d.len || d[p] == '\n' || (d[p] == '\r' && (p + 1u64 == d.len || d[p + 1u64] == '\n')) {
+        return true
+    }
+    sp >= 1u64 && (d[p] == '#' || starts_exact_at(d, p, b"//"))
+}
+
+priv fn try_phrase_at(d: [u8], head_start: u64, value_start: u64, name: [u8], sep: u8) -> Option<u64> {
+    if sep != ':' || !is_password_name(name) || !at_line_start(d, head_start) {
+        return .None
+    }
+    let .Some(w0_end) = scan_phrase_word(d, value_start) else { return .None }
+    let cur = w0_end
+    let words: u64 = 0
+    while words < 7u64 {
+        let p = cur
+        let sp: u64 = 0
+        while p < d.len && sp < 8u64 && (d[p] == ' ' || d[p] == '\t') {
+            p += 1u64
+            sp += 1u64
+        }
+        if sp < 1u64 || starts_exact_at(d, p, b"//") {
+            break
+        }
+        let .Some(w_end) = scan_phrase_word(d, p) else { break }
+        cur = w_end
+        words += 1u64
+        if phrase_lookahead_ok(d, cur) {
+            return .Some(cur)
+        }
+    }
+    .None
+}
+
+priv fn scan_assign_value(d: [u8], vs: u64) -> Option<u64> {
+    if vs >= d.len {
+        return .None
+    }
+    // Check quoted forms: \\?"[^"\r\n]{0,8192}" | \\?'[^'\r\n]{0,8192}' | \\?["'][^\r\n]{0,8192}
+    let q_off = if d[vs] == '\\' && vs + 1u64 < d.len && (d[vs + 1u64] == '"' || d[vs + 1u64] == '\'') {
+        vs + 1u64
+    } else if d[vs] == '"' || d[vs] == '\'' {
+        vs
+    } else {
+        std.u64.MAX
+    }
+    if q_off != std.u64.MAX {
+        let qc = d[q_off]
+        let i = q_off + 1u64
+        let units: u64 = 0
+        while i < d.len && units < 8192u64 {
+            let (cp, clen) = decode_cp(d, i)
+            if cp == qc.to_u32() || cp == '\r' || cp == '\n' {
+                break
+            }
+            let w = if clen == 4u64 { 2u64 } else { 1u64 }
+            if units + w > 8192u64 {
+                break
+            }
+            i += clen
+            units += w
+        }
+        if i < d.len && d[i] == qc {
+            return .Some(i + 1u64)
+        }
+        // Unterminated quote branch: \\?["'][^\r\n]{0,8192}
+        let j = q_off + 1u64
+        let u2: u64 = 0
+        while j < d.len && u2 < 8192u64 {
+            let (cp, clen) = decode_cp(d, j)
+            if cp == '\r' || cp == '\n' {
+                break
+            }
+            let w = if clen == 4u64 { 2u64 } else { 1u64 }
+            if u2 + w > 8192u64 {
+                break
+            }
+            j += clen
+            u2 += w
+        }
+        return .Some(j)
+    }
+    // Bare value: (?![=>])[^\s,;"'\]]{1,8192}
+    if d[vs] == '=' || d[vs] == '>' {
+        return .None
+    }
+    let i = vs
+    let units: u64 = 0
+    while i < d.len && units < 8192u64 {
+        let (cp, clen) = decode_cp(d, i)
+        if is_js_space(cp)
+            || cp == ','
+            || cp == ';'
+            || cp == '"'
+            || cp == '\''
+            || cp == ']'
+        {
+            break
+        }
+        let w = if clen == 4u64 { 2u64 } else { 1u64 }
+        if units + w > 8192u64 {
+            break
+        }
+        i += clen
+        units += w
+    }
+    if units >= 1u64 { .Some(i) } else { .None }
+}
+
+priv fn pass_assignments(move cur: std.bytes.Bytes) -> std.bytes.Bytes {
+    let d = cur.view_of()
+    let pc = std.bytes.find_byte(d, 0u64, d.len, ':')
+    let pe = std.bytes.find_byte(d, 0u64, d.len, '=')
+    if pc >= d.len && pe >= d.len {
+        return cur
+    }
+    let out = std.bytes.Bytes.new()
+    let copied = false
+    let last: u64 = 0
+    let search = if pc < pe { pc } else { pe }
+    while search < d.len {
+        if pc < search {
+            pc = std.bytes.find_byte(d, search, d.len, ':')
+        }
+        if pe < search {
+            pe = std.bytes.find_byte(d, search, d.len, '=')
+        }
+        let sep_pos = if pc < pe { pc } else { pe }
+        if sep_pos >= d.len {
+            break
+        }
+        let sep = d[sep_pos]
+        // Walk backwards from `sep_pos` across `[ \t]{0,8}`, optional `\\?["']?`, name `[\w.-]{1,128}`
+        let p = sep_pos
+        let sp: u64 = 0
+        while p > last && sp < 8u64 && (d[p - 1u64] == ' ' || d[p - 1u64] == '\t') {
+            p -= 1u64
+            sp += 1u64
+        }
+        if p > last && (d[p - 1u64] == '"' || d[p - 1u64] == '\'') {
+            p -= 1u64
+        }
+        if p > last && d[p - 1u64] == '\\' {
+            p -= 1u64
+        }
+        let name_end = p
+        let name_start = name_end
+        while name_start > last && (name_end - name_start) < 128u64 && is_assign_name_char(d[name_start - 1u64]) {
+            name_start -= 1u64
+        }
+        if name_end == name_start {
+            search = sep_pos + 1u64
+            continue
+        }
+        // Check optional `\\?["']?` before `name_start` & lookbehind `(?<![\w.-])`
+        let head_start: Option<u64> = if name_start >= 2u64 + last && (d[name_start - 1u64] == '"' || d[name_start - 1u64] == '\'') && d[name_start - 2u64] == '\\' && (name_start == 2u64 || !is_assign_name_char(d[name_start - 3u64])) {
+            .Some(name_start - 2u64)
+        } else if name_start >= 1u64 + last && (d[name_start - 1u64] == '"' || d[name_start - 1u64] == '\'' || d[name_start - 1u64] == '\\') && (name_start == 1u64 || !is_assign_name_char(d[name_start - 2u64])) {
+            .Some(name_start - 1u64)
+        } else if name_start == 0u64 || !is_assign_name_char(d[name_start - 1u64]) {
+            .Some(name_start)
+        } else {
+            .None
+        }
+        let .Some(hs) = head_start else {
+            search = sep_pos + 1u64
+            continue
+        }
+        let name = d[name_start..name_end]
+        if !looks_secret_name(name) && !(sep == '=' && looks_secret_env_name(name)) {
+            search = sep_pos + 1u64
+            continue
+        }
+        let vs = sep_pos + 1u64
+        let sp_after: u64 = 0
+        while vs < d.len && sp_after < 8u64 && (d[vs] == ' ' || d[vs] == '\t') {
+            vs += 1u64
+            sp_after += 1u64
+        }
+        if starts_exact_at(d, vs, REDACTED_BYTES) {
+            search = sep_pos + 1u64
+            continue
+        }
+        let val_end_opt: Option<u64> = match try_phrase_at(d, hs, vs, name, sep) {
+            .Some(pe_phrase) => .Some(pe_phrase),
+            .None => scan_assign_value(d, vs),
+        }
+        match val_end_opt {
+            .Some(ve) => {
+                if !copied {
+                    out.reserve(d.len)
+                    copied = true
+                }
+                out.push_bytes(d[last..vs])
+                out.push_bytes(REDACTED_BYTES)
+                last = ve
+                search = ve
+            }
+            .None => {
+                search = sep_pos + 1u64
+            }
+        }
+    }
+    if !copied {
+        return cur
+    }
+    out.push_bytes(d[last..d.len])
+    out
+}
+
+priv fn redact_secrets_bytes(input: [u8]) -> std.bytes.Bytes {
+    let cur = std.bytes.Bytes.with_capacity(input.len)
+    cur.push_bytes(input)
+    if input.len == 0u64 {
+        return cur
+    }
+    cur = pass_pem(move cur)
+    cur = pass_url_creds(move cur)
+    cur = pass_url_slash_creds(move cur)
+    cur = pass_slack_webhook(move cur)
+    cur = pass_discord_webhook(move cur)
+    cur = pass_auth_header(move cur)
+    cur = pass_cookie_header(move cur)
+    cur = pass_x_auth_header(move cur)
+    cur = pass_mysql(move cur)
+    cur = pass_curl_u(move cur)
+    cur = pass_bearer(move cur)
+    cur = pass_basic(move cur)
+    cur = pass_query_params(move cur)
+    // Use SIMD multi-pattern Teddy check on large inputs to skip 14 vendor passes when absent
+    let need_vendor_simple = if cur.len() >= 1024u64 {
+        let needles: Vec<str> = [
+            "sk-", "rk-", "pk-", "sk_", "rk_", "whsec_", "AKIA", "ASIA",
+            "gh", "github_pat_", "glpat-", "npm_", "SG.", "ya29.", "xox", "AIza", "hf_", "SK",
+        ]
+        match regex.Teddy.from_strs(needles.view_of(), false) {
+            .Some(t) => t.is_match(cur.view_of()),
+            .None => true,
+        }
+    } else {
+        true
+    }
+    if need_vendor_simple {
+        cur = pass_vendor_simple(move cur)
+    }
+    cur = pass_vendor_complex(move cur)
+    cur = pass_aws_secret(move cur)
+    cur = pass_hex64(move cur)
+    pass_assignments(move cur)
+}

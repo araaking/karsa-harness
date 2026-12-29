@@ -1,0 +1,118 @@
+namespace karsa_search
+
+pub struct GitignoreRule {
+    pub line: str,
+    pub pattern: str,
+    pub anchored: bool,
+    pub dir_only: bool,
+}
+
+/// Match JS `String.prototype.trim()` whitespace (ASCII <= 0x20 plus Unicode White_Space / Zs / BOM).
+priv fn is_js_trim_ws(cp: u32) -> bool {
+    if cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0Du32) {
+        return true
+    }
+    if cp < 128u32 {
+        return false
+    }
+    if cp == 0xFEFFu32 || cp == 0x00A0u32 || cp == 0x1680u32 || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 {
+        return true
+    }
+    if cp >= 0x2000u32 && cp <= 0x200Au32 {
+        return true
+    }
+    false
+}
+
+priv fn trim_js_utf8(bytes: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = bytes.len()
+    while start < end {
+        let b = bytes[start]
+        if b < 128u8 {
+            if is_js_trim_ws(b.to_u32()) {
+                start += 1u64
+                continue
+            }
+            break
+        }
+        let dec = try { std.bytes.decode_utf8_at(bytes, start)? } catch { std.Malformed { .. } => break }
+        if is_js_trim_ws(dec.c.to_u64().to_u32()) {
+            start += dec.len
+            continue
+        }
+        break
+    }
+    while end > start {
+        let b = bytes[end - 1u64]
+        if b < 128u8 {
+            if is_js_trim_ws(b.to_u32()) {
+                end -= 1u64
+                continue
+            }
+            break
+        }
+        let prev = end - 1u64
+        while prev > start && (bytes[prev] & 0xC0u8) == 0x80u8 {
+            prev -= 1u64
+        }
+        let dec = try { std.bytes.decode_utf8_at(bytes, prev)? } catch { std.Malformed { .. } => break }
+        if prev + dec.len == end && is_js_trim_ws(dec.c.to_u64().to_u32()) {
+            end = prev
+            continue
+        }
+        break
+    }
+    bytes[start..end]
+}
+
+pub fn gitignore_parse(bytes: [u8]) -> Vec<GitignoreRule> {
+    let out: Vec<GitignoreRule> = []
+    let n = bytes.len()
+    let pos: u64 = 0u64
+    while pos <= n {
+        let nl = std.bytes.find_byte(bytes, pos, n, '\n')
+        let raw = bytes[pos..nl]
+        let trimmed = trim_js_utf8(raw)
+        if trimmed.len() > 0u64 && trimmed[0] != '#' && trimmed[0] != '!' {
+            let anchored = trimmed[0] == '/'
+            let dir_only = trimmed[trimmed.len() - 1u64] == '/'
+            let p_start: u64 = 0u64
+            let p_end: u64 = trimmed.len()
+            while p_start < p_end && trimmed[p_start] == '/' {
+                p_start += 1u64
+            }
+            while p_end > p_start && trimmed[p_end - 1u64] == '/' {
+                p_end -= 1u64
+            }
+            if p_end > p_start {
+                let line_s = std.text.from_utf8_lossy(trimmed)
+                let pat_s = std.text.from_utf8_lossy(trimmed[p_start..p_end])
+                out.push(GitignoreRule {
+                    line: line_s,
+                    pattern: pat_s,
+                    anchored,
+                    dir_only,
+                })
+            }
+        }
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out
+}
+
+pub fn encode_gitignore_rules(rules: [GitignoreRule]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rules.len().to_u32())
+    for i in 0..rules.len() {
+        let r = rules[i]
+        let flags: u8 = (if r.anchored { 1u8 } else { 0u8 }) | (if r.dir_only { 2u8 } else { 0u8 })
+        out.push_byte(flags)
+        out.push_u32_le(r.line.len().to_u32())
+        out.push_str(r.line)
+        out.push_u32_le(r.pattern.len().to_u32())
+        out.push_str(r.pattern)
+    }
+    out
+}

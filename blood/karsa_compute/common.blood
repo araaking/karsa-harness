@@ -1,0 +1,261 @@
+namespace karsa_compute
+
+/// Copies `src` into `out` if `out` is large enough; always returns `src.len` (or `u32.MAX` on overflow).
+priv fn write_out(src: [u8], mut out: [u8]) -> u32 {
+    let n = src.len
+    if n >= std.u32.MAX.to_u64() {
+        return std.u32.MAX
+    }
+    if out.len >= n {
+        for i in 0u64..n {
+            out[i] = src[i]
+        }
+    }
+    n.to_u32()
+}
+
+priv fn read_len_span(mut r: std.bytes.Reader) -> Option<(u64, u64)> {
+    let len = r.u32_le()?.to_u64()
+    let start = r.pos()
+    r.skip(len)?
+    .Some((start, start + len))
+}
+
+priv fn read_f64_le(mut r: std.bytes.Reader) -> Option<f64> {
+    let bits = r.u64_le()?
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn push_len_bytes(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u32_le(s.len.to_u32())
+    out.push_bytes(s)
+}
+
+/// Decodes one UTF-8 scalar at `i`, falling back to 1 raw byte if ill-formed.
+priv fn decode_cp(d: [u8], i: u64) -> (u32, u64) {
+    let dec = std.bytes.decode_utf8_at(d, i) catch { std.Malformed { .. } => return (d[i].to_u32(), 1u64) }
+    let cp: u32 = dec.c
+    (cp, dec.len)
+}
+
+/// Matches ECMAScript WhiteSpace + LineTerminator (`String.prototype.trim` / `\s`).
+priv fn is_js_space(cp: u32) -> bool {
+    cp == 0x20u32
+        || (cp >= 0x09u32 && cp <= 0x0du32)
+        || cp == 0xa0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202fu32
+        || cp == 0x205fu32
+        || cp == 0x3000u32
+        || cp == 0xfeffu32
+}
+
+/// Byte offset of start of `d[from..to]` after JS `trimStart`.
+priv fn trim_start_js(d: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to {
+        let b = d[i]
+        if b < 0x80u8 {
+            if is_js_space(b.to_u32()) {
+                i += 1u64
+            } else {
+                return i
+            }
+        } else {
+            let (cp, len) = decode_cp(d, i)
+            if is_js_space(cp) {
+                i += len
+            } else {
+                return i
+            }
+        }
+    }
+    i
+}
+
+/// Byte offset of end of `d[from..to]` after JS `trimEnd`.
+priv fn trim_end_js(d: [u8], from: u64, to: u64) -> u64 {
+    let e = to
+    while e > from {
+        let b = d[e - 1u64]
+        if b < 0x80u8 {
+            if is_js_space(b.to_u32()) {
+                e -= 1u64
+            } else {
+                return e
+            }
+        } else {
+            let s = e - 1u64
+            let back: u64 = 0
+            while s > from && back < 3u64 && (d[s] & 0xc0u8) == 0x80u8 {
+                s -= 1u64
+                back += 1u64
+            }
+            let (cp, len) = decode_cp(d, s)
+            if s + len != e {
+                return e
+            }
+            if len > 1u64 && is_js_space(cp) {
+                e = s
+            } else {
+                return e
+            }
+        }
+    }
+    e
+}
+
+/// Counts UTF-16 code units in `d[0..limit]` (assumes `limit` is a UTF-8 char boundary).
+priv fn count_utf16_until(d: [u8], limit: u64) -> u32 {
+    if std.bytes.is_ascii(d[0..limit]) {
+        return limit.to_u32()
+    }
+    let u16_pos: u32 = 0
+    for i in 0u64..limit {
+        let b = d[i]
+        if (b & 0xc0u8) != 0x80u8 {
+            u16_pos += if b >= 0xf0u8 { 2u32 } else { 1u32 }
+        }
+    }
+    u16_pos
+}
+
+/// Byte length of prefix of `d` covering at most `max_u16` UTF-16 code units.
+priv fn prefix_bytes_by_utf16(d: [u8], max_u16: u64) -> u64 {
+    if std.bytes.is_ascii(d) {
+        return if d.len < max_u16 { d.len } else { max_u16 }
+    }
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < d.len && units < max_u16 {
+        let b = d[i]
+        let (cp_len, u16_w) = if b < 0x80u8 {
+            (1u64, 1u64)
+        } else {
+            let (_, len) = decode_cp(d, i)
+            let w = if len == 4u64 { 2u64 } else { 1u64 }
+            (len, w)
+        }
+        if units + u16_w > max_u16 {
+            break
+        }
+        i += cp_len
+        units += u16_w
+    }
+    i
+}
+
+/// Byte offset start of suffix of `d` covering at most `max_u16` UTF-16 code units.
+priv fn suffix_start_by_utf16(d: [u8], max_u16: u64) -> u64 {
+    if std.bytes.is_ascii(d) {
+        return if d.len > max_u16 { d.len - max_u16 } else { 0u64 }
+    }
+    let e = d.len
+    let units: u64 = 0
+    while e > 0u64 && units < max_u16 {
+        let s = e - 1u64
+        let back: u64 = 0
+        while s > 0u64 && back < 3u64 && (d[s] & 0xc0u8) == 0x80u8 {
+            s -= 1u64
+            back += 1u64
+        }
+        let (_, len) = decode_cp(d, s)
+        let u16_w = if len == 4u64 { 2u64 } else { 1u64 }
+        if units + u16_w > max_u16 {
+            break
+        }
+        e = s
+        units += u16_w
+    }
+    e
+}
+
+/// Total UTF-16 code-unit length of `d`.
+priv fn utf16_len(d: [u8]) -> u64 {
+    count_utf16_until(d, d.len).to_u64()
+}
+
+/// Compares two UTF-8 strings in JS UTF-16 code-unit lexicographical order.
+priv fn cmp_utf16_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len && j < b.len {
+        let ba = a[i]
+        let bb = b[j]
+        if ba < 0x80u8 && bb < 0x80u8 {
+            if ba != bb {
+                return if ba < bb { .Less } else { .Greater }
+            }
+            i += 1u64
+            j += 1u64
+            continue
+        }
+        let (ca, la) = decode_cp(a, i)
+        let (cb, lb) = decode_cp(b, j)
+        if ca != cb {
+            let ua = if ca >= 0x10000u32 { 0xd800u32 + ((ca - 0x10000u32) >> 10) } else { ca }
+            let ub = if cb >= 0x10000u32 { 0xd800u32 + ((cb - 0x10000u32) >> 10) } else { cb }
+            if ua != ub {
+                return if ua < ub { .Less } else { .Greater }
+            }
+            return if ca < cb { .Less } else { .Greater }
+        }
+        i += la
+        j += lb
+    }
+    if i == a.len && j == b.len {
+        .Equal
+    } else if i == a.len {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+/// 64-bit FNV-1a hash over a byte slice.
+priv fn fnv1a(d: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..d.len {
+        h ^= d[i].to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+    }
+    h
+}
+
+/// Count of `[ \t]` leading ASCII indentation bytes in `line`.
+priv fn ascii_indent_len(line: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < line.len {
+        let c = line[i]
+        if c == ' ' || c == '\t' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Decodes `bytes` to `str` using UTF-8, falling back to lossy if malformed.
+priv fn bytes_to_str(d: [u8]) -> str {
+    std.text.from_utf8_slice(d) catch { std.Malformed { .. } => std.text.from_utf8_lossy(d) }
+}
+
+/// Lowercases `d` cleanly (ASCII fast path + Unicode via `std.text.lower`).
+priv fn lower_utf8(d: [u8]) -> std.bytes.Bytes {
+    if std.bytes.is_ascii(d) {
+        let out = std.bytes.Bytes.with_capacity(d.len)
+        for i in 0u64..d.len {
+            out.push_byte(std.text.ascii_lower(d[i]))
+        }
+        return out
+    }
+    let s = bytes_to_str(d)
+    let lo = std.text.lower(s)
+    let out = std.bytes.Bytes.with_capacity(lo.len())
+    out.push_str(lo)
+    out
+}

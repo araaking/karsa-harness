@@ -1,0 +1,374 @@
+namespace karsa_search
+
+@derive(Copy, Eq)
+pub struct LineHitEntry {
+    pub line: u32,
+    pub col_utf16: u32,
+}
+
+pub struct CompiledRegex {
+    pub matcher: regex.Matcher,
+    pub case_sensitive: bool,
+    pub multiline: bool,
+    pub uses_dot_or_ws: bool,
+}
+
+/// Convert UTF-8 byte offset within `line` to UTF-16 code units (matching JS String indices).
+pub fn utf8_byte_to_utf16_col(line: [u8], byte_off: u64) -> u32 {
+    let lim = if byte_off < line.len() { byte_off } else { line.len() }
+    if std.bytes.is_ascii(line[0..lim]) {
+        return lim.to_u32()
+    }
+    let col: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lim {
+        let b = line[i]
+        if b < 0x80u8 {
+            col += 1u64
+            i += 1u64
+        } else if b < 0xE0u8 {
+            col += 1u64
+            i += 2u64
+        } else if b < 0xF0u8 {
+            col += 1u64
+            i += 3u64
+        } else {
+            col += 2u64
+            i += 4u64
+        }
+    }
+    col.to_u32()
+}
+
+pub fn looks_binary_bytes(buf: [u8]) -> bool {
+    let n = if buf.len() < 8192u64 { buf.len() } else { 8192u64 }
+    std.bytes.find_byte(buf, 0u64, n, 0u8) < n
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn find_ascii_icase(hay: [u8], needle_lower: [u8]) -> Option<u64> {
+    let nlen = needle_lower.len()
+    if nlen == 0u64 { return .Some(0u64) }
+    if hay.len() < nlen { return .None }
+    let limit = hay.len() - nlen
+    let b0 = needle_lower[0]
+    let i: u64 = 0u64
+    while i <= limit {
+        if ascii_lower(hay[i]) == b0 {
+            let ok = for k in 1..nlen {
+                if ascii_lower(hay[i + k]) != needle_lower[k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Literal search over raw file UTF-8 bytes matching `splitLines` + trailing `\r` stripping.
+/// Returns `.None` if JS fallback is required (non-ASCII under case-insensitive or invalid UTF-8).
+pub fn grep_literal_bytes(hay: [u8], needle: [u8], case_sensitive: bool) -> Option<Vec<LineHitEntry>> {
+    if !std.bytes.is_valid_utf8(hay) || !std.bytes.is_valid_utf8(needle) {
+        return .None
+    }
+    if !case_sensitive && (!std.bytes.is_ascii(hay) || !std.bytes.is_ascii(needle)) {
+        return .None
+    }
+    let hits: Vec<LineHitEntry> = []
+    if hay.len() == 0u64 {
+        return .Some(move hits)
+    }
+    let needle_lower: Vec<u8> = []
+    if !case_sensitive {
+        for i in 0..needle.len() {
+            needle_lower.push(ascii_lower(needle[i]))
+        }
+    }
+    let n = hay.len()
+    let pos: u64 = 0u64
+    let line_idx: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(hay, pos, n, '\n')
+        let end = if nl > pos && hay[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let line = hay[pos..end]
+        if case_sensitive {
+            let found = std.bytes.find(line, 0u64, line.len(), needle)
+            if found < line.len() {
+                hits.push(LineHitEntry {
+                    line: line_idx.to_u32(),
+                    col_utf16: utf8_byte_to_utf16_col(line, found),
+                })
+            }
+        } else {
+            if find_ascii_icase(line, needle_lower.view_of()) is .Some(found) {
+                hits.push(LineHitEntry {
+                    line: line_idx.to_u32(),
+                    col_utf16: found.to_u32(),
+                })
+            }
+        }
+        line_idx += 1u64
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    .Some(move hits)
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ascii_punct_byte(b: u8) -> bool {
+    b < 128u8
+        && !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9'))
+        && b > 32u8
+}
+
+/// Checks whether a JS regex pattern is safe to evaluate identically with Blood `pkg/regex` (`ascii()` tables).
+/// Sets `uses_dot_or_ws` if `.` or `\s`/`\S` appears (which differ on non-ASCII whitespace / U+2028 / U+2029).
+priv fn inspect_js_parity_regex(pat: [u8], case_sensitive: bool, mut uses_dot_or_ws: bool) -> bool {
+    uses_dot_or_ws = false
+    if !case_sensitive && !std.bytes.is_ascii(pat) {
+        return false
+    }
+    let n = pat.len()
+    let i: u64 = 0u64
+    let in_class = false
+    let class_start: u64 = 0u64
+    while i < n {
+        let b = pat[i]
+        if b == '\\' {
+            if i + 1u64 >= n { return false }
+            let next = pat[i + 1u64]
+            if next == 's' || next == 'S' {
+                uses_dot_or_ws = true
+                i += 2u64
+                continue
+            }
+            if next == 'n' || next == 'r' || next == 't' || next == 'f' || next == 'v' || next == 'd' || next == 'D' || next == 'w' || next == 'W' {
+                i += 2u64
+                continue
+            }
+            if next == 'b' {
+                if in_class { return false }
+                i += 2u64
+                continue
+            }
+            if next == '0' {
+                if i + 2u64 < n && pat[i + 2u64] >= '0' && pat[i + 2u64] <= '9' {
+                    return false
+                }
+                i += 2u64
+                continue
+            }
+            if next == 'x' {
+                if i + 3u64 >= n || !is_hex_byte(pat[i + 2u64]) || !is_hex_byte(pat[i + 3u64]) {
+                    return false
+                }
+                i += 4u64
+                continue
+            }
+            if next == 'u' {
+                if i + 5u64 >= n || !is_hex_byte(pat[i + 2u64]) || !is_hex_byte(pat[i + 3u64]) || !is_hex_byte(pat[i + 4u64]) || !is_hex_byte(pat[i + 5u64]) {
+                    return false
+                }
+                // Reject UTF-16 surrogates (\uD800..\uDFFF)
+                let h0 = pat[i + 2u64]
+                let h1 = pat[i + 3u64]
+                if (h0 == 'd' || h0 == 'D') && (h1 >= '8' && (h1 <= '9' || (h1 >= 'a' && h1 <= 'f') || (h1 >= 'A' && h1 <= 'F'))) {
+                    return false
+                }
+                i += 6u64
+                continue
+            }
+            if is_ascii_punct_byte(next) {
+                i += 2u64
+                continue
+            }
+            return false
+        }
+        if in_class {
+            if b == '[' {
+                return false
+            }
+            if (b == '&' || b == '-' || b == '~') && i + 1u64 < n && pat[i + 1u64] == b {
+                return false
+            }
+            if b == ']' {
+                if i == class_start + 1u64 || (i == class_start + 2u64 && pat[class_start + 1u64] == '^') {
+                    return false
+                }
+                in_class = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '.' {
+            uses_dot_or_ws = true
+            i += 1u64
+            continue
+        }
+        if b == '[' {
+            in_class = true
+            class_start = i
+            i += 1u64
+            continue
+        }
+        if b == '(' && i + 1u64 < n && pat[i + 1u64] == '?' {
+            if i + 2u64 >= n { return false }
+            let c2 = pat[i + 2u64]
+            if c2 == ':' {
+                i += 3u64
+                continue
+            }
+            if c2 == '<' && i + 3u64 < n && pat[i + 3u64] != '=' && pat[i + 3u64] != '!' {
+                i += 3u64
+                continue
+            }
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub struct RegexCompileOpts {
+    pub case_sensitive: bool,
+    pub multiline: bool,
+}
+
+pub fn compile_js_parity_regex(pat: [u8], opts: RegexCompileOpts) -> Option<CompiledRegex> {
+    let uses_dot_or_ws = false
+    if !std.bytes.is_valid_utf8(pat) || !inspect_js_parity_regex(pat, opts.case_sensitive, mut uses_dot_or_ws) {
+        return .None
+    }
+    let pat_str = try { std.bytes.to_str(pat)? } catch { std.Malformed { .. } => return .None }
+    let eff = ""
+    if !opts.case_sensitive && opts.multiline {
+        eff.push("(?im)")
+    } else if !opts.case_sensitive {
+        eff.push("(?i)")
+    } else if opts.multiline {
+        eff.push("(?m)")
+    }
+    eff.push(pat_str)
+    let matcher = try {
+        regex.Matcher.compile_with_unicode(eff, regex.ascii(), regex.CompileOptions { budget: .Runtime })?
+    } catch {
+        regex.Refused { .. } => return .None,
+    }
+    .Some(CompiledRegex { matcher, case_sensitive: opts.case_sensitive, multiline: opts.multiline, uses_dot_or_ws })
+}
+
+priv fn step_scalar_after(bytes: [u8], at: u64) -> u64 {
+    if at >= bytes.len() { return bytes.len() + 1u64 }
+    let width = try {
+        let dec = std.bytes.decode_utf8_at(bytes, at)?
+        if dec.len > 0u64 { dec.len } else { 1u64 }
+    } catch {
+        std.Malformed { .. } => 1u64,
+    }
+    at + width
+}
+
+/// Regex search over raw file UTF-8 bytes matching `search.ts` + `grep-regex-child.ts`.
+/// Returns `.None` when JS fallback is needed (invalid UTF-8 or non-ASCII under case-insensitive / dot / \s).
+pub fn grep_regex_bytes(cr: CompiledRegex, hay: [u8]) -> Option<Vec<LineHitEntry>> {
+    if !std.bytes.is_valid_utf8(hay) {
+        return .None
+    }
+    if (!cr.case_sensitive || cr.uses_dot_or_ws) && !std.bytes.is_ascii(hay) {
+        return .None
+    }
+    let hits: Vec<LineHitEntry> = []
+    let n = hay.len()
+    if n == 0u64 {
+        return .Some(move hits)
+    }
+    let sc = cr.matcher.scratch()
+    if !cr.multiline {
+        let pos: u64 = 0u64
+        let line_idx: u64 = 0u64
+        while pos < n {
+            let nl = std.bytes.find_byte(hay, pos, n, '\n')
+            let end = if nl > pos && hay[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+            let line = hay[pos..end]
+            if cr.matcher.find_bytes_at_scratch(line, 0u64, mut sc) is .Some(sp) {
+                hits.push(LineHitEntry {
+                    line: line_idx.to_u32(),
+                    col_utf16: utf8_byte_to_utf16_col(line, sp.lo),
+                })
+            }
+            line_idx += 1u64
+            if nl >= n { break }
+            pos = nl + 1u64
+        }
+        return .Some(move hits)
+    }
+
+    // Multiline: normalize lines like `splitLines(text).map(strip \r).join("\n")`
+    let has_cr = std.bytes.find_byte(hay, 0u64, n, '\r') < n
+    let norm_buf = std.bytes.Bytes.new()
+    let norm: [u8] = if !has_cr {
+        let trim_end = if hay[n - 1u64] == '\n' { n - 1u64 } else { n }
+        hay[0..trim_end]
+    } else {
+        let pos: u64 = 0u64
+        let first = true
+        while pos < n {
+            let nl = std.bytes.find_byte(hay, pos, n, '\n')
+            let end = if nl > pos && hay[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+            if !first { norm_buf.push_byte('\n') }
+            first = false
+            norm_buf.push_bytes(hay[pos..end])
+            if nl >= n { break }
+            pos = nl + 1u64
+        }
+        norm_buf.view_of()
+    }
+
+    let mlen = norm.len()
+    let pos: u64 = 0u64
+    let line_idx: u64 = 0u64
+    let line_start: u64 = 0u64
+    let next_nl = std.bytes.find_byte(norm, 0u64, mlen, '\n')
+    let last_hit_line: i64 = -1i64
+    while pos <= mlen {
+        let .Some(sp) = cr.matcher.find_bytes_at_scratch(norm, pos, mut sc) else { break }
+        while next_nl < mlen && next_nl < sp.lo {
+            line_idx += 1u64
+            line_start = next_nl + 1u64
+            next_nl = std.bytes.find_byte(norm, line_start, mlen, '\n')
+        }
+        let li64 = line_idx.to_i64()
+        if li64 != last_hit_line {
+            last_hit_line = li64
+            hits.push(LineHitEntry {
+                line: line_idx.to_u32(),
+                col_utf16: utf8_byte_to_utf16_col(norm[line_start..mlen], sp.lo - line_start),
+            })
+        }
+        let next_pos = if sp.hi > sp.lo { sp.hi } else { step_scalar_after(norm, sp.lo) }
+        pos = if next_pos > pos { next_pos } else { pos + 1u64 }
+    }
+    .Some(move hits)
+}
+
+pub fn encode_line_hits(hits: [LineHitEntry]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4u64 + hits.len() * 8u64)
+    out.push_u32_le(hits.len().to_u32())
+    for i in 0..hits.len() {
+        let h = hits[i]
+        out.push_u32_le(h.line)
+        out.push_u32_le(h.col_utf16)
+    }
+    out
+}

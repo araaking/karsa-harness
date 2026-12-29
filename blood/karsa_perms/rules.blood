@@ -1,0 +1,152 @@
+namespace karsa_perms
+
+@derive(Copy, Eq, Hash)
+pub enum RuleEffect {
+    Allow,
+    Deny,
+    Ask,
+}
+
+@derive(Eq)
+pub struct Rule {
+    pub action: str,
+    pub resource: str,
+    pub effect: RuleEffect,
+}
+
+@derive(Eq)
+pub struct ConfigVerdict {
+    pub effect: RuleEffect,
+    pub rule: Rule,
+}
+
+priv fn is_path_action(action: str) -> bool {
+    action == "read" || action == "write" || action == "edit"
+}
+
+pub fn fold_pattern(pattern: str, platform: Platform) -> str {
+    match platform {
+        Platform.Posix => pattern.clone(),
+        Platform.Win32 => std.text.lower(pattern.replace("\\", "/")),
+    }
+}
+
+priv fn action_matches(rule_action: str, action: str, tool_name: Option<str>) -> bool {
+    if glob_match(rule_action, action, false) { return true }
+    if tool_name is .Some(tn) && tn != action {
+        return glob_match(rule_action, tn, false)
+    }
+    false
+}
+
+/// Pre-resolved filesystem facts needed for path-action rule matching.
+pub struct RuleHostPaths {
+    /// Output of `resolveRealTarget(resource, cwd, platform)` when `PATH_ACTIONS.has(action) && resource != ""`.
+    pub real_resource: Option<str>,
+    /// Pre-realized allow pattern per rule (same length as `rules`, or empty when `platform != host`).
+    pub realized_patterns: Vec<str>,
+}
+
+pub fn rule_matches_broad_pure(
+    rule: Rule,
+    realized_pattern: str,
+    action: str,
+    resource: str,
+    cwd: str,
+    platform: Platform,
+    real_resource: Option<str>,
+    tool_name: Option<str>,
+) -> bool {
+    if !action_matches(rule.action, action, tool_name) { return false }
+    if rule.resource == "*" { return true }
+    if action == "bash" {
+        for v in command_variants(resource) {
+            if glob_match(rule.resource, v, false) { return true }
+        }
+        return false
+    }
+    if is_path_action(action) && !resource.is_empty() {
+        let pat = fold_pattern(rule.resource, platform)
+        if glob_match(pat, normalize_path(resource, cwd, platform), false) { return true }
+        if real_resource is .Some(real) {
+            let rpat = if realized_pattern.is_empty() { pat } else { realized_pattern.clone() }
+            if glob_match(rpat, normalize_path(real, cwd, platform), false) { return true }
+        }
+        return false
+    }
+    glob_match(rule.resource, resource, false)
+}
+
+pub fn rule_matches_allow_pure(
+    rule: Rule,
+    realized_pattern: str,
+    action: str,
+    resource: str,
+    cwd: str,
+    platform: Platform,
+    real_resource: Option<str>,
+    tool_name: Option<str>,
+) -> bool {
+    if !action_matches(rule.action, action, tool_name) { return false }
+    if rule.resource == "*" { return true }
+    if action == "bash" {
+        if is_compound(resource) { return false }
+        return glob_match(rule.resource, resource.trim(), false)
+    }
+    if is_path_action(action) && !resource.is_empty() {
+        let .Some(real) = real_resource else { return false }
+        let rpat = if realized_pattern.is_empty() { fold_pattern(rule.resource, platform) } else { realized_pattern.clone() }
+        return glob_match(rpat, normalize_path(real, cwd, platform), false)
+    }
+    glob_match(rule.resource, resource, false)
+}
+
+pub fn resolve_config_rules_pure(
+    rules: [Rule],
+    host: RuleHostPaths,
+    action: str,
+    resource: str,
+    cwd: str,
+    platform: Platform,
+    exact_action: Option<str>,
+    tool_name: Option<str>,
+) -> Option<ConfigVerdict> {
+    let n = rules.len()
+    for idx in 0..n {
+        let r = rules[idx]
+        if r.effect is .Deny {
+            let rpat = if idx < host.realized_patterns.len() { host.realized_patterns[idx] } else { "" }
+            if rule_matches_broad_pure(r, rpat, action, resource, cwd, platform, host.real_resource, tool_name) {
+                return .Some(ConfigVerdict { effect: .Deny, rule: r.clone() })
+            }
+        }
+    }
+    let allow_tn: Option<str> = if exact_action is .Some(_) { .None } else { tool_name.clone() }
+    let idx: i64 = n.to_i64() - 1i64
+    while idx >= 0i64 {
+        let u = idx.to_u64()
+        let r = rules[u]
+        let rpat = if u < host.realized_patterns.len() { host.realized_patterns[u] } else { "" }
+        match r.effect {
+            RuleEffect.Ask => {
+                if rule_matches_broad_pure(r, rpat, action, resource, cwd, platform, host.real_resource, tool_name) {
+                    return .Some(ConfigVerdict { effect: .Ask, rule: r.clone() })
+                }
+            },
+            RuleEffect.Allow => {
+                let exact_ok = match exact_action {
+                    .Some(ea) => r.action == ea,
+                    .None => true,
+                }
+                if exact_ok {
+                    if rule_matches_allow_pure(r, rpat, action, resource, cwd, platform, host.real_resource, allow_tn) {
+                        return .Some(ConfigVerdict { effect: .Allow, rule: r.clone() })
+                    }
+                }
+            },
+            RuleEffect.Deny => {},
+        }
+        idx = idx - 1i64
+    }
+    .None
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "karsa_search"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["bsrch_*"] }
+    deps: [Dep { name: "regex", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

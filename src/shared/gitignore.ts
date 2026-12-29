@@ -1,5 +1,8 @@
 // Reading the lines of a `.gitignore`: the small subset Karsa itself understands (search walks and the
 // checkpoint excludes). Git does the full matching wherever git is the one listing files.
+// Backed by Blood's `karsa_search.wasm` when available, with a pure-TS fallback.
+
+import { parseWasmGitignore } from "./search-wasm";
 
 export interface GitignorePattern {
   /** The trimmed line, as written. */
@@ -12,8 +15,7 @@ export interface GitignorePattern {
   dirOnly: boolean;
 }
 
-/** The patterns of a `.gitignore` text. Comments, blank lines and negations (`!`) are left out. */
-export function gitignorePatterns(text: string): GitignorePattern[] {
+function gitignorePatternsTs(text: string): GitignorePattern[] {
   const out: GitignorePattern[] = [];
   for (const raw of text.split("\n")) {
     const line = raw.trim();
@@ -23,4 +25,9 @@ export function gitignorePatterns(text: string): GitignorePattern[] {
     out.push({ line, pattern, anchored: line.startsWith("/"), dirOnly: line.endsWith("/") });
   }
   return out;
+}
+
+/** The patterns of a `.gitignore` text. Comments, blank lines and negations (`!`) are left out. */
+export function gitignorePatterns(text: string): GitignorePattern[] {
+  return parseWasmGitignore(text) ?? gitignorePatternsTs(text);
 }

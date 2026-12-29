@@ -1,0 +1,278 @@
+namespace karsa_compute
+
+@derive(Copy, Eq)
+priv enum WordKind {
+    ALetter
+    Numeric
+    ExtendNumLet
+    MidLetter
+    MidNum
+    MidNumLet
+    Other
+}
+
+priv fn classify_word_cp(cp: u32) -> WordKind {
+    if (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') {
+        return .ALetter
+    }
+    if cp >= '0' && cp <= '9' {
+        return .Numeric
+    }
+    if cp == '_' {
+        return .ExtendNumLet
+    }
+    if cp == ':' || cp == 0x00b7u32 || cp == 0x05f4u32 {
+        return .MidLetter
+    }
+    if cp == ',' || cp == ';' || cp == 0x0589u32 || cp == 0x066cu32 {
+        return .MidNum
+    }
+    if cp == '.' || cp == '\'' || cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x2024u32 {
+        return .MidNumLet
+    }
+    if cp < 128u32 {
+        return .Other
+    }
+    if std.text.Char.check(cp) is .Some(ch) {
+        if std.text.is_alphabetic(ch) {
+            return .ALetter
+        }
+        if std.text.is_alphanumeric(ch) {
+            return .Numeric
+        }
+    }
+    .Other
+}
+
+priv fn is_word_core(k: WordKind) -> bool {
+    k == .ALetter || k == .Numeric || k == .ExtendNumLet
+}
+
+priv fn split_underscores_hyphens(seg: [u8], mut out: Vec<str>) {
+    let start: u64 = 0
+    for i in 0u64..seg.len {
+        let b = seg[i]
+        if b == '_' || b == '-' {
+            if i > start {
+                out.push(bytes_to_str(seg[start..i]))
+            }
+            start = i + 1u64
+        }
+    }
+    if start < seg.len {
+        out.push(bytes_to_str(seg[start..seg.len]))
+    }
+}
+
+/// Tokenizes `d` identically to lowercase + Intl.Segmenter word + split(/[_-]+/).
+priv fn tokenize_bytes(d: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.len == 0u64 {
+        return out
+    }
+    let lo_buf = lower_utf8(d)
+    let lv = lo_buf.view_of()
+
+    // Collect codepoints & byte ranges
+    let cps: Vec<u32> = Vec.with_capacity<u32>(lv.len)
+    let starts: Vec<u64> = Vec.with_capacity<u64>(lv.len)
+    let ends: Vec<u64> = Vec.with_capacity<u64>(lv.len)
+    let kinds: Vec<WordKind> = Vec.with_capacity<WordKind>(lv.len)
+    let pos: u64 = 0
+    while pos < lv.len {
+        let b = lv[pos]
+        if b < 0x80u8 {
+            let cp = b.to_u32()
+            cps.push(cp)
+            starts.push(pos)
+            ends.push(pos + 1u64)
+            kinds.push(classify_word_cp(cp))
+            pos += 1u64
+        } else {
+            let (cp, len) = decode_cp(lv, pos)
+            cps.push(cp)
+            starts.push(pos)
+            ends.push(pos + len)
+            kinds.push(classify_word_cp(cp))
+            pos += len
+        }
+    }
+
+    let n = kinds.len()
+    let i: u64 = 0
+    while i < n {
+        let k = kinds[i]
+        if !is_word_core(k) {
+            i += 1u64
+            continue
+        }
+        let seg_start_idx = i
+        let has_word_like = k == .ALetter || k == .Numeric
+        let j = i + 1u64
+        while j < n {
+            let kj = kinds[j]
+            let prev = kinds[j - 1u64]
+            if is_word_core(kj) {
+                if kj == .ALetter || kj == .Numeric {
+                    has_word_like = true
+                }
+                j += 1u64
+            } else if j + 1u64 < n {
+                let next = kinds[j + 1u64]
+                let join = match kj {
+                    .MidLetter => prev == .ALetter && next == .ALetter,
+                    .MidNum => prev == .Numeric && next == .Numeric,
+                    .MidNumLet => (prev == .ALetter && next == .ALetter) || (prev == .Numeric && next == .Numeric),
+                    _ => false,
+                }
+                if join {
+                    j += 1u64
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if has_word_like {
+            let byte_s = starts[seg_start_idx]
+            let byte_e = ends[j - 1u64]
+            split_underscores_hyphens(lv[byte_s..byte_e], mut out)
+        }
+        i = j
+    }
+    out
+}
+
+priv struct Bm25InputDoc {
+    id: str
+    title: str
+    body: str
+}
+
+priv struct PreparedDoc {
+    id: str
+    lower_title: str
+    tf: Map<str, f64>
+    length: f64
+}
+
+@derive(Copy)
+priv struct Bm25Hit {
+    doc_idx: u32
+    score: f64
+}
+
+priv fn rank_bm25_core(
+    query: [u8],
+    limit: u64,
+    title_weight: f64,
+    exact_bonus: f64,
+    docs: [Bm25InputDoc],
+) -> Vec<Bm25Hit> {
+    let q_tokens = tokenize_bytes(query)
+    if docs.len == 0u64 || q_tokens.len() == 0u64 || limit == 0u64 {
+        return []
+    }
+
+    let q_lo = lower_utf8(query)
+    let q_v = q_lo.view_of()
+    let qs = trim_start_js(q_v, 0u64, q_v.len)
+    let qe = trim_end_js(q_v, qs, q_v.len)
+    let raw_query = bytes_to_str(q_v[qs..qe])
+
+    let unique_q: Vec<str> = []
+    let seen_q: Map<str, bool> = Map.new()
+    for qt in q_tokens {
+        if !seen_q.contains_str(qt) {
+            seen_q.insert(qt.clone(), true)
+            unique_q.push(qt.clone())
+        }
+    }
+
+    let prepared: Vec<PreparedDoc> = Vec.with_capacity<PreparedDoc>(docs.len)
+    let total_len: f64 = 0.0
+    for i in 0u64..docs.len {
+        let doc_title_bytes = std.bytes.of_str(docs[i].title)
+        let doc_body_bytes = std.bytes.of_str(docs[i].body)
+        let title_tokens = tokenize_bytes(doc_title_bytes.view_of())
+        let body_tokens = tokenize_bytes(doc_body_bytes.view_of())
+        let tf: Map<str, f64> = Map.new()
+        for t in title_tokens {
+            let prev = tf.get_cloned_str(t) ?? 0.0
+            tf.insert(t.clone(), prev + title_weight)
+        }
+        for t in body_tokens {
+            let prev = tf.get_cloned_str(t) ?? 0.0
+            tf.insert(t.clone(), prev + 1.0)
+        }
+        let d_len = title_tokens.len().to_f64() * title_weight + body_tokens.len().to_f64()
+        total_len += d_len
+        let lt = bytes_to_str(lower_utf8(doc_title_bytes.view_of()).view_of())
+        prepared.push(PreparedDoc {
+            id: docs[i].id.clone(),
+            lower_title: lt,
+            tf: move tf,
+            length: d_len,
+        })
+    }
+
+    let avgdl = std.f64.max(1.0, total_len / prepared.len().to_f64())
+    let df: Vec<u64> = Vec.with_capacity<u64>(unique_q.len())
+    for qt in unique_q {
+        let count: u64 = 0
+        for p in prepared {
+            if p.tf.contains_str(qt) {
+                count += 1u64
+            }
+        }
+        df.push(count)
+    }
+
+    let k1 = 1.2
+    let b = 0.75
+    let n_docs = prepared.len().to_f64()
+    let hits: Vec<Bm25Hit> = []
+    for idx in 0u64..prepared.len() {
+        let p = prepared.get_view(idx)
+        match p {
+            .Some(doc) => {
+                let score: f64 = 0.0
+                for qi in 0u64..unique_q.len() {
+                    let freq = doc.tf.get_cloned_str(unique_q[qi]) ?? 0.0
+                    if freq == 0.0 {
+                        continue
+                    }
+                    let n = df[qi].to_f64()
+                    let idf = std.f64.ln(1.0 + (n_docs - n + 0.5) / (n + 0.5))
+                    score += (idf * (freq * (k1 + 1.0))) / (freq + k1 * (1.0 - b + (b * doc.length) / avgdl))
+                }
+                if raw_query != "" {
+                    if doc.lower_title == raw_query {
+                        score += exact_bonus * 2.0
+                    } else if doc.lower_title.contains(raw_query) {
+                        score += exact_bonus
+                    }
+                }
+                if score > 0.0 {
+                    hits.push(Bm25Hit { doc_idx: idx.to_u32(), score: score })
+                }
+            }
+            .None => {}
+        }
+    }
+
+    hits.sort_by { ha, hb =>
+        if hb.score != ha.score {
+            if hb.score > ha.score { .Greater } else { .Less }
+        } else {
+            let ida = std.bytes.of_str(docs[ha.doc_idx.to_u64()].id)
+            let idb = std.bytes.of_str(docs[hb.doc_idx.to_u64()].id)
+            cmp_utf16_bytes(ida.view_of(), idb.view_of())
+        }
+    }
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}

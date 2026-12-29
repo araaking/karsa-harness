@@ -1,0 +1,817 @@
+namespace karsa_compute
+
+priv fn fold_cp(cp: u32) -> u32 {
+    if cp >= 0x2018u32 && cp <= 0x201bu32 {
+        0x27u32
+    } else if cp >= 0x201cu32 && cp <= 0x201fu32 {
+        0x22u32
+    } else if (cp >= 0x2010u32 && cp <= 0x2015u32) || cp == 0x2212u32 {
+        0x2du32
+    } else if cp == 0x00a0u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x202fu32
+        || cp == 0x205fu32
+        || cp == 0x3000u32
+    {
+        0x20u32
+    } else {
+        cp
+    }
+}
+
+/// Folds typographic quotes, dashes and spaces 1:1 to ASCII twins.
+priv fn fold_typographic_bytes(d: [u8]) -> (std.bytes.Bytes, bool) {
+    if std.bytes.is_ascii(d) {
+        let out = std.bytes.Bytes.with_capacity(d.len)
+        out.push_bytes(d)
+        return (out, false)
+    }
+    let out = std.bytes.Bytes.with_capacity(d.len)
+    let changed = false
+    let i: u64 = 0
+    while i < d.len {
+        let b = d[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let (cp, len) = decode_cp(d, i)
+            let fc = fold_cp(cp)
+            if fc != cp {
+                changed = true
+                out.push_byte(fc.to_u8())
+            } else {
+                out.push_bytes(d[i..i + len])
+            }
+            i += len
+        }
+    }
+    (out, changed)
+}
+
+/// Normalizes `\r\n` to `\n` and records LF UTF-16 offsets of replaced CRLFs.
+priv fn to_lf_bytes(d: [u8]) -> (std.bytes.Bytes, Vec<u32>, bool) {
+    let out = std.bytes.Bytes.with_capacity(d.len)
+    let crlf_u16: Vec<u32> = []
+    let changed = false
+    let lf_u16: u32 = 0
+    let i: u64 = 0
+    while i < d.len {
+        let b = d[i]
+        if b == '\r' && i + 1u64 < d.len && d[i + 1u64] == '\n' {
+            changed = true
+            crlf_u16.push(lf_u16)
+            out.push_byte('\n')
+            lf_u16 += 1u32
+            i += 2u64
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+            lf_u16 += 1u32
+            i += 1u64
+        } else {
+            let (_, len) = decode_cp(d, i)
+            out.push_bytes(d[i..i + len])
+            lf_u16 += if len == 4u64 { 2u32 } else { 1u32 }
+            i += len
+        }
+    }
+    (out, crlf_u16, changed)
+}
+
+/// Maps an LF UTF-16 offset back to original UTF-16 offset (matches `lfToOriginal` binary search).
+priv fn lf_to_orig_u16(crlf_u16: [u32], offset: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = crlf_u16.len
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if crlf_u16[mid] < offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    offset + lo.to_u32()
+}
+
+/// Maps an array of LF byte offsets into LF UTF-16 offsets in one sorted pass.
+priv fn byte_offsets_to_utf16(d: [u8], byte_offsets: [u64]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(byte_offsets.len)
+    if byte_offsets.len == 0u64 {
+        return out
+    }
+    if std.bytes.is_ascii(d) {
+        for i in 0u64..byte_offsets.len {
+            out.push(byte_offsets[i].to_u32())
+        }
+        return out
+    }
+    // Pair (byte_off, orig_idx) and sort by byte_off so we sweep `d` once.
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(byte_offsets.len)
+    for i in 0u64..byte_offsets.len {
+        pairs.push((byte_offsets[i], i))
+        out.push(0u32)
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    let pos: u64 = 0
+    let u16_pos: u32 = 0
+    for k in 0u64..pairs.len() {
+        let target = pairs[k].0
+        let slot = pairs[k].1
+        while pos < target && pos < d.len {
+            let b = d[pos]
+            if (b & 0xc0u8) != 0x80u8 {
+                u16_pos += if b >= 0xf0u8 { 2u32 } else { 1u32 }
+            }
+            pos += 1u64
+        }
+        out[slot] = u16_pos
+    }
+    out
+}
+
+/// Finds every (possibly overlapping) byte offset of `needle` in `hay`.
+priv fn find_all_bytes(hay: [u8], needle: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if needle.len == 0u64 || hay.len < needle.len {
+        return out
+    }
+    let from: u64 = 0
+    while from + needle.len <= hay.len {
+        let hit = std.bytes.find(hay, from, hay.len, needle)
+        if hit + needle.len > hay.len {
+            break
+        }
+        out.push(hit)
+        from = hit + 1u64
+    }
+    out
+}
+
+/// Builds prefix array of byte offsets of each `'\n'` in `content` plus helper to get 1-based line number.
+priv fn collect_newlines(d: [u8]) -> Vec<u64> {
+    let nls: Vec<u64> = []
+    let from: u64 = 0
+    while from < d.len {
+        let hit = std.bytes.find_byte(d, from, d.len, '\n')
+        if hit >= d.len {
+            break
+        }
+        nls.push(hit)
+        from = hit + 1u64
+    }
+    nls
+}
+
+/// 1-based line number at `byte_offset` given newline byte offsets `nls`.
+priv fn line_at_byte(nls: [u64], byte_offset: u64) -> u32 {
+    let lo: u64 = 0
+    let hi = nls.len
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if nls[mid] < byte_offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (lo + 1u64).to_u32()
+}
+
+/// Maps UTF-16 offsets in `content` to 1-based line numbers in one pass.
+priv fn lines_at_utf16(content: [u8], u16_offsets: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(u16_offsets.len)
+    if u16_offsets.len == 0u64 {
+        return out
+    }
+    let pairs: Vec<(u32, u64)> = Vec.with_capacity<(u32, u64)>(u16_offsets.len)
+    for i in 0u64..u16_offsets.len {
+        pairs.push((u16_offsets[i], i))
+        out.push(1u32)
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    let pos: u64 = 0
+    let u16_pos: u32 = 0
+    let line_num: u32 = 1
+    let ascii = std.bytes.is_ascii(content)
+    for k in 0u64..pairs.len() {
+        let target = pairs[k].0
+        let slot = pairs[k].1
+        if ascii {
+            let t = target.to_u64()
+            let limit = if t < content.len { t } else { content.len }
+            while pos < limit {
+                if content[pos] == '\n' {
+                    line_num += 1u32
+                }
+                pos += 1u64
+            }
+        } else {
+            while u16_pos < target && pos < content.len {
+                let b = content[pos]
+                if b == '\n' {
+                    line_num += 1u32
+                    u16_pos += 1u32
+                    pos += 1u64
+                } else if b < 0x80u8 {
+                    u16_pos += 1u32
+                    pos += 1u64
+                } else {
+                    let (_, len) = decode_cp(content, pos)
+                    u16_pos += if len == 4u64 { 2u32 } else { 1u32 }
+                    pos += len
+                }
+            }
+        }
+        out[slot] = line_num
+    }
+    out
+}
+
+@derive(Copy)
+priv struct LineSpan {
+    start: u64
+    end: u64
+}
+
+priv fn split_lf_lines(d: [u8]) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    let start: u64 = 0
+    for i in 0u64..d.len {
+        if d[i] == '\n' {
+            spans.push(LineSpan { start: start, end: i })
+            start = i + 1u64
+        }
+    }
+    spans.push(LineSpan { start: start, end: d.len })
+    spans
+}
+
+priv fn is_blank_js(d: [u8]) -> bool {
+    trim_start_js(d, 0u64, d.len) == d.len
+}
+
+priv fn line_key_span(d: [u8], sp: LineSpan, indent_mode: bool) -> (u64, u64) {
+    let e = trim_end_js(d, sp.start, sp.end)
+    let s = if indent_mode { trim_start_js(d, sp.start, e) } else { sp.start }
+    (s, e)
+}
+
+@derive(Copy)
+priv struct LineMatchHit {
+    start_byte: u64
+    end_byte: u64
+    act_indent_start: u64
+    act_indent_end: u64
+}
+
+/// Whole-line matching on LF bytes for `trailing-ws` (`indent_mode = false`) or `indent` (`indent_mode = true`).
+priv fn line_hits(
+    lf_content: [u8],
+    lf_old: [u8],
+    indent_mode: bool,
+) -> Option<(Vec<LineMatchHit>, u64, u64, u64, u64)> {
+    let raw_old = split_lf_lines(lf_old)
+    let lo: u64 = 0
+    let hi = raw_old.len()
+    while lo < hi && is_blank_js(lf_old[raw_old[lo].start..raw_old[lo].end]) {
+        lo += 1u64
+    }
+    while hi > lo && is_blank_js(lf_old[raw_old[hi - 1u64].start..raw_old[hi - 1u64].end]) {
+        hi -= 1u64
+    }
+    if lo == hi {
+        return .None
+    }
+    let old_count = hi - lo
+    let old_keys: Vec<(u64, u64, u64)> = Vec.with_capacity<(u64, u64, u64)>(old_count)
+    for k in lo..hi {
+        let (ks, ke) = line_key_span(lf_old, raw_old[k], indent_mode)
+        old_keys.push((ks, ke, fnv1a(lf_old[ks..ke])))
+    }
+    let first_old = lf_old[raw_old[lo].start..raw_old[lo].end]
+    let old_ind_len = ascii_indent_len(first_old)
+    let old_ind_start = raw_old[lo].start
+    let old_ind_end = old_ind_start + old_ind_len
+    let lead = lo
+    let trail = raw_old.len() - hi
+
+    let lines = split_lf_lines(lf_content)
+    let hits: Vec<LineMatchHit> = []
+    if lines.len() < old_count {
+        return .Some((hits, old_ind_start, old_ind_end, lead, trail))
+    }
+    let c_keys: Vec<(u64, u64, u64)> = Vec.with_capacity<(u64, u64, u64)>(lines.len())
+    for i in 0u64..lines.len() {
+        let (ks, ke) = line_key_span(lf_content, lines[i], indent_mode)
+        c_keys.push((ks, ke, fnv1a(lf_content[ks..ke])))
+    }
+
+    let max_i = lines.len() - old_count
+    for i in 0u64..=max_i {
+        let ok = for j in 0u64..old_count {
+            let ck = c_keys[i + j]
+            let ok_k = old_keys[j]
+            if ck.2 != ok_k.2 || (ck.1 - ck.0) != (ok_k.1 - ok_k.0) {
+                break false
+            }
+            if !std.bytes.eq(lf_content[ck.0..ck.1], lf_old[ok_k.0..ok_k.1]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            let last = i + old_count - 1u64
+            let first_line = lf_content[lines[i].start..lines[i].end]
+            let act_len = ascii_indent_len(first_line)
+            hits.push(LineMatchHit {
+                start_byte: lines[i].start,
+                end_byte: lines[last].end,
+                act_indent_start: lines[i].start,
+                act_indent_end: lines[i].start + act_len,
+            })
+        }
+    }
+    .Some((hits, old_ind_start, old_ind_end, lead, trail))
+}
+
+/// Extracts sorted deduplicated UTF-16 bigram keys (`(u16_0 << 16) | u16_1`, or `0x10000_0000 | u16_0` for len < 2).
+priv fn line_bigrams_u16(d: [u8]) -> Vec<u64> {
+    let pref_bytes = prefix_bytes_by_utf16(d, 200u64)
+    let lo_bytes = lower_utf8(d[0..pref_bytes])
+    let lv = lo_bytes.view_of()
+    // Collect UTF-16 code units up to 200
+    let units: Vec<u32> = Vec.with_capacity<u32>(200u64)
+    let i: u64 = 0
+    while i < lv.len && units.len() < 200u64 {
+        let b = lv[i]
+        if b < 0x80u8 {
+            units.push(b.to_u32())
+            i += 1u64
+        } else {
+            let (cp, len) = decode_cp(lv, i)
+            if cp >= 0x10000u32 {
+                let v = cp - 0x10000u32
+                units.push(0xd800u32 + (v >> 10))
+                if units.len() < 200u64 {
+                    units.push(0xdc00u32 + (v & 0x3ffu32))
+                }
+            } else {
+                units.push(cp)
+            }
+            i += len
+        }
+    }
+    let grams: Vec<u64> = []
+    if units.len() == 0u64 {
+        return grams
+    }
+    if units.len() < 2u64 {
+        grams.push(0x1_0000_0000u64 | units[0].to_u64())
+        return grams
+    }
+    for k in 0u64..(units.len() - 1u64) {
+        let key = (units[k].to_u64() << 16) | units[k + 1u64].to_u64()
+        grams.push(key)
+    }
+    std.slice.sort_u64(mut grams.slice_mut(0u64, grams.len()))
+    // Deduplicate in place
+    let write: u64 = 1
+    for r in 1u64..grams.len() {
+        if grams[r] != grams[write - 1u64] {
+            grams[write] = grams[r]
+            write += 1u64
+        }
+    }
+    grams.truncate(write)
+    grams
+}
+
+priv fn sorted_intersection_count(a: [u64], b: [u64]) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let count: u64 = 0
+    while i < a.len && j < b.len {
+        let va = a[i]
+        let vb = b[j]
+        if va == vb {
+            count += 1u64
+            i += 1u64
+            j += 1u64
+        } else if va < vb {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    count
+}
+
+@derive(Copy)
+priv struct ScoredLine {
+    n: u32
+    score: f64
+}
+
+priv fn nearest_lines(lf_content: [u8], lf_old: [u8]) -> Option<(Vec<u32>, str)> {
+    let old_lines = split_lf_lines(lf_old)
+    let target_span: Option<LineSpan> = .None
+    for i in 0u64..old_lines.len() {
+        let sp = old_lines[i]
+        let ts = trim_start_js(lf_old, sp.start, sp.end)
+        let te = trim_end_js(lf_old, ts, sp.end)
+        if ts < te {
+            target_span = .Some(LineSpan { start: ts, end: te })
+            break
+        }
+    }
+    let .Some(tsp) = target_span else { return .None }
+    let tg = line_bigrams_u16(lf_old[tsp.start..tsp.end])
+    if tg.len() == 0u64 {
+        return .None
+    }
+
+    let lines = split_lf_lines(lf_content)
+    let max_lines = if lines.len() < 50000u64 { lines.len() } else { 50000u64 }
+    let scored: Vec<ScoredLine> = []
+    for i in 0u64..max_lines {
+        let sp = lines[i]
+        let ts = trim_start_js(lf_content, sp.start, sp.end)
+        let te = trim_end_js(lf_content, ts, sp.end)
+        if ts == te {
+            continue
+        }
+        let g = line_bigrams_u16(lf_content[ts..te])
+        if g.len() == 0u64 {
+            continue
+        }
+        let common = sorted_intersection_count(g.view_of(), tg.view_of())
+        let score = (2.0 * common.to_f64()) / (g.len().to_f64() + tg.len().to_f64())
+        if score >= 0.5 {
+            scored.push(ScoredLine { n: (i + 1u64).to_u32(), score: score })
+        }
+    }
+    if scored.len() == 0u64 {
+        return .None
+    }
+    scored.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            a.n.cmp(b.n)
+        }
+    }
+    let top_n = if scored.len() < 3u64 { scored.len() } else { 3u64 }
+    let top: Vec<u32> = Vec.with_capacity<u32>(top_n)
+    for k in 0u64..top_n {
+        top.push(scored[k].n)
+    }
+    std.slice.sort_u32(mut top.slice_mut(0u64, top.len()))
+
+    let hint_buf = std.bytes.Bytes.new()
+    for k in 0u64..top.len() {
+        if k > 0u64 {
+            hint_buf.push_byte('\n')
+        }
+        let ln = top[k]
+        let sp = lines[ln.to_u64() - 1u64]
+        let line_slice = lf_content[sp.start..sp.end]
+        let cut = prefix_bytes_by_utf16(line_slice, 160u64)
+        hint_buf.push_u64(ln.to_u64())
+        hint_buf.push_str(": ")
+        hint_buf.push_bytes(line_slice[0..cut])
+    }
+    let hint_str = bytes_to_str(hint_buf.view_of())
+    .Some((top, hint_str))
+}
+
+priv fn write_match_success(
+    mut out: std.bytes.Bytes,
+    tier: u8,
+    starts_u16: [u32],
+    ends_u16: [u32],
+    start_lines: [u32],
+) {
+    out.push_byte(0u8)
+    out.push_byte(tier)
+    out.push_u32_le(starts_u16.len.to_u32())
+    for i in 0u64..starts_u16.len {
+        out.push_u32_le(starts_u16[i])
+        out.push_u32_le(ends_u16[i])
+        out.push_u32_le(start_lines[i])
+        out.push_byte(0u8)
+    }
+}
+
+priv fn write_ambiguous(mut out: std.bytes.Bytes, tier: u8, lines: [u32]) {
+    out.push_byte(2u8)
+    out.push_byte(tier)
+    out.push_u32_le(lines.len.to_u32())
+    for i in 0u64..lines.len {
+        out.push_u32_le(lines[i])
+    }
+}
+
+priv fn run_edit_match(content: [u8], old_text: [u8], replace_all: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if old_text.len == 0u64 {
+        out.push_byte(1u8)
+        out.push_byte(0u8)
+        return out
+    }
+
+    // Tier 0: exact
+    let exact = find_all_bytes(content, old_text)
+    if exact.len() > 0u64 {
+        let hits: Vec<u64> = []
+        if replace_all {
+            let last_end: u64 = 0
+            let have_last = false
+            for i in 0u64..exact.len() {
+                let p = exact[i]
+                if !have_last || p >= last_end {
+                    hits.push(p)
+                    last_end = p + old_text.len
+                    have_last = true
+                }
+            }
+        } else if exact.len() > 1u64 {
+            let nls = collect_newlines(content)
+            let lines: Vec<u32> = Vec.with_capacity<u32>(exact.len())
+            for i in 0u64..exact.len() {
+                lines.push(line_at_byte(nls.view_of(), exact[i]))
+            }
+            write_ambiguous(mut out, 0u8, lines.view_of())
+            return out
+        } else {
+            hits.push(exact[0])
+        }
+        let nls = collect_newlines(content)
+        let all_offs: Vec<u64> = Vec.with_capacity<u64>(hits.len() * 2u64)
+        let start_lines: Vec<u32> = Vec.with_capacity<u32>(hits.len())
+        for i in 0u64..hits.len() {
+            let p = hits[i]
+            all_offs.push(p)
+            all_offs.push(p + old_text.len)
+            start_lines.push(line_at_byte(nls.view_of(), p))
+        }
+        let u16s = byte_offsets_to_utf16(content, all_offs.view_of())
+        let starts: Vec<u32> = Vec.with_capacity<u32>(hits.len())
+        let ends: Vec<u32> = Vec.with_capacity<u32>(hits.len())
+        for i in 0u64..hits.len() {
+            starts.push(u16s[i * 2u64])
+            ends.push(u16s[i * 2u64 + 1u64])
+        }
+        write_match_success(mut out, 0u8, starts.view_of(), ends.view_of(), start_lines.view_of())
+        return out
+    }
+
+    let (lf_buf, crlf_u16, lf_c_changed) = to_lf_bytes(content)
+    let (lf_old_buf, _, lf_o_changed) = to_lf_bytes(old_text)
+    let lf = lf_buf.view_of()
+    let lf_old = lf_old_buf.view_of()
+
+    // Tier 1: lf
+    if lf_c_changed || lf_o_changed {
+        let hits_lf = find_all_bytes(lf, lf_old)
+        if hits_lf.len() > 0u64 {
+            let len_u16 = utf16_len(lf_old).to_u32()
+            let chosen: Vec<u64> = []
+            if replace_all {
+                let last_end: u64 = 0
+                let have_last = false
+                for i in 0u64..hits_lf.len() {
+                    let p = hits_lf[i]
+                    if !have_last || p >= last_end {
+                        chosen.push(p)
+                        last_end = p + lf_old.len
+                        have_last = true
+                    }
+                }
+            } else {
+                for i in 0u64..hits_lf.len() {
+                    chosen.push(hits_lf[i])
+                }
+            }
+            let lf_u16s = byte_offsets_to_utf16(lf, chosen.view_of())
+            let orig_starts: Vec<u32> = Vec.with_capacity<u32>(chosen.len())
+            let orig_ends: Vec<u32> = Vec.with_capacity<u32>(chosen.len())
+            for i in 0u64..chosen.len() {
+                let s_u16 = lf_u16s[i]
+                orig_starts.push(lf_to_orig_u16(crlf_u16.view_of(), s_u16))
+                orig_ends.push(lf_to_orig_u16(crlf_u16.view_of(), s_u16 + len_u16))
+            }
+            let start_lines = lines_at_utf16(content, orig_starts.view_of())
+            if !replace_all && chosen.len() > 1u64 {
+                write_ambiguous(mut out, 1u8, start_lines.view_of())
+                return out
+            }
+            write_match_success(mut out, 1u8, orig_starts.view_of(), orig_ends.view_of(), start_lines.view_of())
+            return out
+        }
+    }
+
+    // Tier 2: typographic (1:1 in UTF-16 code units!)
+    let (fc_buf, fc_changed) = fold_typographic_bytes(lf)
+    let (fo_buf, fo_changed) = fold_typographic_bytes(lf_old)
+    if fc_changed || fo_changed {
+        let fc = fc_buf.view_of()
+        let fo = fo_buf.view_of()
+        let hits_typ = find_all_bytes(fc, fo)
+        if hits_typ.len() > 0u64 {
+            let len_u16 = utf16_len(fo).to_u32()
+            let chosen: Vec<u64> = []
+            if replace_all {
+                let last_end: u64 = 0
+                let have_last = false
+                for i in 0u64..hits_typ.len() {
+                    let p = hits_typ[i]
+                    if !have_last || p >= last_end {
+                        chosen.push(p)
+                        last_end = p + fo.len
+                        have_last = true
+                    }
+                }
+            } else {
+                for i in 0u64..hits_typ.len() {
+                    chosen.push(hits_typ[i])
+                }
+            }
+            let fc_u16s = byte_offsets_to_utf16(fc, chosen.view_of())
+            let orig_starts: Vec<u32> = Vec.with_capacity<u32>(chosen.len())
+            let orig_ends: Vec<u32> = Vec.with_capacity<u32>(chosen.len())
+            for i in 0u64..chosen.len() {
+                let s_u16 = fc_u16s[i]
+                orig_starts.push(lf_to_orig_u16(crlf_u16.view_of(), s_u16))
+                orig_ends.push(lf_to_orig_u16(crlf_u16.view_of(), s_u16 + len_u16))
+            }
+            let start_lines = lines_at_utf16(content, orig_starts.view_of())
+            if !replace_all && chosen.len() > 1u64 {
+                write_ambiguous(mut out, 2u8, start_lines.view_of())
+                return out
+            }
+            write_match_success(mut out, 2u8, orig_starts.view_of(), orig_ends.view_of(), start_lines.view_of())
+            return out
+        }
+    }
+
+    // Tier 3 (trailing-ws) & Tier 4 (indent)
+    for pass in 0u8..2u8 {
+        let indent_mode = pass == 1u8
+        let tier = if indent_mode { 4u8 } else { 3u8 }
+        if line_hits(lf, lf_old, indent_mode) is .Some((hits, old_ind_s, old_ind_e, lead, trail)) {
+            if hits.len() == 0u64 {
+                continue
+            }
+            let byte_offs: Vec<u64> = Vec.with_capacity<u64>(hits.len() * 2u64)
+            for i in 0u64..hits.len() {
+                byte_offs.push(hits[i].start_byte)
+                byte_offs.push(hits[i].end_byte)
+            }
+            let lf_u16s = byte_offsets_to_utf16(lf, byte_offs.view_of())
+            let orig_starts: Vec<u32> = Vec.with_capacity<u32>(hits.len())
+            let orig_ends: Vec<u32> = Vec.with_capacity<u32>(hits.len())
+            for i in 0u64..hits.len() {
+                orig_starts.push(lf_to_orig_u16(crlf_u16.view_of(), lf_u16s[i * 2u64]))
+                orig_ends.push(lf_to_orig_u16(crlf_u16.view_of(), lf_u16s[i * 2u64 + 1u64]))
+            }
+            let start_lines = lines_at_utf16(content, orig_starts.view_of())
+            if hits.len() > 1u64 {
+                write_ambiguous(mut out, tier, start_lines.view_of())
+                return out
+            }
+            let h = hits[0]
+            out.push_byte(0u8)
+            out.push_byte(tier)
+            out.push_u32_le(1u32)
+            out.push_u32_le(orig_starts[0])
+            out.push_u32_le(orig_ends[0])
+            out.push_u32_le(start_lines[0])
+            out.push_byte(1u8)
+            push_len_bytes(mut out, lf_old[old_ind_s..old_ind_e])
+            push_len_bytes(mut out, lf[h.act_indent_start..h.act_indent_end])
+            out.push_u32_le(lead.to_u32())
+            out.push_u32_le(trail.to_u32())
+            return out
+        }
+    }
+
+    // Not found -> nearest_lines hint
+    out.push_byte(1u8)
+    match nearest_lines(lf, lf_old) {
+        .Some((hint_lines, hint_str)) => {
+            out.push_byte(1u8)
+            out.push_u32_le(hint_lines.len().to_u32())
+            for i in 0u64..hint_lines.len() {
+                out.push_u32_le(hint_lines[i])
+            }
+            push_len_bytes(mut out, std.bytes.of_str(hint_str).view_of())
+        }
+        .None => {
+            out.push_byte(0u8)
+        }
+    }
+    out
+}
+
+priv fn reindent_lines(
+    lf_new: [u8],
+    lines: [LineSpan],
+    from_idx: u64,
+    to_idx: u64,
+    old_indent: [u8],
+    act_indent: [u8],
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if std.bytes.eq(act_indent, old_indent) {
+        for i in from_idx..to_idx {
+            if i > from_idx {
+                out.push_byte('\n')
+            }
+            out.push_bytes(lf_new[lines[i].start..lines[i].end])
+        }
+        return out
+    }
+    if std.bytes.starts_with(act_indent, old_indent) {
+        let extra = act_indent[old_indent.len..act_indent.len]
+        for i in from_idx..to_idx {
+            if i > from_idx {
+                out.push_byte('\n')
+            }
+            let l = lf_new[lines[i].start..lines[i].end]
+            if is_blank_js(l) {
+                out.push_bytes(l)
+            } else {
+                out.push_bytes(extra)
+                out.push_bytes(l)
+            }
+        }
+        return out
+    }
+    if std.bytes.starts_with(old_indent, act_indent) {
+        let drop = old_indent.len - act_indent.len
+        let drop_prefix = old_indent[0..drop]
+        for i in from_idx..to_idx {
+            if i > from_idx {
+                out.push_byte('\n')
+            }
+            let l = lf_new[lines[i].start..lines[i].end]
+            if is_blank_js(l) {
+                out.push_bytes(l)
+            } else if std.bytes.starts_with(l, drop_prefix) {
+                out.push_bytes(l[drop..l.len])
+            } else {
+                let ws_len = ascii_indent_len(l)
+                let cut = if drop < ws_len { drop } else { ws_len }
+                out.push_bytes(l[cut..l.len])
+            }
+        }
+        return out
+    }
+    for i in from_idx..to_idx {
+        if i > from_idx {
+            out.push_byte('\n')
+        }
+        let l = lf_new[lines[i].start..lines[i].end]
+        if is_blank_js(l) {
+            out.push_bytes(l)
+        } else if old_indent.len > 0u64 && std.bytes.starts_with(l, old_indent) {
+            out.push_bytes(act_indent)
+            out.push_bytes(l[old_indent.len..l.len])
+        } else {
+            out.push_bytes(l)
+        }
+    }
+    out
+}
+
+priv fn run_replacement_for(
+    new_text: [u8],
+    has_indent: bool,
+    old_indent: [u8],
+    act_indent: [u8],
+    lead: u64,
+    trail: u64,
+) -> std.bytes.Bytes {
+    let (lf_buf, _, _) = to_lf_bytes(new_text)
+    if !has_indent {
+        return lf_buf
+    }
+    let lf = lf_buf.view_of()
+    let lines = split_lf_lines(lf)
+    let lo: u64 = 0
+    let hi = lines.len()
+    let rem_lead = lead
+    while rem_lead > 0u64 && lo < hi && is_blank_js(lf[lines[lo].start..lines[lo].end]) {
+        lo += 1u64
+        rem_lead -= 1u64
+    }
+    let rem_trail = trail
+    while rem_trail > 0u64 && hi > lo && is_blank_js(lf[lines[hi - 1u64].start..lines[hi - 1u64].end]) {
+        hi -= 1u64
+        rem_trail -= 1u64
+    }
+    reindent_lines(lf, lines.view_of(), lo, hi, old_indent, act_indent)
+}

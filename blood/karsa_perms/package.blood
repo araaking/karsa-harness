@@ -1,0 +1,7 @@
+Package {
+    name: "karsa_perms"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["karsa_perms_*"] }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

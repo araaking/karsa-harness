@@ -10,6 +10,7 @@
 // Still a convenience guard, not a sandbox: anything this misses can still hurt you.
 
 import { isSecretPath, splitSegments, tokenize } from "./bash-analysis";
+import { wasmHasScanFindings, wasmScanBash } from "./perms-wasm";
 import { commandBase as baseName, unwrapCommand, type Unwrapped } from "./wrappers";
 
 export type ShellSeverity = "block" | "warn";
@@ -226,6 +227,10 @@ const FETCH_WORD = /\b(?:curl|wget)\b/;
 
 /** Scans one bash command string and returns every finding, in rule order. */
 export function scanBash(command: string, depth = 0): ShellFinding[] {
+  return wasmScanBash(command, depth) ?? scanBashFallback(command, depth);
+}
+
+function scanBashFallback(command: string, depth = 0): ShellFinding[] {
   const findings: ShellFinding[] = [];
   const add = (rule: string, severity: ShellSeverity, detail: string): void => {
     if (!findings.some((f) => f.rule === rule)) findings.push({ rule, severity, detail });
@@ -320,7 +325,7 @@ export function scanBash(command: string, depth = 0): ShellFinding[] {
       const inline = ci >= 0 ? args[ci + 1] : undefined;
       const inner = [...payloads.map((p) => [wrappers.join(" "), p] as const), ...(inline !== undefined ? [[`${word} -c`, inline] as const] : [])];
       for (const [where, text] of inner) {
-        for (const f of scanBash(text, depth + 1)) if (f.severity === "block") add(f.rule, "block", `inside ${where}: ${f.detail}`);
+        for (const f of scanBashFallback(text, depth + 1)) if (f.severity === "block") add(f.rule, "block", `inside ${where}: ${f.detail}`);
       }
     }
     const segWords = tokenize(seg) ?? [];
@@ -404,5 +409,5 @@ export function blockingFindings(command: string): ShellFinding[] {
 
 /** True when the scan found anything at all (used to withhold saved/session approvals). */
 export function hasScanFindings(command: string): boolean {
-  return scanBash(command).length > 0;
+  return wasmHasScanFindings(command) ?? scanBashFallback(command).length > 0;
 }

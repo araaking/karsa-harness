@@ -1,0 +1,1001 @@
+namespace karsa_perms
+
+pub const REPO_EXEC_REASON: str = "this git repository can run its own programs and the folder is not trusted"
+pub const AGENT_CONFIG_REASON: str = "it may change agent instructions or config (.agents/, AGENTS.md, CLAUDE.md, [instructions] files), which only a one-time answer or a [[permissions.rules]] entry allows"
+pub const PROTECTED_WRITE_REASON: str = "it may write into a .git folder or Karsa's data folder, which no session grant, saved rule or auto mode covers"
+pub const OUTSIDE_REASON: str = "a file argument leads outside the working folder or to a secret file"
+pub const GIT_CONTENT_REASON: str = "this prints file contents and the repository tracks secret-looking files (or they could not be listed)"
+pub const PLAN_MODE_DENY_REASON: str = "plan mode: describe the plan; do not change anything"
+
+@derive(Copy, Eq, Hash)
+pub enum PermissionMode {
+    Strict,
+    Ask,
+    AutoEdit,
+    Auto,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum AllowStep {
+    Explicit,
+    Saved,
+    Session,
+    Builtin,
+}
+
+@derive(Eq)
+pub enum Verdict {
+    Allow { step: AllowStep },
+    Deny { reason: str },
+    Ask { by_rule: bool, reason: Option<str> },
+}
+
+@derive(Copy, Eq, Hash)
+pub enum DecidingStep {
+    HardDeny,
+    ShellScan,
+    PlanMode,
+    ConfigRule,
+    AllowFlag,
+    Mode,
+    SavedRule,
+    SessionGrant,
+    BuiltIn,
+    DefaultTool,
+    Default,
+}
+
+@derive(Eq)
+pub struct Decision {
+    pub verdict: Verdict,
+    pub step: DecidingStep,
+    pub rule: Option<Rule>,
+}
+
+@derive(Eq)
+pub struct Explanation {
+    pub decision: Decision,
+    pub allow_with: Option<str>,
+}
+
+@derive(Eq)
+pub enum SavedRule {
+    BashPrefix { prefix: str },
+    Tool { tool: str },
+    ToolResource { tool: str, resource: str },
+    ToolInCwd { tool: str, cwd: str },
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GuardedWrite {
+    AgentConfig,
+    Protected,
+}
+
+@derive(Eq)
+pub struct PolicyCall {
+    pub name: str,
+    pub action: str,
+    pub resource: str,
+    pub has_describe: bool,
+    pub destructive: bool,
+    pub is_guarded_skill: bool,
+    pub has_delegate: bool,
+    pub delegate_name: str,
+    pub delegate_is_guarded_skill: bool,
+    pub delegate_irreversible: bool,
+    pub delegate_read_only: bool,
+}
+
+@derive(Eq)
+pub struct HostLinkedWord {
+    pub word: str,
+    pub source: str,
+    pub target: Option<str>,
+}
+
+@derive(Eq)
+pub struct OperandFact {
+    pub operand: str,
+    pub real_target: Option<str>,
+    pub is_dir: bool,
+}
+
+@derive(Eq)
+pub struct HostFacts {
+    pub real_cwd: Option<str>,
+    pub real_resource: Option<str>,
+    pub real_additional_cwds: Vec<Option<str>>,
+    pub realized_rule_patterns: Vec<str>,
+    pub real_saved_cwds: Vec<Option<str>>,
+    pub guarded_bash_paths: Vec<str>,
+    pub bash_links: Vec<HostLinkedWord>,
+    pub bash_op_facts: Vec<OperandFact>,
+    pub candidate_allow_realized: str,
+}
+
+pub fn empty_host_facts() -> HostFacts {
+    HostFacts {
+        real_cwd: .None,
+        real_resource: .None,
+        real_additional_cwds: [],
+        realized_rule_patterns: [],
+        real_saved_cwds: [],
+        guarded_bash_paths: [],
+        bash_links: [],
+        bash_op_facts: [],
+        candidate_allow_realized: "",
+    }
+}
+
+@derive(Eq)
+pub struct CustomMode {
+    pub groups: Option<Vec<str>>,
+    pub edit_globs: Option<Vec<str>>,
+}
+
+@derive(Eq)
+pub struct PolicyConfig {
+    pub cwd: str,
+    pub additional_cwds: Vec<str>,
+    pub platform: Platform,
+    pub rules: Vec<Rule>,
+    pub allow: Vec<str>,
+    pub allow_all: bool,
+    pub saved: Vec<SavedRule>,
+    pub irreversible_tools: Vec<str>,
+    pub default_allow_tools: Vec<str>,
+    pub known_tools: Vec<str>,
+    pub read_only_tools: Vec<str>,
+    pub plan_mode: bool,
+    pub permission_mode: Option<PermissionMode>,
+    pub session_grants: Vec<str>,
+    pub repo_config_touched: bool,
+    pub repo_exec_config: bool,
+    pub git_content_safe: bool,
+    pub instruction_files: Vec<str>,
+    pub custom_mode: Option<CustomMode>,
+}
+
+priv fn str_in(xs: [str], val: str) -> bool {
+    for x in xs {
+        if x == val { return true }
+    }
+    false
+}
+
+priv fn add_unique(mut xs: Vec<str>, val: str) {
+    if !str_in(xs, val) { xs.push(val.clone()) }
+}
+
+priv fn remove_str(mut xs: Vec<str>, val: str) {
+    let out: Vec<str> = []
+    for x in xs {
+        if x != val { out.push(x.clone()) }
+    }
+    xs = out
+}
+
+pub fn is_mcp_tool(name: str) -> bool {
+    name == "mcp_call" || name.starts_with("mcp__") || name.starts_with("mcp_resource_")
+}
+
+priv fn is_write_action(action: str) -> bool {
+    action == "write" || action == "edit"
+}
+
+priv fn is_plan_allowed_tool(name: str) -> bool {
+    match name {
+        "read" | "grep" | "glob" | "ls" | "todo" | "ask_user" | "skill_view" | "skills_list" => true,
+        _ => false,
+    }
+}
+
+pub fn grant_key_pure(call: PolicyCall) -> str {
+    if call.action == "web" {
+        "${call.name} ${call.resource}"
+    } else {
+        call.name.clone()
+    }
+}
+
+pub struct JudgedState {
+    pub call: PolicyCall,
+    pub irreversible_tools: Vec<str>,
+    pub read_only_tools: Vec<str>,
+    pub known_tools: Vec<str>,
+    pub wrapper: Option<str>,
+}
+
+pub fn judge_pure(call: PolicyCall, ctx: PolicyConfig) -> JudgedState {
+    let irr = ctx.irreversible_tools.clone()
+    let ro = ctx.read_only_tools.clone()
+    let known = ctx.known_tools.clone()
+    if !call.has_delegate {
+        if call.name != "mcp_call" {
+            return JudgedState { call: call.clone(), irreversible_tools: irr, read_only_tools: ro, known_tools: known, wrapper: .None }
+        }
+        add_unique(mut irr, call.name)
+        return JudgedState { call: call.clone(), irreversible_tools: irr, read_only_tools: ro, known_tools: known, wrapper: .None }
+    }
+    let orig_name = call.name.clone()
+    let dname = call.delegate_name.clone()
+    if call.delegate_irreversible { add_unique(mut irr, dname) } else { remove_str(mut irr, dname) }
+    if call.delegate_read_only { add_unique(mut ro, dname) } else { remove_str(mut ro, dname) }
+    add_unique(mut known, dname)
+    let next_call = PolicyCall {
+        name: dname,
+        action: call.action.clone(),
+        resource: call.resource.clone(),
+        has_describe: call.has_describe,
+        destructive: call.destructive,
+        is_guarded_skill: call.delegate_is_guarded_skill,
+        has_delegate: false,
+        delegate_name: "",
+        delegate_is_guarded_skill: false,
+        delegate_irreversible: false,
+        delegate_read_only: false,
+    }
+    JudgedState { call: next_call, irreversible_tools: irr, read_only_tools: ro, known_tools: known, wrapper: .Some(orig_name) }
+}
+
+priv fn matches_allow_flag(value: str, call: PolicyCall, known_tools: [str]) -> bool {
+    if str_in(known_tools, value) { return value == call.name }
+    call.action == "bash" && command_has_prefix(call.resource, value)
+}
+
+priv fn is_git_command(resource: str) -> bool {
+    match tokenize(resource) {
+        .Some(ws) => ws.len() > 0u64 && ws[0] == "git",
+        .None => false,
+    }
+}
+
+priv fn git_allow_withheld(resource: str, ctx: PolicyConfig) -> bool {
+    if ctx.repo_config_touched && is_git_command(resource) { return true }
+    ctx.repo_exec_config && runs_git(resource)
+}
+
+pub fn guarded_write_pure(call: PolicyCall, ctx: PolicyConfig, host: HostFacts) -> Option<GuardedWrite> {
+    if is_write_action(call.action) {
+        if target_matches_resolved(call.resource, ctx.cwd, ctx.platform, host.real_cwd, host.real_resource, true, ctx.instruction_files) {
+            return .Some(.AgentConfig)
+        }
+        if target_matches_resolved(call.resource, ctx.cwd, ctx.platform, host.real_cwd, host.real_resource, false, []) {
+            return .Some(.Protected)
+        }
+        return .None
+    }
+    if call.action != "bash" { return .None }
+    let written = writing_text(call.resource)
+    if changes_no_file(written) { return .None }
+    for file in host.guarded_bash_paths {
+        if names_agent_config(file, ctx.cwd, ctx.platform, ctx.instruction_files) {
+            return .Some(.AgentConfig)
+        }
+    }
+    for file in host.guarded_bash_paths {
+        if names_protected(file, ctx.cwd, ctx.platform) {
+            return .Some(.Protected)
+        }
+    }
+    .None
+}
+
+priv fn ends_at_secret(link: HostLinkedWord) -> bool {
+    match link.target {
+        .None => true,
+        .Some(t) => is_secret_path(t),
+    }
+}
+
+priv fn secret_reach_pure(resource: str, ctx: PolicyConfig, host: HostFacts) -> Option<str> {
+    if mentions_secret_path(resource) { return .Some("the command names a secret file") }
+    for link in host.bash_links {
+        if ends_at_secret(link) { return .Some("the command reaches a secret file through a link") }
+    }
+    if !ctx.git_content_safe && may_print_git_content(resource) {
+        return .Some(GIT_CONTENT_REASON)
+    }
+    .None
+}
+
+priv fn target_is_secret_pure(resource: str, real_resource: Option<str>) -> bool {
+    if is_secret_path(resource) { return true }
+    match real_resource {
+        .None => true,
+        .Some(r) => is_secret_path(r),
+    }
+}
+
+priv fn is_inside_resolved(
+    target: str,
+    root: str,
+    real_root: Option<str>,
+    real_target: Option<str>,
+    platform: Platform,
+) -> bool {
+    if target.trim().is_empty() { return false }
+    let .Some(b) = real_root else { return false }
+    let .Some(f) = real_target else { return false }
+    is_resolved_inside_cwd(b, f, platform)
+}
+
+priv fn operands_escape_pure(ctx: PolicyConfig, host: HostFacts, no_folders: bool) -> bool {
+    for op in host.bash_op_facts {
+        if target_is_secret_pure(op.operand, op.real_target) { return true }
+        let .Some(rf) = op.real_target else { return true }
+        let inside_any = false
+        if host.real_cwd is .Some(rcwd) && is_resolved_inside_cwd(rcwd, rf, ctx.platform) {
+            inside_any = true
+        }
+        if !inside_any {
+            for rc in host.real_additional_cwds {
+                if rc is .Some(rd) && is_resolved_inside_cwd(rd, rf, ctx.platform) {
+                    inside_any = true
+                    break ()
+                }
+            }
+        }
+        if !inside_any { return true }
+        if no_folders && op.is_dir { return true }
+    }
+    false
+}
+
+priv fn read_withheld_pure(resource: str, ctx: PolicyConfig, host: HostFacts) -> Option<str> {
+    let .Some(_) = read_only_operands(resource) else { return .None }
+    if git_prints_content(resource) && !ctx.git_content_safe { return .Some(GIT_CONTENT_REASON) }
+    let is_rg = match tokenize(resource) {
+        .Some(ws) => ws.len() > 0u64 && ws[0] == "rg",
+        .None => false,
+    }
+    if operands_escape_pure(ctx, host, is_rg) { .Some(OUTSIDE_REASON) } else { .None }
+}
+
+priv fn matches_saved(
+    rule: SavedRule,
+    saved_idx: u64,
+    call: PolicyCall,
+    irr: [str],
+    ctx: PolicyConfig,
+    host: HostFacts,
+) -> bool {
+    if call.is_guarded_skill { return false }
+    if call.destructive { return false }
+    match rule {
+        SavedRule.BashPrefix { prefix } => {
+            if call.action != "bash" || !command_has_prefix(call.resource, prefix) { return false }
+            !git_allow_withheld(call.resource, ctx) && (secret_reach_pure(call.resource, ctx, host) is .None)
+        },
+        SavedRule.Tool { tool } => {
+            tool == call.name && call.action != "bash" && call.action != "web" && !str_in(irr, call.name)
+        },
+        SavedRule.ToolResource { tool, resource: res } => {
+            tool == call.name && call.action == "web" && res == call.resource && !str_in(irr, call.name)
+        },
+        SavedRule.ToolInCwd { tool, cwd: rcwd } => {
+            let patched = call.name == "apply_patch" && is_write_action(call.action)
+            if tool != call.name || (call.action != call.name && !patched) { return false }
+            if patched && target_is_secret_pure(call.resource, host.real_resource) { return false }
+            if str_in(irr, call.name) { return false }
+            let real_saved: Option<str> = if saved_idx < host.real_saved_cwds.len() { host.real_saved_cwds[saved_idx].clone() } else { Option.None }
+            let same = is_inside_resolved(rcwd, ctx.cwd, host.real_cwd, real_saved, ctx.platform)
+                && is_inside_resolved(ctx.cwd, rcwd, real_saved, host.real_cwd, ctx.platform)
+            let inside = is_inside_resolved(call.resource, ctx.cwd, host.real_cwd, host.real_resource, ctx.platform)
+            let prot = target_matches_resolved(call.resource, ctx.cwd, ctx.platform, host.real_cwd, host.real_resource, false, [])
+            same && inside && !prot
+        },
+    }
+}
+
+pub fn session_grant_applies_pure(call: PolicyCall, irr: [str], ctx: PolicyConfig, host: HostFacts) -> bool {
+    if str_in(irr, call.name) { return false }
+    if call.is_guarded_skill || call.destructive { return false }
+    if guarded_write_pure(call, ctx, host) is .Some(_) { return false }
+    if call.action == "bash" && has_scan_findings(call.resource) { return false }
+    if call.action == "bash" {
+        return (secret_reach_pure(call.resource, ctx, host) is .None) && !(ctx.repo_exec_config && runs_git(call.resource))
+    }
+    if call.action == "read" || call.action == "write" || call.action == "edit" {
+        return !target_is_secret_pure(call.resource, host.real_resource)
+    }
+    true
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    let n = 0u64
+    for c in s.chars() {
+        let cp: u32 = c
+        n = n + (if cp > 0xFFFFu32 { 2u64 } else { 1u64 })
+    }
+    n
+}
+
+pub fn decide_pure(original: PolicyCall, ctx: PolicyConfig, host: HostFacts) -> Decision {
+    let j = judge_pure(original, ctx)
+    let call = j.call
+    let action = call.action
+    let resource = call.resource
+    let irr = str_in(j.irreversible_tools, call.name)
+
+    // 0. Command length cap
+    if action == "bash" {
+        let rlen = utf16_len(resource)
+        if rlen > MAX_CHECKED_COMMAND {
+            return Decision {
+                step: .HardDeny,
+                rule: .None,
+                verdict: .Deny { reason: "this command is too long to be checked (${rlen} characters, at most ${MAX_CHECKED_COMMAND}); write long text with the write tool, or split the command" },
+            }
+        }
+    }
+
+    // 1. E-stop, hard deny, shell-scan block
+    if action == "bash" {
+        if clears_estop(resource) {
+            return Decision {
+                step: .HardDeny,
+                rule: .None,
+                verdict: .Deny { reason: "only the user may lift an emergency stop, with `karsa estop resume` in their own terminal" },
+            }
+        }
+        if hard_deny(resource) is .Some(hit) {
+            return Decision {
+                step: .HardDeny,
+                rule: .None,
+                verdict: .Deny { reason: "this command is blocked as catastrophic (${hit})" },
+            }
+        }
+        let blocked = blocking_findings(resource)
+        if !blocked.is_empty() {
+            let details: Vec<str> = []
+            for f in blocked { details.push(f.detail.clone()) }
+            let joined = std.text.join(details, "; ")
+            return Decision {
+                step: .ShellScan,
+                rule: .None,
+                verdict: .Deny { reason: "blocked by the shell scan (${joined})" },
+            }
+        }
+    }
+
+    // 1b. Plan mode
+    if ctx.plan_mode {
+        let allowed_in_plan = is_plan_allowed_tool(call.name)
+            || str_in(j.read_only_tools, call.name)
+            || (action == "job" && resource != "kill")
+            || (action == "bash" && is_read_only_command(resource) && !(ctx.repo_exec_config && runs_git(resource)))
+        if !allowed_in_plan {
+            return Decision { step: .PlanMode, rule: .None, verdict: .Deny { reason: PLAN_MODE_DENY_REASON } }
+        }
+    }
+
+    // 1c. Custom mode restrictions
+    if ctx.custom_mode is .Some(cm) {
+        if cm.groups is .Some(groups) {
+            let group_opt: Option<str> = if action == "read" {
+                .Some("read")
+            } else if is_write_action(action) {
+                .Some("edit")
+            } else if action == "bash" {
+                .Some("command")
+            } else if is_mcp_tool(call.name) {
+                .Some("mcp")
+            } else {
+                .None
+            }
+            if group_opt is .Some(g) && !str_in(groups, g) {
+                return Decision {
+                    step: .PlanMode,
+                    rule: .None,
+                    verdict: .Deny { reason: "not allowed in the current mode/profile (group \"${g}\" is disabled)" },
+                }
+            }
+        }
+        if cm.edit_globs is .Some(globs) {
+            if action == "bash" && !is_read_only_command(resource) {
+                return Decision {
+                    step: .PlanMode,
+                    rule: .None,
+                    verdict: .Deny { reason: "only read-only shell commands run while edit_globs limits editing" },
+                }
+            }
+            if (call.name.starts_with("mcp__") || call.name == "mcp_call") && !str_in(j.read_only_tools, call.name) {
+                return Decision {
+                    step: .PlanMode,
+                    rule: .None,
+                    verdict: .Deny { reason: "only read-only MCP tools run while edit_globs limits editing" },
+                }
+            }
+            if is_write_action(action) {
+                let base = host.real_cwd ?? ctx.cwd
+                let ok_glob = false
+                if host.real_resource is .Some(real) {
+                    let rel = relative_path(base, real, ctx.platform).replace("\\", "/")
+                    if !rel.starts_with("..") {
+                        for g in globs {
+                            if compile_glob_match(g, rel) {
+                                ok_glob = true
+                                break ()
+                            }
+                        }
+                    }
+                }
+                if !ok_glob {
+                    return Decision {
+                        step: .PlanMode,
+                        rule: .None,
+                        verdict: .Deny { reason: "edit outside allowed edit_globs for the current mode/profile (${resource})" },
+                    }
+                }
+            }
+        }
+    }
+
+    // 2 and 3 (config part)
+    let wrapper_verdict: Option<ConfigVerdict> = match j.wrapper {
+        .Some(w) => {
+            let deny_rules: Vec<Rule> = []
+            let deny_rpats: Vec<str> = []
+            for idx in 0..ctx.rules.len() {
+                if ctx.rules[idx].effect is .Deny {
+                    deny_rules.push(ctx.rules[idx].clone())
+                    let rp = if idx < host.realized_rule_patterns.len() { host.realized_rule_patterns[idx].clone() } else { "" }
+                    deny_rpats.push(rp)
+                }
+            }
+            let dhost = RuleHostPaths { real_resource: host.real_resource.clone(), realized_patterns: deny_rpats }
+            resolve_config_rules_pure(deny_rules, dhost, action, resource, ctx.cwd, ctx.platform, .None, .Some(w))
+        },
+        .None => .None,
+    }
+    let config_verdict: Option<ConfigVerdict> = match wrapper_verdict {
+        .Some(v) => Option.Some(v),
+        .None => {
+            let rules_f: Vec<Rule> = []
+            let rpats_f: Vec<str> = []
+            for idx in 0..ctx.rules.len() {
+                let r = ctx.rules[idx]
+                if !call.destructive || !(r.effect is .Allow) || r.action == call.name {
+                    rules_f.push(r.clone())
+                    let rp = if idx < host.realized_rule_patterns.len() { host.realized_rule_patterns[idx].clone() } else { "" }
+                    rpats_f.push(rp)
+                }
+            }
+            let fhost = RuleHostPaths { real_resource: host.real_resource.clone(), realized_patterns: rpats_f }
+            let exact: Option<str> = if irr { .Some(call.name.clone()) } else { .None }
+            resolve_config_rules_pure(rules_f, fhost, action, resource, ctx.cwd, ctx.platform, exact, .Some(call.name.clone()))
+        },
+    }
+    if config_verdict is .Some(cv) {
+        let verdict = match cv.effect {
+            RuleEffect.Deny => Verdict.Deny { reason: "denied by the rule \"${cv.rule.action} ${cv.rule.resource}\"" },
+            RuleEffect.Ask => Verdict.Ask { by_rule: true, reason: .None },
+            RuleEffect.Allow => Verdict.Allow { step: .Explicit },
+        }
+        return Decision { step: .ConfigRule, rule: .Some(cv.rule), verdict }
+    }
+
+    let mode = ctx.permission_mode ?? (if ctx.allow_all { PermissionMode.Auto } else { PermissionMode.Ask })
+    let is_strict = mode is .Strict
+
+    // 3. --allow flags and auto / --allow-all
+    let guarded = guarded_write_pure(call, ctx, host)
+    let agent_config = guarded is .Some(.AgentConfig)
+    if !agent_config {
+        for flag in ctx.allow {
+            if matches_allow_flag(flag, call, j.known_tools) {
+                return Decision { step: .AllowFlag, rule: .None, verdict: .Allow { step: .Explicit } }
+            }
+        }
+    }
+    let protected_write = guarded is .Some(_)
+    let auto_mode = (ctx.allow_all || (mode is .Auto)) && !is_strict
+    let secret_cmd: Option<str> = if auto_mode && action == "bash" {
+        secret_reach_pure(resource, ctx, host)
+    } else {
+        .None
+    }
+    if auto_mode && !irr && !call.is_guarded_skill && !protected_write && (secret_cmd is .None) {
+        return Decision { step: .Mode, rule: .None, verdict: .Allow { step: .Explicit } }
+    }
+
+    // 4. Saved rules
+    let scan_flagged = action == "bash" && has_scan_findings(resource)
+    if !is_strict && !scan_flagged && !protected_write {
+        for sidx in 0..ctx.saved.len() {
+            if matches_saved(ctx.saved[sidx], sidx, call, j.irreversible_tools, ctx, host) {
+                return Decision { step: .SavedRule, rule: .None, verdict: .Allow { step: .Saved } }
+            }
+        }
+    }
+
+    // 5. Session grants
+    if !is_strict && str_in(ctx.session_grants, grant_key_pure(call)) && session_grant_applies_pure(call, j.irreversible_tools, ctx, host) {
+        return Decision { step: .SessionGrant, rule: .None, verdict: .Allow { step: .Session } }
+    }
+
+    // 6. Built-in allows
+    if action == "read" && !target_is_secret_pure(resource, host.real_resource) {
+        let inside = is_inside_resolved(resource, ctx.cwd, host.real_cwd, host.real_resource, ctx.platform)
+        if !inside {
+            for idx in 0..ctx.additional_cwds.len() {
+                let rc: Option<str> = if idx < host.real_additional_cwds.len() { host.real_additional_cwds[idx].clone() } else { Option.None }
+                if is_inside_resolved(resource, ctx.additional_cwds[idx], rc, host.real_resource, ctx.platform) {
+                    inside = true
+                    break ()
+                }
+            }
+        }
+        if inside {
+            return Decision { step: .BuiltIn, rule: .None, verdict: .Allow { step: .Builtin } }
+        }
+    }
+    if (mode is .AutoEdit)
+        && is_write_action(action)
+        && !irr
+        && !call.destructive
+        && !protected_write
+        && !target_is_secret_pure(resource, host.real_resource)
+        && is_inside_resolved(resource, ctx.cwd, host.real_cwd, host.real_resource, ctx.platform)
+    {
+        return Decision { step: .Mode, rule: .None, verdict: .Allow { step: .Builtin } }
+    }
+    let withheld: Option<str> = .None
+    if !is_strict && action == "bash" && is_read_only_command(resource) && !git_allow_withheld(resource, ctx) {
+        withheld = read_withheld_pure(resource, ctx, host)
+        if withheld is .None {
+            return Decision { step: .BuiltIn, rule: .None, verdict: .Allow { step: .Builtin } }
+        }
+    }
+    if str_in(ctx.default_allow_tools, call.name) && !irr {
+        return Decision { step: .DefaultTool, rule: .None, verdict: .Allow { step: .Builtin } }
+    }
+
+    // 7. Ask
+    let reason = withheld
+    if agent_config {
+        reason = .Some(AGENT_CONFIG_REASON)
+    } else if action == "bash" && ctx.repo_exec_config && runs_git(resource) {
+        reason = .Some(REPO_EXEC_REASON)
+    } else if secret_cmd is .Some(sc) {
+        let prefix_part = if !is_compound(resource) {
+            match extract_prefix(resource) {
+                .Some(p) => {
+                    let pj = std.text.join(p, " ")
+                    "--allow \"${pj}\" or "
+                },
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        reason = .Some("${sc}, which auto mode does not cover; allow it with ${prefix_part}a [[permissions.rules]] entry for bash")
+    } else if action == "bash" && protected_write {
+        reason = .Some(PROTECTED_WRITE_REASON)
+    }
+    Decision { step: .Default, rule: .None, verdict: .Ask { by_rule: false, reason } }
+}
+
+pub fn evaluate_targets_pure(targets: [PolicyCall], ctx: PolicyConfig, hosts: [HostFacts]) -> Verdict {
+    let n = targets.len()
+    let verdicts: Vec<Verdict> = []
+    for i in 0..n {
+        let h = if i < hosts.len() { hosts[i].clone() } else { empty_host_facts() }
+        let dec = decide_pure(targets[i], ctx, h)
+        verdicts.push(dec.verdict)
+    }
+    for v in verdicts {
+        if v is .Deny { return v.clone() }
+    }
+    let has_ask = false
+    let any_by_rule = false
+    let agent_reason: Option<str> = .None
+    let first_reason: Option<str> = .None
+    for v in verdicts {
+        if v is .Ask { by_rule, reason } {
+            has_ask = true
+            if by_rule { any_by_rule = true }
+            if reason is .Some(r) {
+                if r == AGENT_CONFIG_REASON && (agent_reason is .None) {
+                    agent_reason = .Some(r.clone())
+                }
+                if first_reason is .None {
+                    first_reason = .Some(r.clone())
+                }
+            }
+        }
+    }
+    if has_ask {
+        let reason: Option<str> = match agent_reason {
+            .Some(r) => Option.Some(r),
+            .None => first_reason,
+        }
+        return Verdict.Ask { by_rule: any_by_rule, reason }
+    }
+    for v in verdicts {
+        if v is .Allow { step } && !(step is .Builtin) {
+            return v.clone()
+        }
+    }
+    verdicts[0].clone()
+}
+
+priv fn json_quote_str(s: str) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == '"' { out.push_str(r#"\"#) }
+        else if b == '\\' { out.push_str(r#"\\"#) }
+        else if b == 8u8 { out.push_str(r#"\b"#) }
+        else if b == 12u8 { out.push_str(r#"\f"#) }
+        else if b == '\n' { out.push_str(r#"\n"#) }
+        else if b == '\r' { out.push_str(r#"\r"#) }
+        else if b == '\t' { out.push_str(r#"\t"#) }
+        else if b < 32u8 {
+            out.push_str(r#"\u00"#)
+            out.push_byte(hex[(b / 16u8).to_u64()])
+            out.push_byte(hex[(b % 16u8).to_u64()])
+        }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+priv fn rule_text(rule: Rule) -> str {
+    let qa = json_quote_str(rule.action)
+    let qr = json_quote_str(rule.resource)
+    "[[permissions.rules]] action = ${qa}, resource = ${qr}, effect = \"allow\""
+}
+
+priv fn try_allow_rule(
+    rule_act: str,
+    res: str,
+    rpat: str,
+    call: PolicyCall,
+    targets: [PolicyCall],
+    ctx: PolicyConfig,
+    host: HostFacts,
+    target_hosts: [HostFacts],
+) -> Option<str> {
+    let rule = Rule { action: rule_act.clone(), resource: res.clone(), effect: .Allow }
+    let next_rules = ctx.rules.clone()
+    next_rules.push(rule.clone())
+    let next_ctx = PolicyConfig { rules: next_rules, ..ctx.clone() }
+    let next_host = host.clone()
+    next_host.realized_rule_patterns.push(rpat.clone())
+    let v = if targets.is_empty() {
+        decide_pure(call, next_ctx, next_host).verdict
+    } else {
+        let next_thosts: Vec<HostFacts> = []
+        for th in target_hosts {
+            let th2 = th.clone()
+            th2.realized_rule_patterns.push(rpat.clone())
+            next_thosts.push(th2)
+        }
+        evaluate_targets_pure(targets, next_ctx, next_thosts)
+    }
+    if v is .Allow {
+        return .Some(rule_text(rule))
+    }
+    .None
+}
+
+priv fn how_to_allow_pure(
+    call: PolicyCall,
+    targets: [PolicyCall],
+    ctx: PolicyConfig,
+    host: HostFacts,
+    target_hosts: [HostFacts],
+    decision: Decision,
+) -> Option<str> {
+    if (decision.step is .HardDeny) || (decision.step is .ShellScan) { return .None }
+    if decision.step is .PlanMode { return .Some("leave plan mode") }
+    if decision.rule is .Some(r) && !(decision.verdict is .Allow) {
+        let eff = match r.effect {
+            RuleEffect.Allow => "allow",
+            RuleEffect.Deny => "deny",
+            RuleEffect.Ask => "ask",
+        }
+        return .Some("remove the ${eff} rule \"${r.action} ${r.resource}\"")
+    }
+    let action = call.action
+    let resource = call.resource
+    let judged_name = judge_pure(call, ctx).call.name
+    let prefix_opt: Option<str> = if action == "bash" && !is_compound(resource) {
+        match extract_prefix(resource) {
+            .Some(p) => .Some(std.text.join(p, " ")),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let flag_opt: Option<str> = if action == "bash" { prefix_opt } else { .Some(judged_name.clone()) }
+    if flag_opt is .Some(flag) {
+        let next_allow = ctx.allow.clone()
+        next_allow.push(flag.clone())
+        let next_ctx = PolicyConfig { allow: next_allow, ..ctx.clone() }
+        let v = if targets.is_empty() {
+            decide_pure(call, next_ctx, host).verdict
+        } else {
+            evaluate_targets_pure(targets, next_ctx, target_hosts)
+        }
+        if v is .Allow {
+            let qf = json_quote_str(flag)
+            return .Some("--allow ${qf}")
+        }
+    }
+    let rule_act = if action == "bash" { "bash" } else { judged_name.clone() }
+    if !(action == "bash" && is_compound(resource)) && !resource.is_empty() {
+        if try_allow_rule(rule_act, resource, host.candidate_allow_realized, call, targets, ctx, host, target_hosts) is .Some(txt) {
+            return .Some(txt)
+        }
+    }
+    try_allow_rule(rule_act, "*", "*", call, targets, ctx, host, target_hosts)
+}
+
+pub fn explain_pure(
+    call: PolicyCall,
+    targets: [PolicyCall],
+    ctx: PolicyConfig,
+    host: HostFacts,
+    target_hosts: [HostFacts],
+) -> Explanation {
+    let decision = decide_pure(call, ctx, host)
+    if decision.verdict is .Allow {
+        return Explanation { decision, allow_with: .None }
+    }
+    let allow_with = how_to_allow_pure(call, targets, ctx, host, target_hosts, decision)
+    Explanation { decision, allow_with }
+}
+
+priv fn inside_any_root_resolved(real_target: str, ctx: PolicyConfig, host: HostFacts) -> bool {
+    if host.real_cwd is .Some(rcwd) && is_resolved_inside_cwd(rcwd, real_target, ctx.platform) {
+        return true
+    }
+    for rc in host.real_additional_cwds {
+        if rc is .Some(rd) && is_resolved_inside_cwd(rd, real_target, ctx.platform) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bash_escape_once_pure(resource: str, ctx: PolicyConfig, host: HostFacts) -> bool {
+    let operands = listed_operands(resource) ?? []
+    for link in host.bash_links {
+        if ends_at_secret(link) { return true }
+        if str_in(operands, link.source) {
+            match link.target {
+                .None => return true,
+                .Some(t) => {
+                    if !inside_any_root_resolved(t, ctx, host) { return true }
+                },
+            }
+        }
+    }
+    operands_escape_pure(ctx, host, false)
+}
+
+pub fn saved_rule_for_pure(call: PolicyCall, ctx: PolicyConfig, host: HostFacts) -> Option<SavedRule> {
+    if str_in(ctx.irreversible_tools, call.name) { return .None }
+    if call.is_guarded_skill || call.destructive { return .None }
+    if guarded_write_pure(call, ctx, host) is .Some(_) { return .None }
+    if call.action == "bash" && has_scan_findings(call.resource) { return .None }
+    if call.action == "bash" {
+        if is_compound(call.resource)
+            || (secret_reach_pure(call.resource, ctx, host) is .Some(_))
+            || git_allow_withheld(call.resource, ctx)
+        {
+            return .None
+        }
+        if bash_escape_once_pure(call.resource, ctx, host) {
+            return .None
+        }
+        let .Some(prefix) = extract_prefix(call.resource) else { return .None }
+        return .Some(SavedRule.BashPrefix { prefix: std.text.join(prefix, " ") })
+    }
+    if call.action == "read" { return .None }
+    if call.action == "web" {
+        return if call.resource.is_empty() { .None } else { .Some(SavedRule.ToolResource { tool: call.name.clone(), resource: call.resource.clone() }) }
+    }
+    if call.name == "apply_patch" && target_is_secret_pure(call.resource, host.real_resource) {
+        return .None
+    }
+    if is_write_action(call.action) {
+        return .Some(SavedRule.ToolInCwd { tool: call.name.clone(), cwd: ctx.cwd.clone() })
+    }
+    .Some(SavedRule.Tool { tool: call.name.clone() })
+}
+
+priv fn has_word_bound_prefix(s: str, needle: str) -> bool {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let m = needle.len()
+    if m == 0u64 || m > n { return false }
+    for i in 0..(n - m + 1u64) {
+        let b_ok = i == 0u64 || !is_word_char_u32(bytes[i - 1u64].to_u32())
+        if b_ok && s.matches_at(i, needle) { return true }
+    }
+    false
+}
+
+priv fn is_git_config_or_dir_cmd(resource: str) -> bool {
+    if has_word_bound_prefix(resource, "GIT_CONFIG") || resource.contains("--git-dir") { return true }
+    // /\bgit\s+(?:-\S+\s+)*config\b/
+    let chars: Vec<u32> = []
+    for c in resource.chars() {
+        let v: u32 = c
+        chars.push(v)
+    }
+    let n = chars.len()
+    for i in 0..n {
+        let b_ok = i == 0u64 || !(chars[i - 1u64] < 128u32 && is_word_char_u32(chars[i - 1u64]))
+        if !b_ok || i + 3u64 > n { continue }
+        if chars[i] == 103u32 && chars[i + 1u64] == 105u32 && chars[i + 2u64] == 116u32 {
+            let p = i + 3u64
+            let sp1 = p
+            while sp1 < n && is_js_whitespace(chars[sp1]) { sp1 = sp1 + 1u64 }
+            if sp1 == p { continue }
+            p = sp1
+            while p < n && chars[p] == 45u32 {
+                p = p + 1u64
+                if p >= n || is_js_whitespace(chars[p]) { break () }
+                while p < n && !is_js_whitespace(chars[p]) { p = p + 1u64 }
+                let sp = p
+                while sp < n && is_js_whitespace(chars[sp]) { sp = sp + 1u64 }
+                if sp == p { break () }
+                p = sp
+            }
+            if p + 6u64 <= n
+                && chars[p] == 99u32 && chars[p + 1u64] == 111u32
+                && chars[p + 2u64] == 110u32 && chars[p + 3u64] == 102u32
+                && chars[p + 4u64] == 105u32 && chars[p + 5u64] == 103u32
+            {
+                let end = p + 6u64
+                if end == n || !(chars[end] < 128u32 && is_word_char_u32(chars[end])) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_word_char_u32(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 95u32
+}
+
+pub fn touches_repo_config_pure(call: PolicyCall, cwd: str, platform: Platform, host: HostFacts) -> bool {
+    if is_write_action(call.action) {
+        return target_matches_resolved(call.resource, cwd, platform, host.real_cwd, host.real_resource, false, [])
+    }
+    if call.action != "bash" { return false }
+    if is_git_config_or_dir_cmd(call.resource) { return true }
+    // resource.split(/[\s;&|<>()'"`=]+/).some(w => w !== "" && is_protected(w))
+    let cur = std.bytes.Bytes.new()
+    for c in call.resource.chars() {
+        let cp: u32 = c
+        let sep = is_js_whitespace(cp)
+            || cp == 59u32 || cp == 38u32 || cp == 124u32 || cp == 60u32
+            || cp == 62u32 || cp == 40u32 || cp == 41u32 || cp == 39u32
+            || cp == 34u32 || cp == 96u32 || cp == 61u32
+        if sep {
+            let w = std.text.from_utf8_lossy(cur.view_of())
+            if !w.is_empty() && is_protected(w) { return true }
+            cur.clear()
+        } else {
+            let _ = cur.push_scalar(cp)
+        }
+    }
+    let last_w = std.text.from_utf8_lossy(cur.view_of())
+    if !last_w.is_empty() && is_protected(last_w) { return true }
+    for link in host.bash_links {
+        if link.target is .Some(t) && is_protected(t) { return true }
+    }
+    false
+}

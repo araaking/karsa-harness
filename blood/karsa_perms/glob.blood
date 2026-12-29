@@ -1,0 +1,304 @@
+namespace karsa_perms
+
+priv const CH_STAR: u32 = '*'
+priv const CH_Q: u32 = '?'
+priv const CH_SLASH: u32 = '/'
+priv const CH_LBRACKET: u32 = '['
+priv const CH_RBRACKET: u32 = ']'
+priv const CH_BANG: u32 = '!'
+priv const CH_CARET: u32 = '^'
+priv const CH_BSLASH: u32 = '\\'
+priv const CH_DASH: u32 = '-'
+priv const CH_LOWER_A: u32 = 'a'
+
+priv fn char_u32(c: u32) -> u32 { c }
+
+priv fn fold_scalar_upper(c: u32) -> u32 {
+    let s = std.text.from_scalar(c)
+    let u = std.text.upper(s)
+    let count = 0u64
+    let first = c
+    for uc in u.chars() {
+        if count == 0u64 { first = char_u32(uc) }
+        count = count + 1u64
+    }
+    if count != 1u64 || (c >= 128u32 && first < 128u32) {
+        c
+    } else {
+        first
+    }
+}
+
+priv fn fold_all_upper(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        out.push_scalar(fold_scalar_upper(c))
+    }
+    out.into_str_lossy()
+}
+
+priv fn to_scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        out.push(char_u32(c))
+    }
+    out
+}
+
+/// Linear-time wildcard matcher: `*` matches any run of characters (including `/` and `\n`),
+/// everything else is literal (matching `src/shared/glob.ts` `compileWildcard`).
+pub fn glob_match(pattern: str, text: str, ignore_case: bool) -> bool {
+    let pat = if ignore_case { fold_all_upper(pattern) } else { pattern.clone() }
+    let txt = if ignore_case { fold_all_upper(text) } else { text.clone() }
+    if pat == "*" { return true }
+    let p_chars = to_scalars(pat)
+    let t_chars = to_scalars(txt)
+    let plen = p_chars.len()
+    let tlen = t_chars.len()
+    let pi = 0u64
+    let ti = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti = 0u64
+    while ti < tlen {
+        if pi < plen && p_chars[pi] == CH_STAR {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi = pi + 1u64
+        } else if pi < plen && p_chars[pi] == t_chars[ti] {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < plen && p_chars[pi] == CH_STAR {
+        pi = pi + 1u64
+    }
+    pi == plen
+}
+
+// ---------------------------------------------------------------------------
+// Full POSIX path glob matcher (matching `src/shared/glob.ts` `compileGlob`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum GlobOp {
+    Lit { ch: u32 },
+    Q,
+    Star,
+    Globstar,
+    GlobstarSlash,
+    Cls { start: u64 },
+}
+
+priv fn expand_braces(pattern: str) -> Vec<str> {
+    let bytes: [u8] = pattern
+    let n = bytes.len()
+    let open: Option<u64> = .None
+    for i in 0..n {
+        if bytes[i] == '{' {
+            open = .Some(i)
+            break ()
+        }
+    }
+    let .Some(op) = open else { return [pattern.clone()] }
+    let close: Option<u64> = .None
+    let has_nested = false
+    for j in (op + 1u64)..n {
+        if bytes[j] == '{' {
+            has_nested = true
+            break ()
+        }
+        if bytes[j] == '}' {
+            close = .Some(j)
+            break ()
+        }
+    }
+    let .Some(cl) = close else { return [pattern.clone()] }
+    if has_nested { return [pattern.clone()] }
+    let prefix = std.text.from_utf8_lossy(bytes[0u64..op])
+    let inner = std.text.from_utf8_lossy(bytes[(op + 1u64)..cl])
+    let suffix = std.text.from_utf8_lossy(bytes[(cl + 1u64)..n])
+    let alts = inner.split(",")
+    let rest_list = expand_braces(suffix)
+    let out: Vec<str> = []
+    for alt in alts {
+        for rest in rest_list {
+            out.push("${prefix}${alt}${rest}")
+        }
+    }
+    if out.is_empty() { [pattern.clone()] } else { out }
+}
+
+@derive(Copy)
+priv struct CharClassHit {
+    matched: bool,
+    end: u64,
+}
+
+priv fn match_char_class(pat: [u32], start: u64, ch: u32) -> Option<CharClassHit> {
+    let plen = pat.len()
+    let i = start + 1u64
+    if i >= plen { return .None }
+    let negate = false
+    if pat[i] == CH_BANG || pat[i] == CH_CARET {
+        negate = true
+        i = i + 1u64
+    }
+    let matched = false
+    let first = true
+    while i < plen {
+        let c = pat[i]
+        if c == CH_RBRACKET && !first {
+            let final_match = if negate { !matched } else { matched }
+            return .Some(CharClassHit { matched: final_match, end: i })
+        }
+        first = false
+        if c == CH_BSLASH && i + 1u64 < plen {
+            i = i + 1u64
+            if pat[i] == ch { matched = true }
+            i = i + 1u64
+            continue
+        }
+        if i + 2u64 < plen && pat[i + 1u64] == CH_DASH && pat[i + 2u64] != CH_RBRACKET {
+            let lo = c
+            let hi = pat[i + 2u64]
+            if lo <= hi && ch >= lo && ch <= hi { matched = true }
+            i = i + 3u64
+            continue
+        }
+        if c == ch { matched = true }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn compile_glob_ops(pat: [u32]) -> Vec<GlobOp> {
+    let ops: Vec<GlobOp> = []
+    let plen = pat.len()
+    let i = 0u64
+    while i < plen {
+        let c = pat[i]
+        if c == CH_STAR {
+            if i + 1u64 < plen && pat[i + 1u64] == CH_STAR {
+                while i + 1u64 < plen && pat[i + 1u64] == CH_STAR {
+                    i = i + 1u64
+                }
+                if i + 1u64 < plen && pat[i + 1u64] == CH_SLASH {
+                    ops.push(GlobOp.GlobstarSlash)
+                    i = i + 1u64
+                } else {
+                    ops.push(GlobOp.Globstar)
+                }
+            } else {
+                ops.push(GlobOp.Star)
+            }
+        } else if c == CH_Q {
+            ops.push(GlobOp.Q)
+        } else if c == CH_LBRACKET {
+            if match_char_class(pat, i, CH_LOWER_A) is .Some(probe) {
+                ops.push(GlobOp.Cls { start: i })
+                i = probe.end
+            } else {
+                ops.push(GlobOp.Lit { ch: CH_LBRACKET })
+            }
+        } else {
+            ops.push(GlobOp.Lit { ch: c })
+        }
+        i = i + 1u64
+    }
+    ops
+}
+
+priv fn add_eps(ops: [GlobOp], state: u64, mut set: Vec<bool>) {
+    let accept = ops.len() * 2u64
+    if set[state] { return }
+    set[state] = true
+    if state == accept || (state & 1u64) == 1u64 { return }
+    match ops[state >> 1u64] {
+        GlobOp.Star | GlobOp.Globstar | GlobOp.GlobstarSlash => add_eps(ops, state + 2u64, mut set),
+        _ => {},
+    }
+}
+
+priv fn match_glob_ops(pat: [u32], ops: [GlobOp], text: [u32]) -> bool {
+    let accept = ops.len() * 2u64
+    let n_states = accept + 1u64
+    let cur = Vec.filled<bool>(n_states, false)
+    add_eps(ops, 0u64, mut cur)
+    for ch in text {
+        let next = Vec.filled<bool>(n_states, false)
+        let any = false
+        for s in 0..n_states {
+            if !cur[s] || s == accept { continue }
+            if (s & 1u64) == 1u64 {
+                if ch == CH_SLASH {
+                    add_eps(ops, s - 1u64, mut next)
+                } else {
+                    next[s] = true
+                }
+                any = true
+                continue
+            }
+            match ops[s >> 1u64] {
+                GlobOp.Globstar => {
+                    add_eps(ops, s, mut next)
+                    any = true
+                },
+                GlobOp.GlobstarSlash => {
+                    if ch == CH_SLASH {
+                        add_eps(ops, s, mut next)
+                    } else {
+                        next[s + 1u64] = true
+                    }
+                    any = true
+                },
+                GlobOp.Star => {
+                    if ch != CH_SLASH {
+                        add_eps(ops, s, mut next)
+                        any = true
+                    }
+                },
+                GlobOp.Q => {
+                    if ch != CH_SLASH {
+                        add_eps(ops, s + 2u64, mut next)
+                        any = true
+                    }
+                },
+                GlobOp.Cls { start } => {
+                    if ch != CH_SLASH {
+                        if match_char_class(pat, start, ch) is .Some(hit) && hit.matched {
+                            add_eps(ops, s + 2u64, mut next)
+                            any = true
+                        }
+                    }
+                },
+                GlobOp.Lit { ch: lit } => {
+                    if lit == ch {
+                        add_eps(ops, s + 2u64, mut next)
+                        any = true
+                    }
+                },
+            }
+        }
+        if !any { return false }
+        cur = next
+    }
+    cur[accept]
+}
+
+pub fn compile_glob_match(pattern: str, text: str) -> bool {
+    let t_chars = to_scalars(text)
+    for alt in expand_braces(pattern.replace("\\", "/")) {
+        let p_chars = to_scalars(alt)
+        let ops = compile_glob_ops(p_chars)
+        if match_glob_ops(p_chars, ops, t_chars) {
+            return true
+        }
+    }
+    false
+}

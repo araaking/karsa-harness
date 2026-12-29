@@ -38,21 +38,33 @@ async function timed<T>(run: () => Promise<T>) {
 }
 
 describe("grep: regex never runs on the main thread (#7)", () => {
-  test("a slow multiline regex is stopped by an abort while the event loop keeps running", async () => {
-    await put("f.txt", "x".repeat(400_000));
-    const abort = new AbortController();
-    setTimeout(() => abort.abort(), 500);
+  test("linear-time Blood pkg/regex handles multiline x*y and ^(a+)+$ cleanly without blocking", async () => {
+    await put("f.txt", `${"a".repeat(40)}!\n`);
+    await put("g.txt", "x".repeat(400_000));
     const grep = createGrepTool({ cwd: tmp.dir });
-    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "x*y", regex: true, multiline: true }, abort.signal));
+    const r1 = await timed(() => grep.execute("1", { pattern: "^(a+)+$", regex: true, multiline: true, path: "f.txt" }));
+    expect(r1.ms).toBeLessThan(200);
+    expect(textOf(r1.value)).toContain("No matches for");
+    const r2 = await timed(() => grep.execute("2", { pattern: "x*y", regex: true, multiline: true, path: "g.txt" }));
+    expect(r2.ms).toBeLessThan(200);
+    expect(textOf(r2.value)).toContain("No matches for");
+  });
+
+  test("a slow multiline regex is stopped by an abort while the event loop keeps running (JS child fallback)", async () => {
+    await put("f.txt", `${"a".repeat(30)}!\n`);
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 400);
+    const grep = createGrepTool({ cwd: tmp.dir });
+    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "^(a+(?=a))+$", regex: true, multiline: true }, abort.signal));
     expect(ms).toBeLessThan(3000);
     expect(ticks).toBeGreaterThan(10);
     expect(textOf(value)).toContain("cancelled");
   }, 60_000);
 
-  test("a slow multiline regex runs out of the time budget", async () => {
-    await put("f.txt", `${"a".repeat(40)}!\n`);
+  test("a slow multiline regex runs out of the time budget (JS child fallback)", async () => {
+    await put("f.txt", `${"a".repeat(30)}!\n`);
     const grep = createGrepTool({ cwd: tmp.dir, regexBudgetMs: 400 });
-    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "^(a+)+$", regex: true, multiline: true }));
+    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "^(a+(?=a))+$", regex: true, multiline: true }));
     expect(ms).toBeLessThan(5000);
     expect(ticks).toBeGreaterThan(5);
     expect(textOf(value)).toContain("results are partial");

@@ -1,0 +1,2608 @@
+namespace karsa_perms
+
+pub const MAX_CHECKED_COMMAND: u64 = 131072u64
+priv const MAX_NESTING: u64 = 4u64
+priv const MAX_HEREDOC_LINE: u64 = 4096u64
+
+pub fn is_two_word_command(cmd: str) -> bool {
+    match cmd {
+        "git" | "npm" | "bun" | "pnpm" | "yarn" | "npx" | "bunx" | "docker"
+        | "cargo" | "go" | "pip" | "uv" | "gh" | "kubectl" | "dotnet"
+        | "python" | "node" => true,
+        _ => false,
+    }
+}
+
+priv fn is_blanket_command(cmd: str) -> bool {
+    match cmd {
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "csh" | "tcsh"
+        | "cmd" | "powershell" | "pwsh" | "su" | "eval" | "source" | "." => true,
+        _ => is_wrapper_name(cmd),
+    }
+}
+
+pub fn is_js_whitespace(cp: u32) -> bool {
+    cp == 0x20u32
+        || (cp >= 0x09u32 && cp <= 0x0Du32)
+        || cp == 0xA0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+        || cp == 0xFEFFu32
+}
+
+/// Returns the UTF-8 byte length (> 0) if a JS whitespace scalar starts at `pos`, else 0.
+priv fn js_ws_len_at(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    if pos >= n { return 0u64 }
+    let b0 = bytes[pos]
+    if b0 < 0x80u8 {
+        return if is_js_whitespace(b0.to_u32()) { 1u64 } else { 0u64 }
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < n {
+        let b1 = bytes[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp = (((b0 & 0x1Fu8).to_u32()) << 6u32) | ((b1 & 0x3Fu8).to_u32())
+            if cp >= 0x80u32 && is_js_whitespace(cp) { return 2u64 }
+        }
+        return 0u64
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < n {
+        let b1 = bytes[pos + 1u64]
+        let b2 = bytes[pos + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp = (((b0 & 0x0Fu8).to_u32()) << 12u32)
+                | (((b1 & 0x3Fu8).to_u32()) << 6u32)
+                | ((b2 & 0x3Fu8).to_u32())
+            if cp >= 0x800u32 && is_js_whitespace(cp) { return 3u64 }
+        }
+        return 0u64
+    }
+    0u64
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ascii_alpha_u8(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    is_ascii_alpha_u8(c) || is_ascii_digit(c)
+}
+
+priv fn is_word_char(c: u8) -> bool {
+    is_ascii_alnum(c) || c == '_'
+}
+
+priv fn str_to_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let v: u32 = c
+        out.push(v)
+    }
+    out
+}
+
+priv fn cu(c: u32) -> u32 { c }
+
+priv fn push_scalar_vec(mut out: std.bytes.Bytes, cp: u32) {
+    let _ = out.push_scalar(cp)
+}
+
+/// True when the command contains a shell operator: `;` `|` `&` `>` `<` `$(` backtick or a newline.
+pub fn is_compound(command: str) -> bool {
+    let bytes: [u8] = command
+    let n = bytes.len()
+    for i in 0..n {
+        let c = bytes[i]
+        if c == ';' || c == '|' || c == '&' || c == '>' || c == '<' || c == '`' || c == '\n' || c == '\r' {
+            return true
+        }
+        if c == '$' && i + 1u64 < n && bytes[i + 1u64] == '(' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dq_escape(chars: [u32], i: u64) -> bool {
+    let n = chars.len()
+    let next = if i + 1u64 < n { chars[i + 1u64] } else { 0u32 }
+    if next == cu('"') {
+        if i + 2u64 >= n { return false }
+        !is_js_whitespace(chars[i + 2u64])
+    } else {
+        next == cu('\\') || next == cu('$') || next == cu('`')
+    }
+}
+
+priv fn is_unquoted_escapable(cp: u32) -> bool {
+    is_js_whitespace(cp)
+        || cp == cu('"')
+        || cp == cu('\'')
+        || cp == cu('\\')
+        || cp == cu(';')
+        || cp == cu('&')
+        || cp == cu('|')
+        || cp == cu('<')
+        || cp == cu('>')
+        || cp == cu('$')
+        || cp == cu('`')
+}
+
+/// Splits into words, honouring simple quotes. Returns None when a quote is left open.
+pub fn tokenize(command: str) -> Option<Vec<str>> {
+    let chars = str_to_scalars(command)
+    let n = chars.len()
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_word = false
+    let q: u32 = 0u32
+    let i = 0u64
+    while i < n {
+        let c = chars[i]
+        if q == cu('\'') {
+            if c == cu('\'') {
+                q = 0u32
+            } else {
+                push_scalar_vec(mut cur, c)
+            }
+            i = i + 1u64
+            continue
+        }
+        if q == cu('"') {
+            if c == cu('"') {
+                q = 0u32
+            } else if c == cu('\\') && dq_escape(chars, i) {
+                if i + 1u64 < n {
+                    push_scalar_vec(mut cur, chars[i + 1u64])
+                    i = i + 1u64
+                }
+            } else {
+                push_scalar_vec(mut cur, c)
+            }
+            i = i + 1u64
+            continue
+        }
+        if c == cu('\'') || c == cu('"') {
+            q = c
+            in_word = true
+        } else if is_js_whitespace(c) {
+            if in_word {
+                let s = std.text.from_utf8_lossy(cur.view_of())
+                words.push(s)
+            }
+            cur.clear()
+            in_word = false
+        } else if c == cu('\\') && i + 1u64 < n && is_unquoted_escapable(chars[i + 1u64]) {
+            push_scalar_vec(mut cur, chars[i + 1u64])
+            i = i + 1u64
+            in_word = true
+        } else {
+            push_scalar_vec(mut cur, c)
+            in_word = true
+        }
+        i = i + 1u64
+    }
+    if q != 0u32 { return .None }
+    if in_word {
+        let s = std.text.from_utf8_lossy(cur.view_of())
+        words.push(s)
+    }
+    .Some(words)
+}
+
+pub fn extract_prefix(command: str) -> Option<Vec<str>> {
+    let .Some(words) = tokenize(command) else { return .None }
+    if words.is_empty() { return .None }
+    let first = words[0]
+    if is_env_assignment(first) { return .None }
+    if is_blanket_command(first) { return .None }
+    if is_two_word_command(first) {
+        if words.len() < 2u64 { return .None }
+        let second = words[1]
+        if second.starts_with("-") { return .None }
+        return .Some([first.clone(), second.clone()])
+    }
+    .Some([first.clone()])
+}
+
+pub fn prefix_matches(words: [str], prefix: [str]) -> bool {
+    if prefix.len() == 0u64 || words.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if words[i] != prefix[i] { return false }
+    }
+    true
+}
+
+pub fn command_has_prefix(command: str, prefix: str) -> bool {
+    if is_compound(command) { return false }
+    let .Some(words) = tokenize(command) else { return false }
+    let .Some(p) = tokenize(prefix) else { return false }
+    prefix_matches(words, p)
+}
+
+priv fn looks_absolute(arg: str) -> bool {
+    let bytes: [u8] = arg
+    if bytes.len() == 0u64 { return false }
+    if bytes[0] == '/' || bytes[0] == '\\' || bytes[0] == '~' { return true }
+    bytes.len() >= 2u64 && is_ascii_alpha_u8(bytes[0]) && bytes[1] == ':'
+}
+
+priv fn strip_backslashes(s: str) -> str {
+    s.replace("\\", "")
+}
+
+priv fn contains_expansion_char(s: str) -> bool {
+    let bytes: [u8] = s
+    for c in bytes {
+        if c == '$' || c == '%' || c == '[' || c == '{' { return true }
+    }
+    false
+}
+
+priv fn has_dot_glob_segment(s: str) -> bool {
+    let bytes: [u8] = s
+    let has_glob = false
+    for c in bytes {
+        if c == '*' || c == '?' {
+            has_glob = true
+            break ()
+        }
+    }
+    if !has_glob { return false }
+    for seg in split_path_segments_raw(s) {
+        if seg.starts_with(".") {
+            let sb: [u8] = seg
+            for c in sb {
+                if c == '*' || c == '?' { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn arg_is_risky(arg: str) -> bool {
+    let forms: Vec<str> = [arg.clone(), strip_backslashes(arg)]
+    if (try arg.find("=")) is .Ok(eq) {
+        let ab: [u8] = arg
+        let rhs = std.text.from_utf8_lossy(ab[(eq + 1u64)..ab.len()])
+        forms.push(rhs.clone())
+        forms.push(strip_backslashes(rhs))
+    }
+    for f in forms {
+        if looks_absolute(f) || f.contains("..") || is_secret_path(f) { return true }
+    }
+    if contains_expansion_char(arg) { return true }
+    has_dot_glob_segment(arg)
+}
+
+priv fn has_unquoted_glob(command: str) -> bool {
+    let bytes: [u8] = command
+    let n = bytes.len()
+    let q: u8 = 0u8
+    let i = 0u64
+    while i < n {
+        let c = bytes[i]
+        if q == '\'' {
+            if c == '\'' { q = 0u8 }
+        } else if q == '"' {
+            if c == '\\' {
+                i = i + 1u64
+            } else if c == '"' {
+                q = 0u8
+            }
+        } else if c == '\\' {
+            i = i + 1u64
+        } else if c == '\'' || c == '"' {
+            q = c
+        } else if c == '*' || c == '?' {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Single read-only command option tables and parser
+// ---------------------------------------------------------------------------
+
+priv struct SingleCmdSpec {
+    short: str,
+    valued: str,
+    count: bool,
+}
+
+priv fn single_cmd_spec(name: str) -> Option<SingleCmdSpec> {
+    match name {
+        "pwd" => .Some(SingleCmdSpec { short: "LP", valued: "", count: false }),
+        "which" => .Some(SingleCmdSpec { short: "as", valued: "", count: false }),
+        "cat" => .Some(SingleCmdSpec { short: "AbeEnstTuv", valued: "", count: false }),
+        "ls" => .Some(SingleCmdSpec { short: "1aAbBcCdfFgGhiklmnNopqQrRsStuUvxXZ", valued: "", count: false }),
+        "head" => .Some(SingleCmdSpec { short: "qvz", valued: "nc", count: true }),
+        "tail" => .Some(SingleCmdSpec { short: "qv", valued: "nc", count: true }),
+        "wc" => .Some(SingleCmdSpec { short: "cmlwL", valued: "", count: false }),
+        "grep" => .Some(SingleCmdSpec { short: "nilLcvwxEFGPohHsqbIa", valued: "ABCmef", count: true }),
+        "rg" => .Some(SingleCmdSpec { short: "0abcFHiIlnNopPqsSUvwx", valued: "ABCeEfgjmMrtTd", count: false }),
+        _ => .None,
+    }
+}
+
+priv fn single_long_ok(cmd: str, opt: str) -> bool {
+    match cmd {
+        "pwd" => opt == "--logical" || opt == "--physical",
+        "which" => opt == "--all",
+        "cat" => match opt {
+            "--show-all" | "--number-nonblank" | "--show-ends" | "--number"
+            | "--squeeze-blank" | "--show-tabs" | "--show-nonprinting" => true,
+            _ => false,
+        },
+        "ls" => match opt {
+            "--all" | "--almost-all" | "--author" | "--escape" | "--block-size"
+            | "--ignore-backups" | "--classify" | "--file-type" | "--format" | "--full-time"
+            | "--group-directories-first" | "--no-group" | "--human-readable" | "--si"
+            | "--hide" | "--indicator-style" | "--inode" | "--ignore" | "--numeric-uid-gid"
+            | "--literal" | "--hide-control-chars" | "--show-control-chars" | "--quote-name"
+            | "--quoting-style" | "--reverse" | "--recursive" | "--size" | "--sort"
+            | "--time" | "--time-style" | "--tabsize" | "--width" | "--color"
+            | "--context" | "--zero" | "--dired" | "--directory" | "--hyperlink"
+            | "--kibibytes" => true,
+            _ => false,
+        },
+        "head" => opt == "--quiet" || opt == "--silent" || opt == "--verbose" || opt == "--zero-terminated",
+        "tail" => opt == "--quiet" || opt == "--silent" || opt == "--verbose",
+        "wc" => opt == "--bytes" || opt == "--chars" || opt == "--lines" || opt == "--words" || opt == "--max-line-length" || opt == "--total",
+        "grep" => match opt {
+            "--line-number" | "--ignore-case" | "--files-with-matches" | "--files-without-match"
+            | "--count" | "--invert-match" | "--word-regexp" | "--line-regexp"
+            | "--extended-regexp" | "--fixed-strings" | "--basic-regexp" | "--perl-regexp"
+            | "--only-matching" | "--no-filename" | "--with-filename" | "--no-messages"
+            | "--quiet" | "--silent" | "--byte-offset" | "--color" | "--colour" | "--text" => true,
+            _ => false,
+        },
+        "rg" => match opt {
+            "--line-number" | "--no-line-number" | "--ignore-case" | "--smart-case"
+            | "--case-sensitive" | "--files-with-matches" | "--files-without-match"
+            | "--count" | "--count-matches" | "--invert-match" | "--word-regexp"
+            | "--line-regexp" | "--fixed-strings" | "--only-matching" | "--with-filename"
+            | "--no-filename" | "--heading" | "--no-heading" | "--column" | "--no-column"
+            | "--trim" | "--json" | "--vimgrep" | "--stats" | "--pcre2" | "--multiline"
+            | "--multiline-dotall" | "--no-messages" | "--null" | "--passthru"
+            | "--byte-offset" | "--crlf" | "--no-config" | "--quiet" | "--pretty" | "--text" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn single_long_valued_ok(cmd: str, opt: str) -> bool {
+    match cmd {
+        "head" | "tail" => opt == "--lines" || opt == "--bytes",
+        "grep" => match opt {
+            "--after-context" | "--before-context" | "--context" | "--max-count"
+            | "--regexp" | "--file" => true,
+            _ => false,
+        },
+        "rg" => match opt {
+            "--after-context" | "--before-context" | "--context" | "--max-count"
+            | "--regexp" | "--file" | "--glob" | "--iglob" | "--type" | "--type-not"
+            | "--max-depth" | "--sort" | "--sortr" | "--color" | "--colors"
+            | "--max-columns" | "--replace" | "--encoding" | "--threads" | "--engine"
+            | "--context-separator" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn str_has_byte(s: str, target: u8) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == target { return true }
+    }
+    false
+}
+
+priv fn is_dash_digits(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() == 0u64 || bytes[0] != '-' { return false }
+    for i in 1..bytes.len() {
+        if !is_ascii_digit(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn is_nonempty_dash_digits(s: str) -> bool {
+    s.len() >= 2u64 && is_dash_digits(s)
+}
+
+priv fn looks_like_option(word: Option<str>) -> bool {
+    let .Some(w) = word else { return false }
+    w.starts_with("-") && !is_dash_digits(w)
+}
+
+priv struct ParsedWords {
+    seen: Vec<str>,
+    positionals: Vec<str>,
+    values: Vec<str>,
+}
+
+priv fn parse_words(cmd: str, args: [str], spec: SingleCmdSpec) -> Option<ParsedWords> {
+    let seen: Vec<str> = []
+    let positionals: Vec<str> = []
+    let values: Vec<str> = []
+    let n = args.len()
+    let i = 0u64
+    while i < n {
+        let a = args[i]
+        if a == "--" {
+            for k in (i + 1u64)..n {
+                positionals.push(args[k].clone())
+            }
+            break ()
+        }
+        if a.starts_with("--") {
+            let eq = try a.find("=")
+            let name = match eq {
+                .Ok(pos) => {
+                    let ab: [u8] = a
+                    std.text.from_utf8_lossy(ab[0u64..pos])
+                },
+                .Err(_) => a.clone(),
+            }
+            let takes_next = single_long_valued_ok(cmd, name)
+            if !takes_next && !single_long_ok(cmd, name) { return .None }
+            seen.push(name.clone())
+            match eq {
+                .Ok(pos) => {
+                    let ab: [u8] = a
+                    values.push(std.text.from_utf8_lossy(ab[(pos + 1u64)..ab.len()]))
+                },
+                .Err(_) => {
+                    if takes_next {
+                        let next_opt: Option<str> = if i + 1u64 < n { .Some(args[i + 1u64].clone()) } else { .None }
+                        if looks_like_option(next_opt) { return .None }
+                        i = i + 1u64
+                        let value = if i < n { args[i].clone() } else { "" }
+                        if name == "--file" { values.push(value) }
+                    }
+                },
+            }
+        } else if a.len() > 1u64 && a.starts_with("-") {
+            if spec.count && is_nonempty_dash_digits(a) {
+                i = i + 1u64
+                continue
+            }
+            let ab: [u8] = a
+            let j = 1u64
+            while j < ab.len() {
+                let letter = ab[j]
+                if str_has_byte(spec.valued, letter) {
+                    if j + 1u64 == ab.len() {
+                        let next_opt: Option<str> = if i + 1u64 < n { .Some(args[i + 1u64].clone()) } else { .None }
+                        if looks_like_option(next_opt) { return .None }
+                    }
+                    let value = if j + 1u64 < ab.len() {
+                        std.text.from_utf8_lossy(ab[(j + 1u64)..ab.len()])
+                    } else {
+                        i = i + 1u64
+                        if i < n { args[i].clone() } else { "" }
+                    }
+                    if letter < 128u8 {
+                        let flag = "-"
+                        flag.push_byte(letter)
+                        seen.push(flag)
+                    }
+                    if letter == 'f' { values.push(value) }
+                    break ()
+                }
+                if !str_has_byte(spec.short, letter) { return .None }
+                if letter < 128u8 {
+                    let flag = "-"
+                    flag.push_byte(letter)
+                    seen.push(flag)
+                }
+                j = j + 1u64
+            }
+        } else {
+            positionals.push(a.clone())
+        }
+        i = i + 1u64
+    }
+    .Some(ParsedWords { seen, positionals, values })
+}
+
+priv fn looks_like_file_operand(word: str) -> bool {
+    let wb: [u8] = word
+    if wb.len() == 0u64 { return false }
+    let end = wb[wb.len() - 1u64]
+    if end == '/' || end == '\\' { return false }
+    let parts = split_path_segments_raw(word)
+    let last = if parts.len() > 0u64 { parts[parts.len() - 1u64] } else { "" }
+    if last == "." || last == ".." || last.is_empty() { return false }
+    // /^[^.].*\.[A-Za-z0-9]+$|^\.[^.]+\.[A-Za-z0-9]+$/
+    let lb: [u8] = last
+    let ln = lb.len()
+    let last_dot: Option<u64> = .None
+    for i in 0..ln {
+        if lb[i] == '.' { last_dot = .Some(i) }
+    }
+    let .Some(dot) = last_dot else { return false }
+    if dot + 1u64 >= ln { return false }
+    for i in (dot + 1u64)..ln {
+        if !is_ascii_alnum(lb[i]) { return false }
+    }
+    if lb[0] != '.' {
+        return dot >= 1u64
+    }
+    // starts with '.' -> need at least one non-'.' between 1 and dot
+    dot >= 2u64 && lb[1] != '.'
+}
+
+priv fn extract_git_object_path(a: str) -> Option<str> {
+    // /^(?:[^:]*:(?:[0-3]:)?|:[0-3]:|:)(.+)$/
+    let bytes: [u8] = a
+    let n = bytes.len()
+    let colon: Option<u64> = .None
+    for i in 0..n {
+        if bytes[i] == ':' {
+            colon = .Some(i)
+            break ()
+        }
+    }
+    let .Some(cpos) = colon else { return .None }
+    let after = cpos + 1u64
+    if after >= n { return .None }
+    let start = if after + 1u64 < n && bytes[after] >= '0' && bytes[after] <= '3' && bytes[after + 1u64] == ':' {
+        after + 2u64
+    } else {
+        after
+    }
+    if start >= n { return .None }
+    .Some(std.text.from_utf8_lossy(bytes[start..n]))
+}
+
+priv fn git_object_path_risky(args: [str]) -> bool {
+    for a in args {
+        if a.starts_with("-") { continue }
+        if extract_git_object_path(a) is .Some(p) {
+            if is_secret_path(p) || is_protected(p) { return true }
+        }
+    }
+    false
+}
+
+priv struct ReadOnly {
+    operands: Vec<str>,
+    prints_content: bool,
+}
+
+priv fn is_tail_old_plus(p: str) -> bool {
+    // p.starts_with("+") && !/^\+\d+[bcl]?$/.test(p)
+    let bytes: [u8] = p
+    if bytes.len() == 0u64 || bytes[0] != '+' { return false }
+    let n = bytes.len()
+    if n < 2u64 { return true }
+    let last = bytes[n - 1u64]
+    let digit_end = if last == 'b' || last == 'c' || last == 'l' { n - 1u64 } else { n }
+    if digit_end <= 1u64 { return true }
+    for i in 1..digit_end {
+        if !is_ascii_digit(bytes[i]) { return true }
+    }
+    false
+}
+
+priv fn read_single(name: str, args: [str]) -> Option<ReadOnly> {
+    let .Some(spec) = single_cmd_spec(name) else { return .None }
+    let .Some(words) = parse_words(name, args, spec) else { return .None }
+    if name == "which" {
+        return .Some(ReadOnly { operands: [], prints_content: false })
+    }
+    if name == "tail" {
+        for p in words.positionals {
+            if is_tail_old_plus(p) { return .None }
+        }
+    }
+    if name != "grep" && name != "rg" {
+        let ops: Vec<str> = []
+        for p in words.positionals { ops.push(p.clone()) }
+        for v in words.values { ops.push(v.clone()) }
+        return .Some(ReadOnly { operands: ops, prints_content: false })
+    }
+    let pattern_given = false
+    for s in words.seen {
+        if s == "-e" || s == "-f" || s == "--regexp" || s == "--file" {
+            pattern_given = true
+            break ()
+        }
+    }
+    let files: Vec<str> = []
+    let start_idx = if pattern_given { 0u64 } else { 1u64 }
+    for idx in start_idx..words.positionals.len() {
+        files.push(words.positionals[idx].clone())
+    }
+    if name == "rg" {
+        if files.is_empty() { return .None }
+        for f in files {
+            if !looks_like_file_operand(f) { return .None }
+        }
+    }
+    let ops: Vec<str> = []
+    for f in files { ops.push(f.clone()) }
+    for v in words.values { ops.push(v.clone()) }
+    .Some(ReadOnly { operands: ops, prints_content: false })
+}
+
+priv fn is_git_patch_opt(name: str) -> bool {
+    match name {
+        "--patch" | "--unified" | "--patch-with-stat" | "--patch-with-raw" | "--cc"
+        | "--diff-merges" | "--binary" | "--word-diff" | "--color-words"
+        | "--function-context" | "--check" => true,
+        _ => false,
+    }
+}
+
+priv fn is_git_summary_opt(name: str) -> bool {
+    match name {
+        "--stat" | "--numstat" | "--shortstat" | "--dirstat" | "--summary"
+        | "--name-only" | "--name-status" | "--raw" | "--compact-summary"
+        | "--no-patch" | "--quiet" => true,
+        _ => false,
+    }
+}
+
+priv fn is_git_history_opt(name: str) -> bool {
+    match name {
+        "--cached" | "--staged" | "--merge-base" | "--color" | "--no-color"
+        | "--color-moved" | "--oneline" | "--graph" | "--decorate" | "--no-decorate"
+        | "--abbrev" | "--abbrev-commit" | "--no-abbrev-commit" | "--pretty" | "--format"
+        | "--date" | "--relative-date" | "--max-count" | "--skip" | "--since" | "--until"
+        | "--after" | "--before" | "--author" | "--committer" | "--grep"
+        | "--regexp-ignore-case" | "--invert-grep" | "--all-match" | "--all"
+        | "--branches" | "--tags" | "--remotes" | "--reverse" | "--first-parent"
+        | "--merges" | "--no-merges" | "--min-parents" | "--max-parents" | "--no-walk"
+        | "--follow" | "--full-diff" | "--topo-order" | "--date-order"
+        | "--author-date-order" | "--left-right" | "--cherry-pick" | "--diff-filter"
+        | "--diff-algorithm" | "--histogram" | "--patience" | "--minimal"
+        | "--ignore-space-change" | "--ignore-all-space" | "--ignore-blank-lines"
+        | "--ignore-space-at-eol" | "--ignore-cr-at-eol" | "--no-renames"
+        | "--find-renames" | "--relative" | "--no-prefix" | "--exit-code"
+        | "--no-ext-diff" | "--no-textconv" | "--stat-width" | "--stat-name-width"
+        | "--stat-count" => true,
+        _ => false,
+    }
+}
+
+priv fn is_git_valued_opt(name: str) -> bool {
+    match name {
+        "-n" | "--max-count" | "--skip" | "--since" | "--until" | "--after" | "--before"
+        | "--author" | "--committer" | "--grep" | "--date" | "--min-parents"
+        | "--max-parents" | "--diff-filter" | "--diff-algorithm" | "--stat-width"
+        | "--stat-name-width" | "--stat-count" => true,
+        _ => false,
+    }
+}
+
+priv fn is_git_status_opt(name: str) -> bool {
+    match name {
+        "--short" | "--branch" | "--porcelain" | "--long" | "--untracked-files"
+        | "--ignored" | "--renames" | "--no-renames" | "--ahead-behind"
+        | "--no-ahead-behind" | "--show-stash" | "--column" | "--no-column"
+        | "--ignore-submodules" | "--null" => true,
+        _ => false,
+    }
+}
+
+priv fn is_head_revision(s: str) -> bool {
+    if !s.starts_with("HEAD") { return false }
+    let bytes: [u8] = s
+    let i = 4u64
+    let n = bytes.len()
+    while i < n {
+        let c = bytes[i]
+        if c != '~' && c != '^' { return false }
+        i = i + 1u64
+        while i < n && is_ascii_digit(bytes[i]) { i = i + 1u64 }
+    }
+    true
+}
+
+priv fn is_revision_path(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() < 3u64 || bytes[0] == ':' { return false }
+    for i in 1..(bytes.len() - 1u64) {
+        if bytes[i] == ':' { return true }
+    }
+    false
+}
+
+priv fn is_git_status_short(a: str) -> bool {
+    let bytes: [u8] = a
+    let n = bytes.len()
+    if n < 2u64 || bytes[0] != '-' { return false }
+    if bytes[1] == 'u' {
+        return a == "-u" || a == "-uno" || a == "-unormal" || a == "-uall"
+    }
+    for i in 1..n {
+        let c = bytes[i]
+        if c != 's' && c != 'b' && c != 'v' && c != 'z' { return false }
+    }
+    true
+}
+
+priv fn is_git_status_short_verbose(a: str) -> bool {
+    // /^-[sbz]*v/
+    let bytes: [u8] = a
+    if bytes.len() < 2u64 || bytes[0] != '-' { return false }
+    for i in 1..bytes.len() {
+        let c = bytes[i]
+        if c == 'v' { return true }
+        if c != 's' && c != 'b' && c != 'z' { return false }
+    }
+    false
+}
+
+priv fn is_git_short_patch(a: str) -> bool {
+    // /^-(?:[pucmW]|U\d*)$/
+    let bytes: [u8] = a
+    if bytes.len() < 2u64 || bytes[0] != '-' { return false }
+    if bytes.len() == 2u64 {
+        let c = bytes[1]
+        return c == 'p' || c == 'u' || c == 'c' || c == 'm' || c == 'W' || c == 'U'
+    }
+    if bytes[1] != 'U' { return false }
+    for i in 2..bytes.len() {
+        if !is_ascii_digit(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn is_git_short_other_ok(a: str) -> bool {
+    // /^-(?:[bwRaiEz]|[Mn]\d*|\d+)$/
+    let bytes: [u8] = a
+    if bytes.len() < 2u64 || bytes[0] != '-' { return false }
+    if bytes.len() == 2u64 {
+        let c = bytes[1]
+        return c == 'b' || c == 'w' || c == 'R' || c == 'a' || c == 'i'
+            || c == 'E' || c == 'z' || c == 'M' || c == 'n' || is_ascii_digit(c)
+    }
+    if bytes[1] == 'M' || bytes[1] == 'n' {
+        for i in 2..bytes.len() {
+            if !is_ascii_digit(bytes[i]) { return false }
+        }
+        return true
+    }
+    for i in 1..bytes.len() {
+        if !is_ascii_digit(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn read_git(sub: str, args: [str]) -> Option<ReadOnly> {
+    let status = sub == "status"
+    let operands: Vec<str> = []
+    let revisions: Vec<str> = []
+    let patch = false
+    let summary = false
+    let dash_dash = false
+    let n = args.len()
+    for i in 0..n {
+        let a = args[i]
+        if !dash_dash && is_git_valued_opt(a) {
+            let next_opt: Option<str> = if i + 1u64 < n { .Some(args[i + 1u64].clone()) } else { .None }
+            if looks_like_option(next_opt) { return .None }
+        }
+        if dash_dash || !a.starts_with("-") {
+            operands.push(a.clone())
+            if !dash_dash { revisions.push(a.clone()) }
+        } else if a == "--" {
+            dash_dash = true
+        } else if a.starts_with("--") {
+            let eq = try a.find("=")
+            let name = match eq {
+                .Ok(pos) => {
+                    let ab: [u8] = a
+                    let val = std.text.from_utf8_lossy(ab[(pos + 1u64)..ab.len()])
+                    operands.push(val)
+                    std.text.from_utf8_lossy(ab[0u64..pos])
+                },
+                .Err(_) => a.clone(),
+            }
+            if status {
+                if name == "--verbose" { patch = true }
+                else if !is_git_status_opt(name) { return .None }
+            } else if is_git_patch_opt(name) {
+                patch = true
+            } else if is_git_summary_opt(name) {
+                summary = true
+            } else if !is_git_history_opt(name) {
+                return .None
+            }
+        } else if status {
+            if !is_git_status_short(a) { return .None }
+            if is_git_status_short_verbose(a) { patch = true }
+        } else if is_git_short_patch(a) {
+            patch = true
+        } else if a == "-s" {
+            summary = true
+        } else if !is_git_short_other_ok(a) {
+            return .None
+        }
+    }
+    let prints_content = patch
+    if sub == "diff" { prints_content = patch || !summary }
+    if sub == "show" {
+        let named_files = !dash_dash && revisions.len() > 0u64
+        if named_files {
+            for r in revisions {
+                if !is_revision_path(r) {
+                    named_files = false
+                    break ()
+                }
+            }
+        }
+        let commit_summary = summary && !patch
+        if commit_summary {
+            for r in revisions {
+                if !is_head_revision(r) {
+                    commit_summary = false
+                    break ()
+                }
+            }
+        }
+        prints_content = !named_files && !commit_summary
+    }
+    .Some(ReadOnly { operands, prints_content })
+}
+
+priv fn is_shell_other_unquoted_escapable(cp: u32) -> bool {
+    cp == cu(' ')
+        || cp == cu('\t')
+        || cp == cu('"')
+        || cp == cu('\'')
+        || cp == cu('\\')
+        || cp == cu(';')
+        || cp == cu('&')
+        || cp == cu('|')
+        || cp == cu('<')
+        || cp == cu('>')
+        || cp == cu('$')
+        || cp == cu('`')
+}
+
+priv fn shell_reads_other_words(command: str) -> bool {
+    let chars = str_to_scalars(command)
+    let n = chars.len()
+    for c in chars {
+        if is_js_whitespace(c) && c != cu(' ') && c != cu('\t') {
+            return true
+        }
+    }
+    let q: u32 = 0u32
+    let i = 0u64
+    while i < n {
+        let c = chars[i]
+        if q == cu('\'') {
+            if c == cu('\'') { q = 0u32 }
+        } else if c == cu('\\') {
+            let next = if i + 1u64 < n { chars[i + 1u64] } else { 0u32 }
+            if q == 0u32 {
+                if i + 1u64 >= n || !is_shell_other_unquoted_escapable(next) { return true }
+                i = i + 1u64
+            } else if next == cu('"') || next == cu('\\') || next == cu('$') || next == cu('`') {
+                if next == cu('"') && !dq_escape(chars, i) { return true }
+                i = i + 1u64
+            }
+        } else if q == cu('"') {
+            if c == cu('"') { q = 0u32 }
+        } else if c == cu('\'') || c == cu('"') {
+            q = c
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv struct ListedCmd {
+    read: ReadOnly,
+    args: Vec<str>,
+}
+
+priv fn listed(command: str) -> Option<ListedCmd> {
+    if is_compound(command) || has_unquoted_glob(command) || shell_reads_other_words(command) {
+        return .None
+    }
+    let .Some(words) = tokenize(command) else { return .None }
+    if words.is_empty() { return .None }
+    let first = words[0]
+    let args: Vec<str> = []
+    let read_opt: Option<ReadOnly> = if first == "git" {
+        let sub = if words.len() >= 2u64 { words[1] } else { "" }
+        if sub != "status" && sub != "diff" && sub != "log" && sub != "show" { return .None }
+        for k in 2..words.len() { args.push(words[k].clone()) }
+        if sub != "status" && git_object_path_risky(args) { return .None }
+        read_git(sub, args)
+    } else {
+        for k in 1..words.len() { args.push(words[k].clone()) }
+        read_single(first, args)
+    }
+    let .Some(read) = read_opt else { return .None }
+    .Some(ListedCmd { read, args })
+}
+
+priv fn read_only(command: str) -> Option<ReadOnly> {
+    let .Some(l) = listed(command) else { return .None }
+    for a in l.args {
+        if arg_is_risky(a) { return .None }
+    }
+    .Some(l.read)
+}
+
+pub fn is_read_only_command(command: str) -> bool {
+    read_only(command) is .Some(_)
+}
+
+pub fn read_only_operands(command: str) -> Option<Vec<str>> {
+    match read_only(command) {
+        .Some(r) => .Some(r.operands),
+        .None => .None,
+    }
+}
+
+pub fn listed_operands(command: str) -> Option<Vec<str>> {
+    match listed(command) {
+        .Some(l) => .Some(l.read.operands),
+        .None => .None,
+    }
+}
+
+pub fn git_prints_content(command: str) -> bool {
+    match read_only(command) {
+        .Some(r) => r.prints_content,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// changesNoFile, writingText, splitSegments, reachable, hardDeny, secrets
+// ---------------------------------------------------------------------------
+
+priv fn is_pure_reader(name: str) -> bool {
+    match name {
+        "cat" | "head" | "tail" | "wc" | "ls" | "du" | "cmp" | "diff"
+        | "stat" | "realpath" | "readlink" | "basename" | "dirname" | "grep" => true,
+        _ => false,
+    }
+}
+
+priv fn is_changes_nothing(name: str) -> bool {
+    match name {
+        "cd" | "echo" | "printf" | "test" | "[" | "[[" | "true" | "false"
+        | "find" | "rg" | "git" => true,
+        _ => false,
+    }
+}
+
+priv fn needs_literal_words(name: str) -> bool {
+    match name {
+        "find" | "rg" | "git" | "test" | "[" | "[[" | "printf" => true,
+        _ => false,
+    }
+}
+
+priv fn arg_violates_unless(first: str, a: str) -> bool {
+    if first == "find" {
+        return match a {
+            "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls" | "-fprint" | "-fprint0" | "-fprintf" => true,
+            _ => false,
+        }
+    }
+    if first == "rg" {
+        return a == "--pre" || a.starts_with("--pre=") || a == "--hostname-bin" || a.starts_with("--hostname-bin=")
+    }
+    false
+}
+
+priv fn strip_leading_keywords(part: str) -> str {
+    // /^(?:(?:if|then|elif|else|while|until|do|!)(?:[ \t]+|$))+|^(?:fi|done)$/
+    if part == "fi" || part == "done" { return "" }
+    let bytes: [u8] = part
+    let n = bytes.len()
+    let pos = 0u64
+    let matched_any = false
+    while pos < n {
+        let kw_len = 0u64
+        let rest_slice = std.text.from_utf8_lossy(bytes[pos..n])
+        if rest_slice.starts_with("elif") { kw_len = 4u64 }
+        else if rest_slice.starts_with("then") { kw_len = 4u64 }
+        else if rest_slice.starts_with("else") { kw_len = 4u64 }
+        else if rest_slice.starts_with("while") { kw_len = 5u64 }
+        else if rest_slice.starts_with("until") { kw_len = 5u64 }
+        else if rest_slice.starts_with("if") { kw_len = 2u64 }
+        else if rest_slice.starts_with("do") { kw_len = 2u64 }
+        else if rest_slice.starts_with("!") { kw_len = 1u64 }
+        if kw_len == 0u64 { break () }
+        let after = pos + kw_len
+        if after == n {
+            pos = n
+            matched_any = true
+            break ()
+        }
+        if bytes[after] == ' ' || bytes[after] == '\t' {
+            let p2 = after
+            while p2 < n && (bytes[p2] == ' ' || bytes[p2] == '\t') {
+                p2 = p2 + 1u64
+            }
+            pos = p2
+            matched_any = true
+        } else {
+            break ()
+        }
+    }
+    if !matched_any { return part.clone() }
+    std.text.from_utf8_lossy(bytes[pos..n])
+}
+
+priv fn join_lines(command: str) -> str {
+    // /(?<!\\)((?:\\\\)*)\\\r?\n/g -> $1
+    let bytes: [u8] = command
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        if bytes[i] == '\\' {
+            let run_start = i
+            while i < n && bytes[i] == '\\' { i = i + 1u64 }
+            let run_len = i - run_start
+            let is_eol = (i < n && bytes[i] == '\n') || (i + 1u64 < n && bytes[i] == '\r' && bytes[i + 1u64] == '\n')
+            if is_eol && (run_len & 1u64) == 1u64 {
+                for _k in 0..(run_len - 1u64) { out.push_byte('\\') }
+                if bytes[i] == '\r' { i = i + 2u64 } else { i = i + 1u64 }
+            } else {
+                for _k in 0..run_len { out.push_byte('\\') }
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i = i + 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_op_boundary_byte(c: u8) -> bool {
+    is_js_whitespace(c.to_u32()) || c == ';' || c == '&' || c == '|' || c == '(' || c == ')'
+}
+
+/// Replaces /\d?>&\d(?![^\s;&|()])|(?:\d|&)?>>?\s*\/dev\/null(?![^\s;&|()])/g with " ".
+priv fn strip_no_file_redirects(s: str) -> str {
+    let chars = str_to_scalars(s)
+    let n = chars.len()
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < n {
+        let matched_end: Option<u64> = .None
+        // Try \d?>&\d(?![^\s;&|()])
+        let fd_pos = i
+        if fd_pos < n && chars[fd_pos] >= cu('0') && chars[fd_pos] <= cu('9') {
+            fd_pos = fd_pos + 1u64
+        }
+        if fd_pos + 2u64 < n
+            && chars[fd_pos] == cu('>')
+            && chars[fd_pos + 1u64] == cu('&')
+            && chars[fd_pos + 2u64] >= cu('0')
+            && chars[fd_pos + 2u64] <= cu('9')
+        {
+            let after = fd_pos + 3u64
+            let boundary_ok = after >= n || is_js_whitespace(chars[after])
+                || chars[after] == cu(';') || chars[after] == cu('&')
+                || chars[after] == cu('|') || chars[after] == cu('(')
+                || chars[after] == cu(')')
+            if boundary_ok { matched_end = .Some(after) }
+        }
+        // Try (?:\d|&)?>>?\s*\/dev\/null(?![^\s;&|()])
+        if matched_end is .None {
+            let p = i
+            if p < n && ((chars[p] >= cu('0') && chars[p] <= cu('9')) || chars[p] == cu('&')) {
+                p = p + 1u64
+            }
+            if p < n && chars[p] == cu('>') {
+                p = p + 1u64
+                if p < n && chars[p] == cu('>') { p = p + 1u64 }
+                while p < n && is_js_whitespace(chars[p]) { p = p + 1u64 }
+                let dev_null = "/dev/null"
+                let dn_len = 9u64
+                if p + dn_len <= n {
+                    let ok = true
+                    for k in 0..dn_len {
+                        if chars[p + k] != dev_null.byte(k).to_u32() {
+                            ok = false
+                            break ()
+                        }
+                    }
+                    if ok {
+                        let after = p + dn_len
+                        let boundary_ok = after >= n || is_js_whitespace(chars[after])
+                            || chars[after] == cu(';') || chars[after] == cu('&')
+                            || chars[after] == cu('|') || chars[after] == cu('(')
+                            || chars[after] == cu(')')
+                        if boundary_ok { matched_end = .Some(after) }
+                    }
+                }
+            }
+        }
+        match matched_end {
+            .Some(end_idx) => {
+                out.push_byte(' ')
+                i = end_idx
+            },
+            .None => {
+                push_scalar_vec(mut out, chars[i])
+                i = i + 1u64
+            },
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn changes_no_file(command: str) -> bool {
+    let expands = str_has_byte(command, '$') || str_has_byte(command, '`') || str_has_byte(command, '{')
+    let cleaned = strip_no_file_redirects(join_lines(command))
+    for part in split_segments(cleaned) {
+        let segment = strip_leading_keywords(part)
+        if segment.is_empty() { continue }
+        let words_opt = tokenize(segment)
+        if expands {
+            if words_opt is .Some(ws) && !ws.is_empty() && needs_literal_words(ws[0]) {
+                return false
+            }
+        }
+        if listed(segment) is .Some(_) { continue }
+        if is_compound(segment) { return false }
+        let .Some(words) = words_opt else { return false }
+        if words.is_empty() { return false }
+        let first = words[0]
+        if is_pure_reader(first) { continue }
+        if has_unquoted_glob(segment) || shell_reads_other_words(segment) { return false }
+        if !is_changes_nothing(first) { return false }
+        if first == "git" {
+            let ok = words.len() >= 2u64 && (words[1] == "add" || words[1] == "commit")
+            if !ok { return false }
+            continue
+        }
+        for k in 1..words.len() {
+            if arg_violates_unless(first, words[k]) { return false }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Heredoc & tar/rsync --exclude filtering for writingText
+// ---------------------------------------------------------------------------
+
+priv fn is_plain_word_unquoted_byte(c: u8) -> bool {
+    is_word_char(c) || c == '.' || c == '/' || c == '~' || c == '@' || c == '%' || c == '+' || c == ',' || c == '=' || c == ':' || c == '-'
+}
+
+priv fn consume_plain_word(bytes: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len()
+    if start >= n { return .None }
+    let c = bytes[start]
+    if c == '\'' {
+        let i = start + 1u64
+        while i < n && bytes[i] != '\'' && bytes[i] != '\n' { i = i + 1u64 }
+        if i < n && bytes[i] == '\'' { return .Some(i + 1u64) }
+        return .None
+    }
+    if c == '"' {
+        let i = start + 1u64
+        while i < n {
+            let b = bytes[i]
+            if b == '"' { return .Some(i + 1u64) }
+            if b == '$' || b == '\\' || b == '\n' || b == '`' { return .None }
+            i = i + 1u64
+        }
+        return .None
+    }
+    let i = start
+    while i < n && is_plain_word_unquoted_byte(bytes[i]) { i = i + 1u64 }
+    if i > start { .Some(i) } else { .None }
+}
+
+priv fn skip_hspace(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') { i = i + 1u64 }
+    i
+}
+
+priv struct HeredocHeader {
+    dash: bool,
+    quoted: bool,
+    delimiter: str,
+}
+
+/// Parses ^[ \t]*(?:(?:mkdir(?:[ \t]+-p)?|cd)[ \t]+PLAIN[ \t]*&&[ \t]*)*(?:cat|tee)(?:[ \t]+PLAIN|[ \t]*>>?[ \t]*PLAIN)*[ \t]*<<(-?)[ \t]*(['"]?)([A-Za-z_]\w*)\2(?:[ \t]*>>?[ \t]*PLAIN)*[ \t]*$
+priv fn parse_heredoc_header(line: str) -> Option<HeredocHeader> {
+    let bytes: [u8] = line
+    let n = bytes.len()
+    if n > MAX_HEREDOC_LINE { return .None }
+    let i = skip_hspace(bytes, 0u64)
+    // Optional repeated (mkdir [-p] | cd) PLAIN &&
+    while i < n {
+        let save = i
+        let rest = std.text.from_utf8_lossy(bytes[i..n])
+        let matched_cmd = false
+        if rest.starts_with("mkdir") && (i + 5u64 < n && (bytes[i + 5u64] == ' ' || bytes[i + 5u64] == '\t')) {
+            i = skip_hspace(bytes, i + 5u64)
+            if i + 2u64 < n && bytes[i] == '-' && bytes[i + 1u64] == 'p' && (bytes[i + 2u64] == ' ' || bytes[i + 2u64] == '\t') {
+                i = skip_hspace(bytes, i + 2u64)
+            }
+            matched_cmd = true
+        } else if rest.starts_with("cd") && (i + 2u64 < n && (bytes[i + 2u64] == ' ' || bytes[i + 2u64] == '\t')) {
+            i = skip_hspace(bytes, i + 2u64)
+            matched_cmd = true
+        }
+        if !matched_cmd {
+            i = save
+            break ()
+        }
+        let .Some(w_end) = consume_plain_word(bytes, i) else {
+            i = save
+            break ()
+        }
+        i = skip_hspace(bytes, w_end)
+        if i + 1u64 < n && bytes[i] == '&' && bytes[i + 1u64] == '&' {
+            i = skip_hspace(bytes, i + 2u64)
+        } else {
+            i = save
+            break ()
+        }
+    }
+    // Must match cat or tee
+    if i + 3u64 > n { return .None }
+    let cmd3 = std.text.from_utf8_lossy(bytes[i..(i + 3u64)])
+    if cmd3 != "cat" && cmd3 != "tee" { return .None }
+    i = i + 3u64
+    // Repeated [ \t]+PLAIN or [ \t]*>>?[ \t]*PLAIN
+    while i < n {
+        let save = i
+        let sp = skip_hspace(bytes, i)
+        if sp < n && bytes[sp] == '>' {
+            let p = sp + 1u64
+            if p < n && bytes[p] == '>' { p = p + 1u64 }
+            p = skip_hspace(bytes, p)
+            if consume_plain_word(bytes, p) is .Some(w_end) {
+                i = w_end
+                continue
+            }
+            i = save
+            break ()
+        } else if sp > i {
+            if consume_plain_word(bytes, sp) is .Some(w_end) {
+                i = w_end
+                continue
+            }
+            i = save
+            break ()
+        } else {
+            break ()
+        }
+    }
+    i = skip_hspace(bytes, i)
+    if i + 1u64 >= n || bytes[i] != '<' || bytes[i + 1u64] != '<' { return .None }
+    i = i + 2u64
+    let dash = false
+    if i < n && bytes[i] == '-' {
+        dash = true
+        i = i + 1u64
+    }
+    i = skip_hspace(bytes, i)
+    let q: u8 = 0u8
+    if i < n && (bytes[i] == '\'' || bytes[i] == '"') {
+        q = bytes[i]
+        i = i + 1u64
+    }
+    if i >= n || !(is_ascii_alpha_u8(bytes[i]) || bytes[i] == '_') { return .None }
+    let d_start = i
+    while i < n && is_word_char(bytes[i]) { i = i + 1u64 }
+    let delimiter = std.text.from_utf8_lossy(bytes[d_start..i])
+    if q != 0u8 {
+        if i >= n || bytes[i] != q { return .None }
+        i = i + 1u64
+    }
+    // Optional trailing redirects
+    while i < n {
+        let sp = skip_hspace(bytes, i)
+        if sp < n && bytes[sp] == '>' {
+            let p = sp + 1u64
+            if p < n && bytes[p] == '>' { p = p + 1u64 }
+            p = skip_hspace(bytes, p)
+            let .Some(w_end) = consume_plain_word(bytes, p) else { return .None }
+            i = w_end
+        } else {
+            break ()
+        }
+    }
+    i = skip_hspace(bytes, i)
+    if i != n { return .None }
+    .Some(HeredocHeader { dash, quoted: q != 0u8, delimiter })
+}
+
+priv fn trim_leading_tabs(s: str) -> str {
+    let bytes: [u8] = s
+    let i = 0u64
+    while i < bytes.len() && bytes[i] == '\t' { i = i + 1u64 }
+    std.text.from_utf8_lossy(bytes[i..bytes.len()])
+}
+
+priv fn has_unquoted_heredoc_expand(body: str) -> bool {
+    let bytes: [u8] = body
+    for c in bytes {
+        if c == '$' || c == '`' || c == '\\' { return true }
+    }
+    false
+}
+
+priv fn without_file_heredocs(command: str) -> str {
+    let lines = command.split("\n")
+    let headers: Vec<str> = []
+    let i = 0u64
+    let n = lines.len()
+    while i < n {
+        let line = lines[i]
+        let .Some(hdr) = parse_heredoc_header(line) else { break () }
+        let end = i + 1u64
+        let closed = false
+        while end < n {
+            let body = lines[end]
+            let check_line = if hdr.dash { trim_leading_tabs(body) } else { body.clone() }
+            if check_line == hdr.delimiter {
+                closed = true
+                break ()
+            }
+            if !hdr.quoted && has_unquoted_heredoc_expand(body) {
+                return command.clone()
+            }
+            end = end + 1u64
+        }
+        if !closed { return command.clone() }
+        headers.push(line.clone())
+        i = end + 1u64
+    }
+    if headers.is_empty() { return command.clone() }
+    let rest_parts: Vec<str> = []
+    for k in i..n { rest_parts.push(lines[k].clone()) }
+    let rest = std.text.join(rest_parts, "\n")
+    if !changes_no_file(rest) { return command.clone() }
+    headers.push(rest)
+    std.text.join(headers, "\n")
+}
+
+priv fn strip_tar_rsync_excludes(args: str) -> str {
+    // /(?<=[ \t])--exclude(?:-dir)?(?:=|[ \t]+)(?:'[^'\n]*'|"[^"$`\\\n]*"|[^\s'"$`\\]+)/g
+    let bytes: [u8] = args
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let can_match = i > 0u64 && (bytes[i - 1u64] == ' ' || bytes[i - 1u64] == '\t')
+        if can_match && i + 9u64 <= n {
+            let rest = std.text.from_utf8_lossy(bytes[i..n])
+            let opt_len = 0u64
+            if rest.starts_with("--exclude-dir") { opt_len = 13u64 }
+            else if rest.starts_with("--exclude") { opt_len = 9u64 }
+            if opt_len > 0u64 {
+                let p = i + opt_len
+                let sep_ok = false
+                if p < n && bytes[p] == '=' {
+                    p = p + 1u64
+                    sep_ok = true
+                } else if p < n && (bytes[p] == ' ' || bytes[p] == '\t') {
+                    while p < n && (bytes[p] == ' ' || bytes[p] == '\t') { p = p + 1u64 }
+                    sep_ok = true
+                }
+                if sep_ok && p < n {
+                    let val_end: Option<u64> = .None
+                    if bytes[p] == '\'' {
+                        let k = p + 1u64
+                        while k < n && bytes[k] != '\'' && bytes[k] != '\n' { k = k + 1u64 }
+                        if k < n && bytes[k] == '\'' { val_end = .Some(k + 1u64) }
+                    } else if bytes[p] == '"' {
+                        let k = p + 1u64
+                        let ok = true
+                        while k < n && bytes[k] != '"' {
+                            let c = bytes[k]
+                            if c == '$' || c == '`' || c == '\\' || c == '\n' {
+                                ok = false
+                                break ()
+                            }
+                            k = k + 1u64
+                        }
+                        if ok && k < n && bytes[k] == '"' { val_end = .Some(k + 1u64) }
+                    } else {
+                        let k = p
+                        while k < n {
+                            let c = bytes[k]
+                            if js_ws_len_at(bytes, k) > 0u64 || c == '\'' || c == '"' || c == '$' || c == '`' || c == '\\' {
+                                break ()
+                            }
+                            k = k + 1u64
+                        }
+                        if k > p { val_end = .Some(k) }
+                    }
+                    if val_end is .Some(end_idx) {
+                        i = end_idx
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(bytes[i])
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn writing_text(command: str) -> str {
+    let base = without_file_heredocs(command)
+    let bytes: [u8] = base
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let at_stmt_start = i == 0u64 || bytes[i - 1u64] == ';' || bytes[i - 1u64] == '&' || bytes[i - 1u64] == '|' || bytes[i - 1u64] == '\n'
+        if at_stmt_start {
+            let p = skip_hspace(bytes, i)
+            let rest = std.text.from_utf8_lossy(bytes[p..n])
+            let cmd_len = 0u64
+            if rest.starts_with("tar") && p + 3u64 < n && (bytes[p + 3u64] == ' ' || bytes[p + 3u64] == '\t') {
+                cmd_len = 3u64
+            } else if rest.starts_with("rsync") && p + 5u64 < n && (bytes[p + 5u64] == ' ' || bytes[p + 5u64] == '\t') {
+                cmd_len = 5u64
+            }
+            if cmd_len > 0u64 {
+                let head_end = p + cmd_len
+                let args_end = head_end
+                while args_end < n {
+                    let c = bytes[args_end]
+                    if c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == '\n' { break () }
+                    args_end = args_end + 1u64
+                }
+                out.push_bytes(bytes[i..head_end])
+                let args_str = std.text.from_utf8_lossy(bytes[head_end..args_end])
+                out.push_str(strip_tar_rsync_excludes(args_str))
+                i = args_end
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Segments, reachable, git content checks, hard deny, secrets
+// ---------------------------------------------------------------------------
+
+priv struct SegScanResult {
+    segments: Vec<str>,
+    uncertain: bool,
+}
+
+priv fn is_seg_sep(cp: u32) -> bool {
+    cp == cu(';') || cp == cu('&') || cp == cu('|')
+        || cp == cu('\n') || cp == cu('\r') || cp == cu('`')
+        || cp == cu('(') || cp == cu(')')
+}
+
+priv fn is_seg_unquoted_escapable(cp: u32) -> bool {
+    cp == cu(';') || cp == cu('&') || cp == cu('|')
+        || cp == cu('<') || cp == cu('>') || cp == cu('"')
+        || cp == cu('\'') || cp == cu('\\') || cp == cu('`')
+        || cp == cu('$') || cp == cu('(') || cp == cu(')')
+}
+
+priv fn split_segments_scan(command: str) -> SegScanResult {
+    let chars = str_to_scalars(command)
+    let n = chars.len()
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let q: u32 = 0u32
+    let uncertain = false
+    let i = 0u64
+    while i < n {
+        let c = chars[i]
+        if q == cu('\'') {
+            push_scalar_vec(mut cur, c)
+            if c == cu('\'') { q = 0u32 }
+            i = i + 1u64
+            continue
+        }
+        if q == cu('"') {
+            if c == cu('\\') && dq_escape(chars, i) {
+                push_scalar_vec(mut cur, c)
+                if i + 1u64 < n {
+                    i = i + 1u64
+                    push_scalar_vec(mut cur, chars[i])
+                }
+            } else if c == cu('"') {
+                push_scalar_vec(mut cur, c)
+                q = 0u32
+            } else if c == cu('`') || (c == cu('$') && i + 1u64 < n && chars[i + 1u64] == cu('(')) {
+                uncertain = true
+                let t = (std.text.from_utf8_lossy(cur.view_of())).trim()
+                if !t.is_empty() { out.push(t) }
+                cur.clear()
+                q = 0u32
+                if c == cu('$') { i = i + 1u64 }
+            } else {
+                push_scalar_vec(mut cur, c)
+            }
+            i = i + 1u64
+            continue
+        }
+        if c == cu('\'') || c == cu('"') {
+            q = c
+            push_scalar_vec(mut cur, c)
+        } else if c == cu('\\') && i + 1u64 < n && is_seg_unquoted_escapable(chars[i + 1u64]) {
+            push_scalar_vec(mut cur, c)
+            i = i + 1u64
+            push_scalar_vec(mut cur, chars[i])
+        } else if c == cu('$') && i + 1u64 < n && chars[i + 1u64] == cu('(') {
+            let t = (std.text.from_utf8_lossy(cur.view_of())).trim()
+            if !t.is_empty() { out.push(t) }
+            cur.clear()
+            i = i + 1u64
+        } else if is_seg_sep(c) {
+            let t = (std.text.from_utf8_lossy(cur.view_of())).trim()
+            if !t.is_empty() { out.push(t) }
+            cur.clear()
+        } else {
+            push_scalar_vec(mut cur, c)
+        }
+        i = i + 1u64
+    }
+    if q != 0u32 { uncertain = true }
+    let t = (std.text.from_utf8_lossy(cur.view_of())).trim()
+    if !t.is_empty() { out.push(t) }
+    SegScanResult { segments: out, uncertain }
+}
+
+priv fn push_unique_str(mut out: Vec<str>, s: str) {
+    for x in out {
+        if x == s { return }
+    }
+    out.push(s.clone())
+}
+
+pub fn split_segments(command: str) -> Vec<str> {
+    let res = split_segments_scan(command)
+    if !res.uncertain { return res.segments }
+    let out: Vec<str> = []
+    for s in res.segments { push_unique_str(mut out, s) }
+    // naive split on [;&|\n\r`()] | $(
+    let bytes: [u8] = command
+    let n = bytes.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let c = bytes[i]
+        let sep_len = 0u64
+        if c == '$' && i + 1u64 < n && bytes[i + 1u64] == '(' { sep_len = 2u64 }
+        else if c == ';' || c == '&' || c == '|' || c == '\n' || c == '\r' || c == '`' || c == '(' || c == ')' { sep_len = 1u64 }
+        if sep_len > 0u64 {
+            let part = (std.text.from_utf8_lossy(bytes[start..i])).trim()
+            if !part.is_empty() { push_unique_str(mut out, part) }
+            i = i + sep_len
+            start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    let tail = (std.text.from_utf8_lossy(bytes[start..n])).trim()
+    if !tail.is_empty() { push_unique_str(mut out, tail) }
+    out
+}
+
+priv fn is_shell_name(name: str) -> bool {
+    match name {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash" | "mksh"
+        | "cmd" | "powershell" | "pwsh" => true,
+        _ => false,
+    }
+}
+
+priv fn is_find_exec(arg: str) -> bool {
+    arg == "-exec" || arg == "-execdir" || arg == "-ok" || arg == "-okdir"
+}
+
+priv fn is_find_narrowing(arg: str) -> bool {
+    match arg {
+        "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-regex" | "-iregex"
+        | "-newer" | "-mtime" | "-mmin" | "-atime" | "-amin" | "-ctime" | "-cmin"
+        | "-size" | "-empty" | "-user" | "-group" | "-perm" | "-lname" => true,
+        _ => false,
+    }
+}
+
+priv fn find_starts(args: [str]) -> Vec<str> {
+    let i = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        let ab: [u8] = a
+        if ab.len() >= 2u64 && ab[0] == '-' && (ab[1] == 'H' || ab[1] == 'L' || ab[1] == 'P' || ab[1] == 'O') {
+            i = i + 1u64
+        } else if a == "-D" {
+            i = i + 2u64
+        } else {
+            break ()
+        }
+    }
+    let starts: Vec<str> = []
+    while i < n {
+        let a = args[i]
+        let ab: [u8] = a
+        if ab.len() > 0u64 && (ab[0] == '-' || ab[0] == '(' || ab[0] == '!' || ab[0] == ',') {
+            break ()
+        }
+        starts.push(a.clone())
+        i = i + 1u64
+    }
+    starts
+}
+
+priv fn find_commands(args: [str]) -> Vec<Vec<str>> {
+    let narrowed = false
+    for a in args {
+        if is_find_narrowing(a) {
+            narrowed = true
+            break ()
+        }
+    }
+    let starts = find_starts(args)
+    let out: Vec<Vec<str>> = []
+    let n = args.len()
+    let i = 0u64
+    while i < n {
+        if !is_find_exec(args[i]) {
+            i = i + 1u64
+            continue
+        }
+        let end = i + 1u64
+        while end < n && args[end] != ";" && args[end] != "+" {
+            end = end + 1u64
+        }
+        let argv: Vec<str> = []
+        let has_braces = false
+        for k in (i + 1u64)..end {
+            let arg = args[k]
+            if arg == "{}" { has_braces = true }
+            argv.push(arg.clone())
+        }
+        out.push(argv.clone())
+        if !narrowed && has_braces {
+            let expanded: Vec<str> = []
+            for a in argv {
+                if a != "{}" { expanded.push(a.clone()) }
+            }
+            for st in starts { expanded.push(st.clone()) }
+            out.push(expanded)
+        }
+        i = end + 1u64
+    }
+    out
+}
+
+priv fn split_ws_nonempty(s: str) -> Vec<str> {
+    let chars = str_to_scalars(s)
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for c in chars {
+        if is_js_whitespace(c) {
+            if !cur.is_empty() {
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+        } else {
+            push_scalar_vec(mut cur, c)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    out
+}
+
+priv fn is_shell_cmd_flag(a: str) -> bool {
+    let lower = std.text.ascii_lower_str(a)
+    if lower == "/c" || lower == "/k" || lower == "-command" { return true }
+    let bytes: [u8] = lower
+    if bytes.len() < 2u64 || bytes[0] != '-' { return false }
+    for i in 1..(bytes.len() - 1u64) {
+        if !is_ascii_alpha_u8(bytes[i]) { return false }
+    }
+    bytes[bytes.len() - 1u64] == 'c'
+}
+
+priv struct Reachable {
+    texts: Vec<str>,
+    argvs: Vec<Vec<str>>,
+}
+
+priv fn reach_add_text(mut texts: Vec<str>, mut argvs: Vec<Vec<str>>, text: str, depth: u64) {
+    if depth > MAX_NESTING { return }
+    for t in texts {
+        if t == text { return }
+    }
+    texts.push(text.clone())
+    for segment in split_segments(text) {
+        let raw = tokenize(segment) ?? split_ws_nonempty(segment)
+        reach_add_argv(mut texts, mut argvs, raw, depth)
+    }
+}
+
+priv fn reach_add_argv(mut texts: Vec<str>, mut argvs: Vec<Vec<str>>, raw: [str], depth: u64) {
+    let unwrapped = unwrap_command(raw)
+    for payload in unwrapped.payloads {
+        reach_add_text(mut texts, mut argvs, payload, depth + 1u64)
+    }
+    if unwrapped.words.is_empty() { return }
+    argvs.push(unwrapped.words.clone())
+    let has_xargs = false
+    for w in unwrapped.wrappers {
+        if w == "xargs" {
+            has_xargs = true
+            break ()
+        }
+    }
+    if has_xargs {
+        let with_braces = unwrapped.words.clone()
+        with_braces.push("{}")
+        argvs.push(with_braces)
+    }
+    let name = command_base(unwrapped.words[0])
+    let args: Vec<str> = []
+    for k in 1..unwrapped.words.len() { args.push(unwrapped.words[k].clone()) }
+    if name == "eval" {
+        reach_add_text(mut texts, mut argvs, std.text.join(args, " "), depth + 1u64)
+    } else if is_shell_name(name) {
+        let flag_idx: Option<u64> = .None
+        for idx in 0..args.len() {
+            if is_shell_cmd_flag(args[idx]) {
+                flag_idx = .Some(idx)
+                break ()
+            }
+        }
+        if flag_idx is .Some(fi) {
+            let rest: Vec<str> = []
+            for k in (fi + 1u64)..args.len() { rest.push(args[k].clone()) }
+            reach_add_text(mut texts, mut argvs, std.text.join(rest, " "), depth + 1u64)
+            for inner in rest {
+                reach_add_text(mut texts, mut argvs, inner, depth + 1u64)
+            }
+        }
+        let here_idx: Option<u64> = .None
+        for idx in 0..args.len() {
+            if args[idx].starts_with("<<<") {
+                here_idx = .Some(idx)
+                break ()
+            }
+        }
+        if here_idx is .Some(hi) {
+            let hb: [u8] = args[hi]
+            let first_part = std.text.from_utf8_lossy(hb[3u64..hb.len()])
+            let rest: Vec<str> = [first_part]
+            for k in (hi + 1u64)..args.len() { rest.push(args[k].clone()) }
+            reach_add_text(mut texts, mut argvs, std.text.join(rest, " "), depth + 1u64)
+        }
+    } else if name == "find" && depth < MAX_NESTING {
+        for argv in find_commands(args) {
+            reach_add_argv(mut texts, mut argvs, argv, depth + 1u64)
+        }
+    }
+}
+
+priv fn reachable(command: str) -> Reachable {
+    let texts: Vec<str> = []
+    let argvs: Vec<Vec<str>> = []
+    reach_add_text(mut texts, mut argvs, command, 0u64)
+    Reachable { texts, argvs }
+}
+
+priv fn is_git_global_valued(opt: str) -> bool {
+    match opt {
+        "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+        | "--super-prefix" | "--config-env" | "--attr-source" => true,
+        _ => false,
+    }
+}
+
+priv fn is_git_printer_sub(sub: str) -> bool {
+    match sub {
+        "grep" | "blame" | "annotate" | "cat-file" | "format-patch" | "diff-tree"
+        | "diff-index" | "diff-files" | "difftool" | "range-diff" | "whatchanged"
+        | "fast-export" | "archive" | "checkout-index" => true,
+        _ => false,
+    }
+}
+
+priv fn is_git_asked_sub(sub: str) -> bool {
+    match sub {
+        "add" | "checkout" | "restore" | "reset" | "commit" | "stash" | "reflog" => true,
+        _ => false,
+    }
+}
+
+priv fn is_patch_asked(a: str) -> bool {
+    if a == "--patch" || a.starts_with("--unified") { return true }
+    let bytes: [u8] = a
+    if bytes.len() < 2u64 || bytes[0] != '-' { return false }
+    if bytes[1] == 'U' {
+        for i in 2..bytes.len() {
+            if !is_ascii_digit(bytes[i]) { return false }
+        }
+        return true
+    }
+    let has_p = false
+    for i in 1..bytes.len() {
+        let c = bytes[i]
+        if c == 'p' { has_p = true }
+        else if c < 'a' || c > 'z' { return false }
+    }
+    has_p
+}
+
+priv struct GitParts {
+    sub: str,
+    args: Vec<str>,
+    folders: Vec<str>,
+    aliased: bool,
+}
+
+priv fn git_parts(argv: [str]) -> GitParts {
+    let folders: Vec<str> = []
+    let aliased = false
+    let i = 1u64
+    let n = argv.len()
+    while i < n && argv[i].starts_with("-") {
+        let opt = argv[i]
+        if opt == "-C" {
+            let f = if i + 1u64 < n { argv[i + 1u64].clone() } else { "" }
+            folders.push(f)
+        }
+        if opt == "-c" && i + 1u64 < n {
+            let lower = std.text.ascii_lower_str(argv[i + 1u64])
+            if lower.starts_with("alias.") { aliased = true }
+        }
+        i = i + (if is_git_global_valued(opt) { 2u64 } else { 1u64 })
+    }
+    let raw_sub = if i < n { argv[i] } else { "" }
+    let sb: [u8] = raw_sub
+    let sub_end = sb.len()
+    for k in 0..sb.len() {
+        if sb[k] == '<' || sb[k] == '>' {
+            sub_end = k
+            break ()
+        }
+    }
+    let sub = std.text.from_utf8_lossy(sb[0u64..sub_end])
+    let args: Vec<str> = []
+    if i + 1u64 < n {
+        for k in (i + 1u64)..n { args.push(argv[k].clone()) }
+    }
+    GitParts { sub, args, folders, aliased }
+}
+
+priv fn is_git_status_asks(a: str) -> bool {
+    if a.starts_with("--verbose") { return true }
+    let bytes: [u8] = a
+    if bytes.len() < 2u64 || bytes[0] != '-' { return false }
+    for i in 1..bytes.len() {
+        let c = bytes[i]
+        if c == 'v' { return true }
+        if c < 'a' || c > 'z' { return false }
+    }
+    false
+}
+
+priv fn is_git_log_asks(a: str) -> bool {
+    if a.starts_with("--patch") || a.starts_with("--unified") || a.starts_with("--cc")
+        || a.starts_with("--diff-merges") || a.starts_with("--word-diff")
+        || a.starts_with("--color-words") || a.starts_with("--binary")
+        || a.starts_with("--remerge-diff")
+    {
+        return true
+    }
+    let bytes: [u8] = a
+    if bytes.len() >= 2u64 && bytes[0] == '-' && bytes[1] != '-' {
+        let c = bytes[1]
+        return c == 'p' || c == 'u' || c == 'c' || c == 'm' || c == 'L' || c == 'U'
+    }
+    false
+}
+
+priv fn git_argv_may_print(argv: [str]) -> bool {
+    let parts = git_parts(argv)
+    if parts.aliased || is_git_printer_sub(parts.sub) { return true }
+    if is_git_asked_sub(parts.sub) {
+        for a in parts.args {
+            if is_patch_asked(a) { return true }
+        }
+        return false
+    }
+    if parts.sub != "diff" && parts.sub != "show" && parts.sub != "log" && parts.sub != "status" {
+        return false
+    }
+    if read_git(parts.sub, parts.args) is .Some(r) {
+        return r.prints_content
+    }
+    if parts.sub == "diff" || parts.sub == "show" { return true }
+    for a in parts.args {
+        if parts.sub == "status" {
+            if is_git_status_asks(a) { return true }
+        } else if is_git_log_asks(a) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn may_print_git_content(command: str) -> bool {
+    let r = reachable(join_lines(command))
+    for argv in r.argvs {
+        if argv.len() > 0u64 && command_base(argv[0]) == "git" && git_argv_may_print(argv) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn redirects_git(command: str) -> bool {
+    if command.contains("--git-dir") || command.contains("--work-tree") { return true }
+    if std.text.ascii_lower_str(command).contains("core.worktree") { return true }
+    // Check \bGIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_\w+|CONFIG\w*)=
+    let bytes: [u8] = command
+    let n = bytes.len()
+    for i in 0..n {
+        if bytes[i] == 'G' && (i == 0u64 || !is_word_char(bytes[i - 1u64])) {
+            let rest = std.text.from_utf8_lossy(bytes[i..n])
+            if rest.starts_with("GIT_") {
+                let p = i + 4u64
+                while p < n && is_word_char(bytes[p]) { p = p + 1u64 }
+                if p < n && bytes[p] == '=' {
+                    let var = std.text.from_utf8_lossy(bytes[(i + 4u64)..p])
+                    if var == "DIR" || var == "WORK_TREE" || var == "INDEX_FILE" || var == "COMMON_DIR"
+                        || var == "NAMESPACE" || var == "OBJECT_DIRECTORY"
+                        || (var.starts_with("ALTERNATE_") && var.len() > 10u64)
+                        || var.starts_with("CONFIG")
+                    {
+                        return true
+                    }
+                }
+            }
+        }
+        // Check \benv\b[^;&|\n]*\s(?:-C|--chdir)
+        if bytes[i] == 'e' && (i == 0u64 || !is_word_char(bytes[i - 1u64])) && i + 3u64 <= n {
+            if bytes[i + 1u64] == 'n' && bytes[i + 2u64] == 'v' && (i + 3u64 == n || !is_word_char(bytes[i + 3u64])) {
+                let p = i + 3u64
+                while p < n {
+                    let c = bytes[p]
+                    if c == ';' || c == '&' || c == '|' || c == '\n' { break () }
+                    let ws = js_ws_len_at(bytes, p)
+                    if ws > 0u64 {
+                        let tail = std.text.from_utf8_lossy(bytes[(p + ws)..n])
+                        if tail.starts_with("-C") || tail.starts_with("--chdir") { return true }
+                        p = p + ws
+                        continue
+                    }
+                    p = p + 1u64
+                }
+            }
+        }
+    }
+    false
+}
+
+pub struct FolderMove {
+    pub cd: bool,
+    pub to: Option<Vec<str>>,
+}
+
+priv fn has_move_unknown_char(t: str) -> bool {
+    let bytes: [u8] = t
+    for c in bytes {
+        if c == '$' || c == '`' || c == '~' || c == '*' || c == '?' || c == '[' || c == '{' || c == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn folder_moves(command: str) -> Vec<FolderMove> {
+    let moves: Vec<FolderMove> = []
+    let r = reachable(join_lines(command))
+    for argv in r.argvs {
+        if argv.is_empty() { continue }
+        let name = command_base(argv[0])
+        let cd = name == "cd" || name == "pushd"
+        let to: Vec<str> = []
+        if cd {
+            let found = ""
+            for k in 1..argv.len() {
+                let a = argv[k]
+                let ab: [u8] = a
+                if !(ab.len() >= 2u64 && ab[0] == '-') {
+                    found = a.clone()
+                    break ()
+                }
+            }
+            to.push(found)
+        } else if name == "git" {
+            for f in git_parts(argv).folders {
+                to.push(f.clone())
+            }
+        }
+        if to.is_empty() { continue }
+        let unknown = false
+        for t in to {
+            if t.is_empty() || t == "-" || has_move_unknown_char(t) {
+                unknown = true
+                break ()
+            }
+        }
+        moves.push(FolderMove { cd, to: if unknown { .None } else { .Some(to) } })
+    }
+    moves
+}
+
+priv fn unescape_backslashes(w: str) -> str {
+    let bytes: [u8] = w
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        if bytes[i] == '\\' && i + 1u64 < n && bytes[i + 1u64] != '\n' && bytes[i + 1u64] != '\r' {
+            out.push_byte(bytes[i + 1u64])
+            i = i + 2u64
+        } else {
+            out.push_byte(bytes[i])
+            i = i + 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn command_words(command: str) -> Vec<str> {
+    let joined = join_lines(command)
+    let out: Vec<str> = []
+    // split on /[\s;&|<>()'"`=]+/
+    let chars = str_to_scalars(joined)
+    let cur = std.bytes.Bytes.new()
+    let in_sep = false
+    for c in chars {
+        let is_sep = is_js_whitespace(c)
+            || c == cu(';') || c == cu('&') || c == cu('|')
+            || c == cu('<') || c == cu('>') || c == cu('(')
+            || c == cu(')') || c == cu('\'') || c == cu('"')
+            || c == cu('`') || c == cu('=')
+        if is_sep {
+            if !in_sep {
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+                in_sep = true
+            }
+        } else {
+            push_scalar_vec(mut cur, c)
+            in_sep = false
+        }
+    }
+    out.push(std.text.from_utf8_lossy(cur.view_of()))
+    if tokenize(joined) is .Some(toks) {
+        for t in move toks { out.push(t) }
+    }
+    out
+}
+
+pub fn file_words(command: str) -> Vec<str> {
+    let joined = join_lines(command)
+    let raw: Vec<str> = []
+    for w in move command_words(command) { raw.push(w) }
+    for argv in reachable(joined).argvs {
+        for w in argv { raw.push(w.clone()) }
+    }
+    if listed_operands(command) is .Some(ops) {
+        for w in move ops { raw.push(w) }
+    }
+    let out: Vec<str> = []
+    for w in raw {
+        out.push(w.clone())
+        if str_has_byte(w, '\\') {
+            out.push(unescape_backslashes(w))
+        }
+    }
+    out
+}
+
+pub fn command_variants(command: str) -> Vec<str> {
+    let r = reachable(command)
+    let out: Vec<str> = []
+    push_unique_str(mut out, command.trim())
+    for text in r.texts {
+        push_unique_str(mut out, text.trim())
+        for seg in split_segments(text) {
+            push_unique_str(mut out, seg)
+        }
+    }
+    for argv in r.argvs {
+        push_unique_str(mut out, std.text.join(argv, " "))
+    }
+    out
+}
+
+pub fn runs_git(command: str) -> bool {
+    let r = reachable(command)
+    for argv in r.argvs {
+        if argv.len() > 0u64 && command_base(argv[0]) == "git" { return true }
+    }
+    false
+}
+
+priv fn strip_quotes_and_bslash_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for c in bytes {
+        if c != '"' && c != '\'' && c != '\\' {
+            out.push_byte(c)
+        }
+    }
+    std.text.lower(out.into_str_lossy())
+}
+
+priv fn has_word_token(flat: str, word: str) -> bool {
+    let bytes: [u8] = flat
+    let n = bytes.len()
+    let wlen = word.len()
+    for i in 0..n {
+        if i + wlen <= n && flat.matches_at(i, word) {
+            let before_ok = i == 0u64 || !is_word_char(bytes[i - 1u64])
+            let after_ok = i + wlen == n || !is_word_char(bytes[i + wlen])
+            if before_ok && after_ok { return true }
+        }
+    }
+    false
+}
+
+/// /\bestop(?:\s+-\S+(?:\s+[^\s;&|<>-]\S*)?)*\s+resume\b/
+priv fn matches_estop_resume(flat: str) -> bool {
+    let chars = str_to_scalars(flat)
+    let n = chars.len()
+    for i in 0..n {
+        let before_ok = i == 0u64 || !(chars[i - 1u64] < 128u32 && is_word_char(chars[i - 1u64].to_u8()))
+        if !before_ok { continue }
+        if i + 5u64 > n { continue }
+        if chars[i] != cu('e') || chars[i + 1u64] != cu('s')
+            || chars[i + 2u64] != cu('t') || chars[i + 3u64] != cu('o')
+            || chars[i + 4u64] != cu('p')
+        {
+            continue
+        }
+        let after_estop = i + 5u64
+        if after_estop < n && chars[after_estop] < 128u32 && is_word_char(chars[after_estop].to_u8()) {
+            continue
+        }
+        let p = after_estop
+        while p < n {
+            let sp = p
+            while sp < n && is_js_whitespace(chars[sp]) { sp = sp + 1u64 }
+            if sp == p { break () }
+            // Check resume\b
+            if sp + 6u64 <= n
+                && chars[sp] == cu('r') && chars[sp + 1u64] == cu('e')
+                && chars[sp + 2u64] == cu('s') && chars[sp + 3u64] == cu('u')
+                && chars[sp + 4u64] == cu('m') && chars[sp + 5u64] == cu('e')
+            {
+                let end_r = sp + 6u64
+                if end_r == n || !(chars[end_r] < 128u32 && is_word_char(chars[end_r].to_u8())) {
+                    return true
+                }
+            }
+            // Otherwise match -\S+ (?:\s+[^\s;&|<>-]\S*)?
+            if sp >= n || chars[sp] != cu('-') || sp + 1u64 >= n || is_js_whitespace(chars[sp + 1u64]) {
+                break ()
+            }
+            let p2 = sp + 1u64
+            while p2 < n && !is_js_whitespace(chars[p2]) { p2 = p2 + 1u64 }
+            p = p2
+            // Optional value arg
+            let vp = p
+            while vp < n && is_js_whitespace(chars[vp]) { vp = vp + 1u64 }
+            if vp > p && vp < n {
+                let c = chars[vp]
+                let is_val = !is_js_whitespace(c) && c != cu(';') && c != cu('&')
+                    && c != cu('|') && c != cu('<') && c != cu('>') && c != cu('-')
+                if is_val {
+                    // Wait: don't swallow `resume` itself as an option value if `resume` was the next word!
+                    let is_resume = vp + 6u64 <= n
+                        && chars[vp] == cu('r') && chars[vp + 1u64] == cu('e')
+                        && chars[vp + 2u64] == cu('s') && chars[vp + 3u64] == cu('u')
+                        && chars[vp + 4u64] == cu('m') && chars[vp + 5u64] == cu('e')
+                        && (vp + 6u64 == n || !(chars[vp + 6u64] < 128u32 && is_word_char(chars[vp + 6u64].to_u8())))
+                    if !is_resume {
+                        let ve = vp
+                        while ve < n && !is_js_whitespace(chars[ve]) { ve = ve + 1u64 }
+                        p = ve
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// /\bestop\b[^\n;&|]*[$`]/
+priv fn matches_estop_expand(flat: str) -> bool {
+    let bytes: [u8] = flat
+    let n = bytes.len()
+    for i in 0..n {
+        if i + 5u64 <= n && flat.matches_at(i, "estop") {
+            let before_ok = i == 0u64 || !is_word_char(bytes[i - 1u64])
+            let after_ok = i + 5u64 == n || !is_word_char(bytes[i + 5u64])
+            if before_ok && after_ok {
+                for p in (i + 5u64)..n {
+                    let c = bytes[p]
+                    if c == '\n' || c == ';' || c == '&' || c == '|' { break () }
+                    if c == '$' || c == '`' { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn clears_estop(command: str) -> bool {
+    let flat = strip_quotes_and_bslash_lower(join_lines(command))
+    let karsa = flat.contains("karsa") && flat.contains("estop")
+    let lifts = matches_estop_resume(flat) || (karsa && (has_word_token(flat, "resume") || matches_estop_expand(flat)))
+    (lifts || (karsa && flat.contains("estop.json"))) && !changes_no_file(command)
+}
+
+// ---------------------------------------------------------------------------
+// Hard deny
+// ---------------------------------------------------------------------------
+
+priv fn is_drive_root(t: str) -> bool {
+    // /^(?:[a-z]:[\\/]*\*?|\\+\*?)$/i
+    let bytes: [u8] = t
+    let n = bytes.len()
+    if n == 0u64 { return false }
+    if bytes[0] == '\\' {
+        let i = 1u64
+        while i < n && bytes[i] == '\\' { i = i + 1u64 }
+        return i == n || (i + 1u64 == n && bytes[i] == '*')
+    }
+    if n >= 2u64 && is_ascii_alpha_u8(bytes[0]) && bytes[1] == ':' {
+        let i = 2u64
+        while i < n && (bytes[i] == '/' || bytes[i] == '\\') { i = i + 1u64 }
+        return i == n || (i + 1u64 == n && bytes[i] == '*')
+    }
+    false
+}
+
+priv fn is_home_target(t: str) -> bool {
+    // ^(?:~|\$home|\$\{home\}|\$env:userprofile|\$userprofile|\$\{userprofile\}|%userprofile%)(?:[\\/]+\*?)?$
+    let lower = std.text.ascii_lower_str(t)
+    let prefix_len = 0u64
+    if lower.starts_with("~") { prefix_len = 1u64 }
+    else if lower.starts_with(r#"${userprofile}"#) { prefix_len = 14u64 }
+    else if lower.starts_with(r#"$env:userprofile"#) { prefix_len = 16u64 }
+    else if lower.starts_with(r#"$userprofile"#) { prefix_len = 12u64 }
+    else if lower.starts_with("%userprofile%") { prefix_len = 13u64 }
+    else if lower.starts_with(r#"${home}"#) { prefix_len = 7u64 }
+    else if lower.starts_with(r#"$home"#) { prefix_len = 5u64 }
+    if prefix_len == 0u64 { return false }
+    let bytes: [u8] = lower
+    let n = bytes.len()
+    if prefix_len == n { return true }
+    if bytes[prefix_len] != '/' && bytes[prefix_len] != '\\' { return false }
+    let i = prefix_len
+    while i < n && (bytes[i] == '/' || bytes[i] == '\\') { i = i + 1u64 }
+    i == n || (i + 1u64 == n && bytes[i] == '*')
+}
+
+priv fn is_unix_root_target(t: str) -> bool {
+    // /^(?:\/+\*?|\/[a-z]\/*\*?)$/i
+    let bytes: [u8] = t
+    let n = bytes.len()
+    if n < 1u64 || bytes[0] != '/' { return false }
+    if n >= 2u64 && is_ascii_alpha_u8(bytes[1]) && (n == 2u64 || bytes[2] == '/' || bytes[2] == '*') {
+        if n == 2u64 { return true }
+        if bytes[2] == '*' { return n == 3u64 }
+        let i = 2u64
+        while i < n && bytes[i] == '/' { i = i + 1u64 }
+        return i == n || (i + 1u64 == n && bytes[i] == '*')
+    }
+    let i = 0u64
+    while i < n && bytes[i] == '/' { i = i + 1u64 }
+    i == n || (i + 1u64 == n && bytes[i] == '*')
+}
+
+priv fn is_root_target(t: str) -> bool {
+    is_unix_root_target(t) || is_drive_root(t) || is_home_target(t)
+}
+
+priv fn is_short_flag_with(a: str, ch: u8) -> bool {
+    let bytes: [u8] = a
+    if bytes.len() < 2u64 || bytes[0] != '-' { return false }
+    let has_ch = false
+    for i in 1..bytes.len() {
+        if !is_ascii_alpha_u8(bytes[i]) { return false }
+        if bytes[i] == ch { has_ch = true }
+    }
+    has_ch
+}
+
+priv fn is_ps_recurse_flag(a: str) -> bool {
+    // /^-r(e(c(u(r(s(e)?)?)?)?)?)?$/
+    let pat = "-recurse"
+    a.len() >= 2u64 && pat.starts_with(a)
+}
+
+priv fn is_format_drive(a: str) -> bool {
+    // /^[a-z]:[\\/]?$/
+    let bytes: [u8] = a
+    let n = bytes.len()
+    if n < 2u64 || n > 3u64 || !is_ascii_alpha_u8(bytes[0]) || bytes[1] != ':' { return false }
+    n == 2u64 || bytes[2] == '/' || bytes[2] == '\\'
+}
+
+priv fn hard_deny_words(words: [str]) -> Option<str> {
+    if words.is_empty() { return .None }
+    let cmd = command_base(words[0])
+    let args: Vec<str> = []
+    for k in 1..words.len() { args.push(std.text.lower(words[k])) }
+    if cmd == "rm" {
+        let recursive = false
+        let force = false
+        let has_root = false
+        for a in args {
+            if a.starts_with("-") && a != "--" {
+                if a == "--recursive" || is_short_flag_with(a, 'r') { recursive = true }
+                if a == "--force" || is_short_flag_with(a, 'f') { force = true }
+            } else if !a.starts_with("-") {
+                if is_root_target(a) { has_root = true }
+            }
+        }
+        if recursive && force && has_root {
+            return .Some("recursive forced rm of a drive root, /, ~ or the home directory")
+        }
+        return .None
+    }
+    if cmd == "rd" || cmd == "rmdir" || cmd == "del" || cmd == "erase" {
+        let has_s = false
+        let has_drive = false
+        for a in args {
+            if a == "/s" { has_s = true }
+            let ab: [u8] = a
+            let flag_like = ab.len() == 2u64 && ab[0] == '/' && is_ascii_alpha_u8(ab[1])
+            if !flag_like && is_drive_root(a) { has_drive = true }
+        }
+        if has_s && has_drive {
+            return .Some("${cmd} /s on a drive root")
+        }
+        return .None
+    }
+    if cmd == "remove-item" || cmd == "ri" {
+        let recurse = false
+        let has_root = false
+        for a in args {
+            if is_ps_recurse_flag(a) { recurse = true }
+            if !a.starts_with("-") && (is_drive_root(a) || is_home_target(a)) { has_root = true }
+        }
+        if recurse && has_root {
+            return .Some("Remove-Item -Recurse on a drive root or the home directory")
+        }
+        return .None
+    }
+    if cmd == "mkfs" || cmd.starts_with("mkfs.") {
+        return .Some("mkfs (formats a disk)")
+    }
+    if cmd == "dd" {
+        for a in args {
+            if a.starts_with("if=") { return .Some("dd if= (raw disk copy)") }
+            if a.starts_with("of=/dev/sd") || a.starts_with("of=/dev/nvme") {
+                return .Some("dd writing to a disk device")
+            }
+        }
+        return .None
+    }
+    if cmd == "format" {
+        for a in args {
+            if is_format_drive(a) { return .Some("format <drive>:") }
+        }
+        return .None
+    }
+    if cmd == "diskpart" { return .Some("diskpart") }
+    if cmd == "shutdown" || cmd == "reboot" || cmd == "poweroff" || cmd == "halt" {
+        return .Some("${cmd} (stops the machine)")
+    }
+    if cmd == "find" {
+        let has_delete = false
+        let narrowed = false
+        for a in args {
+            if a == "-delete" { has_delete = true }
+            if is_find_narrowing(a) { narrowed = true }
+        }
+        if has_delete && !narrowed {
+            for st in find_starts(args) {
+                if is_root_target(st) {
+                    return .Some("find -delete on a drive root, /, ~ or the home directory")
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn strip_all_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        let v: u32 = c
+        if !is_js_whitespace(v) { push_scalar_vec(mut out, v) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn redirects_to_disk_device(text: str) -> bool {
+    // />\s*\/dev\/(sd|nvme)/i
+    let lower = std.text.ascii_lower_str(text)
+    let chars = str_to_scalars(lower)
+    let n = chars.len()
+    for i in 0..n {
+        if chars[i] == cu('>') {
+            let p = i + 1u64
+            while p < n && is_js_whitespace(chars[p]) { p = p + 1u64 }
+            let rest_bytes = std.bytes.Bytes.new()
+            let lim = if p + 10u64 < n { p + 10u64 } else { n }
+            for k in p..lim { push_scalar_vec(mut rest_bytes, chars[k]) }
+            let rest = rest_bytes.into_str_lossy()
+            if rest.starts_with("/dev/sd") || rest.starts_with("/dev/nvme") { return true }
+        }
+    }
+    false
+}
+
+pub fn hard_deny(command: str) -> Option<str> {
+    let r = reachable(command)
+    for text in r.texts {
+        if strip_all_ws(text).contains(":(){:|:&};:") {
+            return .Some("fork bomb")
+        }
+        if redirects_to_disk_device(text) {
+            return .Some("redirection to a disk device")
+        }
+    }
+    for argv in r.argvs {
+        if hard_deny_words(argv) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Secret path mentions
+// ---------------------------------------------------------------------------
+
+priv fn glob_reaches_secret(word: str) -> bool {
+    let parts = word.split("/")
+    let base = if parts.len() > 0u64 { parts[parts.len() - 1u64] } else { "" }
+    let bb: [u8] = base
+    if bb.len() < 3u64 { return false }
+    let is_meta = fn_is_glob_meta(bb[0]) || fn_is_glob_meta(bb[1])
+    if is_meta { return false }
+    let has_meta = false
+    for idx in 2..bb.len() {
+        if fn_is_glob_meta(bb[idx]) {
+            has_meta = true
+            break ()
+        }
+    }
+    if !has_meta { return false }
+    let norm_pat = base.replace("\\", "/")
+    // Uses POSIX glob matcher (no braces needed, only *, ?, [...])
+    let secrets = [".env", ".env.local", ".envrc", ".npmrc", ".netrc", ".pgpass", ".git-credentials", "id_rsa", "id_ed25519"]
+    // Build pattern where `*+` collapses and only literal + * + ? + [...] work
+    let p_chars = str_to_scalars(norm_pat)
+    for sec in secrets {
+        if match_secret_glob(p_chars, str_to_scalars(sec)) { return true }
+    }
+    false
+}
+
+priv fn fn_is_glob_meta(c: u8) -> bool {
+    c == '*' || c == '?' || c == '[' || c == ']'
+}
+
+priv fn match_secret_glob(pat: [u32], txt: [u32]) -> bool {
+    // '*' matches any char (including '/'), '?' matches 1 char, '[...]' matches char class (if closed)
+    let plen = pat.len()
+    let tlen = txt.len()
+    let rec_match = match_secret_glob_at(pat, 0u64, plen, txt, 0u64, tlen)
+    rec_match
+}
+
+priv fn match_secret_glob_at(pat: [u32], pi: u64, plen: u64, txt: [u32], ti: u64, tlen: u64) -> bool {
+    if pi == plen { return ti == tlen }
+    let pc = pat[pi]
+    if pc == cu('*') {
+        let next_pi = pi
+        while next_pi < plen && pat[next_pi] == cu('*') { next_pi = next_pi + 1u64 }
+        for k in ti..=tlen {
+            if match_secret_glob_at(pat, next_pi, plen, txt, k, tlen) { return true }
+        }
+        return false
+    }
+    if ti >= tlen { return false }
+    let tc = txt[ti]
+    if pc == cu('?') {
+        return match_secret_glob_at(pat, pi + 1u64, plen, txt, ti + 1u64, tlen)
+    }
+    if pc == cu('[') {
+        // find matching ']'
+        let close: Option<u64> = .None
+        for j in (pi + 1u64)..plen {
+            if pat[j] == cu(']') && j > pi + 1u64 {
+                close = .Some(j)
+                break ()
+            }
+        }
+        if close is .Some(cl) {
+            let negate = pat[pi + 1u64] == cu('^')
+            let idx = if negate { pi + 2u64 } else { pi + 1u64 }
+            let hit = false
+            while idx < cl {
+                if idx + 2u64 < cl && pat[idx + 1u64] == cu('-') {
+                    if tc >= pat[idx] && tc <= pat[idx + 2u64] { hit = true }
+                    idx = idx + 3u64
+                } else {
+                    if pat[idx] == tc { hit = true }
+                    idx = idx + 1u64
+                }
+            }
+            let ok = if negate { !hit } else { hit }
+            return ok && match_secret_glob_at(pat, cl + 1u64, plen, txt, ti + 1u64, tlen)
+        }
+    }
+    pc == tc && match_secret_glob_at(pat, pi + 1u64, plen, txt, ti + 1u64, tlen)
+}
+
+priv fn is_env_object(w: str) -> bool {
+    match std.text.ascii_lower_str(w) {
+        "process.env" | "import.meta.env" | "meta.env" | "bun.env" | "deno.env" => true,
+        _ => false,
+    }
+}
+
+priv fn word_is_secret(w: str) -> bool {
+    !is_env_object(w) && (is_secret_path(w) || glob_reaches_secret(w))
+}
+
+pub fn mentions_secret_path(command: str) -> bool {
+    for w in command_words(command) {
+        if w.is_empty() { continue }
+        if word_is_secret(w) { return true }
+        if str_has_byte(w, '\\') && word_is_secret(unescape_backslashes(w)) { return true }
+    }
+    false
+}

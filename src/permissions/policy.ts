@@ -33,7 +33,18 @@ import {
   namesAgentConfig,
   namesProtected,
 } from "./protected";
-import { isInsideCwd, resolveConfigRules, resolveRealTarget, type MatchContext, type Platform, type Rule } from "./rules";
+import {
+  wasmCompileGlobMatch,
+  wasmPolicyDecide,
+  wasmPolicyEvaluateTargets,
+  wasmPolicyExplain,
+  wasmPolicyGuardedWrite,
+  wasmPolicySavedRule,
+  wasmPolicySessionGrantApplies,
+  wasmPolicyTouchesRepoConfig,
+  type HostFactsInput,
+} from "./perms-wasm";
+import { globMatch, isInsideCwd, realizeAllowPattern, resolveConfigRules, resolveRealTarget, type MatchContext, type Platform, type Rule } from "./rules";
 import { blockingFindings, hasScanFindings } from "./shell-scan";
 import type { SavedRule } from "./store";
 
@@ -221,6 +232,131 @@ type Folders = Pick<PolicyContext, "cwd" | "platform">;
 /** Where a write is never covered by a shortcut: agent instructions and config, or `.git` and Karsa's data folder. */
 export type GuardedWrite = "agent-config" | "protected";
 
+function buildHostFacts(
+  original: ToolCallInfo,
+  ctx: PolicyContext,
+  opts: {
+    forExplain?: boolean;
+    forSavedRule?: boolean;
+    forGuardedOnly?: boolean;
+    forTouchesRepo?: boolean;
+  } = {},
+): HostFactsInput {
+  const { call, ctx: jctx } = judge(original, ctx);
+  const wrapper = call === original ? undefined : original.name;
+  const { action, resource } = actionAndResource(call);
+  const pathApi = ctx.platform === "win32" ? path.win32 : path.posix;
+  const isPath = action === "read" || WRITE_ACTIONS.has(action);
+  const mode: PermissionMode = ctx.permissionMode ?? (ctx.allowAll ? "auto" : "ask");
+  const isStrict = mode === "strict";
+  const autoMode = (ctx.allowAll || mode === "auto") && !isStrict;
+
+  let realCwd: string | undefined;
+  let realResource: string | undefined;
+  let realAdditionalCwds: (string | undefined)[] = [];
+  let realizedRulePatterns: string[] = [];
+  let realSavedCwds: (string | undefined)[] = [];
+  let guardedBashPaths: string[] = [];
+  let bashLinksList: LinkedWord[] = [];
+  let bashOpFacts: { operand: string; realTarget: string | undefined; isDir: boolean }[] = [];
+  let candidateAllowRealized = "";
+
+  if (isPath) {
+    realCwd = resolveRealTarget(".", ctx.cwd, ctx.platform);
+    realResource = resolveRealTarget(resource, ctx.cwd, ctx.platform);
+    if (action === "read" && ctx.additionalCwds) {
+      realAdditionalCwds = ctx.additionalCwds.map((d) => resolveRealTarget(".", d, ctx.platform));
+    }
+    if (!opts.forGuardedOnly && !opts.forTouchesRepo) {
+      if (resource !== "" && ctx.platform === process.platform) {
+        realizedRulePatterns = ctx.rules.map((r) => {
+          if (r.resource === "*") return "";
+          const matchAct =
+            globMatch(r.action, action) ||
+            globMatch(r.action, call.name) ||
+            (wrapper !== undefined && r.effect === "deny" && globMatch(r.action, wrapper));
+          return matchAct ? realizeAllowPattern(r.resource, ctx.platform) : "";
+        });
+      }
+      if (opts.forExplain && resource !== "") {
+        candidateAllowRealized = realizeAllowPattern(resource, ctx.platform);
+      }
+      realSavedCwds = ctx.saved.map((r) =>
+        r.kind === "tool_in_cwd" && r.tool === call.name ? resolveRealTarget(r.cwd, ctx.cwd, ctx.platform) : undefined,
+      );
+    }
+  } else if (action === "bash" && resource.length <= MAX_CHECKED_COMMAND) {
+    if (opts.forTouchesRepo) {
+      bashLinksList = bashLinks(resource, ctx.cwd, ctx.platform);
+    } else {
+      const fastBlocked =
+        !opts.forGuardedOnly &&
+        !opts.forSavedRule &&
+        (clearsEstop(resource) || hardDeny(resource) !== null || blockingFindings(resource).length > 0);
+      if (!fastBlocked) {
+        const written = writingText(resource);
+        if (!changesNoFile(written)) {
+          guardedBashPaths = bashPaths(written, ctx.cwd, ctx.platform, guardedNames(ctx.instructionFiles ?? []));
+        }
+        if (!opts.forGuardedOnly) {
+          const needLinks =
+            opts.forSavedRule ||
+            (!isStrict &&
+              (autoMode ||
+                ctx.saved.some((r) => r.kind === "bash_prefix" && commandHasPrefix(resource, r.prefix)) ||
+                ctx.sessionGrants?.has(grantKey(call))));
+          if (needLinks) {
+            bashLinksList = bashLinks(resource, ctx.cwd, ctx.platform);
+          }
+          const ops = opts.forSavedRule
+            ? (listedOperands(resource) ?? [])
+            : !isStrict && isReadOnlyCommand(resource) && !gitAllowWithheld(resource, jctx)
+              ? (readOnlyOperands(resource) ?? [])
+              : [];
+          if (ops.length > 0) {
+            realCwd = resolveRealTarget(".", ctx.cwd, ctx.platform);
+            realAdditionalCwds = (ctx.additionalCwds ?? []).map((d) => resolveRealTarget(".", d, ctx.platform));
+            const checkDir = !opts.forSavedRule && tokenize(resource)?.[0] === "rg";
+            bashOpFacts = ops.map((op) => ({
+              operand: op,
+              realTarget: resolveRealTarget(op, ctx.cwd, ctx.platform),
+              isDir: checkDir ? isFolder(pathApi.resolve(ctx.cwd, op)) : false,
+            }));
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    realCwd,
+    realResource,
+    realAdditionalCwds,
+    realizedRulePatterns,
+    realSavedCwds,
+    guardedBashPaths,
+    bashLinks: bashLinksList,
+    bashOpFacts,
+    candidateAllowRealized,
+  };
+}
+
+function emptyPolicyContext(cwd: string, platform: Platform, instructionFiles: readonly string[] = []): PolicyContext {
+  const none = new Set<string>();
+  return {
+    cwd,
+    platform,
+    rules: [],
+    allow: [],
+    allowAll: false,
+    saved: [],
+    irreversibleTools: none,
+    defaultAllowTools: none,
+    knownTools: none,
+    instructionFiles,
+  };
+}
+
 /**
  * Which of these this call may write into. A bash command counts when it names such a path (through a
  * pattern or a link too) and some part of it may change files. Agent config, the stricter of the two
@@ -230,6 +366,18 @@ export function guardedWrite(call: ToolCallInfo, ctx: Folders & Pick<PolicyConte
   const targets = targetsOf(call);
   if (targets) {
     const found = targets.map((t) => guardedWrite(t, ctx));
+    return found.find((g) => g === "agent-config") ?? found.find((g) => g !== undefined);
+  }
+  const fullCtx = emptyPolicyContext(ctx.cwd, ctx.platform, ctx.instructionFiles ?? []);
+  const wasm = wasmPolicyGuardedWrite(call, fullCtx, buildHostFacts(call, fullCtx, { forGuardedOnly: true }));
+  if (wasm !== undefined) return wasm.value;
+  return guardedWriteFallback(call, ctx);
+}
+
+function guardedWriteFallback(call: ToolCallInfo, ctx: Folders & Pick<PolicyContext, "instructionFiles">): GuardedWrite | undefined {
+  const targets = targetsOf(call);
+  if (targets) {
+    const found = targets.map((t) => guardedWriteFallback(t, ctx));
     return found.find((g) => g === "agent-config") ?? found.find((g) => g !== undefined);
   }
   const { action, resource } = actionAndResource(call);
@@ -344,12 +492,27 @@ export function sessionGrantApplies(
 ): boolean {
   const targets = targetsOf(call);
   if (targets) return targets.every((t) => sessionGrantApplies(t, ctx));
+  const { cwd, platform, instructionFiles = [] } = ctx;
+  if (cwd !== undefined && platform !== undefined) {
+    const fullCtx: PolicyContext = {
+      ...emptyPolicyContext(cwd, platform, instructionFiles),
+      irreversibleTools: ctx.irreversibleTools,
+      ...(ctx.repoExecConfig !== undefined ? { repoExecConfig: ctx.repoExecConfig } : {}),
+      ...(ctx.gitContentSafe !== undefined ? { gitContentSafe: ctx.gitContentSafe } : {}),
+    };
+    const host = buildHostFacts(call, fullCtx, { forGuardedOnly: true });
+    const { action, resource } = actionAndResource(call);
+    if (action === "bash" && resource.length <= MAX_CHECKED_COMMAND && !hasScanFindings(resource)) {
+      host.bashLinks = bashLinks(resource, cwd, platform);
+    }
+    const wasm = wasmPolicySessionGrantApplies(call, fullCtx, host);
+    if (wasm !== undefined) return wasm;
+  }
   if (ctx.irreversibleTools.has(call.name)) return false;
   if (isGuardedSkillCall(call) || call.describe?.destructive) return false;
   const { action, resource } = actionAndResource(call);
-  const { cwd, platform, instructionFiles = [] } = ctx;
   if (cwd !== undefined && platform !== undefined) {
-    if (guardedWrite(call, { cwd, platform, instructionFiles }) !== undefined) return false;
+    if (guardedWriteFallback(call, { cwd, platform, instructionFiles }) !== undefined) return false;
   } else if (WRITE_ACTIONS.has(action) && (isAgentConfigPath(resource, instructionFiles) || isProtected(resource))) return false;
   if (action === "bash" && hasScanFindings(resource)) return false; // suspicious shapes are confirmed one by one
   if (action === "bash") return secretReach(resource, ctx) === undefined && !(ctx.repoExecConfig && runsGit(resource));
@@ -364,6 +527,17 @@ const deny = (reason: string): Verdict => ({ kind: "deny", reason });
 
 /** Evaluates the decision order of PLAN.md "Izin" (first match wins) and says which step decided. */
 export function decide(original: ToolCallInfo, context: PolicyContext): Decision {
+  const { action, resource } = actionAndResource(judge(original, context).call);
+  if (action === "bash" && resource.length > MAX_CHECKED_COMMAND) {
+    const why = `this command is too long to be checked (${resource.length} characters, at most ${MAX_CHECKED_COMMAND}); write long text with the write tool, or split the command`;
+    return { step: "hard-deny", verdict: deny(why) };
+  }
+  const wasm = wasmPolicyDecide(original, context, buildHostFacts(original, context));
+  if (wasm !== undefined) return wasm;
+  return decideFallback(original, context);
+}
+
+function decideFallback(original: ToolCallInfo, context: PolicyContext): Decision {
   const { call, ctx } = judge(original, context);
   const wrapper = call === original ? undefined : original.name;
   const { action, resource } = actionAndResource(call);
@@ -434,7 +608,7 @@ export function decide(original: ToolCallInfo, context: PolicyContext): Decision
       const base = resolveRealTarget(ctx.cwd, ctx.cwd, ctx.platform) ?? ctx.cwd;
       const api = ctx.platform === "win32" ? path.win32 : path.posix;
       const rel = real ? api.relative(base, real).replace(/\\/g, "/") : "";
-      const matchers = cm.editGlobs.map(compileGlob);
+      const matchers = cm.editGlobs.map((g) => (text: string) => wasmCompileGlobMatch(g, text) ?? compileGlob(g)(text));
       if (!real || rel.startsWith("..") || !matchers.some((m) => m(rel))) {
         return { step: "plan-mode", verdict: deny(`edit outside allowed edit_globs for the current mode/profile (${resource})`) };
       }
@@ -466,7 +640,7 @@ export function decide(original: ToolCallInfo, context: PolicyContext): Decision
   // 3. --allow flags and auto / --allow-all. (A skill delete still asks: neither a session grant nor
   // auto covers it; an explicit tool allow or config rule still can. Only a config rule, not a flag,
   // opens a change to agent config.)
-  const guarded = guardedWrite(call, ctx);
+  const guarded = guardedWriteFallback(call, ctx);
   const agentConfig = guarded === "agent-config";
   if (!agentConfig && ctx.allow.some((v) => matchesAllowFlag(v, call, action, resource, ctx))) {
     return { step: "allow-flag", verdict: allow("explicit") };
@@ -487,7 +661,7 @@ export function decide(original: ToolCallInfo, context: PolicyContext): Decision
   }
 
   // 5. Session grants ("allow this tool for the rest of this session"). Skipped in `strict` mode.
-  if (!isStrict && ctx.sessionGrants?.has(grantKey(call)) && sessionGrantApplies(call, ctx)) {
+  if (!isStrict && ctx.sessionGrants?.has(grantKey(call)) && sessionGrantAppliesFallback(call, ctx)) {
     return { step: "session-grant", verdict: allow("session") };
   }
 
@@ -531,11 +705,41 @@ export function decide(original: ToolCallInfo, context: PolicyContext): Decision
   return { step: "default", verdict: { kind: "ask", ...(reason !== undefined ? { reason } : {}) } };
 }
 
+function sessionGrantAppliesFallback(
+  call: ToolCallInfo,
+  ctx: Pick<PolicyContext, "irreversibleTools" | "repoExecConfig" | "gitContentSafe" | "instructionFiles"> & Partial<Folders>,
+): boolean {
+  const targets = targetsOf(call);
+  if (targets) return targets.every((t) => sessionGrantAppliesFallback(t, ctx));
+  if (ctx.irreversibleTools.has(call.name)) return false;
+  if (isGuardedSkillCall(call) || call.describe?.destructive) return false;
+  const { action, resource } = actionAndResource(call);
+  const { cwd, platform, instructionFiles = [] } = ctx;
+  if (cwd !== undefined && platform !== undefined) {
+    if (guardedWriteFallback(call, { cwd, platform, instructionFiles }) !== undefined) return false;
+  } else if (WRITE_ACTIONS.has(action) && (isAgentConfigPath(resource, instructionFiles) || isProtected(resource))) return false;
+  if (action === "bash" && hasScanFindings(resource)) return false;
+  if (action === "bash") return secretReach(resource, ctx) === undefined && !(ctx.repoExecConfig && runsGit(resource));
+  if (action === "read" || action === "write" || action === "edit") {
+    return cwd !== undefined && platform !== undefined ? !targetIsSecret(resource, cwd, platform) : !isSecretPath(resource);
+  }
+  return true;
+}
+
 export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
   const targets = targetsOf(call);
   if (!targets) return decide(call, ctx).verdict;
+  const hostFacts = targets.map((t) => buildHostFacts(t, ctx));
+  const wasm = wasmPolicyEvaluateTargets(targets, ctx, hostFacts);
+  if (wasm !== undefined) return wasm;
+  return evaluateFallback(call, ctx);
+}
+
+function evaluateFallback(call: ToolCallInfo, ctx: PolicyContext): Verdict {
+  const targets = targetsOf(call);
+  if (!targets) return decideFallback(call, ctx).verdict;
   // Every target of a multi-file call is judged, and the strictest answer is the call's.
-  const verdicts = targets.map((t) => decide(t, ctx).verdict);
+  const verdicts = targets.map((t) => decideFallback(t, ctx).verdict);
   const denied = verdicts.find((v) => v.kind === "deny");
   if (denied) return denied;
   const asks = verdicts.filter((v) => v.kind === "ask");
@@ -567,7 +771,7 @@ function howToAllow(call: ToolCallInfo, ctx: PolicyContext, decision: Decision):
   }
   const { action, resource } = actionAndResource(call);
   const { name } = judge(call, ctx).call;
-  const allowed = (next: PolicyContext): boolean => evaluate(call, next).kind === "allow";
+  const allowed = (next: PolicyContext): boolean => evaluateFallback(call, next).kind === "allow";
   const prefix = action === "bash" && !isCompound(resource) ? extractPrefix(resource)?.join(" ") : undefined;
   const flag = action === "bash" ? prefix : name;
   if (flag !== undefined && allowed({ ...ctx, allow: [...ctx.allow, flag] })) return `--allow ${JSON.stringify(flag)}`;
@@ -582,7 +786,12 @@ function howToAllow(call: ToolCallInfo, ctx: PolicyContext, decision: Decision):
 
 /** What the gate would decide for this call, which step decided, and how to allow it. */
 export function explain(call: ToolCallInfo, ctx: PolicyContext): Explanation {
-  const decision = decide(call, ctx);
+  const targets = targetsOf(call) ?? [];
+  const host = buildHostFacts(call, ctx, { forExplain: true });
+  const targetHosts = targets.map((t) => buildHostFacts(t, ctx, { forExplain: true }));
+  const wasm = wasmPolicyExplain(call, targets, ctx, host, targetHosts);
+  if (wasm !== undefined) return wasm;
+  const decision = decideFallback(call, ctx);
   if (decision.verdict.kind === "allow") return decision;
   const allowWith = howToAllow(call, ctx, decision);
   return { ...decision, ...(allowWith !== undefined ? { allowWith } : {}) };
@@ -600,10 +809,12 @@ export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule 
     const rules = targets.map((t) => savedRuleFor(t, ctx));
     return rules.every((r) => r !== null) ? rules[0]! : null;
   }
+  const wasm = wasmPolicySavedRule(call, ctx, buildHostFacts(call, ctx, { forSavedRule: true }));
+  if (wasm !== undefined) return wasm.value;
   const { action, resource } = actionAndResource(call);
   if (ctx.irreversibleTools.has(call.name)) return null;
   if (isGuardedSkillCall(call) || call.describe?.destructive) return null; // never offered: a delete is confirmed every time
-  if (guardedWrite(call, ctx) !== undefined) return null; // nor for `.git`, Karsa's data folder or agent config
+  if (guardedWriteFallback(call, ctx) !== undefined) return null; // nor for `.git`, Karsa's data folder or agent config
   if (action === "bash" && hasScanFindings(resource)) return null; // never offered for scanned shapes
   if (action === "bash") {
     // A saved prefix never covers these, so it is not offered.
@@ -623,6 +834,9 @@ export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule 
 export function touchesRepoConfig(call: ToolCallInfo, cwd: string, platform: Platform): boolean {
   const targets = targetsOf(call);
   if (targets) return targets.some((t) => touchesRepoConfig(t, cwd, platform));
+  const fullCtx = emptyPolicyContext(cwd, platform);
+  const wasm = wasmPolicyTouchesRepoConfig(call, cwd, platform, buildHostFacts(call, fullCtx, { forTouchesRepo: true }));
+  if (wasm !== undefined) return wasm;
   const { action, resource } = actionAndResource(call);
   if (WRITE_ACTIONS.has(action)) return isProtectedTarget(resource, cwd, platform);
   if (action !== "bash") return false;

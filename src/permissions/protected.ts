@@ -12,6 +12,15 @@
 import path from "node:path";
 import { DEFAULT_INSTRUCTIONS } from "../config";
 import { isProtectedPath, realExistingSync, segmentKey } from "../core";
+import {
+  wasmGuardedNames,
+  wasmIsAgentConfigPath,
+  wasmIsAgentConfigTargetResolved,
+  wasmIsProtected,
+  wasmIsProtectedTargetResolved,
+  wasmNamesAgentConfig,
+  wasmNamesProtected,
+} from "./perms-wasm";
 
 /** Name of Karsa's own data folder (core must not contain it, so the permission layer owns it). */
 export const KARSA_DATA_SEGMENT = ".karsa";
@@ -19,7 +28,7 @@ export const PROTECTED_EXTRA_SEGMENTS: readonly string[] = [KARSA_DATA_SEGMENT];
 
 /** Lexical check on a path or `rev:path` fragment. */
 export function isProtected(p: string): boolean {
-  return isProtectedPath(p, PROTECTED_EXTRA_SEGMENTS);
+  return wasmIsProtected(p) ?? isProtectedPath(p, PROTECTED_EXTRA_SEGMENTS);
 }
 
 const segmentsOf = (p: string): string[] => p.split(/[\\/]/).map(segmentKey).filter((seg) => seg !== "");
@@ -38,7 +47,7 @@ function isInstructionFile(p: string, instructionNames: readonly string[]): bool
 
 /** Lexical check: agent config by its folder, or an instruction file by its name. */
 export function isAgentConfigPath(p: string, instructionNames: readonly string[]): boolean {
-  return inAgentsFolder(p) || isInstructionFile(p, instructionNames);
+  return wasmIsAgentConfigPath(p, instructionNames) ?? (inAgentsFolder(p) || isInstructionFile(p, instructionNames));
 }
 
 /** The part of `target` under `root` when it is inside it, else all of it. */
@@ -58,26 +67,19 @@ function pathMatches(resource: string, cwd: string, platform: NodeJS.Platform, m
   return match(below(full, base, p), full);
 }
 
-/**
- * Does the file a call targets match, by its lexical spelling or after resolving symlinks? A project
- * that itself lives under a folder called `.git` is not locked out entirely (see `pathMatches`). A
- * symlink loop fails closed.
- */
-function targetMatches(resource: string, cwd: string, platform: NodeJS.Platform, match: Match): boolean {
+/** Is the file this call targets inside `.git` or Karsa's data folder? */
+export function isProtectedTarget(resource: string, cwd: string, platform: NodeJS.Platform): boolean {
   if (resource.trim() === "") return false;
-  if (pathMatches(resource, cwd, platform, match)) return true;
+  if (namesProtected(resource, cwd, platform)) return true;
   if (platform !== process.platform) return false;
   const p = platform === "win32" ? path.win32 : path.posix;
   const base = p.resolve(cwd);
   const realFull = realExistingSync(p.resolve(base, resource));
   const realBase = realExistingSync(base) ?? base;
+  const wasm = wasmIsProtectedTargetResolved(resource, cwd, platform, realBase, realFull);
+  if (wasm !== undefined) return wasm;
   if (realFull === undefined) return true;
-  return match(below(realFull, realBase, p), realFull);
-}
-
-/** Is the file this call targets inside `.git` or Karsa's data folder? */
-export function isProtectedTarget(resource: string, cwd: string, platform: NodeJS.Platform): boolean {
-  return targetMatches(resource, cwd, platform, (rel) => isProtected(rel));
+  return isProtectedPath(below(realFull, realBase, p), PROTECTED_EXTRA_SEGMENTS);
 }
 
 /** An instruction name may reach above the working folder, so it is matched against the whole path. */
@@ -93,12 +95,22 @@ export function isAgentConfigTarget(
   platform: NodeJS.Platform,
   instructionNames: readonly string[],
 ): boolean {
-  return targetMatches(resource, cwd, platform, agentConfig(instructionNames));
+  if (resource.trim() === "") return false;
+  if (namesAgentConfig(resource, cwd, platform, instructionNames)) return true;
+  if (platform !== process.platform) return false;
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const base = p.resolve(cwd);
+  const realFull = realExistingSync(p.resolve(base, resource));
+  const realBase = realExistingSync(base) ?? base;
+  const wasm = wasmIsAgentConfigTargetResolved(resource, cwd, platform, realBase, realFull, instructionNames);
+  if (wasm !== undefined) return wasm;
+  if (realFull === undefined) return true;
+  return agentConfig(instructionNames)(below(realFull, realBase, p), realFull);
 }
 
 /** `isProtectedTarget` by spelling only, for paths whose links have been followed already. */
 export function namesProtected(file: string, cwd: string, platform: NodeJS.Platform): boolean {
-  return pathMatches(file, cwd, platform, (rel) => isProtected(rel));
+  return wasmNamesProtected(file, cwd, platform) ?? pathMatches(file, cwd, platform, (rel) => isProtectedPath(rel, PROTECTED_EXTRA_SEGMENTS));
 }
 
 /** The same for agent config. */
@@ -108,11 +120,13 @@ export function namesAgentConfig(
   platform: NodeJS.Platform,
   instructionNames: readonly string[],
 ): boolean {
-  return pathMatches(file, cwd, platform, agentConfig(instructionNames));
+  return wasmNamesAgentConfig(file, cwd, platform, instructionNames) ?? pathMatches(file, cwd, platform, agentConfig(instructionNames));
 }
 
 /** Names a shell pattern must be able to match for its matches to be worth a look. */
 export function guardedNames(instructionNames: readonly string[]): string[] {
+  const wasm = wasmGuardedNames(instructionNames);
+  if (wasm !== undefined) return wasm;
   const files = [...DEFAULT_INSTRUCTIONS.files, ...instructionNames].flatMap((name) => name.split(/[\\/]/).pop() || []);
   return [".git", KARSA_DATA_SEGMENT, ".agents", ...files];
 }

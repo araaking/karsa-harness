@@ -111,24 +111,38 @@ describe("grep with a pathological regex (IMP-01)", () => {
     }
   }
 
-  test("an abort stops it quickly and the event loop keeps running", async () => {
+  test("linear-time Blood pkg/regex finishes pathological nested-quantifier patterns without blocking", async () => {
     const evil = Array.from({ length: 30 }, (_, i) => `${"a".repeat(24)}!${i}`).join("\n");
+    await writeFile(join(tmp.dir, "evil.txt"), evil);
+    await writeFile(join(tmp.dir, "1-hit.txt"), "aaab\n");
+    await writeFile(join(tmp.dir, "2-evil.txt"), "a".repeat(600));
+    const grep = createGrepTool({ cwd: tmp.dir, regexBudgetMs: 300 });
+    const r1 = await timed(() => grep.execute("1", { pattern: "(a+)+$", regex: true, path: "evil.txt" }));
+    expect(r1.ms).toBeLessThan(200);
+    expect(textOf(r1.value)).toContain("No matches for");
+    const r2 = await timed(() => grep.execute("2", { pattern: "a*a*a*a*b", regex: true }));
+    expect(r2.ms).toBeLessThan(200);
+    expect(textOf(r2.value)).toContain("1-hit.txt:1: aaab");
+  });
+
+  test("an abort stops it quickly and the event loop keeps running (JS child fallback)", async () => {
+    const evil = Array.from({ length: 30 }, (_, i) => `${"a".repeat(26)}!${i}`).join("\n");
     await writeFile(join(tmp.dir, "evil.txt"), evil);
     const abort = new AbortController();
     setTimeout(() => abort.abort(), 400);
     const grep = createGrepTool({ cwd: tmp.dir });
-    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "(a+)+$", regex: true }, abort.signal));
+    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "(a+(?=a))+$", regex: true }, abort.signal));
     expect(ms).toBeLessThan(2000);
     expect(ticks).toBeGreaterThan(5);
     expect(textOf(value)).toContain("cancelled");
     expect(value.details).toMatchObject({ truncated: true });
   });
 
-  test("one endless line runs out of the time budget; earlier matches are kept", async () => {
+  test("one endless line runs out of the time budget; earlier matches are kept (JS child fallback)", async () => {
     await writeFile(join(tmp.dir, "1-hit.txt"), "aaab\n");
     await writeFile(join(tmp.dir, "2-evil.txt"), "a".repeat(600));
     const grep = createGrepTool({ cwd: tmp.dir, regexBudgetMs: 1500 });
-    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "a*a*a*a*b", regex: true }));
+    const { value, ms, ticks } = await timed(() => grep.execute("1", { pattern: "a*(?=a)a*a*a*b", regex: true }));
     expect(ms).toBeLessThan(4000);
     expect(ticks).toBeGreaterThan(5);
     expect(value.isError).toBeUndefined();
@@ -137,10 +151,10 @@ describe("grep with a pathological regex (IMP-01)", () => {
     expect(value.details).toMatchObject({ matches: 1, truncated: true });
   });
 
-  test("with nothing found before the budget ran out, it does not claim there are no matches", async () => {
+  test("with nothing found before the budget ran out, it does not claim there are no matches (JS child fallback)", async () => {
     await writeFile(join(tmp.dir, "evil.txt"), "a".repeat(600));
     const grep = createGrepTool({ cwd: tmp.dir, regexBudgetMs: 300 });
-    const r = await grep.execute("1", { pattern: "a*a*a*a*b", regex: true, path: "evil.txt" });
+    const r = await grep.execute("1", { pattern: "a*(?=a)a*a*a*b", regex: true, path: "evil.txt" });
     expect(textOf(r)).not.toContain("No matches for");
     expect(textOf(r)).toContain("results are partial");
   });

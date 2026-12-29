@@ -12,6 +12,8 @@
 //
 // Offsets in a result always refer to the ORIGINAL content, line endings and all.
 
+import { AbiReader, AbiWriter, callComputeWasm, decodeUtf8, encodeUtf8, hasLoneSurrogate } from "../shared/compute-wasm";
+
 export type Tier = "exact" | "lf" | "typographic" | "trailing-ws" | "indent";
 
 export interface IndentInfo {
@@ -64,9 +66,18 @@ const FOLD: Record<string, string> = {
 };
 const FOLD_RE = /[\u2010-\u2015\u2018-\u201F\u2212\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
+const TIER_BY_CODE: readonly Tier[] = ["exact", "lf", "typographic", "trailing-ws", "indent"];
+
+function foldTypographicTs(s: string): string {
+  return s.replace(FOLD_RE, (c) => FOLD[c] ?? c);
+}
+
 /** Typographic folding; every character maps to exactly one character, so offsets are preserved. */
 export function foldTypographic(s: string): string {
-  return s.replace(FOLD_RE, (c) => FOLD[c] ?? c);
+  if (s === "" || hasLoneSurrogate(s)) return foldTypographicTs(s);
+  const input = encodeUtf8(s);
+  const res = callComputeWasm("karsa_fold_typographic", input, Math.max(256, input.length + 16), decodeUtf8);
+  return res ?? foldTypographicTs(s);
 }
 
 function findAll(hay: string, needle: string): number[] {
@@ -197,12 +208,7 @@ function nearestLines(lfContent: string, oldText: string): { hint?: string; hint
   };
 }
 
-/**
- * Locates `oldText` in `content`. One entry per hit when `replaceAll` is set and the deciding tier
- * allows it; otherwise exactly one entry: the match, or the reason there is none. Never applies a
- * guess: ambiguity and absence are errors.
- */
-export function matchEdit(content: string, oldText: string, opts: MatchOptions = {}): MatchResult[] {
+function matchEditTs(content: string, oldText: string, opts: MatchOptions = {}): MatchResult[] {
   const replaceAll = opts.replaceAll === true;
   if (oldText === "") return [{ ok: false, reason: "not_found" }];
 
@@ -218,8 +224,8 @@ export function matchEdit(content: string, oldText: string, opts: MatchOptions =
     if (hits.length > 0) return decide("lf", content, hits, lfOld.length, origOf, replaceAll);
   }
 
-  const foldedContent = foldTypographic(lf);
-  const foldedOld = foldTypographic(lfOld);
+  const foldedContent = foldTypographicTs(lf);
+  const foldedOld = foldTypographicTs(lfOld);
   if (foldedContent !== lf || foldedOld !== lfOld) {
     const hits = findAll(foldedContent, foldedOld);
     if (hits.length > 0) return decide("typographic", content, hits, foldedOld.length, origOf, replaceAll);
@@ -246,6 +252,64 @@ export function matchEdit(content: string, oldText: string, opts: MatchOptions =
   }
 
   return [{ ok: false, reason: "not_found", ...nearestLines(lf, oldText) }];
+}
+
+function decodeMatchResults(bytes: Uint8Array): MatchResult[] {
+  const r = new AbiReader(bytes);
+  const kind = r.u8();
+  if (kind === 0) {
+    const tier = TIER_BY_CODE[r.u8()]!;
+    const count = r.u32();
+    const out: MatchResult[] = [];
+    for (let i = 0; i < count; i++) {
+      const start = r.u32();
+      const end = r.u32();
+      const startLine = r.u32();
+      const hasIndent = r.u8() !== 0;
+      if (hasIndent) {
+        const oldIndent = r.lenStr();
+        const actIndent = r.lenStr();
+        const lead = r.u32();
+        const trail = r.u32();
+        out.push({ ok: true, start, end, tier, startLine, indent: { oldIndent, actIndent, lead, trail } });
+      } else {
+        out.push({ ok: true, start, end, tier, startLine });
+      }
+    }
+    return out;
+  }
+  if (kind === 1) {
+    const hasHint = r.u8() !== 0;
+    if (!hasHint) return [{ ok: false, reason: "not_found" }];
+    const lineCount = r.u32();
+    const hintLines: number[] = [];
+    for (let i = 0; i < lineCount; i++) hintLines.push(r.u32());
+    const hint = r.lenStr();
+    return [{ ok: false, reason: "not_found", hintLines, hint }];
+  }
+  const tier = TIER_BY_CODE[r.u8()]!;
+  const lineCount = r.u32();
+  const lines: number[] = [];
+  for (let i = 0; i < lineCount; i++) lines.push(r.u32());
+  return [{ ok: false, reason: "ambiguous", tier, lines }];
+}
+
+/**
+ * Locates `oldText` in `content`. One entry per hit when `replaceAll` is set and the deciding tier
+ * allows it; otherwise exactly one entry: the match, or the reason there is none. Never applies a
+ * guess: ambiguity and absence are errors.
+ */
+export function matchEdit(content: string, oldText: string, opts: MatchOptions = {}): MatchResult[] {
+  if (oldText === "") return [{ ok: false, reason: "not_found" }];
+  if (hasLoneSurrogate(content) || hasLoneSurrogate(oldText)) return matchEditTs(content, oldText, opts);
+  const contentBytes = encodeUtf8(content);
+  const oldBytes = encodeUtf8(oldText);
+  const w = new AbiWriter(1 + 4 + contentBytes.length + 4 + oldBytes.length);
+  w.u8(opts.replaceAll === true ? 1 : 0);
+  w.lenBytes(contentBytes);
+  w.lenBytes(oldBytes);
+  const res = callComputeWasm("karsa_edit_match", w.finish(), 4096, decodeMatchResults);
+  return res ?? matchEditTs(content, oldText, opts);
 }
 
 function reindentLines(newLines: string[], oldIndent: string, actIndent: string): string {
@@ -275,12 +339,7 @@ function reindentLines(newLines: string[], oldIndent: string, actIndent: string)
     .join("\n");
 }
 
-/**
- * The LF-form text that replaces a match. Whole-line tiers drop the same blank edge lines from
- * `newText` that were dropped from `oldText` (so `"  a();\n"` -> `"  b();\n"` adds no blank line),
- * and the indent tier re-indents the block to the matched lines' indentation.
- */
-export function replacementFor(newText: string, match: Extract<MatchResult, { ok: true }>): string {
+function replacementForTs(newText: string, match: Extract<MatchResult, { ok: true }>): string {
   const newLF = toLF(newText);
   const info = match.indent;
   if (!info) return newLF;
@@ -296,4 +355,33 @@ export function replacementFor(newText: string, match: Extract<MatchResult, { ok
     trail--;
   }
   return reindentLines(newLines, info.oldIndent, info.actIndent);
+}
+
+/**
+ * The LF-form text that replaces a match. Whole-line tiers drop the same blank edge lines from
+ * `newText` that were dropped from `oldText` (so `"  a();\n"` -> `"  b();\n"` adds no blank line),
+ * and the indent tier re-indents the block to the matched lines' indentation.
+ */
+export function replacementFor(newText: string, match: Extract<MatchResult, { ok: true }>): string {
+  const info = match.indent;
+  if (
+    hasLoneSurrogate(newText) ||
+    (info !== undefined && (hasLoneSurrogate(info.oldIndent) || hasLoneSurrogate(info.actIndent)))
+  ) {
+    return replacementForTs(newText, match);
+  }
+  const newBytes = encodeUtf8(newText);
+  const w = new AbiWriter(4 + newBytes.length + 1 + 64);
+  w.lenBytes(newBytes);
+  if (!info) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    w.lenStr(info.oldIndent);
+    w.lenStr(info.actIndent);
+    w.u32(info.lead);
+    w.u32(info.trail);
+  }
+  const res = callComputeWasm("karsa_edit_replacement", w.finish(), Math.max(256, newBytes.length + 64), decodeUtf8);
+  return res ?? replacementForTs(newText, match);
 }

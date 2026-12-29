@@ -1,6 +1,7 @@
 // Trajectory views over a replayed session. Pure: a ReplayResult in, plain data out.
 
 import type { Content, Message } from "../llm/types";
+import { callComputeWasm, decodeUtf8, encodeUtf8, hasLoneSurrogate } from "../shared/compute-wasm";
 import type { ReplayResult } from "./replay";
 
 export interface ShareGptTurn {
@@ -123,7 +124,7 @@ function looksAwsSecret(run: string): boolean {
  * text is kept. This is a sharing safeguard, not a guarantee — review an export before publishing.
  * Linear-time: safe to run on any tool output.
  */
-export function redactSecrets(text: string): string {
+function redactSecretsTs(text: string): string {
   let out = text;
   // PEM blocks; a truncated PEM (BEGIN without END — exactly what cut-off tool output looks like)
   // masks everything from BEGIN to the end of the text as well.
@@ -207,6 +208,14 @@ export function redactSecrets(text: string): string {
   out = out.replace(/(?<![A-Za-z0-9])[0-9a-fA-F]{64,}(?![A-Za-z0-9])/g, REDACTED);
   // name [=:] value where the name looks secret (quoted or bare, with any prefix: `my_password`).
   return redactAssignments(out);
+}
+
+export function redactSecrets(text: string): string {
+  if (text === "") return "";
+  if (hasLoneSurrogate(text)) return redactSecretsTs(text);
+  const input = encodeUtf8(text);
+  const res = callComputeWasm("karsa_redact_secrets", input, Math.max(4096, input.length * 2 + 256), decodeUtf8);
+  return res ?? redactSecretsTs(text);
 }
 
 const MAX_DEPTH = 100;

@@ -1,0 +1,386 @@
+namespace karsa_search
+
+@derive(Copy, Eq)
+pub enum OutlineLang {
+    None,
+    TsJs,
+    Python,
+    Go,
+    Rust,
+}
+
+@derive(Copy, Eq)
+pub enum OutlineKind {
+    Class,
+    Interface,
+    Type,
+    Enum,
+    Fn,
+    Const,
+    Def,
+    Struct,
+    Trait,
+    Impl,
+}
+
+pub fn OutlineKind.code(k: OutlineKind) -> u8 {
+    match k {
+        .Class => 0u8,
+        .Interface => 1u8,
+        .Type => 2u8,
+        .Enum => 3u8,
+        .Fn => 4u8,
+        .Const => 5u8,
+        .Def => 6u8,
+        .Struct => 7u8,
+        .Trait => 8u8,
+        .Impl => 9u8,
+    }
+}
+
+pub fn OutlineKind.label(k: OutlineKind) -> str {
+    match k {
+        .Class => "class",
+        .Interface => "interface",
+        .Type => "type",
+        .Enum => "enum",
+        .Fn => "fn",
+        .Const => "const",
+        .Def => "def",
+        .Struct => "struct",
+        .Trait => "trait",
+        .Impl => "impl",
+    }
+}
+
+pub struct OutlineSymbol {
+    pub name: str,
+    pub kind: OutlineKind,
+    pub line: u64,
+}
+
+pub fn outline_lang_from_code(code: u32) -> OutlineLang {
+    match code {
+        1u32 => OutlineLang.TsJs,
+        2u32 => OutlineLang.Python,
+        3u32 => OutlineLang.Go,
+        4u32 => OutlineLang.Rust,
+        _ => OutlineLang.None,
+    }
+}
+
+priv const WS_SPACE: u32 = ' '
+priv const WS_TAB: u32 = '\t'
+priv const WS_CR: u32 = '\r'
+
+priv fn is_outline_ws(cp: u32) -> bool {
+    if cp == WS_SPACE || cp == WS_TAB || cp == 0x0Bu32 || cp == 0x0Cu32 || cp == WS_CR {
+        return true
+    }
+    if cp < 128u32 { return false }
+    cp == 0x00A0u32 || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 || cp == 0xFEFFu32
+}
+
+priv fn skip_ws(line: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = line.len()
+    while i < n {
+        let b = line[i]
+        if b < 128u8 {
+            if is_outline_ws(b.to_u32()) { i += 1u64; continue }
+            break
+        }
+        let dec = try { std.bytes.decode_utf8_at(line, i)? } catch { std.Malformed { .. } => break }
+        if is_outline_ws(dec.c.to_u64().to_u32()) {
+            i += dec.len
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn eat_ascii_lit(line: [u8], pos: u64, lit: [u8]) -> Option<u64> {
+    if pos + lit.len() > line.len() { return .None }
+    for i in 0..lit.len() {
+        if line[pos + i] != lit[i] { return .None }
+    }
+    .Some(pos + lit.len())
+}
+
+priv fn eat_kw_ws(line: [u8], pos: u64, kw: [u8]) -> Option<u64> {
+    let after = eat_ascii_lit(line, pos, kw)?
+    let after_ws = skip_ws(line, after)
+    if after_ws == after { return .None }
+    .Some(after_ws)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn read_ident_js(line: [u8], pos: u64) -> Option<([u8], u64)> {
+    if pos >= line.len() { return .None }
+    let first = line[pos]
+    if !is_ascii_alpha(first) && first != '_' && first != '$' { return .None }
+    let end = pos + 1u64
+    while end < line.len() {
+        let b = line[end]
+        if is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' || b == '$' {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    .Some((line[pos..end], end))
+}
+
+priv fn read_ident_py(line: [u8], pos: u64) -> Option<([u8], u64)> {
+    if pos >= line.len() { return .None }
+    let first = line[pos]
+    if !is_ascii_alpha(first) && first != '_' { return .None }
+    let end = pos + 1u64
+    while end < line.len() {
+        let b = line[end]
+        if is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    .Some((line[pos..end], end))
+}
+
+priv fn read_ident_rust_impl(line: [u8], pos: u64) -> Option<([u8], u64)> {
+    if pos >= line.len() { return .None }
+    let first = line[pos]
+    if !is_ascii_alpha(first) && first != '_' { return .None }
+    let end = pos + 1u64
+    while end < line.len() {
+        let b = line[end]
+        if is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' || b == ':' || b == '<' || b == '>' {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    .Some((line[pos..end], end))
+}
+
+priv fn match_ts_js(line: [u8]) -> Option<(OutlineKind, [u8])> {
+    let p0 = skip_ws(line, 0u64)
+
+    // 1. class: ^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)
+    let p = p0
+    if eat_kw_ws(line, p, b"export") is .Some(p1) {
+        p = eat_kw_ws(line, p1, b"default") ?? p1
+    }
+    p = eat_kw_ws(line, p, b"abstract") ?? p
+    if eat_kw_ws(line, p, b"class") is .Some(pc) {
+        if read_ident_js(line, pc) is .Some((name, _)) {
+            return .Some((OutlineKind.Class, name))
+        }
+    }
+
+    // 2. interface: ^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)
+    p = eat_kw_ws(line, p0, b"export") ?? p0
+    if eat_kw_ws(line, p, b"interface") is .Some(pi) {
+        if read_ident_js(line, pi) is .Some((name, _)) {
+            return .Some((OutlineKind.Interface, name))
+        }
+    }
+
+    // 3. type: ^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*=
+    if eat_kw_ws(line, p, b"type") is .Some(pt) {
+        if read_ident_js(line, pt) is .Some((name, after_name)) {
+            let eq = skip_ws(line, after_name)
+            if eq < line.len() && line[eq] == '=' {
+                return .Some((OutlineKind.Type, name))
+            }
+        }
+    }
+
+    // 4. enum: ^\s*(?:export\s+)?enum\s+([A-Za-z_$][\w$]*)
+    if eat_kw_ws(line, p, b"enum") is .Some(pe) {
+        if read_ident_js(line, pe) is .Some((name, _)) {
+            return .Some((OutlineKind.Enum, name))
+        }
+    }
+
+    // 5. fn: ^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)
+    let pf = p0
+    if eat_kw_ws(line, pf, b"export") is .Some(pf1) {
+        pf = eat_kw_ws(line, pf1, b"default") ?? pf1
+    }
+    pf = eat_kw_ws(line, pf, b"async") ?? pf
+    if eat_ascii_lit(line, pf, b"function") is .Some(after_fn) {
+        let s1 = skip_ws(line, after_fn)
+        let had_ws1 = s1 > after_fn
+        let has_star = s1 < line.len() && line[s1] == '*'
+        if had_ws1 || has_star {
+            let s2 = if has_star { skip_ws(line, s1 + 1u64) } else { s1 }
+            if read_ident_js(line, s2) is .Some((name, _)) {
+                return .Some((OutlineKind.Fn, name))
+            }
+        }
+    }
+
+    // 6. const: ^\s*export\s+(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=
+    if eat_kw_ws(line, p0, b"export") is .Some(p_exp) {
+        let p_decl = eat_kw_ws(line, p_exp, b"const") ?? (eat_kw_ws(line, p_exp, b"let") ?? 0u64)
+        if p_decl > 0u64 {
+            if read_ident_js(line, p_decl) is .Some((name, after_name)) {
+                let eq = skip_ws(line, after_name)
+                if eq < line.len() && line[eq] == '=' {
+                    return .Some((OutlineKind.Const, name))
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn match_py(line: [u8]) -> Option<(OutlineKind, [u8])> {
+    let p0 = skip_ws(line, 0u64)
+    if eat_kw_ws(line, p0, b"class") is .Some(pc) {
+        if read_ident_py(line, pc) is .Some((name, _)) {
+            return .Some((OutlineKind.Class, name))
+        }
+    }
+    let pd = eat_kw_ws(line, p0, b"async") ?? p0
+    if eat_kw_ws(line, pd, b"def") is .Some(pdef) {
+        if read_ident_py(line, pdef) is .Some((name, _)) {
+            return .Some((OutlineKind.Def, name))
+        }
+    }
+    .None
+}
+
+priv fn match_go(line: [u8]) -> Option<(OutlineKind, [u8])> {
+    if eat_kw_ws(line, 0u64, b"type") is .Some(pt) {
+        if read_ident_py(line, pt) is .Some((name, _)) {
+            return .Some((OutlineKind.Type, name))
+        }
+    }
+    if eat_kw_ws(line, 0u64, b"func") is .Some(pf) {
+        let p = pf
+        if p < line.len() && line[p] == '(' {
+            let close = std.bytes.find_byte(line, p + 1u64, line.len(), ')')
+            if close > p + 1u64 && close < line.len() {
+                p = skip_ws(line, close + 1u64)
+            }
+        }
+        if read_ident_py(line, p) is .Some((name, _)) {
+            return .Some((OutlineKind.Fn, name))
+        }
+    }
+    .None
+}
+
+priv fn eat_rust_pub(line: [u8], pos: u64) -> Option<u64> {
+    let after_pub = eat_ascii_lit(line, pos, b"pub")?
+    let p = after_pub
+    if p < line.len() && line[p] == '(' {
+        let close = std.bytes.find_byte(line, p + 1u64, line.len(), ')')
+        if close >= line.len() { return .None }
+        p = close + 1u64
+    }
+    let after_ws = skip_ws(line, p)
+    if after_ws == p { return .None }
+    .Some(after_ws)
+}
+
+priv fn match_rust(line: [u8]) -> Option<(OutlineKind, [u8])> {
+    let p0 = skip_ws(line, 0u64)
+    let p_vis = eat_rust_pub(line, p0) ?? p0
+
+    if eat_kw_ws(line, p_vis, b"struct") is .Some(ps) {
+        if read_ident_py(line, ps) is .Some((name, _)) {
+            return .Some((OutlineKind.Struct, name))
+        }
+    }
+    if eat_kw_ws(line, p_vis, b"enum") is .Some(pe) {
+        if read_ident_py(line, pe) is .Some((name, _)) {
+            return .Some((OutlineKind.Enum, name))
+        }
+    }
+    if eat_kw_ws(line, p_vis, b"trait") is .Some(pt) {
+        if read_ident_py(line, pt) is .Some((name, _)) {
+            return .Some((OutlineKind.Trait, name))
+        }
+    }
+    // impl(?:<[^>]*>)?\s+([A-Za-z_][\w:<>]*)
+    if eat_ascii_lit(line, p0, b"impl") is .Some(after_impl) {
+        let pi = after_impl
+        if pi < line.len() && line[pi] == '<' {
+            let gt = std.bytes.find_byte(line, pi + 1u64, line.len(), '>')
+            if gt < line.len() {
+                pi = gt + 1u64
+            }
+        }
+        let pi_ws = skip_ws(line, pi)
+        if pi_ws > pi {
+            if read_ident_rust_impl(line, pi_ws) is .Some((name, _)) {
+                return .Some((OutlineKind.Impl, name))
+            }
+        }
+    }
+    let pfn = eat_kw_ws(line, p_vis, b"async") ?? p_vis
+    if eat_kw_ws(line, pfn, b"fn") is .Some(pf) {
+        if read_ident_py(line, pf) is .Some((name, _)) {
+            return .Some((OutlineKind.Fn, name))
+        }
+    }
+    .None
+}
+
+pub fn extract_outline_bytes(lang: OutlineLang, text: [u8], max_symbols: u64, after_line: u64) -> Vec<OutlineSymbol> {
+    let out: Vec<OutlineSymbol> = []
+    if lang is .None || max_symbols == 0u64 { return out }
+    let n = text.len()
+    let pos: u64 = 0u64
+    let line_idx: u64 = 0u64
+    while pos <= n && out.len() < max_symbols {
+        let nl = std.bytes.find_byte(text, pos, n, '\n')
+        let end = if nl > pos && text[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        if line_idx >= after_line {
+            let line = text[pos..end]
+            let hit: Option<(OutlineKind, [u8])> = match lang {
+                .TsJs => match_ts_js(line),
+                .Python => match_py(line),
+                .Go => match_go(line),
+                .Rust => match_rust(line),
+                .None => .None,
+            }
+            if hit is .Some((kind, name_bytes)) {
+                out.push(OutlineSymbol {
+                    name: std.text.from_utf8_lossy(name_bytes),
+                    kind,
+                    line: line_idx + 1u64,
+                })
+            }
+        }
+        line_idx += 1u64
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out
+}
+
+pub fn encode_outline_symbols(symbols: [OutlineSymbol]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(symbols.len().to_u32())
+    for i in 0..symbols.len() {
+        let s = symbols[i]
+        out.push_u32_le(s.line.to_u32())
+        out.push_byte(s.kind.code())
+        out.push_u32_le(s.name.len().to_u32())
+        out.push_str(s.name)
+    }
+    out
+}

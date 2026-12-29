@@ -1,5 +1,8 @@
 // The one glob compiler, in linear time. `compileGlob` matches posix paths (`*`, `?`, `**`, character
 // classes, `{a,b}`); `compileWildcard` matches any text where `*` is the only special character.
+// Uses Blood's `karsa_search.wasm` linear-time NFA when available, with a pure-TS fallback.
+
+import { compileWasmGlob, compileWasmWildcard, type WasmMatcher } from "./search-wasm";
 
 /** Expand simple non-nested `{a,b}` alternatives into a list of patterns. */
 function expandBraces(pattern: string): string[] {
@@ -158,8 +161,7 @@ function foldCase(ch: string): string {
 
 const foldAll = (text: string): string => text.split("").map(foldCase).join("");
 
-/** `*` matches any run of characters, `/` and newlines included; everything else is literal (permission rules). */
-export function compileWildcard(pattern: string, ignoreCase = false): Matcher {
+function compileWildcardTs(pattern: string, ignoreCase = false): Matcher {
   const fold = ignoreCase ? foldAll : (text: string) => text;
   const ops: GlobOp[] = fold(pattern)
     .split("")
@@ -167,8 +169,26 @@ export function compileWildcard(pattern: string, ignoreCase = false): Matcher {
   return (text) => matchGlobOps(ops, fold(text));
 }
 
-/** Compiles a glob (with `{a,b}`) once, for matching against many paths. */
-export function compileGlob(pattern: string): Matcher {
+function compileGlobTs(pattern: string): Matcher {
   const alternatives = expandBraces(pattern.replace(/\\/g, "/")).map(compileGlobOps);
   return (text) => alternatives.some((ops) => matchGlobOps(ops, text));
+}
+
+/** `*` matches any run of characters, `/` and newlines included; everything else is literal (permission rules). */
+export function compileWildcard(pattern: string, ignoreCase = false): Matcher {
+  let fallback: Matcher | undefined;
+  const getFallback = (text: string) => (fallback ??= compileWildcardTs(pattern, ignoreCase))(text);
+  return compileWasmWildcard(pattern, ignoreCase, getFallback) ?? compileWildcardTs(pattern, ignoreCase);
+}
+
+/** Compiles a glob (with `{a,b}`) once, for matching against many paths. */
+export function compileGlob(pattern: string): Matcher {
+  let fallback: Matcher | undefined;
+  const getFallback = (text: string) => (fallback ??= compileGlobTs(pattern))(text);
+  return compileWasmGlob(pattern, getFallback) ?? compileGlobTs(pattern);
+}
+
+/** Releases an underlying WASM handle early when a matcher is no longer needed. */
+export function disposeMatcher(matcher: Matcher): void {
+  (matcher as WasmMatcher).dispose?.();
 }

@@ -1,0 +1,5 @@
+namespace karsa_perms
+
+// Pure permission logic, policy evaluator, bash static analysis, shell scanner, and WASM C-ABI
+// for Karsa Harness. See paths.blood, glob.blood, wrappers.blood, bash_analysis.blood,
+// shell_scan.blood, rules.blood, policy.blood, and abi.blood.

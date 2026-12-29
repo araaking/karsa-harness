@@ -5,6 +5,7 @@
 // between the hunks, a cut hunk keeps removed AND added lines, and every omission says how many lines
 // (and how many added and removed) it hides.
 
+import { AbiReader, AbiWriter, callComputeWasm, encodeUtf8, hasLoneSurrogate } from "../shared/compute-wasm";
 import { stripTerminalControls } from "../shared/terminal-text";
 
 export interface UnifiedDiffResult {
@@ -333,12 +334,110 @@ function render(sections: readonly Section[], maxLines: number): UnifiedDiffResu
   return { diff: out.join("\n"), truncated: true };
 }
 
-/** One diff over several files, with one line budget for all of them. */
-export function buildPatchDiff(files: readonly DiffFile[], opts: DiffOptions = {}): UnifiedDiffResult {
+function buildPatchDiffTs(files: readonly DiffFile[], opts: DiffOptions = {}): UnifiedDiffResult {
   return render(
     files.map((f) => sectionOf(f, opts)),
     Math.max(10, opts.maxLines ?? 200),
   );
+}
+
+function decodeDiffResult(bytes: Uint8Array): UnifiedDiffResult {
+  const r = new AbiReader(bytes);
+  const truncated = r.u8() !== 0;
+  const diff = r.restStr();
+  return { diff, truncated };
+}
+
+function decodeSections(bytes: Uint8Array): Section[] {
+  const r = new AbiReader(bytes);
+  const secCount = r.u32();
+  const sections: Section[] = [];
+  for (let s = 0; s < secCount; s++) {
+    const hdrCount = r.u32();
+    const header: string[] = [];
+    for (let h = 0; h < hdrCount; h++) header.push(r.lenStr());
+    const hunkCount = r.u32();
+    const hunks: Hunk[] = [];
+    for (let k = 0; k < hunkCount; k++) {
+      const hunkHeader = r.lenStr();
+      const opCount = r.u32();
+      const lines: Op[] = [];
+      for (let o = 0; o < opCount; o++) {
+        const kb = r.u8();
+        const kind: Kind = kb === 45 ? "-" : kb === 43 ? "+" : " ";
+        const text = r.lenStr();
+        lines.push({ kind, text });
+      }
+      hunks.push({ header: hunkHeader, lines });
+    }
+    sections.push({ header, hunks });
+  }
+  return sections;
+}
+
+/** One diff over several files, with one line budget for all of them. */
+export function buildPatchDiff(files: readonly DiffFile[], opts: DiffOptions = {}): UnifiedDiffResult {
+  for (const f of files) {
+    if (
+      hasLoneSurrogate(f.label) ||
+      hasLoneSurrogate(f.oldText) ||
+      hasLoneSurrogate(f.newText) ||
+      (f.note !== undefined && hasLoneSurrogate(f.note))
+    ) {
+      return buildPatchDiffTs(files, opts);
+    }
+  }
+  const maxLines = Math.max(10, opts.maxLines ?? 200);
+  const contextLines = Math.max(0, Math.floor(opts.contextLines ?? 3));
+  const w = new AbiWriter(256 + files.length * 128);
+  w.u32(maxLines);
+  w.u32(contextLines);
+  w.u32(files.length);
+  let totalInputBytes = 0;
+  for (const f of files) {
+    const flags = (f.created ? 1 : 0) | (f.deleted ? 2 : 0) | (f.note !== undefined ? 4 : 0);
+    w.u8(flags);
+    const labelBytes = encodeUtf8(stripTerminalControls(f.label));
+    const oldBytes = encodeUtf8(f.oldText);
+    const newBytes = encodeUtf8(f.newText);
+    totalInputBytes += labelBytes.length + oldBytes.length + newBytes.length;
+    w.lenBytes(labelBytes);
+    w.lenBytes(oldBytes);
+    w.lenBytes(newBytes);
+    if (f.note !== undefined) w.lenStr(f.note);
+  }
+  const payload = w.finish();
+  const estOutCap = Math.max(4096, Math.min(256 * 1024, totalInputBytes + files.length * 256));
+
+  if (opts.redact === undefined) {
+    const res = callComputeWasm("karsa_diff_patch", payload, estOutCap, decodeDiffResult);
+    return res ?? buildPatchDiffTs(files, opts);
+  }
+
+  const sections = callComputeWasm("karsa_diff_hunks", payload, Math.max(4096, totalInputBytes * 2 + 512), decodeSections);
+  if (!sections) return buildPatchDiffTs(files, opts);
+
+  const rw = new AbiWriter(Math.max(512, totalInputBytes + 256));
+  rw.u32(maxLines);
+  rw.u8(1); // apply capLine after redact
+  rw.u32(sections.length);
+  for (const sec of sections) {
+    rw.u32(sec.header.length);
+    for (const hl of sec.header) rw.lenStr(hl);
+    rw.u32(sec.hunks.length);
+    for (const hk of sec.hunks) {
+      rw.lenStr(hk.header);
+      rw.u32(hk.lines.length);
+      for (const op of hk.lines) {
+        const redacted = opts.redact(op.text);
+        if (hasLoneSurrogate(redacted)) return buildPatchDiffTs(files, opts);
+        rw.u8(op.kind.charCodeAt(0));
+        rw.lenStr(redacted);
+      }
+    }
+  }
+  const res = callComputeWasm("karsa_diff_render", rw.finish(), estOutCap, decodeDiffResult);
+  return res ?? buildPatchDiffTs(files, opts);
 }
 
 /** A unified diff between `oldText` and `newText`, capped at `maxLines` over all hunks. */

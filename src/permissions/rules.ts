@@ -2,6 +2,14 @@ import path from "node:path";
 import { realExistingSync } from "../core";
 import { compileWildcard } from "../shared/glob";
 import { commandVariants, isCompound } from "./bash-analysis";
+import {
+  wasmGlobMatch,
+  wasmIsResolvedInsideCwd,
+  wasmNormalizePath,
+  wasmResolveConfigRules,
+  wasmRuleMatchesAllow,
+  wasmRuleMatchesBroad,
+} from "./perms-wasm";
 
 /** An explicit rule from config. `resource` supports `*` wildcards. */
 export interface Rule {
@@ -15,17 +23,21 @@ export type Platform = NodeJS.Platform;
 const PATH_ACTIONS: ReadonlySet<string> = new Set(["read", "write", "edit"]);
 
 export function globMatch(pattern: string, text: string, ignoreCase = false): boolean {
-  return compileWildcard(pattern, ignoreCase)(text);
+  return wasmGlobMatch(pattern, text, ignoreCase) ?? compileWildcard(pattern, ignoreCase)(text);
 }
 
 function pathApi(platform: Platform): typeof path.posix {
   return platform === "win32" ? path.win32 : path.posix;
 }
 
-/** Resolves against cwd and folds slashes and (on Windows) case, so two spellings of one path compare equal. */
-export function normalizePath(target: string, cwd: string, platform: Platform): string {
+function normalizePathFallback(target: string, cwd: string, platform: Platform): string {
   const resolved = pathApi(platform).resolve(cwd, target);
   return platform === "win32" ? resolved.replace(/\\/g, "/").toLowerCase() : resolved;
+}
+
+/** Resolves against cwd and folds slashes and (on Windows) case, so two spellings of one path compare equal. */
+export function normalizePath(target: string, cwd: string, platform: Platform): string {
+  return wasmNormalizePath(target, cwd, platform) ?? normalizePathFallback(target, cwd, platform);
 }
 
 /** Resolves symlinks on the host platform so symlinked paths inside `cwd` cannot escape containment. */
@@ -45,6 +57,8 @@ export function isInsideCwd(target: string, cwd: string, platform: Platform): bo
   const base = platform === process.platform ? realExistingSync(rawBase) : rawBase;
   const full = platform === process.platform ? realExistingSync(rawFull) : rawFull;
   if (base === undefined || full === undefined) return false;
+  const wasm = wasmIsResolvedInsideCwd(base, full, platform);
+  if (wasm !== undefined) return wasm;
   const fold = (s: string): string => (platform === "win32" ? s.toLowerCase() : s);
   const rel = p.relative(fold(base), fold(full));
   if (rel === "") return true;
@@ -56,7 +70,7 @@ function foldPattern(pattern: string, platform: Platform): string {
   return platform === "win32" ? pattern.replace(/\\/g, "/").toLowerCase() : pattern;
 }
 
-function realizeAllowPattern(pattern: string, platform: Platform): string {
+export function realizeAllowPattern(pattern: string, platform: Platform): string {
   if (platform !== process.platform) return foldPattern(pattern, platform);
   const star = pattern.indexOf("*");
   const prefix = star === -1 ? pattern : pattern.slice(0, star);
@@ -86,14 +100,20 @@ export function ruleMatchesBroad(
   ctx: MatchContext,
   toolName?: string,
 ): boolean {
+  const isPath = PATH_ACTIONS.has(action) && resource !== "" && rule.resource !== "*";
+  const realResource = isPath ? resolveRealTarget(resource, ctx.cwd, ctx.platform) : undefined;
+  const rpat = isPath && ctx.platform === process.platform && actionMatches(rule.action, action, toolName)
+    ? realizeAllowPattern(rule.resource, ctx.platform)
+    : "";
+  const wasm = wasmRuleMatchesBroad(rule, rpat, action, resource, ctx.cwd, ctx.platform, realResource, toolName);
+  if (wasm !== undefined) return wasm;
   if (!actionMatches(rule.action, action, toolName)) return false;
   if (rule.resource === "*") return true;
   if (action === "bash") return commandVariants(resource).some((v) => globMatch(rule.resource, v));
   if (PATH_ACTIONS.has(action) && resource !== "") {
     const pat = foldPattern(rule.resource, ctx.platform);
-    if (globMatch(pat, normalizePath(resource, ctx.cwd, ctx.platform))) return true;
-    const real = resolveRealTarget(resource, ctx.cwd, ctx.platform);
-    if (real !== undefined && globMatch(realizeAllowPattern(rule.resource, ctx.platform), normalizePath(real, ctx.cwd, ctx.platform))) {
+    if (globMatch(pat, normalizePathFallback(resource, ctx.cwd, ctx.platform))) return true;
+    if (realResource !== undefined && globMatch(realizeAllowPattern(rule.resource, ctx.platform), normalizePathFallback(realResource, ctx.cwd, ctx.platform))) {
       return true;
     }
     return false;
@@ -112,6 +132,13 @@ export function ruleMatchesAllow(
   ctx: MatchContext,
   toolName?: string,
 ): boolean {
+  const isPath = PATH_ACTIONS.has(action) && resource !== "" && rule.resource !== "*";
+  const realResource = isPath ? resolveRealTarget(resource, ctx.cwd, ctx.platform) : undefined;
+  const rpat = isPath && ctx.platform === process.platform && actionMatches(rule.action, action, toolName)
+    ? realizeAllowPattern(rule.resource, ctx.platform)
+    : "";
+  const wasm = wasmRuleMatchesAllow(rule, rpat, action, resource, ctx.cwd, ctx.platform, realResource, toolName);
+  if (wasm !== undefined) return wasm;
   if (!actionMatches(rule.action, action, toolName)) return false;
   if (rule.resource === "*") return true;
   if (action === "bash") {
@@ -119,9 +146,8 @@ export function ruleMatchesAllow(
     return globMatch(rule.resource, resource.trim());
   }
   if (PATH_ACTIONS.has(action) && resource !== "") {
-    const real = resolveRealTarget(resource, ctx.cwd, ctx.platform);
-    if (real === undefined) return false;
-    return globMatch(realizeAllowPattern(rule.resource, ctx.platform), normalizePath(real, ctx.cwd, ctx.platform));
+    if (realResource === undefined) return false;
+    return globMatch(realizeAllowPattern(rule.resource, ctx.platform), normalizePathFallback(realResource, ctx.cwd, ctx.platform));
   }
   return globMatch(rule.resource, resource);
 }
@@ -144,6 +170,24 @@ export function resolveConfigRules(
   exactAction?: string,
   toolName?: string,
 ): ConfigVerdict | undefined {
+  const isPath = PATH_ACTIONS.has(action) && resource !== "";
+  const realResource = isPath ? resolveRealTarget(resource, ctx.cwd, ctx.platform) : undefined;
+  const realizedPatterns = rules.map((r) => {
+    if (!isPath || r.resource === "*" || ctx.platform !== process.platform) return "";
+    return actionMatches(r.action, action, toolName) ? realizeAllowPattern(r.resource, ctx.platform) : "";
+  });
+  const wasm = wasmResolveConfigRules(
+    rules,
+    realResource,
+    realizedPatterns,
+    action,
+    resource,
+    ctx.cwd,
+    ctx.platform,
+    exactAction,
+    toolName,
+  );
+  if (wasm !== undefined) return wasm.value;
   for (const rule of rules) {
     if (rule.effect === "deny" && ruleMatchesBroad(rule, action, resource, ctx, toolName)) return { effect: "deny", rule };
   }

@@ -1,0 +1,8 @@
+Package {
+    name: "karsa_compute"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "regex", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi { symbols: ["karsa_*"] }
+}
