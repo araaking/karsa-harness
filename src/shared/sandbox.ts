@@ -1,6 +1,7 @@
 // Optional OS sandbox command wrapper (bubblewrap on Linux, Seatbelt on macOS).
-// Only builds argv and checks availability; never executes commands itself.
+// Builds argv and checks availability; the one thing it runs itself is the empty command of `probeSandbox`.
 
+import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
@@ -137,6 +138,24 @@ export function wrapCommand(
 export function isolateNetwork(kind: SandboxKind, argv: readonly string[]): string[] {
   if (kind === "bwrap") return ["bwrap", "--die-with-parent", "--unshare-net", "--dev-bind", "/", "/", "--", ...argv];
   return [seatbeltCommand(), "-p", "(version 1)\n(allow default)\n(deny network*)", "--", ...argv];
+}
+
+const probed = new Map<string, string | undefined>();
+
+/**
+ * Why an installed launcher cannot start anything here, or undefined when it can. A `bwrap` that is
+ * there but may not make user namespaces (containers, AppArmor on newer Ubuntu) would fail every
+ * command. Runs an empty command in the sandbox, once per process.
+ */
+export function probeSandbox(kind: SandboxKind, pathEnv = ""): string | undefined {
+  const key = `${kind}\0${pathEnv}`;
+  if (probed.has(key)) return probed.get(key);
+  const [command, ...args] = wrapCommand(kind, ["/bin/sh", "-c", ":"], { writable: [], masked: [], network: false });
+  const run = spawnSync(command!, args, { env: { PATH: pathEnv }, encoding: "utf8", timeout: 5_000 });
+  const why =
+    run.status === 0 ? undefined : (run.stderr?.trim().split("\n")[0] || run.error?.message || `it exited with ${run.status ?? run.signal}`);
+  probed.set(key, why);
+  return why;
 }
 
 export function sandboxInstallHint(platform: NodeJS.Platform): string {

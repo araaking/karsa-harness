@@ -9,7 +9,7 @@ import { estimateToolSpecsTokens } from "../../core";
 import { memoryConfigOptions, type Check } from "../../memory";
 import { isPermsWasmActive } from "../../permissions/perms-wasm";
 import { isComputeWasmActive } from "../../shared/compute-wasm";
-import { detectSandbox, sandboxInstallHint } from "../../shared/sandbox";
+import { detectSandbox, probeSandbox, sandboxInstallHint } from "../../shared/sandbox";
 import { isSearchWasmAvailable } from "../../shared/search-wasm";
 import { createTools, isShFallback, resolveShell, SH_FALLBACK_WARNING } from "../../tools";
 import { errorMessage, type CliDeps } from "../deps";
@@ -118,7 +118,12 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
     const platform = (deps.platform ?? process.platform) as NodeJS.Platform;
     const launcher = detectSandbox(platform, deps.env.PATH ?? "");
     const set = `[sandbox] mode = "${sandboxMode}"`;
-    if (launcher) add("sandbox", "pass", `${launcher} is installed (${set}); not tried out here`);
+    const broken = launcher && probeSandbox(launcher, deps.env.PATH ?? "");
+    if (launcher && broken === undefined) add("sandbox", "pass", `${launcher} works (${set})`);
+    else if (launcher) {
+      const then = sandboxMode === "require" ? "bash is refused" : "bash runs unsandboxed";
+      add("sandbox", sandboxMode === "require" ? "fail" : "warn", `${set}, but ${launcher} does not work here (${broken}): ${then}`);
+    }
     else if (sandboxMode === "require") add("sandbox", "fail", `${set} but there is none: bash is refused. ${sandboxInstallHint(platform)}`);
     else add("sandbox", "warn", `${set} but there is none: bash runs unsandboxed. ${sandboxInstallHint(platform)}`);
   }

@@ -431,7 +431,8 @@ export async function route(ctx: RouteContext, req: IncomingMessage, res: Server
   // Before the live lookup: it reads the log, so the session is neither started nor counted as used.
   if (parts[3] === "history" && parts.length === 4) {
     if (req.method !== "GET") return json(res, 405, { error: "method not allowed" });
-    return json(res, 200, await readSessionHistory(loaded.home, id, queryNumber(url, "limit", DEFAULT_HISTORY_ITEMS, 1)));
+    const before = url.searchParams.has("before") ? queryNumber(url, "before", 0, 0) : undefined;
+    return json(res, 200, await readSessionHistory(loaded.home, id, queryNumber(url, "limit", DEFAULT_HISTORY_ITEMS, 1), before));
   }
   // A prompt is not lost to a change of the config: its session starts again on the new one.
   const reopens = req.method === "POST" && parts[3] === "prompt";

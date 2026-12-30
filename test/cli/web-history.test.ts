@@ -238,6 +238,25 @@ describe("GET /api/sessions/:id/history", () => {
     }
   });
 
+  test("before = omitted walks back to the start, page by page, with nothing missing or twice", async () => {
+    await writeLog("long", Array.from({ length: 25 }, (_, i) => user(`m${i}`)));
+    await start();
+    const pages: string[][] = [];
+    let query = "?limit=10";
+    for (;;) {
+      const { data } = await history("long", query);
+      pages.unshift(data.items.map((i: { text: string }) => i.text));
+      if (data.omitted === 0) break;
+      query = `?limit=10&before=${data.omitted}`;
+    }
+    expect(pages.map((p) => p.length)).toEqual([5, 10, 10]);
+    expect(pages.flat()).toEqual(Array.from({ length: 25 }, (_, i) => `m${i}`));
+    const none = await history("long", "?before=0");
+    expect([none.data.items, none.data.omitted]).toEqual([[], 0]);
+    expect((await history("long", "?before=999&limit=1")).data).toMatchObject({ items: [{ text: "m24" }], omitted: 24 });
+    expect((await history("long", "?before=-1")).status).toBe(400);
+  });
+
   test("a log another Karsa is writing, last line half there, is read and left as it was", async () => {
     const dir = sessionDir(sb.home, sb.cwd, "open", Date.UTC(2026, 0, 1));
     const path = sessionLogPath(dir);

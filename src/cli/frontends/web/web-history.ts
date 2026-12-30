@@ -137,8 +137,12 @@ function firstPrompt(entries: LogEnvelope[]): string | undefined {
   return undefined;
 }
 
-/** The history of the stored session `id`, of whichever project holds it. */
-export async function readSessionHistory(home: string, id: string, limit: number): Promise<SessionHistory> {
+/**
+ * The history of the stored session `id`, of whichever project holds it: the newest `limit` items, or
+ * the newest of the first `before` ones. With `before` = the `omitted` of one answer, the next has the
+ * items just before it.
+ */
+export async function readSessionHistory(home: string, id: string, limit: number, before?: number): Promise<SessionHistory> {
   // Ids only, as for `resumeId`: a client must not point the server at a file or folder.
   if (looksLikePath(id)) throw new CliError("the session id must be an id, not a path.", 400);
   // It fails only when the id names sessions of more than one project.
@@ -148,7 +152,7 @@ export async function readSessionHistory(home: string, id: string, limit: number
   const isLog = dir !== undefined && (await stat(sessionLogPath(dir)).then((s) => s.isFile(), () => false));
   if (!isLog) throw new CliError(`no stored session: ${id}`, 404);
   const stored = await readStoredSession(dir, sessionLogPath(dir));
-  const all = conversationItems(stored.entries);
+  const all = conversationItems(stored.entries).slice(0, before);
   const items = newest(all, Math.min(limit, MAX_HISTORY_ITEMS));
   const title = (await readStoredTitle(dir)) ?? firstPrompt(stored.entries);
   const { header } = stored.replay;

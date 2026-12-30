@@ -284,7 +284,7 @@ test("a refused key says so", async () => {
 - Test: `test/cli/web-history.test.ts`
 
 **Interfaces:**
-- Produces: `GET /api/sessions/:id/history?limit=` → `{ sessionId, cwd, title?, items: HistoryItem[], omitted: number }`. `HistoryItem` adalah `ConversationItem` ditambah `clipped?: true`. `limit` bawaan 400 item terakhir, maksimum 2000. Setiap teks hasil tool dan setiap string di argumen dipotong pada 8.000 karakter.
+- Produces: `GET /api/sessions/:id/history?limit=&before=` → `{ sessionId, cwd, title?, items: HistoryItem[], omitted: number }`. `HistoryItem` adalah `ConversationItem` ditambah `clipped?: true`. `limit` bawaan 400 item terakhir, maksimum 2000. `before=N` hanya melihat N item pertama: kirim `omitted` dari jawaban sebelumnya untuk halaman yang lebih lama. Setiap teks hasil tool dan setiap string di argumen dipotong pada 8.000 karakter.
 
 - [ ] **Step 1: Tulis test yang gagal:** urutan `user`, `assistant_text`, `tool_call`, `tool_result` dari sesi tersimpan; sesi itu tidak menjadi hidup (`GET /api/sessions/:id` tetap 404); hasil tool 1 MB kembali dengan `clipped: true` dan seluruh jawaban di bawah 100 KB; id yang cocok di dua proyek 409; id berbentuk path 400; log dengan baris terakhir terpotong tetap terbaca, dan isinya sama persis sebelum dan sesudah dibaca.
 - [ ] **Step 2: Jalankan.** Harapan: gagal.

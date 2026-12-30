@@ -10,10 +10,38 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
+function fakeBwrap(script: string): void {
+  writeFileSync(join(dir, "bwrap"), `#!/bin/sh\n${script}\n`);
+  chmodSync(join(dir, "bwrap"), 0o755);
+}
+
+const onPosix = test.skipIf(process.platform === "win32"); // the fake launcher is a shell script
+
 describe("the OS sandbox policy of a session", () => {
-  test("hides the logins of common programs and the user's runtime folder", async () => {
-    writeFileSync(join(dir, "bwrap"), "");
-    chmodSync(join(dir, "bwrap"), 0o755);
+  onPosix("a launcher that is installed but cannot start anything is not relied on", async () => {
+    fakeBwrap('echo "bwrap: setting up uid map: Permission denied" >&2; exit 1');
+    const open = (mode: string) => {
+      const warnings: string[] = [];
+      const shell = createSessionShell({
+        config: { bash: {}, sandbox: { mode }, memory: { provider: "none", settings: {} } } as never,
+        cwd: dir,
+        home: join(dir, "karsa"),
+        deps: { platform: "linux", env: { PATH: `${dir}:/usr/bin:/bin` }, homedir: dir } as never,
+        onWarning: (m) => warnings.push(m),
+      });
+      return { shell, warnings };
+    };
+    const auto = open("auto");
+    expect(auto.shell.bash.sandbox).toBeUndefined();
+    expect(auto.warnings).toEqual([expect.stringContaining("Permission denied")]);
+    const required = open("require");
+    expect(required.shell.bash.sandbox).toEqual({ refused: expect.stringContaining("Permission denied") });
+    await auto.shell.close();
+    await required.shell.close();
+  });
+
+  onPosix("hides the logins of common programs and the user's runtime folder", async () => {
+    fakeBwrap("exit 0");
     const userHome = join(dir, "home");
     const shell = createSessionShell({
       config: { bash: {}, sandbox: { mode: "require" }, memory: { provider: "none", settings: {} } } as never,

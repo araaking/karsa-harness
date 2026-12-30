@@ -32,6 +32,8 @@ entries are keyed by commit until the first release.
   check reads commands as bash: `zsh` and `fish` ask for a command with `(`, other shells ask every time.
 - The OS sandbox hides more logins (`~/.netrc`, `~/.npmrc`, `~/.git-credentials`, `~/.config/gh`, `~/.kube`,
   `~/.config/gcloud`, …) and, on Linux, `/run/user/<uid>`. Not tried with a real bubblewrap yet.
+- A sandbox launcher is tried once before a session relies on it: a `bwrap` that is installed but not allowed to work
+  used to fail every command. `karsa doctor` tries it too.
 - **Behaviour change:** `karsa serve` on a non-loopback address refuses a token shorter than 16 characters. It warns
   when `--token` is used (the process list shows it) and that the address is plain HTTP.
 
@@ -56,6 +58,8 @@ entries are keyed by commit until the first release.
 - Opening a stored session in the web UI and the Mac app reads its log once instead of three times; session lists look
   at 32 logs at a time and remember what the start of an unchanged log said.
 - `karsa serve` merges the text deltas of an answer into about thirty events a second; other events are not delayed.
+- `GET /api/sessions/:id/history` takes `before` (the `omitted` of the previous answer) to page back through a long
+  conversation.
 - New event `retry` (`attempt`, `max`, `delayMs`, `status`) before each wait for the provider: the terminal and the web
   page show it, and `karsa run --json` prints it.
 - A test caps how many source files each command loads at start.

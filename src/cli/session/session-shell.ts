@@ -8,7 +8,7 @@ import type { ToolCallInfo } from "../../core";
 import { memoryDataDirs } from "../../memory";
 import { reachesEstopState } from "../../permissions";
 import { createLiveGroups, liveBashGroups, type LiveGroups } from "../../shared/live-groups";
-import { detectSandbox, isolateNetwork, sandboxInstallHint, type SandboxKind, type SandboxPolicy } from "../../shared/sandbox";
+import { detectSandbox, isolateNetwork, probeSandbox, sandboxInstallHint, type SandboxKind, type SandboxPolicy } from "../../shared/sandbox";
 import { createJobManager, type JobManager } from "../../tools";
 import type { CliDeps } from "../deps";
 import { estopReasonFor, readEstopState } from "../store/estop-store";
@@ -76,7 +76,12 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
   const mode = config.sandbox?.mode ?? "off";
   let sandbox: SessionShell["bash"]["sandbox"];
   if (mode !== "off") {
-    if (launcher) {
+    const broken = launcher && probeSandbox(launcher, deps.env.PATH ?? "");
+    if (broken !== undefined) {
+      const what = `the OS sandbox (${launcher}) is installed but does not work here: ${broken}`;
+      if (mode === "require") sandbox = { refused: `OS sandbox required ([sandbox] mode = "require"), but ${what}` };
+      else onWarning(`${what}. [sandbox] mode = "auto": running bash unsandboxed.`);
+    } else if (launcher) {
       const userHome = deps.homedir ?? osHomedir();
       sandbox = {
         kind: launcher,
