@@ -31,7 +31,9 @@ async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{"con
 const post=(path,body)=>api(path,{method:"POST",body:JSON.stringify(body)});
 const path=(id,sub)=>"/api/sessions/"+encodeURIComponent(id)+(sub?"/"+sub:"");
 function el(tag,text,cls){const d=document.createElement(tag);if(cls)d.className=cls;if(text!==undefined)d.textContent=text;return d;}
-function line(s,cls){$("log").appendChild(el("div",s,cls));$("log").scrollTop=1e9;}
+// Follows the end only for someone who is there: reading further up is not interrupted.
+function add(node){const l=$("log"),up=l.scrollHeight-l.scrollTop-l.clientHeight>40;l.appendChild(node);if(!up)l.scrollTop=1e9;}
+function line(s,cls){add(el("div",s,cls));}
 const fail=e=>line(String(e),"err");
 async function refresh(){const d=await api("/api/sessions");$("list").innerHTML="";for(const s of d.sessions){const b=el("button",s.sessionId+" "+(s.title||""));b.onclick=()=>open(s.sessionId);$("list").appendChild(b);}}
 function drop(id){const c=cards.get(id);if(!c)return;c.remove();cards.delete(id);if(!cards.size)$("perm").style.display="none";}
@@ -48,7 +50,7 @@ return new Promise(ok=>{es.addEventListener("open",ok);es.addEventListener("erro
 async function open(id){disconnect();current=id;$("log").innerHTML="";
 try{await api(path(id));}catch(e){if(current===id)line("Session "+id+" resumes when you send a message.","ev");return;}
 if(current===id)await connect(id);}
-function onEvent(ev){if(ev.type==="message_update"&&ev.delta&&ev.delta.type==="text_delta"){$("log").appendChild(document.createTextNode(ev.delta.text));$("log").scrollTop=1e9;}
+function onEvent(ev){if(ev.type==="message_update"&&ev.delta&&ev.delta.type==="text_delta")add(document.createTextNode(ev.delta.text));
 else if(ev.type==="tool_execution_start")line("> "+ev.toolName,"ev");
 else if(ev.type==="tool_execution_end")line(ev.isError?"  error":"  ok","ev");
 else if(ev.type==="retry")line("Provider "+(ev.status||"unreachable")+", trying again in "+Math.ceil(ev.delayMs/1000)+" s ("+ev.attempt+"/"+ev.max+")","ev");

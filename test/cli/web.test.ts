@@ -360,6 +360,21 @@ describe("web front-end fixes (P0-7)", () => {
     expect(page.sources.map((s) => s.url.split("?")[0])).toEqual(["/api/sessions/live-id-123/events"]);
   });
 
+  test("a streaming answer scrolls the log only for someone who is at its end", async () => {
+    await start([textReply("one")]);
+    const page = await openPage();
+    await page.el("newbtn").onclick!();
+    const log = Object.assign(page.el("log"), { scrollHeight: 1000, clientHeight: 400, scrollTop: 600 });
+    const delta = (text: string) =>
+      page.sources[0]!.emit("agent", { type: "message_update", delta: { type: "text_delta", text } });
+    delta("at the end");
+    expect(log.scrollTop).toBe(1e9);
+    log.scrollTop = 100; // the user scrolled up
+    delta("while reading");
+    expect(log.scrollTop).toBe(100);
+    expect(page.log()).toContain("while reading");
+  });
+
   test("resuming a stored session through the API continues it (and a second POST reuses the live one)", async () => {
     await start([textReply("first"), textReply("second")]);
     const { sessionId } = (await (

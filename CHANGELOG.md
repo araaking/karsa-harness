@@ -70,6 +70,7 @@ entries are keyed by commit until the first release.
 - Opening a stored session in the web UI and the Mac app reads its log once instead of three times; session lists look
   at 32 logs at a time and remember what the start of an unchanged log said.
 - `karsa serve` merges the text deltas of an answer into about thirty events a second; other events are not delayed.
+- The web page no longer jumps to the end of the log while you read further up.
 - `GET /api/sessions/:id/history` takes `before` (the `omitted` of the previous answer) to page back through a long
   conversation.
 - New event `retry` (`attempt`, `max`, `delayMs`, `status`) before each wait for the provider: the terminal and the web
