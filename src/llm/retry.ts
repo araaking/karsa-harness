@@ -5,6 +5,7 @@
 
 import type { SleepFn } from "./http";
 import { ConnectTimeoutError } from "./timeouts";
+import type { RetryNotice } from "./types";
 
 export const MAX_RETRIES = 4;
 const MAX_CONNECT_TIMEOUT_RETRIES = 1;
@@ -20,6 +21,8 @@ export interface RetryOptions {
   baseDelayMs?: number;
   maxDelayMs?: number;
   random?: () => number;
+  /** Told before each wait. */
+  onRetry?: (retry: RetryNotice) => void;
 }
 
 export function isRetryableStatus(status: number): boolean {
@@ -82,6 +85,7 @@ export async function fetchWithRetry(send: () => Promise<Response>, o: RetryOpti
       }
       await res.body?.cancel().catch(() => {});
     }
+    o.onRetry?.({ attempt: attempt + 1, max, delayMs: delay, ...(res ? { status: res.status } : {}) });
     await o.sleep(delay, o.signal);
     if (o.signal.aborted) throw abortError(o.signal);
   }

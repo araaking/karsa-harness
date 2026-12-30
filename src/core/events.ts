@@ -37,6 +37,8 @@ export type AgentEvent =
     }
   /** The older history was replaced by a summary (automatic, or a manual `Agent.compactNow()`). */
   | { type: "compaction"; droppedMessages: number; summary: string }
+  /** The provider could not be reached or was busy; attempt `attempt` of `max` starts after `delayMs`. */
+  | { type: "retry"; attempt: number; max: number; delayMs: number; status?: number }
   /** The provider rejected an image: the history's images were replaced by a marker before one retry. */
   | { type: "images_removed"; removed: number; reason: string };
 

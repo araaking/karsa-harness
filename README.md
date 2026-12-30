@@ -342,7 +342,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[limits] max_cost_usd_per_day` / `max_cost_usd_per_month` | tak diset | Pagu biaya semua sesi per hari / per bulan (waktu lokal), termasuk review dan sub-agent; dihitung saat sebuah prompt selesai |
 | `[limits] loop_guard` | `"advisory"` | `"strict"` = loop yang tidak maju dihentikan, bukan hanya diperingatkan |
 | `[limits] parallel_tools` | `false` | Tool satu turn berjalan bersamaan (izin tetap berurutan) |
-| `[limits] tool_concurrency` / `max_parallel` | `"serial"` / `8` | `"safe"`: tool read-only berjalan bersamaan, tool lain jadi pembatas; `"all"` sama dengan `parallel_tools = true` |
+| `[limits] tool_concurrency` / `max_parallel` | `"safe"` / `8` | `"safe"`: tool read-only berjalan bersamaan, tool lain jadi pembatas; `"serial"`: satu per satu; `"all"` sama dengan `parallel_tools = true` |
 | `[limits] length_continuations` | `0` | Lanjutkan otomatis jawaban teks yang terpotong batas output, paling banyak sebanyak ini per prompt |
 | `[limits] repetition_guard` | `"off"` | `"abort"` = hentikan output model yang mengulang blok baris yang persis sama |
 | `[limits] max_wall_s` / `max_total_tokens` / `wrap_up_at` | tak diset / tak diset / `0.8` | Anggaran waktu dan token per prompt; di `wrap_up_at` model diminta merangkum |
@@ -1316,7 +1316,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[limits] max_cost_usd_per_day` / `max_cost_usd_per_month` | unset | Spending caps over all sessions per day / month (local time), reviews and sub-agents included; counted when a prompt ends |
 | `[limits] loop_guard` | `"advisory"` | `"strict"` stops a loop that makes no progress instead of only warning |
 | `[limits] parallel_tools` | `false` | Run one turn's approved calls concurrently (asks stay sequential) |
-| `[limits] tool_concurrency` / `max_parallel` | `"serial"` / `8` | `"safe"`: read-only tools run together, any other tool is a barrier; `"all"` is what `parallel_tools = true` does |
+| `[limits] tool_concurrency` / `max_parallel` | `"safe"` / `8` | `"safe"`: read-only tools run together, any other tool is a barrier; `"serial"`: one at a time; `"all"` is what `parallel_tools = true` does |
 | `[limits] length_continuations` | `0` | Continue a text answer cut off by the output limit, at most this often per prompt |
 | `[limits] repetition_guard` | `"off"` | `"abort"` stops model output that repeats an exact block of lines |
 | `[limits] max_wall_s` / `max_total_tokens` / `wrap_up_at` | unset / unset / `0.8` | Time and token budget per prompt; at `wrap_up_at` the model is asked to sum up |

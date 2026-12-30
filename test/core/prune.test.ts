@@ -186,3 +186,55 @@ describe("pruning in the loop: wire copy only", () => {
     expect(resumedWire.some((t) => t.includes("full output: /tmp/outputs/s0.txt"))).toBe(true);
   });
 });
+
+describe("old images (PERF-06)", () => {
+  const MB = 1024 * 1024;
+  const image = (id: number, mb: number): Message => ({
+    role: "user",
+    content: [
+      { type: "text", text: `look ${id}` },
+      { type: "image", data: String.fromCharCode(65 + (id % 26)).repeat(mb * MB), mediaType: "image/png" },
+    ],
+  });
+  const answer: Message = { role: "assistant", content: [{ type: "text", text: "seen" }] };
+  const conversation = (n: number, mb: number): Message[] => Array.from({ length: n }, (_, i) => [image(i, mb), answer]).flat();
+  const sizes = (messages: readonly Message[]) =>
+    messages.flatMap((m) => (m.role === "assistant" ? [] : m.content.flatMap((c) => (c.type === "image" ? [c.data.length / MB] : []))));
+  const sent = (h: readonly Message[]) => pruneForRequest(h, DEFAULT_PRUNE_SETTINGS, { contextWindow: 1_000_000 });
+
+  test("up to 16 MB of images go out unchanged", () => {
+    const h = conversation(4, 4);
+    expect(sent(h).every((m, i) => m === h[i])).toBe(true);
+  });
+
+  test("a request never carries more than about 20 MB, the newest are kept, and the history is untouched", () => {
+    const h = conversation(12, 3);
+    const out = sent(h);
+    const total = sizes(out).reduce((a, b) => a + b, 0);
+    expect(total).toBeLessThanOrEqual(20);
+    expect(total).toBeGreaterThanOrEqual(13);
+    expect(out.at(-2)).toBe(h.at(-2)!);
+    expect(textOf(out[0]!)).toContain("not sent again");
+    expect(textOf(out[0]!)).toContain("look 0");
+    expect(sizes(h)).toHaveLength(12);
+  });
+
+  test("the outgoing prefix changes only once per 4 MB of new images", () => {
+    let changes = 0;
+    let before: Message[] = [];
+    for (let n = 1; n <= 40; n++) {
+      const out = sent(conversation(n, 1));
+      if (before.some((m, i) => JSON.stringify(m) !== JSON.stringify(out[i]))) changes++;
+      before = out;
+    }
+    expect(changes).toBe(6); // 40 MB seen, 16 kept, the other 24 left out in steps of 4
+  });
+
+  test("the images of the prompt being answered always go out, also between its tool calls", () => {
+    const now: Message = { role: "user", content: Array.from({ length: 8 }, (_, i) => ({ type: "image" as const, data: "Z".repeat(3 * MB) + i, mediaType: "image/png" })) };
+    const h: Message[] = [image(1, 3), answer, now, ...turn(1, 10)];
+    const out = sent(h);
+    expect(out[2]).toBe(now);
+    expect(sizes([out[0]!])).toEqual([]);
+  });
+});

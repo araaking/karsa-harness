@@ -144,6 +144,16 @@ export interface ToolSpec {
   parameters: JsonSchema;
 }
 
+/** An attempt to reach the provider failed; the next one starts after `delayMs`. */
+export interface RetryNotice {
+  /** Number of the attempt that is coming, of at most `max` retries. */
+  attempt: number;
+  max: number;
+  delayMs: number;
+  /** The HTTP status that was answered; none for a network failure. */
+  status?: number;
+}
+
 export interface LlmRequest {
   model: string;
   system: string;
@@ -166,6 +176,8 @@ export interface LlmRequest {
   effort?: "low" | "medium" | "high" | "xhigh" | "max" | "off";
   /** Usage the provider reported while the response was still streaming: billed even if it then fails. */
   onUsage?: (usage: Usage) => void;
+  /** Told before each wait for another attempt. */
+  onRetry?: (retry: RetryNotice) => void;
 }
 
 export interface LlmClient {

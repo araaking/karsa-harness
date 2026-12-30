@@ -45,7 +45,8 @@ describe("parallel tool calls are announced before they run (#25)", () => {
   for (const [label, limits] of [
     ["parallel_tools", { parallelTools: true }],
     ["tool_concurrency safe", { toolConcurrency: "safe" as const }],
-    ["serial", {}],
+    ["the default", {}],
+    ["tool_concurrency serial", { toolConcurrency: "serial" as const }],
   ] as const) {
     test(`${label}: tool/call is logged and tool_execution_start emitted before the call executes`, async () => {
       const { h, seenAtStart } = probe({ limits }, reads(3));
@@ -130,8 +131,18 @@ describe("barrier scheduling (F1-03)", () => {
     }
   });
 
-  test("serial is the default: one at a time, in call order", async () => {
-    const { h, state, trace } = probe({}, reads(3));
+  test("safe is the default: read-only calls run together, any other call runs alone and in its place", async () => {
+    const write = { id: "w", name: "write", args: { path: "/w" } };
+    const [r0, r1, r2] = reads(3);
+    const { h, state, trace } = probe({}, [r0!, r1!, write, r2!], { r0: 20, r1: 20 });
+    await h.agent.prompt("go");
+    expect(state.max).toBe(2);
+    expect(trace.slice(0, 2)).toEqual(["run r0", "run r1"]);
+    expect(trace.slice(4)).toEqual(["run w", "done w", "run r2", "done r2"]);
+  });
+
+  test("tool_concurrency = serial: one at a time, in call order", async () => {
+    const { h, state, trace } = probe({ limits: { toolConcurrency: "serial" } }, reads(3));
     await h.agent.prompt("go");
     expect(state.max).toBe(1);
     expect(trace).toEqual(["run r0", "done r0", "run r1", "done r1", "run r2", "done r2"]);

@@ -400,6 +400,8 @@ describe("start-up cost: static import closure", () => {
     expect([...files].filter((f) => !f.startsWith("src/cli/") && !f.startsWith("src/shared/") && f !== "src/config/paths.ts")).toEqual([]);
     expect(files.size).toBeLessThanOrEqual(12);
   });
+  // Source files each command loads before it does anything: most of its start-up time. Raise a number only for something the command needs at start; else import it when it is used.
+  const MOST_FILES: Record<string, number> = { chat: 257, acp: 241, serve: 235, telegram: 228, run: 220, doctor: 133, setup: 116, sessions: 55, mcp: 115 };
   const entries = {
     chat: "frontends/chat/chat",
     acp: "frontends/acp/acp",
@@ -412,6 +414,10 @@ describe("start-up cost: static import closure", () => {
     mcp: "commands/mcp",
   };
   for (const [entry, file] of Object.entries(entries)) {
+    test(`karsa ${entry} does not load more files at start than it did`, async () => {
+      const { files } = await staticClosure(`src/cli/${file}.ts`);
+      expect(files.size).toBeLessThanOrEqual(MOST_FILES[entry]!);
+    });
     test(`karsa ${entry} does not load the MCP SDK at start`, async () => {
       const { packages } = await staticClosure(`src/cli/${file}.ts`);
       expect(mcpSdk(packages)).toEqual([]);

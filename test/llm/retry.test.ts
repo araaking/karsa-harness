@@ -41,6 +41,29 @@ describe("retry", () => {
     expect(delays[0]).toBeLessThanOrEqual(500);
   });
 
+  test("tells of each wait before it starts: which attempt, how long, and the status when there was one", async () => {
+    const { sleep, delays } = fakeSleep();
+    const steps = [
+      () => status(429, { "retry-after": "2" }),
+      () => {
+        throw new Error("connection refused");
+      },
+      ok,
+    ];
+    let i = 0;
+    const told: unknown[] = [];
+    const onRetry = (r: { delayMs: number }) => told.push({ ...r, waited: delays.length });
+    await fetchWithRetry(async () => steps[i++]!(), { signal: new AbortController().signal, sleep, onRetry });
+    expect(told).toEqual([
+      { attempt: 1, max: MAX_RETRIES, delayMs: 2000, status: 429, waited: 0 },
+      { attempt: 2, max: MAX_RETRIES, delayMs: delays[1], waited: 1 },
+    ]);
+    // Nothing to wait for: no word.
+    told.length = 0;
+    await fetchWithRetry(async () => status(400), { signal: new AbortController().signal, sleep, onRetry });
+    expect(told).toEqual([]);
+  });
+
   test("honours retry-after", async () => {
     const { sleep, delays } = fakeSleep();
     const steps = [() => status(429, { "retry-after": "2" }), ok];

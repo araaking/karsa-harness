@@ -44,6 +44,22 @@ entries are keyed by commit until the first release.
 - A rename that Windows refuses for a moment is retried for small state files too, so an "always" answer is not lost.
 - `karsa serve` pings all streams of a session from one timer.
 
+### Changed — faster search, resume and streaming (audit PERF-03 to PERF-06, PERF-08, GUI-01, GUI-08, PI-05)
+
+- `grep` and `glob` test each entry once per ignore rule, compare plain rules (`dist`, `*.log`) without WASM, and read
+  files a few at a time. On 8,000 files: 3.9 s to 0.27 s with 40 ignore rules, 1.9 s to 0.2 s with none; the results
+  are the same (compared on 400 random folder trees).
+- **Behaviour change:** read-only tool calls of one reply run together by default (`[limits] tool_concurrency = "safe"`);
+  any other call still runs alone and in its place. `"serial"` brings the old order back.
+- Once a conversation holds more than 16 MB of images (base64), the oldest are left out of the request in steps of
+  4 MB, with a note in their place. The log and the history keep them.
+- Opening a stored session in the web UI and the Mac app reads its log once instead of three times; session lists look
+  at 32 logs at a time and remember what the start of an unchanged log said.
+- `karsa serve` merges the text deltas of an answer into about thirty events a second; other events are not delayed.
+- New event `retry` (`attempt`, `max`, `delayMs`, `status`) before each wait for the provider: the terminal and the web
+  page show it, and `karsa run --json` prints it.
+- A test caps how many source files each command loads at start.
+
 ### Added — Karsa Desktop, a Mac app (owner request)
 
 - `blood/karsa_desktop`: a Mac app (macOS 15+, Apple Silicon) written in Blood 0.0.27, with an Indonesian UI:

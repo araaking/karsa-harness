@@ -51,6 +51,7 @@ if(current===id)await connect(id);}
 function onEvent(ev){if(ev.type==="message_update"&&ev.delta&&ev.delta.type==="text_delta"){$("log").appendChild(document.createTextNode(ev.delta.text));$("log").scrollTop=1e9;}
 else if(ev.type==="tool_execution_start")line("> "+ev.toolName,"ev");
 else if(ev.type==="tool_execution_end")line(ev.isError?"  error":"  ok","ev");
+else if(ev.type==="retry")line("Provider "+(ev.status||"unreachable")+", trying again in "+Math.ceil(ev.delayMs/1000)+" s ("+ev.attempt+"/"+ev.max+")","ev");
 else if(ev.type==="agent_end"&&ev.stopReason!=="end_turn")line("["+ev.stopReason+"]","err");}
 function card(id){drop(id);const c=el("div",undefined,"card");cards.set(id,c);$("perm").appendChild(c);$("perm").style.display="block";return c;}
 function button(parent,label,action){const b=el("button",label);b.type="button";b.onclick=action;parent.appendChild(b);}

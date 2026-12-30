@@ -11,9 +11,10 @@ import { CliError, errorMessage, type CliDeps } from "../../deps";
 import type { LoadedConfig } from "../../session/session";
 import { createSessionHost, type SessionHost } from "../../session/session-host";
 import { sessionDefaults } from "../../session/session-modes";
-import { loadSessionForChat, looksLikePath } from "../../store/session-store";
+import { findSessionForChat, loadSessionForChat, looksLikePath, readStoredSession } from "../../store/session-store";
 import type { Timers } from "../../timers";
 import { createSseHub, type SseHub } from "./web-hub";
+import { paced } from "./web-pacing";
 import { createQuestions, type Questions } from "./web-questions";
 
 /** A session with no browser and no running prompt is closed after this long. */
@@ -284,9 +285,12 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
     const keptMode = kept?.mode === sessionDefaults(loaded.config).mode ? undefined : kept?.mode;
     const sessionMode = gone !== undefined ? "minimal" : (mode ?? keptMode);
     let ws: WebSession | undefined;
-    const hub = createSseHub(() => {
-      if (ws) sync(ws);
-    });
+    const hub = paced(
+      createSseHub(() => {
+        if (ws) sync(ws);
+      }),
+      timers,
+    );
     const questions = createQuestions({
       timeoutMs: opts.askTimeoutMs,
       timers,
@@ -421,16 +425,16 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
         return existsSync(was.log) ? start(source, was.cwd, mode, load) : start(source, was.cwd, mode, undefined, ref);
       });
     }
-    const peek = await loadSessionForChat(loaded.home, deps.cwd, ref, (m) => void deps.stderr.write(`${m}\n`));
-    const id = peek.replay.header.id;
+    const stored = await findSessionForChat(loaded.home, deps.cwd, ref, (m) => void deps.stderr.write(`${m}\n`));
+    const { id } = stored.header;
     const found = live.get(id) ?? resuming.get(id);
     if (found !== undefined) return found;
     return openStored(id, async () => {
       await closing.get(id);
-      // Read again: a session that was closing wrote to its log after the first read.
-      const cwd = (await load()).replay.header.cwd || deps.cwd;
+      const cwd = stored.header.cwd || deps.cwd;
       await requireFolder(cwd);
-      return start(source, cwd, mode, load);
+      // The whole log is read once, by `start`: after a session that was closing has written the last of it.
+      return start(source, cwd, mode, () => readStoredSession(stored.dir, stored.logPath));
     });
   }
 

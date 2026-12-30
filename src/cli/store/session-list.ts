@@ -129,22 +129,49 @@ interface Found {
   name: string;
   id: string;
   mtimeMs: number;
+  size: number;
 }
 
-async function collect(root: string): Promise<Found[]> {
-  const out: Found[] = [];
-  for (const name of await folderNames(root)) {
+/** How many files are looked at together. */
+const AT_ONCE = 32;
+
+/** `work` for every item, a few at a time; the results keep the order of the items. */
+async function mapSome<T, R>(items: readonly T[], work: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < items.length; i += AT_ONCE) out.push(...(await Promise.all(items.slice(i, i + AT_ONCE).map(work))));
+  return out;
+}
+
+async function collect(roots: readonly string[]): Promise<Found[]> {
+  const folders = (await mapSome(roots, async (root) => (await folderNames(root)).map((name) => ({ root, name })))).flat();
+  const found = await mapSome(folders, async ({ root, name }): Promise<Found | undefined> => {
     const parsed = parseSessionFolder(name);
-    if (!parsed) continue;
+    if (!parsed) return undefined;
     const dir = join(root, name);
     try {
-      const info = await stat(sessionLogPath(dir));
-      out.push({ dir, name, id: parsed.id, mtimeMs: info.mtimeMs });
+      const { mtimeMs, size } = await stat(sessionLogPath(dir));
+      return { dir, name, id: parsed.id, mtimeMs, size };
     } catch {
-      // a folder without a log is not a session
+      return undefined; // a folder without a log is not a session
     }
-  }
-  return out;
+  });
+  return found.filter((f) => f !== undefined);
+}
+
+type LogHead = ReturnType<typeof summarizeLogHead>;
+
+/** What the start of a log said, for as long as the log is unchanged; a saved title is not in here. */
+const heads = new Map<string, { mtimeMs: number; size: number; head: LogHead }>();
+const MAX_HEADS = 2_000;
+
+async function headOf(f: Found): Promise<LogHead> {
+  const known = heads.get(f.dir);
+  if (known && known.mtimeMs === f.mtimeMs && known.size === f.size) return known.head;
+  const head = summarizeLogHead(await readHead(sessionLogPath(f.dir)));
+  heads.delete(f.dir);
+  heads.set(f.dir, { mtimeMs: f.mtimeMs, size: f.size, head });
+  if (heads.size > MAX_HEADS) heads.delete(heads.keys().next().value!);
+  return head;
 }
 
 /** One list line: id, time, folder, title, and branch origin when there is one. */
@@ -177,28 +204,23 @@ export async function listStoredSessions(
   home: string,
   params: { cwd?: string; offset: number; limit: number },
 ): Promise<{ sessions: ListedSession[]; hasMore: boolean }> {
-  let found: Found[] = [];
-  if (params.cwd !== undefined) {
-    found = await collect(sessionsRoot(home, params.cwd));
-  } else {
-    const base = join(home, "sessions");
-    for (const dir of await folderNames(base)) found.push(...(await collect(join(base, dir))));
-  }
+  const base = join(home, "sessions");
+  const found = await collect(
+    params.cwd !== undefined ? [sessionsRoot(home, params.cwd)] : (await folderNames(base)).map((name) => join(base, name)),
+  );
   found.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
   const page = found.slice(params.offset, params.offset + params.limit);
-  const sessions: ListedSession[] = [];
-  for (const f of page) {
-    let head: ReturnType<typeof summarizeLogHead>;
+  const listed = await mapSome(page, async (f): Promise<ListedSession | undefined> => {
+    let head: LogHead;
     try {
-      head = summarizeLogHead(await readHead(sessionLogPath(f.dir)));
+      head = await headOf(f);
     } catch {
-      continue;
+      return undefined;
     }
     const cwd = params.cwd ?? head.cwd;
-    if (cwd === undefined) continue;
-    const savedTitle = await readStoredTitle(f.dir);
-    const title = savedTitle ?? head.title;
-    sessions.push({
+    if (cwd === undefined) return undefined;
+    const title = (await readStoredTitle(f.dir)) ?? head.title;
+    return {
       sessionId: f.id,
       cwd,
       ...(title !== undefined ? { title } : {}),
@@ -206,7 +228,8 @@ export async function listStoredSessions(
       ...(head.parentId !== undefined ? { parentId: head.parentId } : {}),
       ...(head.branchFromSeq !== undefined ? { branchFromSeq: head.branchFromSeq } : {}),
       ...(head.engine !== undefined ? { engine: head.engine } : {}),
-    });
-  }
+    };
+  });
+  const sessions = listed.filter((s) => s !== undefined);
   return { sessions, hasMore: found.length > params.offset + params.limit };
 }

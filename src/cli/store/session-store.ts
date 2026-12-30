@@ -4,7 +4,7 @@ import { createReadStream } from "node:fs";
 import { mkdir, open, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pickSessionFolder, sessionDir, sessionLogPath, sessionsRoot, type SessionPick } from "../../config";
-import { createSessionLogParser, replayEntries, type LogEnvelope, type ReplayResult } from "../../core";
+import { createSessionLogParser, replayEntries, type LogEnvelope, type ReplayResult, type SessionHeader } from "../../core";
 import type { Usage } from "../../llm";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { CliError, errorMessage } from "../../shared/errors";
@@ -132,6 +132,28 @@ export async function readStoredSession(
   };
 }
 
+/** The header of a session log, from its first line only. */
+async function readSessionHeader(logPath: string): Promise<SessionHeader> {
+  const parser = createSessionLogParser({ tolerant: true });
+  const reading = createReadStream(logPath, { encoding: "utf8", highWaterMark: 64 * 1024 });
+  let start = "";
+  try {
+    for await (const chunk of reading) {
+      start = (start + (chunk as string)).trimStart();
+      const end = start.indexOf("\n");
+      if (end < 0) continue;
+      start = start.slice(0, end);
+      break;
+    }
+  } catch (e) {
+    throw new CliError(`Cannot read the session log ${logPath}: ${errorMessage(e)}`);
+  }
+  parser.push(start);
+  const parsed = parser.finish();
+  if (!parsed.ok) throw new CliError(`${logPath}: ${parsed.error}`);
+  return parsed.log.header;
+}
+
 /** Loads a session to continue it. A torn last line is repaired by the log sink, under its lock. */
 export async function loadSessionForResume(home: string, cwd: string, ref: string): Promise<StoredSession> {
   const dir = await findSessionDir(home, cwd, ref);
@@ -187,17 +209,33 @@ export async function loadSessionForChat(
   ref: string,
   notice?: (message: string) => void,
 ): Promise<StoredSession> {
-  if (looksLikePath(ref)) {
-    const { dir, logPath } = await resolveSessionRef(home, cwd, ref);
-    return readStoredSession(dir, logPath);
-  }
+  const { dir, logPath, elsewhere } = await locateForChat(home, cwd, ref);
+  const stored = await readStoredSession(dir, logPath);
+  if (elsewhere) notice?.(resumingFrom(stored.replay.header));
+  return stored;
+}
+
+/** Which session `loadSessionForChat` would load, without reading more of its log than the header. */
+export async function findSessionForChat(
+  home: string,
+  cwd: string,
+  ref: string,
+  notice?: (message: string) => void,
+): Promise<{ dir: string; logPath: string; header: SessionHeader }> {
+  const { dir, logPath, elsewhere } = await locateForChat(home, cwd, ref);
+  const header = await readSessionHeader(logPath);
+  if (elsewhere) notice?.(resumingFrom(header));
+  return { dir, logPath, header };
+}
+
+const resumingFrom = (header: SessionHeader): string => stripTerminalControls(`resuming the session from ${header.cwd}`);
+
+/** `elsewhere`: `last` had to take another folder's session. */
+async function locateForChat(home: string, cwd: string, ref: string): Promise<{ dir: string; logPath: string; elsewhere: boolean }> {
+  if (looksLikePath(ref)) return { ...(await resolveSessionRef(home, cwd, ref)), elsewhere: false };
   const here = await pickStored(sessionsRoot(home, cwd), ref);
   const dir = here.ok ? join(sessionsRoot(home, cwd), here.name) : await findSessionDirAnywhere(home, ref);
-  const stored = await readStoredSession(dir, sessionLogPath(dir));
-  if (ref === "last" && !here.ok) {
-    notice?.(stripTerminalControls(`resuming the session from ${stored.replay.header.cwd}`));
-  }
-  return stored;
+  return { dir, logPath: sessionLogPath(dir), elsewhere: ref === "last" && !here.ok };
 }
 
 /** Parses a `--at <seq>` branch point; `undefined` means the whole log. */

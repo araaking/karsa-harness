@@ -303,7 +303,7 @@ export function createAnthropicClient(options: AnthropicOptions): LlmClient {
       };
       const payload = JSON.stringify(body);
 
-      const responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      const responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets, onRetry: request.onRetry });
       if (!responseBody) return;
 
       const blocks = new Map<number, Block>();

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sessionDir, sessionLogPath } from "../../src/config";
-import { findSessionFolder, listStoredSessions, makeTitle, readStoredConversation, summarizeLogHead, TITLE_MAX } from "../../src/cli/store/session-list";
+import { findSessionFolder, listStoredSessions, makeTitle, readStoredConversation, summarizeLogHead, saveStoredTitle, TITLE_MAX } from "../../src/cli/store/session-list";
 import { makeSandbox, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
@@ -89,6 +89,21 @@ describe("listing", () => {
     expect(p3.sessions.map((s) => s.sessionId)).toEqual(["s0"]);
     expect(p3.hasMore).toBe(false);
     expect((await listStoredSessions(sb.home, { cwd: sb.cwd, offset: 99, limit: 2 })).sessions).toEqual([]);
+  });
+
+  test("an unchanged log is not read again; a changed one and a new title are seen", async () => {
+    const line = (text: string) => [header(sb.cwd, "s"), userLine(1, text)].join("\n") + "\n";
+    const dir = makeSession(sb.cwd, "s", Date.UTC(2026, 0, 1), [header(sb.cwd, "s"), userLine(1, "first")], 1_700_000_000);
+    const title = async () => (await listStoredSessions(sb.home, { offset: 0, limit: 5 })).sessions[0]!.title;
+    expect(await title()).toBe("first");
+    // Same size and time, so what is known of it still counts.
+    writeFileSync(sessionLogPath(dir), line("third"));
+    utimesSync(sessionLogPath(dir), 1_700_000_000, 1_700_000_000);
+    expect(await title()).toBe("first");
+    utimesSync(sessionLogPath(dir), 1_700_000_001, 1_700_000_001);
+    expect(await title()).toBe("third");
+    await saveStoredTitle(dir, "renamed");
+    expect(await title()).toBe("renamed");
   });
 
   test("a project with no sessions, or no sessions folder at all, is an empty list", async () => {

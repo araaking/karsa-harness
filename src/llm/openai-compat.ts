@@ -258,7 +258,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
 
       let responseBody: ReadableStream<Uint8Array> | undefined;
       let droppedEffort = false;
-      const gen = postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+      const gen = postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets, onRetry: request.onRetry });
       for (;;) {
         const next = await gen.next();
         if (next.done) {
@@ -283,7 +283,7 @@ export function createOpenAiCompatClient(options: OpenAiCompatOptions): LlmClien
         yield ev;
       }
       if (droppedEffort) {
-        responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets });
+        responseBody = yield* postStream({ url, headers, body: payload, doFetch, sleep, signal, guard, secrets, onRetry: request.onRetry });
       }
       if (!responseBody) return;
 

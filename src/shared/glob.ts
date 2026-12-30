@@ -181,8 +181,20 @@ export function compileWildcard(pattern: string, ignoreCase = false): Matcher {
   return compileWasmWildcard(pattern, ignoreCase, getFallback) ?? compileWildcardTs(pattern, ignoreCase);
 }
 
+/**
+ * Plain text, and `*` followed by plain text (`*.log`): most of a `.gitignore`, and far cheaper to
+ * compare here than through a call into WASM.
+ */
+function compileSimple(pattern: string): Matcher | undefined {
+  if (!/[*?[{\\]/.test(pattern)) return (text) => text === pattern;
+  const tail = /^\*([^*?[{\\/]*)$/.exec(pattern)?.[1];
+  return tail === undefined ? undefined : (text) => text.endsWith(tail) && !text.includes("/");
+}
+
 /** Compiles a glob (with `{a,b}`) once, for matching against many paths. */
 export function compileGlob(pattern: string): Matcher {
+  const simple = compileSimple(pattern);
+  if (simple) return simple;
   let fallback: Matcher | undefined;
   const getFallback = (text: string) => (fallback ??= compileGlobTs(pattern))(text);
   return compileWasmGlob(pattern, getFallback) ?? compileGlobTs(pattern);

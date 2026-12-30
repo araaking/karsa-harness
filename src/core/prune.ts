@@ -115,6 +115,11 @@ export interface PrunePlan {
  * because only the content of messages changes, never which messages exist.
  */
 export function planPrune(messages: readonly Message[], s: PruneSettings, ctx: PruneContext = {}): PrunePlan {
+  const plan = planToolOutput(messages, s, ctx);
+  return s.enabled ? { ...plan, messages: withoutOldImages(plan.messages, messages) } : plan;
+}
+
+function planToolOutput(messages: readonly Message[], s: PruneSettings, ctx: PruneContext): PrunePlan {
   const untouched = (): PrunePlan => ({ messages: messages.slice(), anchors: [], elided: new Set() });
   if (!s.enabled) return untouched();
 
@@ -189,6 +194,39 @@ export function planPrune(messages: readonly Message[], s: PruneSettings, ctx: P
     }
   }
   return { messages: out, anchors: [...new Set([previousEnd, last])].filter((i) => i >= 0), elided };
+}
+
+/** Base64 characters of the newest images that always go out. Anthropic refuses a request over 32 MB. */
+const KEEP_IMAGE_CHARS = 16 * 1024 * 1024;
+/** Older ones are left out in steps of this many, so the prompt cache is only broken once per step. */
+const IMAGE_STEP_CHARS = 4 * 1024 * 1024;
+export const IMAGE_NOT_RESENT_TEXT = "[an earlier image is not sent again; ask for it, or read its file, if you need to see it]";
+
+const imageChars = (m: Message): number =>
+  m.role === "assistant" ? 0 : m.content.reduce((sum, c) => sum + (c.type === "image" ? c.data.length : 0), 0);
+
+/**
+ * `sent` without the oldest images once the history (`original`) holds more than `KEEP_IMAGE_CHARS` of
+ * them. How much goes only grows with the history, in whole steps, and counts from the start: between two
+ * steps the outgoing prefix stays the same. The images of the prompt being worked on always go out.
+ */
+function withoutOldImages(sent: Message[], original: readonly Message[]): Message[] {
+  let total = 0;
+  for (const m of original) total += imageChars(m);
+  let drop = Math.floor(Math.max(0, total - KEEP_IMAGE_CHARS) / IMAGE_STEP_CHARS) * IMAGE_STEP_CHARS;
+  if (drop <= 0) return sent;
+  const answered = original.findLastIndex((m) => m.role === "assistant" && !m.content.some((c) => c.type === "tool_call"));
+  const out = sent.slice();
+  for (let i = 0; i < answered && drop > 0; i++) {
+    const chars = imageChars(original[i]!);
+    if (chars === 0) continue;
+    drop -= chars;
+    const m = out[i]!;
+    if (m.role === "assistant") continue;
+    const content = m.content.map((c) => (c.type === "image" ? { type: "text" as const, text: IMAGE_NOT_RESENT_TEXT } : c));
+    out[i] = { ...m, content };
+  }
+  return out;
 }
 
 /** `planPrune`, messages only. */

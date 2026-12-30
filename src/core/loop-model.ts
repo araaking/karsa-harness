@@ -215,6 +215,9 @@ export async function streamModel(env: LoopEnv, specs: ToolSpec[]): Promise<Mode
           onUsage: (u: Usage) => {
             reported = { ...u };
           },
+          onRetry: (retry) => {
+            if (!env.signal.aborted) void Promise.resolve(env.emit({ type: "retry", ...retry })).catch(() => {});
+          },
           tools: specs,
           ...(env.statusLine !== undefined ? { trailer: env.statusLine } : {}),
           ...(env.maxTokens !== undefined ? { maxTokens: env.maxTokens } : {}),

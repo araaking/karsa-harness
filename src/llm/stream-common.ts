@@ -17,6 +17,7 @@ export interface PostOptions {
   signal: AbortSignal;
   guard: RequestGuard;
   secrets: readonly string[];
+  onRetry?: LlmRequest["onRetry"];
 }
 
 /** The response body of a successful POST, or `undefined` after yielding the error (nothing on abort). */
@@ -25,7 +26,7 @@ export async function* postStream(o: PostOptions): AsyncGenerator<StreamEvent, R
   try {
     res = await fetchWithRetry(
       () => o.guard.send((signal) => o.doFetch(o.url, { method: "POST", headers: o.headers, body: o.body, signal })),
-      { signal: o.signal, sleep: o.sleep },
+      { signal: o.signal, sleep: o.sleep, ...(o.onRetry ? { onRetry: o.onRetry } : {}) },
     );
   } catch (e) {
     if (!o.signal.aborted) yield networkErrorEvent(redact(`Network error: ${errorMessage(e)}`, o.secrets));

@@ -176,11 +176,43 @@ describe("Blood WASM search parity & fallback", () => {
       const { compileGlob } = await import(${JSON.stringify(globPath)});
       const tool = createGrepTool({ cwd: process.cwd() });
       const before = compiles;
-      const m = compileGlob("*.ts");
+      const m = compileGlob("?.t[s]");
       const after = compiles;
       if (before !== 0 || after !== 1 || !m("a.ts") || !tool) process.exit(1);
     `;
     const proc = Bun.spawn([process.execPath, "-e", probe], { stdout: "ignore", stderr: "pipe" });
     expect(await proc.exited).toBe(0);
+  });
+
+  test("a walk tests each entry once per ignore rule, and plain rules never enter WASM", async () => {
+    const depth = ["one", "two", "three", "four"];
+    const deep = join(tmp.dir, "walk", ...depth);
+    await mkdir(deep, { recursive: true });
+    for (let i = 0; i < 25; i++) await writeFile(join(deep, `f${i}.ts`), "needle\n");
+    const walked = async (rules: string[]): Promise<number> => {
+      await writeFile(join(tmp.dir, "walk", ".gitignore"), rules.join("\n"));
+      let calls = 0;
+      const Real = WebAssembly.Instance;
+      WebAssembly.Instance = function (mod: WebAssembly.Module) {
+        const exports = { ...new Real(mod, {}).exports } as Record<string, unknown>;
+        const match = exports.bsrch_glob_match as (...a: unknown[]) => number;
+        exports.bsrch_glob_match = (...a: unknown[]) => (calls++, match(...a));
+        return { exports };
+      } as unknown as typeof WebAssembly.Instance;
+      try {
+        setSearchWasmTestConfig({});
+        const r = await createGrepTool({ cwd: join(tmp.dir, "walk") }).execute("1", { pattern: "needle", output: "files" });
+        expect(textOf(r).split("\n")).toHaveLength(25);
+      } finally {
+        WebAssembly.Instance = Real;
+        setSearchWasmTestConfig({});
+      }
+      return calls;
+    };
+    expect(await walked(["*.log", "dist", "/out", "docs/build", "tmp/"])).toBe(0);
+    const entries = depth.length + 25 + 1; // the .gitignore itself too
+    const calls = await walked(["x?.log", "[ab]c", "docs/*/x"]);
+    expect(calls).toBeGreaterThan(0);
+    expect(calls).toBeLessThanOrEqual(entries * 3);
   });
 });

@@ -90,7 +90,10 @@ export interface AgentLimits {
   compaction?: Partial<CompactionSettings>;
   /** Run one turn's tool calls concurrently (asks still stay sequential). Default false. */
   parallelTools?: boolean;
-  /** Barrier scheduling mode (`serial`, `safe`, or `all`). Overrides `parallelTools` when set. */
+  /**
+   * Barrier scheduling mode: `serial`, `safe` (read-only calls run together, any other call alone) or
+   * `all`. Overrides `parallelTools` when set. Default: `all` with `parallelTools`, else `safe`.
+   */
   toolConcurrency?: "serial" | "safe" | "all";
   /** Cap on simultaneous tool calls in `safe`/`all` modes. Default 8. */
   maxParallel?: number;

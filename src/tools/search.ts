@@ -8,7 +8,7 @@
 
 import { existsSync } from "node:fs";
 import { open, readFile, readdir, stat } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { Type } from "@sinclair/typebox";
 import { isSecretPath } from "../core/paths";
 import type { Tool, ToolDescription, ToolResult } from "../core/types";
@@ -26,6 +26,10 @@ const MAX_FILE_BYTES = 1024 * 1024;
 const BINARY_PROBE_BYTES = 8192;
 // Output budgets are token budgets: a grep/glob answer is a pointer to refine, not a dump.
 const MAX_WALK_FILES = 10_000;
+/** Files read at the same time, ahead of the one being searched. */
+const READ_AHEAD = 24;
+/** Up to this size a file is read in one go; of a larger one the start says first whether it is text. */
+const WHOLE_READ_BYTES = 64 * 1024;
 const MAX_MATCHES = 100;
 const MAX_MATCH_BYTES = 16 * 1024;
 const MAX_HIT_LINE_BYTES = 512;
@@ -42,9 +46,9 @@ function toPosix(p: string): string {
 interface IgnoreRule {
   dirAbs: string;
   match: Matcher;
-  hasSlash: boolean;
   dirOnly: boolean;
-  anchored: boolean;
+  /** Tested against the path below `dirAbs`; otherwise against the entry's name. */
+  onPath: boolean;
 }
 
 async function readIgnoreFile(dirAbs: string): Promise<IgnoreRule[]> {
@@ -57,9 +61,8 @@ async function readIgnoreFile(dirAbs: string): Promise<IgnoreRule[]> {
   return gitignorePatterns(text).map(({ pattern, dirOnly, anchored }) => ({
     dirAbs,
     match: compileGlob(pattern),
-    hasSlash: pattern.includes("/"),
     dirOnly,
-    anchored,
+    onPath: anchored || pattern.includes("/"),
   }));
 }
 
@@ -94,37 +97,43 @@ async function loadAncestorIgnore(base: string, cwd: string): Promise<IgnoreRule
   return rules;
 }
 
+/** Is this entry itself ignored? Its parent folders are not looked at: the walk never enters an ignored one. */
 function isIgnored(abs: string, isDir: boolean, rules: readonly IgnoreRule[]): boolean {
+  const name = basename(abs);
+  let below = ""; // the path below `at`, for the rules of one file in a row
+  let at: string | undefined;
   for (const r of rules) {
-    const relPosix = toPosix(relative(r.dirAbs, abs));
-    if (relPosix === "" || relPosix.startsWith("..")) continue;
-    const parts = relPosix.split("/");
-    for (let i = 1; i <= parts.length; i++) {
-      const prefix = parts.slice(0, i).join("/");
-      const prefixIsDir = i < parts.length || isDir;
-      if (r.dirOnly && !prefixIsDir) continue;
-      if (r.match(r.anchored || r.hasSlash ? prefix : parts[i - 1]!)) return true;
+    if (r.dirOnly && !isDir) continue;
+    if (r.onPath && at !== r.dirAbs) {
+      at = r.dirAbs;
+      below = toPosix(abs.slice(at.endsWith(sep) ? at.length : at.length + 1));
     }
+    if (r.match(r.onPath ? below : name)) return true;
   }
   return false;
 }
+
+/** Is the folder a search starts in ignored, by itself or through one of its parents up to the rules? */
+function startsIgnored(base: string, rules: readonly IgnoreRule[]): boolean {
+  for (let dir = base; ; dir = dirname(dir)) {
+    const above = rules.filter((r) => r.dirAbs !== dir && isInside(dir, r.dirAbs));
+    if (above.length === 0) return false;
+    if (isIgnored(dir, true, above)) return true;
+  }
+}
+
+const isInside = (path: string, dir: string): boolean => path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
 interface WalkedFile {
   abs: string;
   rel: string;
 }
 
-interface WalkFilter {
-  accept: (rel: string, abs: string) => boolean;
-  /** Larger files are left out (each candidate is stat'ed once). */
-  maxBytes?: number;
-}
-
 /** All files under `base` (recursively), honouring skip-dirs, secret files, and .gitignore rules. */
 async function walkFiles(
   base: string,
   cwd: string,
-  filter: WalkFilter,
+  accept: (rel: string, abs: string) => boolean,
   signal?: AbortSignal,
 ): Promise<{ files: WalkedFile[]; truncated: boolean }> {
   const baseRules = await loadAncestorIgnore(base, cwd);
@@ -156,11 +165,7 @@ async function walkFiles(
           await walk(abs, active);
         } else if (e.isFile()) {
           if (isSecretPath(abs)) continue;
-          if (!filter.accept(rel, abs) || isIgnored(abs, false, active)) continue;
-          if (filter.maxBytes !== undefined) {
-            const size = await stat(abs).then((s) => s.size, () => undefined);
-            if (size === undefined || size > filter.maxBytes) continue;
-          }
+          if (!accept(rel, abs) || isIgnored(abs, false, active)) continue;
           out.push({ abs, rel });
         }
       }
@@ -169,7 +174,7 @@ async function walkFiles(
     }
   };
   try {
-    await walk(base, baseRules);
+    if (!startsIgnored(base, baseRules)) await walk(base, baseRules);
   } finally {
     disposeIgnoreRules(baseRules);
   }
@@ -186,19 +191,52 @@ async function statOrError(abs: string): Promise<{ ok: true; isDir: boolean; siz
   }
 }
 
-/** The content of a text file, or undefined for a binary one (only its first 8 KB are read then). */
-async function readText(abs: string): Promise<Buffer | undefined> {
+/** The content of a text file; `binary` and `large` ones (over `MAX_FILE_BYTES`) are not searched. */
+async function readText(abs: string): Promise<Buffer | "binary" | "large"> {
+  const { size } = await stat(abs);
+  if (size > MAX_FILE_BYTES) return "large";
+  if (size <= WHOLE_READ_BYTES) {
+    const whole = await readFile(abs);
+    return looksBinary(whole.subarray(0, BINARY_PROBE_BYTES)) ? "binary" : whole;
+  }
   const file = await open(abs, "r");
   try {
     const head = Buffer.alloc(BINARY_PROBE_BYTES);
     const { bytesRead } = await file.read(head, 0, head.length, null);
     const start = head.subarray(0, bytesRead);
-    if (looksBinary(start)) return undefined;
+    if (looksBinary(start)) return "binary";
     // A short read is not the end of the file, so always ask for the rest.
     return Buffer.concat([start, await file.readFile()]);
   } finally {
     await file.close();
   }
+}
+
+/** Reads files in the order they are asked for, starting on the next few meanwhile. */
+function createReadAhead(files: readonly WalkedFile[]): (index: number) => ReturnType<typeof readText> {
+  const started = new Map<number, ReturnType<typeof readText>>();
+  return (index) => {
+    for (let i = index; i < Math.min(files.length, index + READ_AHEAD); i++) {
+      if (started.has(i)) continue;
+      const reading = readText(files[i]!.abs);
+      reading.catch(() => {}); // it may never be asked for
+      started.set(i, reading);
+    }
+    const wanted = started.get(index)!;
+    started.delete(index);
+    return wanted;
+  };
+}
+
+/** `files` without the ones too large to search. */
+async function withoutLarge(files: readonly WalkedFile[]): Promise<WalkedFile[]> {
+  const out: WalkedFile[] = [];
+  for (let i = 0; i < files.length; i += 64) {
+    const some = files.slice(i, i + 64);
+    const sizes = await Promise.all(some.map((f) => stat(f.abs).then((s) => s.size, () => Number.POSITIVE_INFINITY)));
+    out.push(...some.filter((_, j) => sizes[j]! <= MAX_FILE_BYTES));
+  }
+  return out;
 }
 
 // --- grep -------------------------------------------------------------------
@@ -290,7 +328,7 @@ export function createGrepTool(options: {
       let walkTruncated = false;
       try {
         if (st.isDir) {
-          const walked = await walkFiles(base, options.cwd, { accept: included, maxBytes: MAX_FILE_BYTES }, signal);
+          const walked = await walkFiles(base, options.cwd, included, signal);
           files = walked.files;
           walkTruncated = walked.truncated;
         } else {
@@ -321,6 +359,9 @@ export function createGrepTool(options: {
               ...(signal ? { signal } : {}),
             })
           : undefined;
+      // ripgrep is handed the files, and has no such limit of its own.
+      if (rg && st.isDir) files = await withoutLarge(files);
+      const read = createReadAhead(files);
       let rgUsed = false;
       let rgHits = new Map<string, LineHit[]>();
       let rgDone = 0; // files[0..rgDone) have been matched by ripgrep
@@ -352,14 +393,14 @@ export function createGrepTool(options: {
           }
           // A single named file is opened even without a hit: a binary one is reported as such.
           if (rg && st.isDir && !rgHits.has(f.abs)) continue;
-          let buf: Buffer | undefined;
+          let buf: Awaited<ReturnType<typeof readText>>;
           try {
-            buf = await readText(f.abs);
+            buf = await (rg ? readText(f.abs) : read(index));
           } catch (e) {
             if (!st.isDir) return errorResult(`Cannot read ${base}: ${errorMessage(e)}`);
             continue;
           }
-          if (buf === undefined) {
+          if (typeof buf === "string") {
             if (!st.isDir) return errorResult(`${base} looks like a binary file; grep only searches text.`);
             continue;
           }
@@ -502,7 +543,7 @@ export function createGlobTool(options: { cwd: string }): Tool {
       let files: WalkedFile[];
       let walkTruncated: boolean;
       try {
-        const walked = await walkFiles(base, options.cwd, { accept: matches }, signal);
+        const walked = await walkFiles(base, options.cwd, matches, signal);
         files = walked.files;
         walkTruncated = walked.truncated;
       } finally {

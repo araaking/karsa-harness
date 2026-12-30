@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { ServerResponse } from "node:http";
 import { loadCliConfig } from "../../src/cli/session/config-loader";
 import type { Timers } from "../../src/cli/timers";
+import * as core from "../../src/core";
 import { createWebServer, type CreateWebServerOptions, type WebServer } from "../../src/cli/frontends/web/web";
 import { createSseHub, MAX_BACKLOG_BYTES } from "../../src/cli/frontends/web/web-hub";
 import { DEFAULT_USAGE, textReply, toolCallTurn, type Turn } from "../support/fake-llm";
@@ -200,6 +201,22 @@ describe("F5: live sessions", () => {
     await call("DELETE", `/api/sessions/${id}`);
     return id;
   };
+
+  test("a resume reads the whole log once", async () => {
+    await start([textReply("one"), textReply("two")]);
+    const id = await stored();
+    const parsers = spyOn(core, "createSessionLogParser");
+    try {
+      expect((await call("POST", "/api/sessions", { resumeId: id })).data.sessionId).toBe(id);
+      // One for the header line, one for the log.
+      expect(parsers).toHaveBeenCalledTimes(2);
+    } finally {
+      parsers.mockRestore();
+    }
+    // What the first run wrote is there: the model is sent it again.
+    await call("POST", `/api/sessions/${id}/prompt`, { text: "more" });
+    expect((await call("GET", `/api/sessions/${id}/history`)).data.items.map((i: { text?: string }) => i.text)).toEqual(["hello", "one", "more", "two"]);
+  });
 
   test("two resumes of one session at once start it once", async () => {
     await start([textReply("one")]);

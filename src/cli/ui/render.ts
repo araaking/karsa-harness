@@ -389,6 +389,12 @@ export function createRenderer(opts: RenderOptions): Renderer {
         line(pretty ? `${cyan("⟲")} ${dim(`Compacted ${event.droppedMessages} earlier messages.`)}` : dim(`Compacted the earlier conversation (dropped ${event.droppedMessages} messages).`));
         break;
       }
+      case "retry": {
+        breakLine();
+        const why = event.status === undefined ? "The provider could not be reached" : `The provider answered ${event.status}`;
+        line(dim(`${why}; trying again in ${Math.max(1, Math.round(event.delayMs / 1000))} s (${event.attempt} of ${event.max}).`));
+        break;
+      }
       case "images_removed": {
         breakLine();
         line(dim(`The provider rejected an image; ${event.removed} image(s) in this conversation were replaced by a note and the request was retried.`));
