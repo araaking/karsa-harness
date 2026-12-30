@@ -252,9 +252,8 @@ export function runFakeAcpAgent(script: FakeAcpScript, io: FakeAgentIo): FakeAge
   return { received, answers, connection: conn, done: conn.run() };
 }
 
-if (import.meta.main) {
-  const file = process.argv[2];
-  const script = JSON.parse(file !== undefined ? readFileSync(file, "utf8") : (process.env.FAKE_ACP_SCRIPT ?? "{}")) as FakeAcpScript;
+/** Plays `script` on stdin and stdout until the input ends. */
+export async function serveFakeAcpAgent(script: FakeAcpScript): Promise<void> {
   async function* stdinLines(): AsyncGenerator<string> {
     let buffer = "";
     process.stdin.setEncoding("utf8");
@@ -273,4 +272,9 @@ if (import.meta.main) {
     exit: (code) => void process.stdout.write("", () => process.exit(code)),
   });
   await agent.done;
+}
+
+if (import.meta.main) {
+  const file = process.argv[2];
+  await serveFakeAcpAgent(JSON.parse(file !== undefined ? readFileSync(file, "utf8") : (process.env.FAKE_ACP_SCRIPT ?? "{}")) as FakeAcpScript);
 }

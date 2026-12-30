@@ -7,6 +7,7 @@ Instructions for coding agents working on Karsa Harness. The source of truth is 
 - Typecheck: `bun run typecheck`
 - Dev run: `bun run dev`
 - Engine executable: `sh scripts/build-engine.sh <outfile>`. This is the only supported engine build: a plain `bun build --compile` silently loads the `.env` and runs the `bunfig.toml` preload of the folder the executable starts in.
+- WASM kernels (`blood/karsa_{perms,search,compute}`): after changing a source, `sh scripts/build-kernels.sh` (Blood 0.0.26, clang and wasm-ld 19); a unit test compares `blood/kernels.sha256`. The TypeScript twin changes with it.
 - Mac app and DMG (Apple Silicon): `sh scripts/build-desktop.sh`, output in `dist/`.
 
 ## Mac app (`blood/karsa_desktop`)

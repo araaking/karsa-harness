@@ -307,6 +307,17 @@ describe("Blood WASM <-> TS fallback parity", () => {
     }
   });
 
+  test("a command that names a login of another program names a secret file, in both kernels", () => {
+    const logins = [
+      "~/.claude/.credentials.json", "~/.config/gh/hosts.yml", "~/.codex/auth.json", "~/.gemini/oauth_creds.json", "~/.config/containers/auth.json",
+      "~/.config/gcloud/application_default_credentials.json", "~/.vault-token", "~/.my.cnf", "_netrc", "~/.kube/config", "~/.docker/config.json", "~/.netrc",
+    ];
+    for (const file of logins) expect([file, ...bothModes(() => mentionsSecretPath(`cat ${file}`))]).toEqual([file, true, true]);
+    for (const file of ["ansible/hosts.yml", "src/auth.json", "config.json", "my.cnf"]) {
+      expect([file, ...bothModes(() => mentionsSecretPath(`cat ${file}`))]).toEqual([file, false, false]);
+    }
+  });
+
   test("protected, secret, and rules parity (posix and win32)", () => {
     for (const p of [".env", ".env.example", ".git/config", "GIT~1/config", ".karsa/x.json", "AGENTS.md", ".agents/mcp.toml"]) {
       const [secA, secB] = bothModes(() => isSecretPath(p));

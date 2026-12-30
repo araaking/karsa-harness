@@ -7,6 +7,7 @@ import { isPidAlive } from "../../src/shared/process-tree";
 import { createBashTool, filterEnv, MAX_OUTPUT_FILE_BYTES, type BashDetails } from "../../src/tools/bash";
 import { createJobManager, createTools } from "../../src/tools";
 import { makeFakeBwrap } from "../support/fake-bwrap";
+import { posixOnly } from "../support/platform";
 import { byName, makeTmp, textOf } from "./helpers";
 
 let tmp: Awaited<ReturnType<typeof makeTmp>>;
@@ -449,7 +450,7 @@ describe("bash under a network stop", () => {
     expect(existsSync(join(tmp.dir, "net.txt"))).toBe(false);
   });
 
-  test("with a launcher, it runs cut off from the network", async () => {
+  posixOnly("Windows has no bubblewrap")("with a launcher, it runs cut off from the network", async () => {
     const fake = await makeFakeBwrap(tmp.dir);
     const r = await bash({ estop, netIsolation: "bwrap", baseEnv: { PATH: `${fake.bin}:${process.env.PATH}` } }).execute("c1", {
       command: "echo ran",

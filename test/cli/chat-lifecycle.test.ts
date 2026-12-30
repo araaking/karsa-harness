@@ -132,6 +132,9 @@ describe("karsa chat: commands", () => {
     const h = makeHarness(sb, {
       turns: [long(), long(), long(), long(), textReply("summary")],
       stdin: scriptedStdin(["a", "b", "c", "d", "/compact the database schema", "/exit"]),
+      // Closing waits 2 s for the snapshots of the prompts. On Windows they take longer, and a git still running
+      // then keeps the project folder from being deleted.
+      env: { KARSA_NO_CHECKPOINTS: "1" },
     });
     expect(await runCli(["chat"], h.deps)).toBe(0);
     expect(h.out.text()).toContain("Conversation compacted.");

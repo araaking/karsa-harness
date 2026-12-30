@@ -224,7 +224,7 @@ export function buildSubagentRunner(inputs: SubagentRunnerInputs): RunSubagent {
       });
     }
     if (worktree) {
-      gate = isolationGate(gate, { worktree: worktree.path, repoRoot: worktree.repoRoot, homedir: inputs.homedir });
+      gate = isolationGate(gate, { worktree: worktree.path, repoRoot: worktree.repoRoot, cwd: inputs.cwd, homedir: inputs.homedir });
     }
 
     let child: Agent | undefined;

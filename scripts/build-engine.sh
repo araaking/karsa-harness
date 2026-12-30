@@ -4,6 +4,10 @@
 #
 # The two --no-compile-autoload flags matter: without them the executable reads the `.env` of the
 # folder it is started in, and runs the code its `bunfig.toml` preloads.
+#
+# The executable contains the Bun that builds it, so it must be the one in .bun-version, which CI tests
+# with. KARSA_ANY_BUN=1 builds with another one, for a try-out. An executable you hand out on its own
+# needs the licence files beside it: sh scripts/copy-notices.sh <folder>.
 
 set -eu
 
@@ -17,6 +21,14 @@ case "$1" in
   /* | ?:*) OUT=$1 ;;
   *) OUT=$(pwd)/$1 ;;
 esac
+
+BUN_WANTED=$(tr -d '[:space:]' <"$REPO_ROOT/.bun-version")
+BUN_FOUND=$(bun --version)
+if [ "$BUN_FOUND" != "$BUN_WANTED" ] && [ "${KARSA_ANY_BUN:-}" != 1 ]; then
+  printf 'build-engine: needs Bun %s (.bun-version), found %s. KARSA_ANY_BUN=1 builds with it all the same.\n' "$BUN_WANTED" "$BUN_FOUND" >&2
+  exit 1
+fi
+
 OUT_DIR=$(dirname -- "$OUT")
 mkdir -p "$OUT_DIR"
 

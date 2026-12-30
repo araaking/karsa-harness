@@ -359,6 +359,9 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
     await writeTestConfig(sb, { review: REVIEW_ON() });
     const h = makeHarness(sb, {
       stdin: scriptedStdin(["hello", "again", "more", "/exit"]),
+      // Closing waits 2 s for the snapshots of the prompts. On Windows they take longer, and a git still running
+      // then keeps the project folder from being deleted.
+      env: { KARSA_NO_CHECKPOINTS: "1" },
       turns: [
         textReply("Hi."),
         textReply("Hi."),
@@ -410,6 +413,9 @@ describe("karsa chat: background review (fake model, fake memory)", () => {
     await writeTestConfig(sb, { review: REVIEW_ON() });
     const h = makeHarness(sb, {
       stdin: scriptedStdin(["hello", "again", "more", "/exit"]),
+      // Closing waits 2 s for the snapshots of the prompts. On Windows they take longer, and a git still running
+      // then keeps the project folder from being deleted.
+      env: { KARSA_NO_CHECKPOINTS: "1" },
       turns: [textReply("Hi."), textReply("Hi."), textReply("Hi."), waitUntilAborted()],
     });
     const done = runCli(["chat"], h.deps);

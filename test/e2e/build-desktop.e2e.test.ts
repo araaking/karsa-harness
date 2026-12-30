@@ -20,17 +20,21 @@ function program(path: string, body: string): void {
 /** Writes a program of this body at the path after `-o`, as `blood build` does. */
 const BLOOD_STUB = `while [ $# -gt 0 ]; do [ "$1" = -o ] && { printf 'new' > "$2"; chmod 755 "$2"; }; shift; done`;
 
+const NOTICES = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"];
+
 let root: string;
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "karsa-build-desktop-")));
   const macos = join(root, "repo", "blood", "karsa_desktop", "macos");
   for (const dir of [macos, join(root, "repo", "scripts"), join(root, "tools")]) mkdirSync(dir, { recursive: true });
-  copyFileSync(join(REPO_ROOT, "scripts", "build-desktop.sh"), join(root, "repo", "scripts", "build-desktop.sh"));
+  for (const name of ["build-desktop.sh", "copy-notices.sh"]) copyFileSync(join(REPO_ROOT, "scripts", name), join(root, "repo", "scripts", name));
+  for (const name of NOTICES) writeFileSync(join(root, "repo", name), `Karsa's ${name}`);
   copyFileSync(join(REPO_ROOT, "blood", "karsa_desktop", "macos", "Info.plist"), join(macos, "Info.plist"));
   writeFileSync(join(macos, "icon.icns"), "icon");
   program(join(root, "repo", "scripts", "build-engine.sh"), `printf engine > "$1"; chmod 755 "$1"`);
   const tools = join(root, "tools");
   program(join(tools, "blood"), BLOOD_STUB);
+  for (const name of ["THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"]) writeFileSync(join(tools, name), `Blood's ${name}`);
   program(join(tools, "bun"), "exit 0");
   program(join(tools, "codesign"), "exit 0");
   program(join(tools, "hdiutil"), `[ "$1" = create ] || exit 0\nfor out; do :; done\nprintf new > "$out"`);
@@ -76,6 +80,26 @@ describe.skipIf(!here)("scripts/build-desktop.sh", () => {
     expect(run.code, run.out).toBe(0);
     expect(built()).toEqual({ app: "new", dmg: "new" });
     expect(inDist()).toEqual(["Karsa-0.1.0.dmg", "Karsa.app"]);
+  });
+
+  test("the app has the licence files, with those of the Blood that built it", () => {
+    const run = build();
+    expect(run.code, run.out).toBe(0);
+    const resource = (name: string) => read(dist("Karsa.app", "Contents", "Resources", name));
+    for (const name of NOTICES) expect(resource(name)).toBe(`Karsa's ${name}`);
+    expect(resource("Blood-THIRD-PARTY-NOTICES.md")).toBe("Blood's THIRD-PARTY-NOTICES.md");
+    expect(resource("UNICODE-LICENSE.txt")).toBe("Blood's UNICODE-LICENSE.txt");
+  });
+
+  test("a missing licence file stops the build before the engine is built", () => {
+    rmSync(join(root, "repo", "THIRD_PARTY_NOTICES.md"));
+    earlierBuild();
+    const run = build();
+    expect(run.code, run.out).not.toBe(0);
+    expect(run.out).toContain('FAILED at step "add the licence files"');
+    expect(run.out).toContain("THIRD_PARTY_NOTICES.md");
+    expect(run.out).not.toContain("build the engine");
+    expect(built()).toEqual({ app: "old", dmg: "old" });
   });
 
   test.each(["app", "dmg"])("the new %s cannot be moved in: the earlier app and image both stay", (what) => {

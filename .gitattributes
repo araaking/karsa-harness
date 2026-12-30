@@ -1,2 +1,8 @@
-# `sh` cannot run a script with CRLF line ends, which is what a Windows checkout would write otherwise.
-*.sh text eol=lf
+# Every text file has LF line ends in every checkout, also on Windows: `sh` cannot run a script with CRLF
+# ones, the shebang of src/cli/main.ts would not be read, and the kernels' sources are checked by hash.
+* text=auto eol=lf
+
+# Never converted, whatever git makes of their first bytes.
+*.wasm binary
+*.png binary
+*.icns binary

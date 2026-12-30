@@ -5,9 +5,11 @@ import { resolve } from "node:path";
 import { runCli } from "./cli";
 import { realDeps } from "./deps";
 import { errorMessage } from "../shared/errors";
-import { GREP_REGEX_CHILD_ARG, isCompiled } from "../shared/runtime";
+import { GREP_REGEX_CHILD_ARG, ignoreProgramsInWorkingFolder, isCompiled } from "../shared/runtime";
 import { shimRefresh, startedWithLauncherFlags } from "./launcher";
 import { restoreTerminal } from "./ui/terminal-state";
+
+ignoreProgramsInWorkingFolder(process.env, process.platform);
 
 // In `karsa acp` stdout belongs to the protocol: one JSON-RPC message per line and nothing else.
 // A stray console.log anywhere (our code or a library) must not corrupt it, so it goes to stderr.

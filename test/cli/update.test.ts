@@ -98,7 +98,7 @@ describe("karsa update", () => {
     const run = await update(fakeClone(0, 1).exec);
     expect(run.code).toBe(0);
     expect(run.out).toContain("boom: no shell");
-    expect(run.out).toContain(`sh '${join(repo, "scripts", "install.sh")}' --shim-only`);
+    expect(run.out).toContain(`sh '${repo}/scripts/install.sh' --shim-only`);
     expect(run.out).toContain("Done.");
     const windows = await update(fakeClone(0, 1).exec, { platform: "win32" });
     expect(windows.out).toContain(`powershell -NoProfile -ExecutionPolicy Bypass -File "${repo}\\scripts\\install.ps1" -ShimOnly`);

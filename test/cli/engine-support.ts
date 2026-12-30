@@ -3,11 +3,12 @@
 // real `claude` can never be started from a test.
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadCliConfig } from "../../src/cli/session/config-loader";
 import { createSessionHost, type SessionHost, type SessionHostOptions } from "../../src/cli/session/session-host";
 import type { AskPermission, PermissionRequest } from "../../src/core";
+import { fakeProgram, onlyFakes, pathEnv } from "../support/fake-program";
 import { makeHarness, makeSandbox, writeTestConfig, type ConfigOptions, type FakeMemory, type Harness, type Sandbox } from "./helpers";
 
 export const FAKE_CLAUDE = resolve(import.meta.dir, "..", "support", "fake-claude.ts");
@@ -46,10 +47,7 @@ export interface EngineFixture {
 export async function engineFixture(config: ConfigOptions = {}): Promise<EngineFixture> {
   const sb = await makeSandbox();
   const bin = join(sb.root, "bin");
-  mkdirSync(bin, { recursive: true });
-  const wrapper = join(bin, "claude");
-  writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" --no-env-file "${FAKE_CLAUDE}" "$@"\n`);
-  chmodSync(wrapper, 0o755);
+  fakeProgram(bin, "claude", FAKE_CLAUDE);
   const logPath = join(sb.root, "fake-claude.log");
   const statePath = join(sb.root, "fake-claude.json");
   const scriptPath = join(sb.root, "fake-script.json");
@@ -71,7 +69,7 @@ export async function engineFixture(config: ConfigOptions = {}): Promise<EngineF
       return makeHarness(sb, {
         ...(memory ? { memory } : {}),
         env: {
-          PATH: `${bin}:/usr/bin:/bin`,
+          ...pathEnv(onlyFakes(bin)),
           FAKE_CLAUDE_LOG: logPath,
           FAKE_CLAUDE_STATE: statePath,
           FAKE_CLAUDE_SCRIPT: scriptPath,

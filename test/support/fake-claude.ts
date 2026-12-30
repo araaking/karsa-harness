@@ -10,8 +10,8 @@
 //   FAKE_CLAUDE_SCRIPT  JSON: an array of turns, each an array of steps
 //   FAKE_CLAUDE_LOGIN    authMethod of `auth status` (default claude.ai; "none" exits 1)
 
-import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { idleChild } from "./fake-program";
 
 const args = process.argv.slice(2);
 const env = process.env;
@@ -238,8 +238,7 @@ async function playTurn(): Promise<void> {
     if (step.retry) emit({ type: "system", subtype: "api_retry", attempt: 1, max_retries: 3, retry_delay_ms: 500, error_status: 529, error: "overloaded" });
     if (step.compact) emit({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "auto", pre_tokens: 1234 } });
     if (step.child) {
-      const child = spawn("sleep", ["60"], { stdio: "ignore" });
-      note({ kind: "child", pid: child.pid });
+      note({ kind: "child", pid: idleChild().pid });
     }
     if (step.thinking !== undefined) textBlock("thinking", step.thinking);
     if (step.text !== undefined) textBlock("text", step.text);

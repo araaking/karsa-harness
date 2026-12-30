@@ -41,11 +41,14 @@ export async function serverState() {
     pids,
     /** How often `append` or `append_crash` ran. */
     executed: () => lines("executed").length,
-    /** Kills the server from outside, between two calls. */
+    /** Kills the server from outside, between two calls. Its client has seen it end when this returns. */
     async kill(): Promise<void> {
       const pid = pids().at(-1)!;
       process.kill(pid, "SIGKILL");
       await until(() => !alive(pid));
+      // Elsewhere a killed child answers signal 0 until its parent has collected it. On Windows it is gone at
+      // once, and the client, which is this process, still has the event before it.
+      if (process.platform === "win32") await new Promise((r) => setTimeout(r, 200));
     },
     async cleanup(): Promise<void> {
       // Only processes this server started (they wrote their own pids).

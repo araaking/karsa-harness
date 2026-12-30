@@ -3,6 +3,16 @@ export { realExistingSync } from "../shared/real-path";
 /** Names with one of these parts are samples to copy, not secrets. */
 const SAMPLE_NAME = /(?:^|[._-])(?:example|sample|template|dist)(?=$|[._-])/;
 
+// Both lists, and the rest of `isSecretPath`, are repeated in blood/karsa_perms/paths.blood.
+const SECRET_NAMES: ReadonlySet<string> = new Set([
+  ".npmrc", ".netrc", "_netrc", ".pypirc", ".git-credentials", ".pgpass", ".my.cnf", ".htpasswd", ".vault-token", "credentials",
+  ".credentials.json", "oauth_creds.json", "application_default_credentials.json",
+]);
+/** Logins whose name alone says too little: `<folder>/<name>`. */
+const SECRET_IN_FOLDER: ReadonlySet<string> = new Set([
+  ".kube/config", ".docker/config.json", "containers/auth.json", "gh/hosts.yml", ".codex/auth.json",
+]);
+
 /**
  * Secret-looking files, by base name (case-insensitive; a few well-known ones by folder too). Shared
  * between `tools` and `permissions` so directory search (`grep`) and single-file `read` enforce the
@@ -16,9 +26,9 @@ export function isSecretPath(p: string): boolean {
   if (/^\.env[._-]/.test(base) || /\.(env|tfvars|tfstate|tfstate\.backup)$/.test(base)) return !SAMPLE_NAME.test(base);
   if (/\.(pem|key|p12|pfx|jks|keystore|secret)$/.test(base)) return true;
   if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(base)) return true;
-  if ([".npmrc", ".netrc", ".pypirc", ".git-credentials", ".pgpass", ".htpasswd", "credentials"].includes(base)) return true;
+  if (SECRET_NAMES.has(base)) return true;
   const folder = segments.pop() ?? "";
-  if ((folder === ".kube" && base === "config") || (folder === ".docker" && base === "config.json")) return true;
+  if (SECRET_IN_FOLDER.has(`${folder}/${base}`)) return true;
   return base.startsWith("credentials.") || base.startsWith("secrets.");
 }
 

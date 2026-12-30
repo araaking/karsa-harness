@@ -5,6 +5,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveShell } from "../../src/tools/shell";
+import { expectKilled } from "../support/platform";
 import { toolResultText } from "./fake-openai";
 import { REPO_ROOT, runKarsa, type KarsaRunOptions } from "./karsa-process";
 import { KEY_NAME, KEY_VALUE, makeFixture, type Fixture } from "./support";
@@ -145,7 +146,7 @@ test(
       child.send({ source: "a*(?=a)a*a*a*b", flags: "", text: "a".repeat(3000) });
       const ended = await Promise.race([child.exited.then(() => true), Bun.sleep(4000).then(() => false)]);
       expect(ended).toBe(true);
-      expect(child.signalCode).toBe("SIGKILL");
+      expectKilled(child);
     } finally {
       child.kill("SIGKILL");
     }

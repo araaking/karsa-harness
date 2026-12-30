@@ -7,6 +7,24 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Fixed & Changed — Windows, checked kernels, licence files (audit CI-01, CI-02, CI-04, SEC-06, TOOL-01, TOOL-02)
+
+- Windows: a program is no longer looked up in the project's folder before `PATH`, where a `git.exe` in a repository
+  could have run unasked. From reading Bun's source; not reproduced on Windows.
+- Children in a worktree: the check that keeps bash out of the main checkout ignores letter case on Windows and macOS,
+  and knows `/c/…`, both slashes and `$USERPROFILE` on Windows.
+- Windows: stopping the Claude engine ends its whole process tree, not only the `cmd.exe` around it.
+- More logins count as secret files: `.credentials.json`, `gh/hosts.yml`, `.codex/auth.json`, `oauth_creds.json`,
+  `containers/auth.json`, `.vault-token`, `.my.cnf`, `_netrc`.
+- `sh scripts/build-kernels.sh` builds the three WASM kernels and records their hashes and those of their sources in
+  `blood/kernels.sha256`; `--check` compares. A unit test fails when a source changed without a rebuild, and a new CI
+  job rebuilds the kernels byte for byte.
+- `THIRD_PARTY_NOTICES.md` is new; `Karsa.app` and the DMG carry it with `LICENSE`, `NOTICE` and Blood's own notices.
+- `.bun-version` pins Bun for CI and `scripts/build-engine.sh`, which refuses another version (`KARSA_ANY_BUN=1` allows it).
+- CI: actions are pinned to commits, text files have LF line ends everywhere, and the tests' stand-in programs work on
+  Windows. Four tests about processes left running there still fail on purpose (BUG-03: Karsa cannot end them yet).
+  None of this has run on Windows yet.
+
 ### Changed — Karsa Desktop: long answers, long changes, slow MCP servers (audit BUG-02, BLOOD-01 to BLOOD-03, GUI-05)
 
 - Opening a session no longer fails after 30 s while its MCP servers are still starting.

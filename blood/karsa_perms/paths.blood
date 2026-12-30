@@ -112,16 +112,27 @@ pub fn is_secret_path(p: str) -> bool {
     }
     if base == ".npmrc"
         || base == ".netrc"
+        || base == "_netrc"
         || base == ".pypirc"
         || base == ".git-credentials"
         || base == ".pgpass"
+        || base == ".my.cnf"
         || base == ".htpasswd"
+        || base == ".vault-token"
         || base == "credentials"
+        || base == ".credentials.json"
+        || base == "oauth_creds.json"
+        || base == "application_default_credentials.json"
     {
         return true
     }
     let folder = if n >= 2u64 { segments[n - 2u64] } else { "" }
-    if (folder == ".kube" && base == "config") || (folder == ".docker" && base == "config.json") {
+    if (folder == ".kube" && base == "config")
+        || (folder == ".docker" && base == "config.json")
+        || (folder == "containers" && base == "auth.json")
+        || (folder == "gh" && base == "hosts.yml")
+        || (folder == ".codex" && base == "auth.json")
+    {
         return true
     }
     base.starts_with("credentials.") || base.starts_with("secrets.")

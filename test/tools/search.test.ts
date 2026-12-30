@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createGlobTool, createGrepTool, createLsTool } from "../../src/tools/search";
+import { expectKilled } from "../support/platform";
 import { makeTmp, textOf } from "./helpers";
 
 let tmp: Awaited<ReturnType<typeof makeTmp>>;
@@ -172,7 +173,7 @@ describe("grep with a pathological regex (IMP-01)", () => {
     const ended = await Promise.race([child.exited.then(() => true), Bun.sleep(4000).then(() => false)]);
     child.kill("SIGKILL");
     expect(ended).toBe(true);
-    expect(child.signalCode).toBe("SIGKILL");
+    expectKilled(child);
   });
 });
 

@@ -23,7 +23,8 @@ export async function makeSandbox(): Promise<Sandbox> {
   const cwd = join(root, "project");
   await mkdir(home, { recursive: true });
   await mkdir(cwd, { recursive: true });
-  return { root, home, cwd, cleanup: () => rm(root, { recursive: true, force: true }) };
+  // Windows deletes no folder that a process killed a moment ago still had as its own.
+  return { root, home, cwd, cleanup: () => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) };
 }
 
 export const KEY_NAME = "FAKE_API_KEY";

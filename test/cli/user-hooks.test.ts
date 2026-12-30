@@ -11,6 +11,7 @@ import { createGate, createMemoryRuleStore } from "../../src/permissions";
 import { liveBashGroups } from "../../src/shared/live-groups";
 import { isPidAlive } from "../../src/shared/process-tree";
 import { textReply, toolCallTurn } from "../support/fake-llm";
+import { writePid } from "../support/platform";
 import { makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
@@ -64,7 +65,7 @@ describe("pre_tool", () => {
   });
 
   test("a timeout ends the whole process group, SIGTERM-proof children included", async () => {
-    const command = sh("trap '' TERM; sleep 30 & echo $! > child.pid; wait");
+    const command = sh(`trap '' TERM; sleep 30 & ${writePid("$!", "child.pid")}; wait`);
     const t0 = Date.now();
     const denied = await runner([{ command, timeoutS: 1, failClosed: true }]).preTool(call(), signal);
     expect(Date.now() - t0).toBeLessThan(6000);
@@ -83,7 +84,7 @@ describe("pre_tool", () => {
 
   test("what a finished hook leaves running is not put on the exit kill list", async () => {
     const before = liveBashGroups.size;
-    await runner([{ command: sh("sleep 5 >/dev/null 2>&1 & echo $! > daemon.pid") }]).preTool(call(), signal);
+    await runner([{ command: sh(`sleep 5 >/dev/null 2>&1 & ${writePid("$!", "daemon.pid")}`) }]).preTool(call(), signal);
     expect(liveBashGroups.size).toBe(before);
     process.kill(Number(await readFile(join(sb.cwd, "daemon.pid"), "utf8")), "SIGKILL");
   });

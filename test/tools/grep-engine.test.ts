@@ -1,10 +1,11 @@
 // F1-16 and review findings #7 (no regex on the main thread) and #19 (the rg backend filters exactly
-// like the built-in walk). `rg` is played by a small stand-in script.
+// like the built-in walk). `rg` is played by a small stand-in.
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createGrepTool } from "../../src/tools/search";
+import { fakeExecutable, removeFakeExecutables } from "../support/fake-program";
 import { makeTmp, textOf } from "./helpers";
 
 let tmp: { dir: string; cleanup: () => Promise<void> };
@@ -15,9 +16,12 @@ beforeEach(async () => {
   bin = await makeTmp();
 });
 afterEach(async () => {
+  delete process.env.FAKE_RG_LOG;
+  delete process.env.FAKE_RG_MODE;
   await tmp.cleanup();
   await bin.cleanup();
 });
+afterAll(removeFakeExecutables);
 
 const put = async (rel: string, text: string) => {
   await mkdir(join(tmp.dir, rel, ".."), { recursive: true });
@@ -117,49 +121,13 @@ describe("grep modes (F1-16)", () => {
   });
 });
 
-/**
- * A stand-in `rg`: understands the flags grep passes, searches exactly the files it is given (as the
- * real one does with explicit paths, ignore rules and globs or not) and logs its arguments.
- */
+/** The stand-in `rg` (test/support/fake-rg.ts): `mode` says how it behaves, and it logs its arguments. */
 async function fakeRg(mode: "match" | "fail" | "hang" = "match"): Promise<{ path: string; argsOf: () => Promise<string[][]> }> {
-  const path = join(bin.dir, "rg");
   const log = join(bin.dir, "rg-args.jsonl");
-  const script = `#!${process.execPath}
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
-if (${JSON.stringify(mode)} === "fail") process.exit(2);
-if (${JSON.stringify(mode)} === "hang") { setInterval(() => {}, 1000); }
-else {
-  const sep = args.indexOf("--");
-  const files = args.slice(sep + 1);
-  const pattern = args[args.indexOf("-e") + 1];
-  const fold = args.includes("-i");
-  const re = args.includes("-F") ? undefined : new RegExp(pattern, fold ? "i" : "");
-  let any = false;
-  const emit = (type, data) => process.stdout.write(JSON.stringify({ type, data }) + "\\n");
-  for (const file of files) {
-    const lines = fs.readFileSync(file, "utf8").split("\\n");
-    if (lines.at(-1) === "") lines.pop();
-    lines.forEach((raw, i) => {
-      const line = raw.replace(/\\r$/, "");
-      let at = -1;
-      if (re) { const m = re.exec(line); if (m) at = m.index; }
-      else at = fold ? line.toLowerCase().indexOf(pattern.toLowerCase()) : line.indexOf(pattern);
-      if (at < 0) return;
-      any = true;
-      const start = Buffer.byteLength(line.slice(0, at));
-      emit("match", { path: { text: file }, lines: { text: raw + "\\n" }, line_number: i + 1, submatches: [{ start, end: start + 1 }] });
-    });
-  }
-  emit("summary", {});
-  process.exit(any ? 0 : 1);
-}
-`;
-  await writeFile(path, script);
-  await chmod(path, 0o755);
+  process.env.FAKE_RG_LOG = log;
+  process.env.FAKE_RG_MODE = mode;
   return {
-    path,
+    path: fakeExecutable(bin.dir, "rg", join(import.meta.dir, "..", "support", "fake-rg.ts")),
     argsOf: async () =>
       (await readFile(log, "utf8").catch(() => ""))
         .split("\n")
@@ -204,9 +172,9 @@ describe("grep with [search] backend = auto (#19)", () => {
     // What rg was asked to read never includes a file the built-in walk leaves out.
     const passed = (await rg.argsOf()).flatMap((args) => args.slice(args.indexOf("--") + 1));
     expect(passed.length).toBeGreaterThan(0);
-    for (const file of passed) expect(file).not.toMatch(/\.env|\.pem|\.npmrc|\.karsa|\.git\/|node_modules|dist|ignored\.txt/);
+    for (const file of passed) expect(file).not.toMatch(/\.env|\.pem|\.npmrc|\.karsa|\.git[\\/]|node_modules|dist|ignored\.txt/);
     expect((await rg.argsOf())[0]).toContain("--no-config");
-  });
+  }, 30_000); // builds the stand-in on Windows
 
   test("auto reports that rg answered; without rg it falls back to the built-in search", async () => {
     await put("app.txt", "MARK\n");

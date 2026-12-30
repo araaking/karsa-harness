@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createFileStateStore, hashContent, type FileStateStore } from "../../src/core/file-state";
 import { createApplyPatchTool } from "../../src/tools/apply-patch";
+import { expectMode } from "../support/platform";
 import { makeTmp, textOf } from "./helpers";
 
 let tmp: Awaited<ReturnType<typeof makeTmp>>;
@@ -53,7 +54,7 @@ describe("apply_patch is all or nothing (F2-13)", () => {
     expect(textOf(r)).toContain("rolled back");
     expect(await get("one")).toBe("1\n");
     expect(await get("gone")).toBe("#!/bin/sh\n");
-    expect((await stat(at("gone"))).mode & 0o777).toBe(0o755);
+    expectMode(at("gone"), 0o755);
     expect(await exists("blocker")).toBe(false);
   });
 

@@ -5,7 +5,8 @@ import type { Tool, ToolResult } from "../../src/core/types";
 
 export async function makeTmp(): Promise<{ dir: string; cleanup: () => Promise<void> }> {
   const dir = await mkdtemp(join(tmpdir(), "karsa-tools-"));
-  return { dir, cleanup: () => rm(dir, { recursive: true, force: true }) };
+  // Windows deletes no folder that a process killed a moment ago still had as its own.
+  return { dir, cleanup: () => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) };
 }
 
 export function textOf(r: ToolResult): string {

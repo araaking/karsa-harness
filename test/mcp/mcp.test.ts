@@ -425,6 +425,8 @@ describe("where a configured server starts", () => {
   };
   const roots: string[] = [];
   afterEach(async () => {
+    // This runs before the `afterEach` of the file, and Windows deletes no folder a server still runs in.
+    while (open.length > 0) await open.pop()!.stop();
     while (roots.length > 0) await rm(roots.pop()!, { recursive: true, force: true });
   });
 

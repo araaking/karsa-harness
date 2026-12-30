@@ -28,15 +28,22 @@ describe("isProtectedPath", () => {
   });
 });
 
+/** Where other programs keep logins; the permission kernel knows the same ones (test/permissions/wasm-parity.test.ts). */
+const LOGINS = [
+  "/home/u/.claude/.credentials.json", "/home/u/.config/gh/hosts.yml", "/home/u/.codex/auth.json", "/home/u/.gemini/oauth_creds.json",
+  "/home/u/.config/containers/auth.json", "/home/u/.config/gcloud/application_default_credentials.json", ".vault-token", ".my.cnf", "_netrc",
+];
+
 describe("wider secret files", () => {
   test.each([
     "prod.env", "production.env", ".env-production", ".env_local", ".envrc", ".pgpass", "terraform.tfvars", ".htpasswd",
     "terraform.tfstate", "terraform.tfstate.backup", "/home/u/.kube/config", "/home/u/.docker/config.json", ".aws/credentials",
+    ...LOGINS,
   ])("%s is secret", (path) => {
     expect(isSecretPath(path)).toBe(true);
   });
 
-  test.each([".env.example", ".env-sample", "example.env", "env.ts", "prod.env.dist", "sample.tfvars", "src/config", ".docker/daemon.json", "config.json"])(
+  test.each([".env.example", ".env-sample", "example.env", "env.ts", "prod.env.dist", "sample.tfvars", "src/config", ".docker/daemon.json", "config.json", "hosts.yml", "ansible/hosts.yml", "src/auth.json"])(
     "%s stays readable",
     (path) => {
       expect(isSecretPath(path)).toBe(false);

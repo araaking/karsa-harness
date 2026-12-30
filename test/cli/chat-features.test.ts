@@ -2,7 +2,7 @@
 // slash pipeline of the session host.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
@@ -266,10 +266,12 @@ describe("slash commands typed while a turn runs (BUG-57)", () => {
   });
 
   test("a line that starts with a real path is still steering text", async () => {
-    const { chat, release } = await midTurn("/tmp is nearly full", "(steer queued)", textReply("noted"));
+    // On Windows `/name` is a folder of the current drive, and which ones there are depends on the machine.
+    const name = process.platform === "win32" ? readdirSync("/").find((n) => /^[a-z]+$/i.test(n)) : "tmp";
+    const { chat, release } = await midTurn(`/${name} is nearly full`, "(steer queued)", textReply("noted"));
     release();
     await waitFor(() => chat.h.llm.calls === 2, "the next call");
-    expect(userTexts(chat.h.llm.requests[1]!)).toContain("/tmp is nearly full");
+    expect(userTexts(chat.h.llm.requests[1]!)).toContain(`/${name} is nearly full`);
     await finish(chat);
   });
 });

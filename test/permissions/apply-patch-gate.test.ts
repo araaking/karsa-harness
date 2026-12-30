@@ -48,7 +48,8 @@ function gate(o: { ask?: AskPermission; mode?: PermissionMode; rules?: Rule[]; s
     defaultAllowTools: new Set(),
     knownTools: new Set(["apply_patch", "bash", "write"]),
     folderTrusted: true,
-    platform: "linux",
+    // The targets are real paths of this machine.
+    platform: process.platform,
     ...(o.mode ? { getPermissionMode: () => o.mode! } : {}),
     ...(o.diffPreview !== undefined ? { diffPreview: o.diffPreview } : {}),
   });

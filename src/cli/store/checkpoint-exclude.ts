@@ -34,6 +34,7 @@ const SECRET_EXCLUDES = [
   ".netrc",
   ".pypirc",
   ".git-credentials",
+  ".credentials.json",
   "credentials",
   "credentials.*",
   "secrets.*",

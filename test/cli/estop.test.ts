@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { runCli } from "../../src/cli";
 import { estopCommand } from "../../src/cli/commands/estop";
 import { clientBashTool } from "../../src/cli/frontends/acp/acp-client-tools";
@@ -17,6 +17,8 @@ import { isPidAlive } from "../../src/shared/process-tree";
 import { createJobManager, createJobTool } from "../../src/tools";
 import { makeFakeBwrap } from "../support/fake-bwrap";
 import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
+import { pathEnv } from "../support/fake-program";
+import { writePid } from "../support/platform";
 import { fakeMemory, makeHarness, makeSandbox, waitFor, writeTestConfig, type Harness, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
@@ -189,9 +191,10 @@ describe("a running session", () => {
     let alive: boolean[] = [];
     const h = makeHarness(sb, {
       turns: [
-        tool("c1", "bash", { command: "echo $$ > job.pid; sleep 30", background: true }),
-        tool("c2", "bash", { command: "sleep 30 >/dev/null 2>&1 & echo $! > left.pid" }),
+        tool("c1", "bash", { command: `${writePid("$$", "job.pid")}; sleep 30`, background: true }),
+        tool("c2", "bash", { command: `sleep 30 >/dev/null 2>&1 & ${writePid("$!", "left.pid")}` }),
         during(async () => {
+          await waitFor(() => ["job.pid", "left.pid"].every((f) => existsSync(join(sb.cwd, f))), "the pids");
           await Bun.sleep(300);
           const pids = await Promise.all(["job.pid", "left.pid"].map(async (f) => Number(await readFile(join(sb.cwd, f), "utf8"))));
           expect(pids.map(isPidAlive)).toEqual([true, true]);
@@ -312,22 +315,23 @@ describe("--network", () => {
   });
 
   // `[verify]` and `[[hooks]]` are programs too. The hook and rule commands are spelled out: the PATH may be empty.
-  const TOUCH = Bun.which("touch") ?? "touch";
+  const TOUCH_PATH = Bun.which("touch") ?? "touch";
+  const TOUCH = JSON.stringify(TOUCH_PATH);
   const PROGRAMS = `[verify]
 command = "echo ran > verified"
 [[verify.rules]]
 glob = "*.txt"
-command = ["${TOUCH}", "rule-ran"]
+command = [${TOUCH}, "rule-ran"]
 kind = "check"
 [[hooks]]
 event = "session_start"
-command = ["${TOUCH}", "start-ran"]
+command = [${TOUCH}, "start-ran"]
 [[hooks]]
 event = "post_tool"
-command = ["${TOUCH}", "post-ran"]
+command = [${TOUCH}, "post-ran"]
 [[hooks]]
 event = "stop"
-command = ["${TOUCH}", "stop-ran"]
+command = [${TOUCH}, "stop-ran"]
 `;
   const RAN = ["verified", "rule-ran", "start-ran", "post-ran", "stop-ran"];
   const programs = async (path: string, extra = PROGRAMS) => {
@@ -354,7 +358,7 @@ command = ["${TOUCH}", "stop-ran"]
   });
 
   test.skipIf(process.platform !== "linux")("a pre_tool hook that may not start blocks the call it guards", async () => {
-    const h = await programs(sb.cwd, `[[hooks]]\nevent = "pre_tool"\nmatch = "write"\ncommand = ["${TOUCH}", "pre-ran"]\n`);
+    const h = await programs(sb.cwd, `[[hooks]]\nevent = "pre_tool"\nmatch = "write"\ncommand = [${TOUCH}, "pre-ran"]\n`);
     expect(existsSync(join(sb.cwd, "a.txt"))).toBe(false);
     expect(existsSync(join(sb.cwd, "pre-ran"))).toBe(false);
     expect(results(h)[0]).toContain("pre_tool hook");
@@ -366,7 +370,7 @@ command = ["${TOUCH}", "stop-ran"]
     const h = await programs(`${fake.bin}:${process.env.PATH}`);
     expect(RAN.filter((f) => !existsSync(join(sb.cwd, f)))).toEqual([]);
     const calls = (await fake.calls()).split("\n");
-    for (const command of ["echo ran > verified", ...RAN.slice(1).map((f) => `${TOUCH} ${f}`)]) {
+    for (const command of ["echo ran > verified", ...RAN.slice(1).map((f) => `${TOUCH_PATH} ${f}`)]) {
       expect([command, calls.some((c) => c.includes("--unshare-net") && c.endsWith(command))]).toEqual([command, true]);
     }
     expect(h.err.text()).not.toContain("skipped");
@@ -376,7 +380,7 @@ command = ["${TOUCH}", "stop-ran"]
     const fake = await makeFakeBwrap(sb.root);
     await writeTestConfig(sb, { extra: PROGRAMS });
     const h = makeHarness(sb, {
-      env: { PATH: `${fake.bin}:${process.env.PATH}` },
+      env: pathEnv(`${fake.bin}${delimiter}${process.env.PATH}`),
       turns: [tool("w1", "write", { path: "a.txt", content: "a" }), textReply("done")],
     });
     await runCli(["run", "-p", "go", "--allow-all"], h.deps);

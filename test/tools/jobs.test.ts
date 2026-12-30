@@ -9,6 +9,7 @@ import { createTools } from "../../src/tools";
 import { createBashTool, type BashDetails } from "../../src/tools/bash";
 import { createJobManager, type JobManager } from "../../src/tools/jobs";
 import { makeFakeBwrap } from "../support/fake-bwrap";
+import { posixOnly, writePid } from "../support/platform";
 import { byName, makeTmp, textOf } from "./helpers";
 
 let tmp: Awaited<ReturnType<typeof makeTmp>>;
@@ -87,14 +88,14 @@ describe("job manager", () => {
 
   test("kill ends the grandchildren of `cmd &` too", async () => {
     const m = manager();
-    const id = started(m, "sleep 30 & echo $! > child.pid; wait");
+    const id = started(m, `sleep 30 & ${writePid("$!", "child.pid")}; wait`);
     const pid = await pidFrom("child.pid");
     await m.kill(id);
     expect(await dies(pid)).toBe(true);
     expect(m.status(id)!.status).toBe("killed");
   });
 
-  test("kill reaches a child that left the job's process group", async () => {
+  posixOnly("Windows has no process groups to leave")("kill reaches a child that left the job's process group", async () => {
     const m = manager();
     const cmd =
       process.platform === "darwin"
@@ -108,7 +109,7 @@ describe("job manager", () => {
 
   test("closeAll reaps what an exited job left running", async () => {
     const m = manager();
-    const id = started(m, "sleep 30 >/dev/null 2>&1 & echo $! > child.pid");
+    const id = started(m, `sleep 30 >/dev/null 2>&1 & ${writePid("$!", "child.pid")}`);
     expect((await m.wait(id))!.done).toBe(true);
     const pid = await pidFrom("child.pid");
     expect(isPidAlive(pid)).toBe(true);
@@ -126,7 +127,7 @@ describe("job manager", () => {
 
     const groups = createLiveGroups();
     const own = manager({ liveGroups: groups });
-    const id = started(own, "echo $$ > job.pid; sleep 30");
+    const id = started(own, `${writePid("$$", "job.pid")}; sleep 30`);
     const pid = await pidFrom("job.pid");
     groups.killAll(); // what the exit handler does
     expect(await dies(pid)).toBe(true);
@@ -174,7 +175,7 @@ describe("bash background parameter (default off)", () => {
 });
 
 describe("background jobs and the sandbox", () => {
-  test("a job runs under the same wrapper as foreground bash", async () => {
+  posixOnly("Windows has no bubblewrap")("a job runs under the same wrapper as foreground bash", async () => {
     const fake = await makeFakeBwrap(tmp.dir);
     const m = manager();
     const tool = bash({
@@ -240,7 +241,7 @@ describe("promote_on_timeout", () => {
     expect(m.list()).toEqual([]);
   });
 
-  test("a sandboxed command is promoted too", async () => {
+  posixOnly("Windows has no bubblewrap")("a sandboxed command is promoted too", async () => {
     const fake = await makeFakeBwrap(tmp.dir);
     const m = manager();
     const r = await bash({

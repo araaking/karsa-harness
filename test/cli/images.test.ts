@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, realpath, symlink } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { mkdir, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runCli } from "../../src/cli";
@@ -417,7 +418,8 @@ describe("what an image: token may attach", () => {
     const got = await chat("compare image:a.png with image:b.png");
     expect(got.calls).toBe(1);
     for (const name of ["a.png", "b.png"]) {
-      expect(got.shown).toContain(`Attaching image: ${await realpath(join(sb.cwd, name))} (1 KB)`);
+      // Not the `realpath` of node:fs/promises, which also writes out the short names of Windows (RUNNER~1).
+      expect(got.shown).toContain(`Attaching image: ${realpathSync(join(sb.cwd, name))} (1 KB)`);
     }
     expect(got.shown).not.toContain("model-reply");
   });

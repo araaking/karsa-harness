@@ -6,3 +6,8 @@ Licensed under the Apache License, Version 2.0. See LICENSE.
 test/acp/fixtures/acp-v1-schema.json is a trimmed copy of schema/v1/schema.json from the Agent Client
 Protocol (https://github.com/zed-industries/agent-client-protocol, commit 5ae7a2a), Apache-2.0.
 It is used as test data only.
+
+The WebAssembly kernels blood/karsa_perms/karsa_perms.wasm, blood/karsa_search/karsa_search.wasm and
+blood/karsa_compute/karsa_compute.wasm contain the runtime of Blood (https://github.com/anomalyco/blood),
+Copyright (c) 2026 Anomaly, MIT License.
+THIRD_PARTY_NOTICES.md names everything else Karsa contains from others, with the licence texts.

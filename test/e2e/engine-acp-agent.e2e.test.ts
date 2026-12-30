@@ -3,13 +3,14 @@
 // warnings), a permission question goes to the client, and nothing is left running at the end.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { FAKE_NPX } from "../cli/acp-engine-support";
+import { alive } from "../cli/engine-support";
+import { fakeProgram, onlyFakes } from "../support/fake-program";
 import { AcpProcClient } from "./acp-client";
 import { startKarsa, type KarsaProcess } from "./karsa-process";
 import { KEY_NAME, KEY_VALUE, makeFixture, type Fixture } from "./support";
-
-const FAKE_ACP = resolve(import.meta.dir, "..", "support", "fake-acp-agent.ts");
 
 let fx: Fixture | undefined;
 let live: { proc: KarsaProcess; client: AcpProcClient } | undefined;
@@ -28,31 +29,13 @@ describe("e2e: karsa acp with the acp engine", () => {
     fx = makeFixture([]);
     fx.writeConfig("none");
     const bin = join(fx.root, "bin");
-    mkdirSync(bin);
-    const script = join(fx.root, "script.json");
-    const argv = join(fx.root, "argv");
-    const pids = join(fx.root, "pids");
-    const children = join(fx.root, "children");
-    writeFileSync(
-      join(bin, "npx"),
-      [
-        "#!/bin/sh",
-        `echo "$*" >> "${argv}"`,
-        `echo "$$" >> "${pids}"`,
-        "sleep 60 >/dev/null 2>&1 &",
-        `echo "$!" >> "${children}"`,
-        'echo "npm warn exec The following package was not found and will be installed"',
-        'echo "{not json"',
-        `exec "${process.execPath}" --no-env-file "${FAKE_ACP}" "${script}"`,
-        "",
-      ].join("\n"),
-    );
-    chmodSync(join(bin, "npx"), 0o755);
+    fakeProgram(bin, "npx", FAKE_NPX, [fx.root]);
+    const started = (name: string) => readFileSync(join(fx!.root, name), "utf8").trim().split("\n");
     const call = { toolCallId: "t1", title: "ls", kind: "execute", rawInput: { command: "ls" }, _meta: { claudeCode: { toolName: "Bash" } } };
     writeFileSync(
-      script,
+      join(fx.root, "script.json"),
       JSON.stringify({
-        noise: ["more installer output"],
+        noise: ["{not json", "more installer output"],
         capabilities: { close: true },
         prompts: [
           [
@@ -72,7 +55,7 @@ describe("e2e: karsa acp with the acp engine", () => {
       karsaHome: fx.home,
       cwd: fx.proj,
       memory: "none",
-      env: { [KEY_NAME]: KEY_VALUE, PATH: `${bin}:/usr/bin:/bin`, npm_config_offline: "true" },
+      env: { [KEY_NAME]: KEY_VALUE, PATH: onlyFakes(bin), npm_config_offline: "true" },
       timeoutMs: 60_000,
     });
     const client = new AcpProcClient(proc);
@@ -104,8 +87,7 @@ describe("e2e: karsa acp with the acp engine", () => {
     expect(client.badLines).toEqual([]);
     expect(proc.stderr()).toContain("runs your own Claude agent with your own login");
     expect(proc.stderr()).toContain("npm warn exec");
-    expect(readFileSync(argv, "utf8").trim()).toBe("-y @agentclientprotocol/claude-agent-acp@0.119.2");
-    const started = [...readFileSync(pids, "utf8").trim().split("\n"), ...readFileSync(children, "utf8").trim().split("\n")];
-    for (const pid of started) await proc.waitFor(() => !existsSync(`/proc/${pid}`) || readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.startsWith("Z"), `process ${pid} to end`, 8000);
+    expect(started("argv")).toEqual(["-y @agentclientprotocol/claude-agent-acp@0.119.2"]);
+    for (const pid of [...started("pids"), ...started("children")]) await proc.waitFor(() => !alive(Number(pid)), `process ${pid} to end`, 8000);
   }, 90_000);
 });

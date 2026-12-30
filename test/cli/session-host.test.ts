@@ -209,7 +209,7 @@ describe("/undo, /checkpoints and /rewind through the host (F2-02 / F2-03)", () 
     expect(host.session.agent.messages.length).toBeGreaterThan(0);
     await host.close();
     expect(h.err.text()).not.toContain("internal error");
-  });
+  }, 30_000); // dozens of git processes, which take 5 s on a Windows runner
 
   test.each(["web", "telegram", "acp"] as const)("a %s session that takes checkpoints has /undo", async (surface) => {
     await writeTestConfig(sb, { extra: `[checkpoints]\nsurfaces = ["${surface}"]\n` });

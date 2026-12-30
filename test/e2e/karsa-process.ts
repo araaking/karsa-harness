@@ -116,6 +116,8 @@ export function buildEnv(opts: KarsaRunOptions): Record<string, string> {
   for (const k of Object.keys(opts.env ?? {})) {
     if (/^(KARSA_HOME|INGATAN_)/i.test(k)) throw new Error(`SAFETY: pass ${k} through the dedicated options, not env`);
   }
+  // Windows may spell the inherited one `Path`, and both would be passed on.
+  if (opts.env?.PATH !== undefined) removeNames(env, ["PATH"]);
   Object.assign(env, opts.env ?? {});
   env.KARSA_HOME = opts.karsaHome;
   env.NO_COLOR = "1";

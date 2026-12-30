@@ -7,6 +7,7 @@ import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import * as sessionCommands from "../../src/cli/session/session-commands";
 import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
+import { onlyFakes, pathEnv } from "../support/fake-program";
 import { ENGINE_TOML, engineFixture } from "./engine-support";
 import { fakeMemory, makeSandbox, waitFor, writeTestConfig, type Sandbox } from "./helpers";
 import { startWeb, webHeaders, type StartWebOptions, type Web } from "./web-support";
@@ -480,7 +481,7 @@ describe("a session reopened after a save keeps", () => {
     try {
       sb = fx.sb;
       await start([], {
-        env: { PATH: `${fx.bin}:/usr/bin:/bin`, FAKE_CLAUDE_LOG: fx.logPath, FAKE_CLAUDE_STATE: fx.statePath, FAKE_CLAUDE_SCRIPT: fx.scriptPath },
+        env: { ...pathEnv(onlyFakes(fx.bin)), FAKE_CLAUDE_LOG: fx.logPath, FAKE_CLAUDE_STATE: fx.statePath, FAKE_CLAUDE_SCRIPT: fx.scriptPath },
       });
       const id = await savedOver(false, async (id) => {
         await send(id, "/plan on");

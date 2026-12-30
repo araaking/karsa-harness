@@ -2,6 +2,7 @@
 # Builds the Mac app and its disk image (Apple Silicon, macOS 15+):
 #   dist/Karsa.app          Contents/MacOS/Karsa (the Blood UI), Contents/Resources/karsa-engine
 #   dist/Karsa-<ver>.dmg    the app and a shortcut to /Applications
+# Both carry the licence files (scripts/copy-notices.sh).
 # Signed ad hoc (no certificate, not notarized). Works from any folder; no options.
 # Needs bun and Blood 0.0.27 (BLOOD=<path> names another `blood`); codesign, hdiutil and plutil are macOS's.
 # Any step that fails ends the script with its name; the previous dist/ output is then left as it was.
@@ -61,6 +62,11 @@ mkdir -p "$DIST"
 WORK=$(mktemp -d "$DIST/.build-desktop.XXXXXX")
 APP="$WORK/image/Karsa.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+step "add the licence files"
+# First, so that a missing one stops the build at once, and before the signature, which covers them.
+# Blood keeps its own beside the compiler; `blood` may be a link to it.
+sh "$REPO_ROOT/scripts/copy-notices.sh" --blood "$(dirname -- "$(realpath "$BLOOD")")" "$APP/Contents/Resources" "$WORK/image"
 
 step "build the engine"
 sh "$REPO_ROOT/scripts/build-engine.sh" "$APP/Contents/Resources/karsa-engine"

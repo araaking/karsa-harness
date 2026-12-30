@@ -115,7 +115,7 @@ describe("claude-cli engine: a turn", () => {
     const input = fx.log().find((e) => e.kind === "input")!.message;
     expect(input).toMatchObject({ type: "user", parent_tool_use_id: null, message: { role: "user", content: [{ type: "text", text: "one" }] } });
     const { config, mode } = fx.log().find((e) => e.kind === "mcp-config")!;
-    expect(mode).toBe(0o600);
+    if (process.platform !== "win32") expect(mode).toBe(0o600);
     expect(Object.keys(config.mcpServers)).toEqual(["karsa"]);
     expect(config.mcpServers.karsa).toMatchObject({ type: "http", timeout: 86_400_000 });
     expect(config.mcpServers.karsa.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/[A-Za-z0-9_-]{20,}$/);
@@ -304,7 +304,8 @@ describe("claude-cli engine: processes", () => {
     const claude = fx.runs()[0]!.pid!;
     const child = fx.log().find((e) => e.kind === "child")!.pid!;
     await waitFor(() => !alive(claude) && !alive(child), "the tree to end", 8000);
-    expect(fx.log().some((e) => e.kind === "sigint")).toBe(true);
+    // Windows has no SIGINT to send to a program: the tree is ended at once.
+    if (process.platform !== "win32") expect(fx.log().some((e) => e.kind === "sigint")).toBe(true);
 
     expect(await host.prompt("again")).toEqual({ stopReason: "end_turn" });
     expect(fx.runs()[1]!.argv).toContain("--resume");

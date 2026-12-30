@@ -3,13 +3,13 @@
 // to the client, and nothing is left running at the end.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { alive, FAKE_CLAUDE } from "../cli/engine-support";
+import { fakeProgram, onlyFakes } from "../support/fake-program";
 import { AcpProcClient } from "./acp-client";
 import { startKarsa, type KarsaProcess } from "./karsa-process";
 import { KEY_NAME, KEY_VALUE, makeFixture, type Fixture } from "./support";
-
-const FAKE_CLAUDE = resolve(import.meta.dir, "..", "support", "fake-claude.ts");
 
 let fx: Fixture | undefined;
 let live: { proc: KarsaProcess; client: AcpProcClient } | undefined;
@@ -26,11 +26,9 @@ describe("e2e: karsa acp with the claude-cli engine", () => {
     fx = makeFixture([]);
     fx.writeConfig("none");
     const bin = join(fx.root, "bin");
-    mkdirSync(bin);
+    fakeProgram(bin, "claude", FAKE_CLAUDE);
     const logPath = join(fx.root, "claude.log");
     const script = join(fx.root, "script.json");
-    writeFileSync(join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" --no-env-file "${FAKE_CLAUDE}" "$@"\n`);
-    chmodSync(join(bin, "claude"), 0o755);
     writeFileSync(script, JSON.stringify([[{ text: "Listing." }, { tool: "Bash", input: { command: "ls" }, result: "a" }, { text: "Done." }]]));
     const proc = startKarsa(["acp", "--engine", "claude-cli"], {
       karsaHome: fx.home,
@@ -38,7 +36,7 @@ describe("e2e: karsa acp with the claude-cli engine", () => {
       memory: "none",
       env: {
         [KEY_NAME]: KEY_VALUE,
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: onlyFakes(bin),
         FAKE_CLAUDE_LOG: logPath,
         FAKE_CLAUDE_STATE: join(fx.root, "state.json"),
         FAKE_CLAUDE_SCRIPT: script,
@@ -76,6 +74,6 @@ describe("e2e: karsa acp with the claude-cli engine", () => {
     expect(proc.stderr()).toContain("runs your own Claude Code with your own login");
     const entries = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     const run = entries.find((e) => e.kind === "invoke" && e.argv[0] === "-p")!;
-    await proc.waitFor(() => !existsSync(`/proc/${run.pid}`), "claude to end", 8000);
+    await proc.waitFor(() => !alive(run.pid), "claude to end", 8000);
   }, 90_000);
 });

@@ -3,11 +3,12 @@
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, stat, symlink } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { CliDeps, ListModelsQuery } from "../../src/cli/deps";
 import { saveLlmSetup, type SetupProvider } from "../../src/cli/session/llm-setup";
 import { saveEnvVar } from "../../src/cli/store/env-file";
+import { expectMode, posixOnly } from "../support/platform";
 import { makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 import { startWeb, webHeaders, type StartWebOptions, type Web } from "./web-support";
 
@@ -178,7 +179,7 @@ describe("POST /api/setup", () => {
     expect(JSON.parse(text)).toEqual({ ok: true, notices: [] });
     expect(text).not.toContain("sk-test-123");
     expect(await file(".env")).toContain('ANTHROPIC_API_KEY="sk-test-123"');
-    expect((await stat(join(sb.home, ".env"))).mode & 0o777).toBe(0o600);
+    expectMode(join(sb.home, ".env"), 0o600);
     const config = await file("config.toml");
     expect(config).not.toContain("sk-test-123");
     expect(config).toContain('api_key_env = "ANTHROPIC_API_KEY"');
@@ -342,7 +343,7 @@ describe("the config from before the app", () => {
     await save({ preset: "openai", model: "b", apiKey: "sk-b" });
     await save({ preset: "ollama", model: "c" });
     expect(await file("config.toml.before-app")).toBe(HAND_WRITTEN);
-    expect((await stat(join(sb.home, "config.toml.before-app"))).mode & 0o777).toBe(0o600);
+    expectMode(join(sb.home, "config.toml.before-app"), 0o600);
     expect(await file("config.toml.bak")).toContain('model = "b"');
   });
 
@@ -447,6 +448,8 @@ api_key_env = ""
 });
 
 describe("a save that cannot be written", () => {
+  const withModes = posixOnly("a folder's mode does not stop a write on Windows");
+
   /** `<home>/<name>` can be read, and writing it fails. */
   async function unwritable(name: string, content: string): Promise<() => Promise<void>> {
     const locked = join(sb.root, "locked");
@@ -458,7 +461,7 @@ describe("a save that cannot be written", () => {
     return () => chmod(locked, 0o700);
   }
 
-  test("a key that cannot be saved leaves the config and its copy alone", async () => {
+  withModes("a key that cannot be saved leaves the config and its copy alone", async () => {
     await writeByHand();
     const release = await unwritable(".env", 'OTHER="x"\n');
     try {
@@ -473,21 +476,23 @@ describe("a save that cannot be written", () => {
     }
   });
 
-  test.each([
+  for (const [what, env] of [
     ["puts the old key back", 'ANTHROPIC_API_KEY="sk-old"\n'],
     ["leaves no .env where there was none", undefined],
-  ])("a config that cannot be saved %s", async (_what, env) => {
-    if (env !== undefined) await Bun.write(join(sb.home, ".env"), env);
-    const release = await unwritable("config.toml", HAND_WRITTEN);
-    try {
-      const { h } = await start();
-      await expect(saveLlmSetup(h.deps, { preset: "anthropic", model: "a", apiKey: "sk-new" })).rejects.toThrow("Could not write");
-      if (env === undefined) expect(has(".env")).toBe(false);
-      else expect(await file(".env")).toBe(env);
-    } finally {
-      await release();
-    }
-  });
+  ] as const) {
+    withModes(`a config that cannot be saved ${what}`, async () => {
+      if (env !== undefined) await Bun.write(join(sb.home, ".env"), env);
+      const release = await unwritable("config.toml", HAND_WRITTEN);
+      try {
+        const { h } = await start();
+        await expect(saveLlmSetup(h.deps, { preset: "anthropic", model: "a", apiKey: "sk-new" })).rejects.toThrow("Could not write");
+        if (env === undefined) expect(has(".env")).toBe(false);
+        else expect(await file(".env")).toBe(env);
+      } finally {
+        await release();
+      }
+    });
+  }
 });
 
 describe("custom", () => {

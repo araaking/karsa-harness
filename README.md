@@ -133,6 +133,7 @@ test/           unit + integrasi + e2e (CLI asli sebagai subproses)
 docs/PLAN.md    sumber kebenaran rencana & status
 scripts/smoke-llm.ts   smoke test manual ke provider sungguhan
 scripts/build-engine.sh, build-desktop.sh   mesin sebagai satu executable; Karsa.app dan DMG
+scripts/build-kernels.sh   membangun kernel WASM; `--check` membandingkan yang di-commit dengan source-nya
 ```
 
 <a id="id-teknologi"></a>
@@ -226,7 +227,7 @@ Karsa tanpa terminal: hubungkan model, pilih folder, beri tugas, jawab pertanyaa
 #### Persyaratan
 
 - Memakai: macOS 15 atau lebih baru, Apple Silicon, dan satu API key atau server lokal (Ollama, LM Studio). Bun tidak perlu.
-- Membangun: Bun 1.4.5 atau lebih baru, Xcode Command Line Tools (`xcode-select --install`), dan Blood **0.0.27** (versi dikunci). Untuk Blood, unduh [`tools/install/install.sh` dari tag `v0.0.27`](https://github.com/anomalyco/blood/blob/v0.0.27/tools/install/install.sh), baca isinya, lalu jalankan dengan `--version 0.0.27`.
+- Membangun: Bun 1.5.0 (versi di `.bun-version`; `KARSA_ANY_BUN=1` mengizinkan versi lain), Xcode Command Line Tools (`xcode-select --install`), dan Blood **0.0.27** (versi dikunci). Untuk Blood, unduh [`tools/install/install.sh` dari tag `v0.0.27`](https://github.com/anomalyco/blood/blob/v0.0.27/tools/install/install.sh), baca isinya, lalu jalankan dengan `--version 0.0.27`.
 
 #### Membangun DMG
 
@@ -1107,6 +1108,7 @@ test/           unit + integration + e2e (real CLI as a subprocess)
 docs/PLAN.md    source of truth for the plan & status
 scripts/smoke-llm.ts   manual smoke test against a real provider
 scripts/build-engine.sh, build-desktop.sh   the engine as one executable; Karsa.app and the DMG
+scripts/build-kernels.sh   builds the WASM kernels; `--check` compares the committed ones with their source
 ```
 
 <a id="en-tech-stack"></a>
@@ -1200,7 +1202,7 @@ Karsa without a terminal: connect a model, pick a folder, give a task, answer pe
 #### Requirements
 
 - To use it: macOS 15 or later, Apple Silicon, and one API key or a local server (Ollama, LM Studio). Bun is not needed.
-- To build it: Bun 1.4.5 or later, Xcode Command Line Tools (`xcode-select --install`), and Blood **0.0.27** (pinned). For Blood, download [`tools/install/install.sh` from tag `v0.0.27`](https://github.com/anomalyco/blood/blob/v0.0.27/tools/install/install.sh), read it, and run it with `--version 0.0.27`.
+- To build it: Bun 1.5.0 (the version in `.bun-version`; `KARSA_ANY_BUN=1` allows another), Xcode Command Line Tools (`xcode-select --install`), and Blood **0.0.27** (pinned). For Blood, download [`tools/install/install.sh` from tag `v0.0.27`](https://github.com/anomalyco/blood/blob/v0.0.27/tools/install/install.sh), read it, and run it with `--version 0.0.27`.
 
 #### Building the DMG
 

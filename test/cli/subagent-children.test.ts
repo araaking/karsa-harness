@@ -2,12 +2,13 @@
 // it must not get (F1-10, F2-04, F2-05).
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { replaySession } from "../../src/core";
 import type { LlmRequest } from "../../src/llm/types";
 import { hangForever, textReply, toolCallTurn, waitUntilAborted } from "../support/fake-llm";
+import { expectMode } from "../support/platform";
 import {
   fakeMemory,
   KEY_VALUE,
@@ -248,7 +249,7 @@ describe("child transcripts and resume (F2-04)", () => {
     await host.prompt("go");
     const [t] = transcripts(sb);
     expect(t!.id).toBe(id);
-    expect(statSync(t!.path).mode & 0o777).toBe(0o600);
+    expectMode(t!.path, 0o600);
     const parsed = replaySession(t!.text);
     expect(parsed.ok).toBe(true);
     if (parsed.ok) expect(parsed.replay.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);

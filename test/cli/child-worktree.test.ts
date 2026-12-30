@@ -2,9 +2,10 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
+import { isolationGate, type ChildGate } from "../../src/cli/session/child-gate";
 import { createChildWorktree } from "../../src/cli/store/child-worktree";
 import { parseConfig } from "../../src/config";
 import { stringifyConfig } from "../../src/config/write";
@@ -12,6 +13,7 @@ import { wrapCommand } from "../../src/shared/sandbox";
 import { readSpend } from "../../src/cli/store/spend";
 import { makeFakeBwrap } from "../support/fake-bwrap";
 import { textReply, toolCallTurn, waitUntilAborted } from "../support/fake-llm";
+import { posixOnly, shellPath } from "../support/platform";
 import { configToml, makeHarness, makeSandbox, waitFor, writeTestConfig, type Sandbox } from "./helpers";
 import { fakeTty } from "./tty";
 import { call, errorOf, isChild, openHost, resultOf, script, turnsSoFar } from "./subagent-support";
@@ -29,6 +31,8 @@ const git = (...args: string[]) => execFileSync("git", args, { cwd: sb.cwd, stdi
 
 function repo(): void {
   git("init", "-q");
+  // Git for Windows turns it on for the whole machine: a new worktree would get CRLF line ends.
+  git("config", "core.autocrlf", "false");
   writeFileSync(join(sb.cwd, "a.txt"), "original\n");
   git("add", "-A");
   git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init");
@@ -82,7 +86,7 @@ describe("isolation = worktree", () => {
     expect(await run(h)).toBe(0);
     expect(subagentParams(h)).toContain("isolation");
     for (const id of ["c1", "c2", "c3", "c4", "c5"]) expect(errorOf(h, id)).toBe(false);
-    expect(resultOf(h, "c4")).toContain(join(sb.home, "worktrees"));
+    expect(resultOf(h, "c4")).toContain(shellPath(join(sb.home, "worktrees")));
     expect(resultOf(h, "c5")).toContain("new.txt");
     const result = resultOf(h, "s1");
     expect(result).toContain("+edited by child");
@@ -99,7 +103,7 @@ describe("isolation = worktree", () => {
     const main = join(sb.cwd, "a.txt");
     const h = childMakes(
       call("c1", "write", { path: join(sb.cwd, "escaped.txt"), content: "x" }),
-      call("c2", "bash", { command: `echo x > ${main}` }),
+      call("c2", "bash", { command: `echo x > '${main}'` }),
       call("c3", "bash", { command: "git config core.fsmonitor evil" }),
       call("c4", "bash", { command: "git -c a=b config core.hooksPath evil" }),
     );
@@ -107,6 +111,52 @@ describe("isolation = worktree", () => {
     for (const id of ["c1", "c2", "c3", "c4"]) expect(resultOf(h, id)).toContain("worktree isolation");
     expect(existsSync(join(sb.cwd, "escaped.txt"))).toBe(false);
     expect(readFileSync(main, "utf8")).toBe("original\n");
+  });
+
+  describe("a command that names the main checkout", () => {
+    const allowed: ChildGate = async () => ({ decision: "allow", source: "default" });
+    const decide = async (platform: NodeJS.Platform, homedir: string, command: string) => {
+      const p = platform === "win32" ? "C:\\Users\\Me\\" : `${homedir}/`;
+      const gate = isolationGate(allowed, { worktree: `${p}.karsa/worktrees/s/c`, repoRoot: `${p}Work/App`, homedir, platform });
+      const call = { id: "1", name: "bash", args: {}, describe: { action: "bash", resource: command, summary: "" } };
+      return (await gate(call, new AbortController().signal)).decision;
+    };
+
+    test.each([
+      "echo x > 'C:\\Users\\Me\\Work\\App\\a.txt'",
+      'echo x > "C:\\\\Users\\\\Me\\\\Work\\\\App\\\\a.txt"',
+      "echo x > c:/users/me/work/app/a.txt",
+      "echo x > /c/Users/Me/Work/App/a.txt",
+      "cd ~/Work/App && make",
+      "cd $HOME/work/app && make",
+      "cd \"$USERPROFILE\\Work\\App\" && make",
+      "git.exe -C . --git-dir=x status",
+      "echo x > .GIT\\config",
+    ])("Windows: %s is refused", async (command) => {
+      expect(await decide("win32", "C:\\Users\\Me", command)).toBe("deny");
+    });
+
+    test("Windows: the worktree may be named in all these ways too", async () => {
+      for (const own of ["C:\\Users\\Me\\.karsa\\worktrees\\s\\c", "/c/users/me/.karsa/worktrees/s/c", "~/.karsa/worktrees/s/c"]) {
+        expect([own, await decide("win32", "C:\\Users\\Me", `echo x > '${own}/a.txt'`)]).toEqual([own, "allow"]);
+      }
+    });
+
+    test("macOS ignores case; Linux does not", async () => {
+      expect(await decide("darwin", "/Users/me", "cat ~/work/app/a.txt")).toBe("deny");
+      expect(await decide("linux", "/home/me", "cat ~/work/app/a.txt")).toBe("allow");
+      expect(await decide("linux", "/home/me", "cat ~/Work/App/a.txt")).toBe("deny");
+    });
+
+    posixOnly("a link needs a right that a Windows user may not have")("by the link the session was opened through", async () => {
+      symlinkSync(sb.cwd, join(sb.root, "link"));
+      mkdirSync(join(sb.cwd, "pkg"));
+      const gate = (cwd: string) => isolationGate(allowed, { worktree: join(sb.home, "wt"), repoRoot: realpathSync(sb.cwd), cwd });
+      const call = { id: "1", name: "bash", args: {}, describe: { action: "bash", resource: `ls ${sb.root}/link/pkg`, summary: "" } };
+      const signal = new AbortController().signal;
+      expect((await gate(join(sb.root, "link", "pkg"))(call, signal)).decision).toBe("deny");
+      expect((await gate(sb.cwd)(call, signal)).decision).toBe("allow");
+    });
   });
 
   test("commits made by the child are still in the diff", async () => {

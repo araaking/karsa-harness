@@ -9,6 +9,7 @@ import type { Content } from "../../core";
 import { errorMessage } from "../../shared/errors";
 import { createLineSource } from "../../shared/line-source";
 import { createLiveGroups, liveBashGroups, type LiveGroups } from "../../shared/live-groups";
+import { killGroupNow } from "../../shared/process-tree";
 import { attachStderrTail, type StdioStderrTail } from "../../shared/stdio-mcp";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { createClaudeTranslator, type ClaudeTranslator, type TranslatorItem } from "./claude-stream";
@@ -256,7 +257,11 @@ export function createClaudeCliDriver(o: ClaudeCliOptions): EngineDriver {
               p.below = pids;
             })
             .finally(() => {
-              if (!p.gone) p.child.kill("SIGINT");
+              if (p.gone) return;
+              // Windows has no SIGINT: `kill` ends this one process at once, and with a `claude.cmd` that is only
+              // the cmd.exe around Claude. Its tree can be found as long as it runs, so it is ended here.
+              if (process.platform === "win32") void killGroupNow(pid);
+              else p.child.kill("SIGINT");
             });
         }
         grace = setTimeout(() => done({ kind: "result", result: { stopReason: "cancelled", subtype: "cancelled", isError: true } }), o.abortGraceMs ?? ABORT_GRACE_MS);
