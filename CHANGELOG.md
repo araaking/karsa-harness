@@ -7,6 +7,18 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Changed — Karsa Desktop: long answers, long changes, slow MCP servers (audit BUG-02, BLOOD-01 to BLOOD-03, GUI-05)
+
+- Opening a session no longer fails after 30 s while its MCP servers are still starting.
+- A long change is folded to its first five and last three lines, with "N baris disembunyikan · Tampilkan" between
+  them; permission cards still show all of it. A count of lines says when the change itself was cut.
+- A code block that is still being written is added to instead of being parsed and laid out again, and items that did
+  not change are not laid out again. At 3,000 open lines one piece costs 8 µs instead of 476 µs (measured on Linux
+  without a window).
+- Fixed: the end of a reply could be lost when an earlier, finished reply had the same text so far.
+- `blood check` and `blood test` with 0.0.27 on Linux: 315 of 320 pass; the other five need `/bin/zsh` or a real
+  window, and fail there without these changes too. Not tried on a Mac yet.
+
 ### Security — a saved "always" answer no longer covers running any program (audit SEC-01, SEC-02)
 
 - A saved bash prefix such as `git config`, `git rebase`, `python3`, `/bin/bash` or `/usr/bin/git` let every later

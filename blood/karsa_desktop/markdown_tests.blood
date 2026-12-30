@@ -354,3 +354,120 @@ test "an address with hidden or reordering characters is not a link" {
 test "a long language name is cut between characters" {
     assert parse("```a${"é".repeat(20u64)}\n1\n```") == [MdBlock.Code { lang: "a${"é".repeat(15u64)}", text: "1" }]
 }
+
+// Lines that open, close or nearly close a code block, and ones that only look like it.
+priv const MD_FENCE_LINES: [str; 34] = [
+    "```", "```", "```ts", "````", "`````", "``", "~~~", "~~~~", "~~~ py", "~~", "``` ", "```\t", "``` x y", "```a`b",
+    " ```", "  ```", "   ```", "    ```", "\t```", "  ~~~", "    ~~~", "const a = 1;", "  dua", "    empat", "\ttab", "",
+    " ", "# bukan judul", "漢 é 🎉", "- butir", "- ```", "  ```", "> kutip", "> ```",
+]
+
+priv fn md_fence_doc(mut r: std.rand.Rng) -> str {
+    // Most begin with a block, so that there is something to be inside of.
+    let out = if r.below(4u64) > 0u64 { "teks\n\n${MD_FENCE_LINES[r.below(17u64)]}\n" } else { "" }
+    for _ in 0u64..r.below(12u64) + 2u64 {
+        out.push(MD_FENCE_LINES[r.below(34u64)])
+        // Now and then a line ends the way Windows ends it.
+        out.push(if r.below(40u64) == 0u64 { "\r\n" } else { "\n" })
+    }
+    if r.below(2u64) == 0u64 { out.push("x\x00y"[0u64..r.below(4u64)]) }
+    out
+}
+
+test "code that arrives in pieces of any size is what the same text parses to" {
+    let r = std.rand.seeded(20261230u64)
+    let grown = 0u64
+    let whole = 0u64
+    for _ in 0u64..1500u64 {
+        let doc = md_fence_doc(mut r)
+        let bytes: [u8] = doc
+        let most = [1u64, 3u64, 9u64, 60u64][r.below(4u64)]
+        let s = Stream.new()
+        let at = 0u64
+        while at < bytes.len {
+            let to = std.num.min(at + 1u64 + r.below(most), bytes.len)
+            s.push_bytes(bytes[at..to])
+            at = to
+            if r.below(5u64) == 0u64 { continue }
+            let _ = s.update()
+            if s.grew { grown += 1u64 } else { whole += 1u64 }
+            if doc.is_char_boundary(at) && s.blocks != parse(doc[0u64..at]) {
+                let _ = dbg((doc.clone(), at))
+                assert false
+            }
+        }
+        s.finish()
+        if s.blocks != parse(doc) {
+            let _ = dbg(doc.clone())
+            assert false
+        }
+    }
+    // Both ways were taken, often.
+    let _ = dbg((grown, whole))
+    assert grown > 3000u64 && whole > 3000u64
+}
+
+test "an open code block is added to, and only what may end it is parsed again" {
+    let s = Stream.new()
+    s.push("Lihat:\n\n~~~~ rs\nsatu\n")
+    assert s.update() && !s.grew
+    let same = [
+        ("du", "satu\ndu"), ("a\n", "satu\ndua"), ("\n", "satu\ndua\n"), ("~~~\n", "satu\ndua\n\n~~~"),
+        ("```\n# x", "satu\ndua\n\n~~~\n```\n# x"),
+    ]
+    for step in same {
+        s.push(step.0)
+        assert s.update() && s.grew
+        assert s.blocks[1] == MdBlock.Code { lang: "rs", text: step.1.clone() }
+    }
+    // It may close the block, so the parser says, until its line is over; four spaces in, it does not.
+    for piece in ["\n    ~~~~", "\nti"] {
+        s.push(piece)
+        assert s.update() && !s.grew
+    }
+    s.push("ga")
+    assert s.update() && s.grew
+    assert s.blocks[1] == MdBlock.Code { lang: "rs", text: "satu\ndua\n\n~~~\n```\n# x\n    ~~~~\ntiga" }
+    // A longer fence closes it, first shown so and then for good.
+    s.push("\n~~~~~~")
+    assert s.update() && !s.grew && s.stable == 1u64
+    let done = MdBlock.Code { lang: "rs", text: "satu\ndua\n\n~~~\n```\n# x\n    ~~~~\ntiga" }
+    assert s.blocks[1] == done
+    s.push("  \nakhir")
+    assert s.update() && !s.grew && s.stable == 2u64
+    assert s.blocks == [md_para("Lihat:"), done, md_para("akhir")]
+}
+
+test "code in a list or a quote, or set in from the edge, is parsed again each time" {
+    for src in ["- a\n\n  ```\n  satu\n", "> ```\n> satu\n", "  ```\n  satu\n", "```\nsatu\r\n", "```\nsa\x00tu\n"] {
+        let s = Stream.new()
+        s.push(src)
+        let _ = s.update()
+        let more = if src.starts_with(">") { "> dua" } else { "  dua" }
+        s.push(more)
+        assert s.update() && !s.grew
+        assert s.blocks == parse("${src}${more}")
+    }
+}
+
+// 300 pieces of a code block already `lines` long: how often memory was asked for.
+priv fn md_code_allocs(lines: u64) -> u64 {
+    let s = Stream.new()
+    s.push("```\n${"const nilai_yang_panjang = hitung(total, kota);\n".repeat(lines)}")
+    let _ = s.update()
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..100u64 {
+        for piece in ["const nilai = ", "hitungOngkir(total, kota_tujuan)", ";\n"] {
+            s.push(piece)
+            let _ = s.update()
+        }
+    }
+    std.perf.heap_allocs() - before
+}
+
+test "a piece of a long code block costs what the piece does, not what the block does" {
+    let short = md_code_allocs(30u64)
+    let long = md_code_allocs(3000u64)
+    let _ = dbg((short, long))
+    assert long <= short + 50u64
+}

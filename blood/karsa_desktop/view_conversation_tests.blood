@@ -361,3 +361,221 @@ test "percakapan: the write box's page keys and ends scroll the conversation too
     app.s.sidebar.searching = true
     assert box_scroll(app.s, "s1", 128u32) is .None
 }
+
+// ---------- only what changed ----------
+
+priv fn cv_same_view(a: ConvItem, b: ConvItem) -> bool {
+    if a.kind != b.kind || a.text != b.text || a.streaming != b.streaming || a.clipped != b.clipped { return false }
+    if a.tool_id != b.tool_id || a.target != b.target || a.result != b.result || a.state != b.state { return false }
+    if a.lines != b.lines || a.open != b.open || a.fold != b.fold || a.fold_at != b.fold_at || a.diff.len() != b.diff.len() { return false }
+    for i in 0u64..a.diff.len() {
+        if a.diff[i].kind != b.diff[i].kind || a.diff[i].text != b.diff[i].text || a.diff[i].number != b.diff[i].number { return false }
+    }
+    a.md.source() == b.md.source() && md_shown(a.md) == md_shown(b.md)
+}
+
+// Whether both show the same, however they came to it.
+priv fn cv_same(a: ConvState, b: ConvState) -> bool {
+    if a.rows.len() != b.rows.len() || a.height != b.height || a.views.len() != b.views.len() { return false }
+    for i in 0u64..a.rows.len() {
+        let (x, y) = (a.rows[i], b.rows[i])
+        if x.kind != y.kind || x.item != y.item || x.sub != y.sub || x.y != y.y || x.h != y.h || x.first != y.first || x.last != y.last { return false }
+    }
+    for i in 0u64..a.views.len() {
+        if !cv_same_view(a.views[i], b.views[i]) { return false }
+    }
+    true
+}
+
+priv fn cv_change(lines: u64) -> std.Vec<DiffLine> {
+    let diff = std.Vec.new<DiffLine>()
+    for i in 0u64..lines {
+        diff.push(DiffLine { kind: if i % 3u64 == 0u64 { .Removed } else { .Added }, text: "baris ${i}", number: i + 1u64 })
+    }
+    diff
+}
+
+priv fn cv_edit(id: str, lines: u64) -> Item {
+    Item { kind: .Tool, tool: ToolUse { id: id.clone(), name: "edit", action: "Ubah", target: "a.ts", result: "ok", state: .Done, diff: cv_change(lines) } }
+}
+
+priv fn cv_random_item(mut r: std.rand.Rng, n: u64) -> Item {
+    match r.below(6u64) {
+        0 => Item { kind: .User, text: "tanya ${r.below(3u64)}", sent: if r.below(2u64) == 0u64 { .Pending } else { .Confirmed } }
+        1 => Item { kind: .Notice, text: "catatan ${r.below(3u64)}" }
+        2 => cv_edit("t${r.below(4u64)}", r.below(14u64))
+        3 => Item { kind: .Text, text: "", streaming: true }
+        _ => Item { kind: .Text, text: "jawab ${n}\n\n```\nkode ${r.below(3u64)}", streaming: r.below(2u64) == 0u64 }
+    }
+}
+
+test "percakapan: whatever happens to the items, what is kept shows what a new layout would" {
+    let r = std.rand.seeded(42u64)
+    for _ in 0u64..40u64 {
+        let app = CvApp { s: cv_state(cv_history(r.below(8u64))), env: cv_env() }
+        let win_w: f32 = 1200.0
+        for step in 0u64..40u64 {
+            let n = app.s.chats[0u64].items.len()
+            let at = if n == 0u64 { 0u64 } else { r.below(n) }
+            let act = if n == 0u64 { 0u64 } else { r.below(12u64) }
+            match act {
+                0 | 1 => app.s.chats[0u64].items.push(cv_random_item(mut r, step))
+                2 => { let _ = try std.Vec.insert(mut app.s.chats[0u64].items, at, cv_random_item(mut r, step)) }
+                3 => { let _ = app.s.chats[0u64].items.try_remove(at) }
+                4 | 5 | 6 => app.s.chats[0u64].items[n - 1u64].text.push(["kata ", "\n", "\n\n", "```\n", "- a\n"][r.below(5u64)])
+                7 => app.s.chats[0u64].items[at].streaming = false
+                8 => {
+                    app.s.chats[0u64].items[at].tool.open = !app.s.chats[0u64].items[at].tool.open
+                    app.s.chats[0u64].items[n - 1u64].clipped = true
+                }
+                9 => app.s.chats[0u64].items[at].tool.result = "hasil ${step}"
+                10 => app.s.chats[0u64].busy = !app.s.chats[0u64].busy
+                _ => win_w = if win_w == 1200.0 { 700.0 } else { 1200.0 }
+            }
+            // A new width waits: once to see it, once to take it.
+            for k in 0u64..2u64 {
+                let _ = conv_layout(mut app.s, win_w, 780.0, (step * 2u64 + k + 1u64) * 1000u64, { text, size, face => cv_measure(text, size, face) })
+            }
+            let new = cv_state(app.s.chats[0u64].items.clone())
+            new.chats[0u64].busy = app.s.chats[0u64].busy
+            let _ = conv_layout(mut new, win_w, 780.0, 1000u64, { text, size, face => cv_measure(text, size, face) })
+            assert cv_same(app.s.conv, new.conv)
+        }
+    }
+}
+
+test "percakapan: a turn with nothing new asks for no memory, however long the conversation is" {
+    let app = CvApp { s: cv_state(cv_history(500u64)), env: cv_env() }
+    assert cv_layout(mut app)
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..10u64 { assert !cv_layout(mut app) }
+    let spent = std.perf.heap_allocs() - before
+    let _ = dbg(spent)
+    assert spent == 0u64
+}
+
+test "percakapan: a piece of a reply copies the piece, not the reply" {
+    let text = "```\n${"const nilai = hitungOngkir(total);\n".repeat(4000u64)}"
+    let app = CvApp { s: cv_state([Item { kind: .Text, text: text.clone(), streaming: true }]), env: cv_env() }
+    let _ = cv_layout(mut app)
+    let before = std.perf.heap_bytes()
+    for _ in 0u64..100u64 {
+        app.s.chats[0u64].items[0u64].text.push("const lain = 1;\n")
+        assert cv_layout(mut app)
+    }
+    let spent = std.perf.heap_bytes() - before
+    let _ = dbg((text.len(), spent))
+    // Each buffer that holds the text may grow once or so; 100 copies would be 14 MB.
+    assert spent < 20u64 * text.len()
+}
+
+// ---------- a long change ----------
+
+// What the rows of item `item`'s change say, "|" between two.
+priv fn cv_shown_change(c: ConvState, item: u64) -> str {
+    let parts = std.Vec.new<str>()
+    for row in c.rows {
+        if row.item != item { continue }
+        if row.kind == .Diff { parts.push(c.views[item].diff[row.sub].text.clone()) }
+        if row.kind == .Fold { parts.push("[${c.views[item].fold}]") }
+    }
+    std.text.join(parts, "|")
+}
+
+priv const CV_FOLDED: str = "baris 0|baris 1|baris 2|baris 3|baris 4|[12 baris disembunyikan · Tampilkan]|baris 17|baris 18|baris 19"
+
+priv fn cv_toggle(c: ConvState, item: u64) -> ui.Id { cv_row(cv_row_of(c, .Fold, item)).child("fold").child("toggle") }
+
+test "percakapan: a long change shows its ends and how much is hidden; a click or Enter opens and folds it" {
+    let app = CvApp { s: cv_state([cv_edit("t1", 20u64), cv_edit("t2", 9u64)]), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    assert cv_shown_change(app.s.conv, 0u64) == CV_FOLDED
+    // Nine lines are all shown: a row in the place of one would save nothing.
+    assert app.s.conv.views[1u64].fold == "" && app.s.conv.views[1u64].diff.len() == 9u64
+    let folded = app.s.conv.height
+    // The numbers have the room the longest of all lines needs, so opening moves no text.
+    let number_w = app.s.conv.views[0u64].number_w
+    let toggle = cv_toggle(app.s.conv, 0u64)
+    assert w.a11y.speak(toggle).contains("12 baris disembunyikan")
+    let .Some(box) = w.rect_of(toggle) else { assert false; return }
+    assert box.w == 640.0 && box.h == 28.0
+
+    cv_click(mut w, mut app, mut sh, toggle)
+    assert app.s.chats[0u64].items[0u64].tool.open
+    let all = cv_shown_change(app.s.conv, 0u64)
+    assert all.starts_with("baris 0|baris 1|") && all.contains("|baris 5|") && all.ends_with("|baris 19|[Ringkas lagi]")
+    assert app.s.conv.views[0u64].diff.len() == 20u64 && app.s.conv.views[0u64].number_w == number_w
+    assert app.s.conv.height == folded + 12.0 * 20.0
+
+    let again = cv_toggle(app.s.conv, 0u64)
+    w.input_with(mut app, .Focus { id: again }, cv_draw, cv_on)
+    cv_key(mut w, mut app, mut sh, .Enter)
+    assert !app.s.chats[0u64].items[0u64].tool.open
+    assert cv_shown_change(app.s.conv, 0u64) == CV_FOLDED && app.s.conv.height == folded
+    w.input_with(mut app, .Focus { id: cv_toggle(app.s.conv, 0u64) }, cv_draw, cv_on)
+    cv_key(mut w, mut app, mut sh, .Space)
+    assert app.s.chats[0u64].items[0u64].tool.open
+    // The answer of the call comes after: it stays open.
+    app.s.chats[0u64].items[0u64].tool.result = "13 baris ditambah, 7 dihapus"
+    cv_again(mut w, mut app, mut sh)
+    assert app.s.conv.views[0u64].open && app.s.conv.views[0u64].diff.len() == 20u64
+}
+
+test "percakapan: only the lines that show of a long change are broken into rows" {
+    let app = CvApp { s: cv_state([cv_edit("t1", 2000u64)]), env: cv_env() }
+    let calls = 0u64
+    let _ = conv_layout(mut app.s, 1200.0, 780.0, 1000u64, { text, size, face =>
+        calls += 1u64
+        cv_measure(text, size, face)
+    })
+    let _ = dbg(calls)
+    assert calls < 40u64
+    // Its line, the space under it, eight lines and the row between them, and the end.
+    assert app.s.conv.rows.len() == 12u64
+}
+
+test "percakapan: a change that was cut says so wherever its lines are counted" {
+    let long = "x\n".repeat(3000u64)
+    let args = "{\"path\":\"p\",\"content\":\"${long.replace("\n", "\\n")}\"}"
+    let tool = tool_use("t1", "write", .Some(std.json.Cursor.new(args)))
+    tool_finish(mut tool, "Created p", false, 0u64)
+    assert tool.result == "2000 baris ditulis (terpotong)"
+    let whole = cv_edit("t2", 20u64)
+    // Only the answer was cut: the change is whole.
+    whole.tool.clipped = true
+    let app = CvApp { s: cv_state([Item { kind: .Tool, tool }, move whole]), env: cv_env() }
+    let _ = cv_layout(mut app)
+    assert app.s.conv.views[0u64].fold == "1992 baris disembunyikan, sisanya terpotong · Tampilkan"
+    assert app.s.conv.views[1u64].fold == "12 baris disembunyikan · Tampilkan"
+}
+
+test "percakapan: opening a change keeps its place, folding it from its end goes back to it" {
+    let items = cv_history(30u64)
+    items.push(cv_edit("long", 200u64))
+    let at = items.len() - 1u64
+    let app = CvApp { s: cv_state(move items), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    assert app.s.conv.follow
+    let row = cv_row_of(app.s.conv, .Tool, at)
+    let .Some(before) = w.rect_of(cv_row(row)) else { assert false; return }
+    cv_click(mut w, mut app, mut sh, cv_toggle(app.s.conv, at))
+    let .Some(open) = w.rect_of(cv_row(row)) else { assert false; return }
+    // It was at the end; what was in sight stays where it is and the rest is below.
+    assert open.y == before.y && !app.s.conv.follow
+    // At its end "Ringkas lagi"; folded, the change is in sight, at the end, and that is followed again.
+    cv_wheel(mut w, mut app, mut sh, 100000.0)
+    cv_click(mut w, mut app, mut sh, cv_toggle(app.s.conv, at))
+    let .Some(shut) = w.rect_of(cv_row(row)) else { assert false; return }
+    assert shut.y == before.y && app.s.conv.follow
+}
+
+test "izin: the question shows all of a long change" {
+    let detail = std.text.join({ let lines = std.Vec.new<str>(); for i in 0u64..300u64 { lines.push("+baris ${i}") }; lines }, "\n")
+    let chat = Chat { id: "s1", items: [cv_edit("c1", 300u64)] }
+    let (rows, _) = ask_content(chat, Ask { id: "a1", kind: .Permission, tool: "edit", tool_call: "c1", detail })
+    let added = 0u64
+    for row in rows { if row.kind == .Added { added += 1u64 } }
+    assert added == 300u64
+}

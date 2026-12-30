@@ -68,12 +68,16 @@ pub fn parse(src: str) -> Vec<MdBlock> {
 ///
 /// `blocks` is what to show, as of the last `update` or `finish`. The first `stable` of them are finished: they are never parsed
 /// again, so what was worked out for them still holds. The rest is the unfinished end of the
-/// message, parsed again each time it grows. `revision` goes up in the one case a finished block
-/// changes: at `finish`, when a link was defined after its use.
+/// message, parsed again each time it grows; only a code block that is still open is added to in
+/// place (`grew`). `revision` goes up in the one case a finished block changes: at `finish`, when
+/// a link was defined after its use.
 pub struct Stream {
     pub blocks: Vec<MdBlock>
     pub stable: u64
     pub revision: u64
+    /// All the last `update` did was add to the end of the last block, which is code.
+    pub grew: bool
+    priv fence: Option<Fence>
     priv parser: md.EventStream
     priv text: Vec<u8>
     // The parser has seen this much: whole lines only.
@@ -92,7 +96,7 @@ pub fn Stream.new() -> Stream {
     // wait off, and `finish` reads the whole message again when it holds a definition.
     let point = parser.begin_index()
     parser.rewind(move point)
-    Stream { blocks: [], stable: 0u64, revision: 0u64, parser: move parser, text: [], fed: 0u64, tail: 0u64, seen: 0u64, ended: false }
+    Stream { blocks: [], stable: 0u64, revision: 0u64, grew: false, fence: .None, parser: move parser, text: [], fed: 0u64, tail: 0u64, seen: 0u64, ended: false }
 }
 
 pub fn Stream.push(mut s: Stream, chunk: str) {
@@ -108,8 +112,8 @@ pub fn Stream.push_bytes(mut s: Stream, chunk: [u8]) {
 /// Brings `blocks` up to what has arrived. False when there was nothing new.
 pub fn Stream.update(mut s: Stream) -> bool {
     if s.ended || s.text.len() == s.seen { return false }
-    s.blocks.truncate(s.stable)
     let b = Builder { end: s.tail }
+    let line = s.fed
     let from = std.num.max(s.fed, s.seen)
     loop {
         let all: [u8] = s.text.view_of()
@@ -120,7 +124,10 @@ pub fn Stream.update(mut s: Stream) -> bool {
         from = s.fed
     }
     s.seen = s.text.len()
+    s.grew = b.end == s.tail && grow_code(mut s, line)
+    if s.grew { return true }
     s.tail = b.end
+    s.blocks.truncate(s.stable)
     for block in move std.mem.replace(mut b.out, []) { s.blocks.push(block) }
     s.stable = s.blocks.len()
     let all: [u8] = s.text.view_of()
@@ -128,7 +135,77 @@ pub fn Stream.update(mut s: Stream) -> bool {
     if !rest.trim().is_empty() {
         for block in move parse(rest) { s.blocks.push(block) }
     }
+    s.fence = open_fence(s)
     true
+}
+
+// The code block the text ends in, when its text is the source from `body` on, byte for byte but
+// for a last line break: what comes next is then only added to it.
+@derive(Copy)
+priv struct Fence {
+    priv body: u64
+    // At least `run` times `mark` closes it.
+    priv mark: u8
+    priv run: u64
+}
+
+// Only a fence that begins its line, outside lists and quotes. Text the parser made other than the
+// source (a carriage return, a NUL, a closing fence with no line break yet) is not the same, so
+// such a block is parsed again each time.
+priv fn open_fence(s: Stream) -> Option<Fence> {
+    if s.blocks.len() != s.stable + 1u64 { return .None }
+    let .Code { text, .. } = s.blocks[s.stable] else { return .None }
+    let all: [u8] = s.text.view_of()
+    let at = s.tail
+    while at < s.fed && all[at] == '\n' { at += 1u64 }
+    let body = std.bytes.find_byte(all, at, s.fed, '\n') + 1u64
+    if body > s.fed || (all[at] != '`' && all[at] != '~') { return .None }
+    let run = 1u64
+    while all[at + run] == all[at] { run += 1u64 }
+    let shown: [u8] = text
+    if shown != all[body..code_end(all, body)] { return .None }
+    .Some(Fence { body, mark: all[at], run })
+}
+
+// Where the code that begins at `body` and is still open ends, as far as it can be shown.
+priv fn code_end(all: [u8], body: u64) -> u64 {
+    let end = whole_scalars(all)
+    if end > body && all[end - 1u64] == '\n' { end - 1u64 } else { end }
+}
+
+// Adds what has come to the open code block; `line` is where its unfinished line began. False when
+// it may be more than code, and then the end has to be parsed again.
+priv fn grow_code(mut s: Stream, line: u64) -> bool {
+    let .Some(f) = s.fence else { return false }
+    let all: [u8] = s.text.view_of()
+    let at = line
+    while at < all.len {
+        let end = std.bytes.find_byte(all, at, all.len, '\n')
+        if may_close(all[at..end], f) { return false }
+        at = end + 1u64
+    }
+    let last = s.blocks.len() - 1u64
+    let had = if s.blocks[last] is .Code { text, .. } { text.len() } else { return false }
+    let new = all[f.body + had..code_end(all, f.body)]
+    if std.bytes.find_byte2(new, 0u64, new.len, '\r', 0u8) < new.len { return false }
+    let more = std.text.from_utf8_slice(new) catch { std.Malformed { .. } => return false }
+    match move std.mem.replace(mut s.blocks[last], .Rule) {
+        .Code { lang, text } => {
+            text.push(more)
+            s.blocks[last] = .Code { lang, text }
+        }
+        other => s.blocks[last] = other
+    }
+    true
+}
+
+// More than closes it: also a fence with words after it or too far in. The parser tells.
+priv fn may_close(line: [u8], f: Fence) -> bool {
+    let from = 0u64
+    while from < line.len && (line[from] == ' ' || line[from] == '\t') { from += 1u64 }
+    let to = from
+    while to < line.len && line[to] == f.mark { to += 1u64 }
+    to - from >= f.run
 }
 
 /// The message has ended. Later pushes are ignored.

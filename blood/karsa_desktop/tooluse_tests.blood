@@ -93,7 +93,11 @@ test "tool: a change too large to compare is shown removed then added, and a hug
     let long = "x\n".repeat(3000u64)
     let big = tool_use("t", "write", .Some(std.json.Cursor.new("{\"path\":\"p\",\"content\":\"${long.replace("\n", "\\n")}\"}")))
     assert big.diff.len() == 2000u64
-    assert big.clipped
+    assert big.clipped && big.diff_cut && !tool.diff_cut
+    // The engine's answer is cut, the change is not: its count stays as it is.
+    let whole = tl_use("edit", r#"{"path":"a","oldText":"a","newText":"b"}"#)
+    tool_finish(mut whole, "x".repeat(9000u64), false, 0u64)
+    assert whole.clipped && !whole.diff_cut && whole.result == "1 baris ditambah, 1 dihapus"
 }
 
 test "tool: what each answer says on the line" {

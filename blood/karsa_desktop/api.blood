@@ -48,7 +48,8 @@ pub struct HttpCall {
     pub path: str
     /// JSON; "" = no body.
     pub body: str = ""
-    /// Can take minutes (a command may call the model): no short time limit.
+    /// Can take minutes (a command may call the model, a session's MCP servers may be slow): no
+    /// short time limit.
     pub long: bool = false
 }
 
@@ -131,10 +132,16 @@ pub fn Call.http(c: Call) -> HttpCall {
     match c {
         .GetState => get("/api/state")
         .GetSessions { offset } => get("/api/sessions?offset=${offset}&limit=100")
-        .OpenSession { cwd, resume } => post("/api/sessions", std.json.encode(NewBody {
-            cwd: if resume.is_empty() { cwd.clone() } else { "" },
-            resume_id: resume.clone(),
-        }))
+        .OpenSession { cwd, resume } => {
+            // The engine starts the MCP servers before it answers: 35 s to connect and 35 s more to
+            // list the tools of each, or what the config says.
+            let h = post("/api/sessions", std.json.encode(NewBody {
+                cwd: if resume.is_empty() { cwd.clone() } else { "" },
+                resume_id: resume.clone(),
+            }))
+            h.long = true
+            h
+        }
         .GetSession { id } => get(session_path(id, ""))
         .Patch { id, model, provider, effort, mode } => HttpCall {
             method: "PATCH",
@@ -297,6 +304,7 @@ priv fn history_reply(body: str) -> Reply fails { std.json.Bad } {
             let tool = tool_use(entry.str_or("id", "")?, entry.str_or("name", "")?, entry.get_field("args")?)
             tool_relative(mut tool, cwd)
             tool.clipped = tool.clipped || clipped
+            tool.diff_cut = tool.diff_cut || clipped
             items.push(Item { kind: .Tool, tool })
         } else if kind == "tool_result" {
             // One without its call (the window starts there) has nowhere to go.

@@ -185,8 +185,10 @@ pub fn tool_use(id: str, name: str, args: Option<std.json.Cursor>) -> ToolUse {
     let cut = false
     tool.target = tool_target(name, c, mut cut)
     // Arguments of another shape leave the change out, not the line.
-    let _ = try tool_diff(name, c, mut tool.diff, mut cut)
-    tool.clipped = cut
+    let part = false
+    let _ = try tool_diff(name, c, mut tool.diff, mut part)
+    tool.diff_cut = part
+    tool.clipped = cut || part
     tool
 }
 
@@ -248,7 +250,10 @@ priv fn done_result(tool: ToolUse, output: str) -> str {
         }
         "glob" => if output.starts_with("No files") { "0 hasil" } else { "${answer_lines(output, false)} hasil" }
         "ls" => "${answer_lines(output, false)} isi"
-        "edit" | "apply_patch" | "write" => change_result(tool)
+        "edit" | "apply_patch" | "write" => {
+            let said = change_result(tool)
+            if tool.diff_cut && !said.is_empty() { "${said} (terpotong)" } else { said }
+        }
         "bash" => "selesai"
         _ => ""
     }

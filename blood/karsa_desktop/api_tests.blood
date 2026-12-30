@@ -29,6 +29,10 @@ test "api: each call is the route, method and body the engine takes" {
     // A command may call the model before it answers.
     let prompt: Call = .Prompt { id: "s1", text: "/compact" }
     assert prompt.http().long
+    // A new or resumed session waits for its MCP servers.
+    let open: Call = .OpenSession { cwd: "/w", resume: "" }
+    let resume: Call = .OpenSession { cwd: "", resume: "s1" }
+    assert open.http().long && resume.http().long
     let state: Call = .GetState
     assert !state.http().long
 }
@@ -107,7 +111,7 @@ test "api: history becomes items, with paths inside the folder made short" {
     assert items[2u64].tool.diff[1u64].number == 0u64
     assert items[3u64].tool.action == "Jalankan" && items[3u64].tool.target == "ls /w/toko"
     assert items[3u64].tool.state == .Failed && items[3u64].tool.result == "ditolak"
-    assert items[3u64].tool.clipped
+    assert items[3u64].tool.clipped && items[3u64].tool.diff_cut
     assert items[4u64].tool.action == "mcp__x" && items[4u64].tool.state == .Running
     assert items[5u64].kind == .Notice
 }

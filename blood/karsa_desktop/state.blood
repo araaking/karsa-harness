@@ -71,6 +71,10 @@ pub struct ToolUse {
     pub state: ToolState = .Running
     /// `output` or an argument was too long and is cut.
     pub clipped: bool = false
+    /// `diff` is not the whole change, so no count of its lines is either.
+    pub diff_cut: bool = false
+    /// All of a long `diff` is shown, not only its ends.
+    pub open: bool = false
 }
 
 @derive(Copy, Eq)

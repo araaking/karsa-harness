@@ -20,6 +20,8 @@ pub enum RowKind {
     Tool,
     /// One line of a tool's change.
     Diff,
+    /// "184 baris disembunyikan · Tampilkan", or "Ringkas lagi" under all of them.
+    Fold,
     /// One line of a notice or a failure.
     Note,
     /// "Dipotong, terlalu panjang untuk ditampilkan".
@@ -68,6 +70,11 @@ pub struct ConvItem {
     pub diff: std.Vec<ConvDiffRow>
     /// Room the line numbers take; 0 when there are none.
     pub number_w: f32
+    pub open: bool
+    /// What the row that opens or folds a long change says ("" = no such row), and which of `diff`
+    /// it stands before.
+    pub fold: str
+    pub fold_at: u64
 }
 
 /// When a busy session began, in wall seconds.
@@ -117,6 +124,8 @@ pub enum ConvAct {
     Scroll { by: f32, max: f32 },
     CopyItem { item: u64 },
     CopyCode { item: u64, block: u64, code: u64 },
+    /// Show all of a long change, or only its ends again. `top` is how far down the conversation is.
+    FoldDiff { item: u64, top: f32 },
     /// A link was clicked: show where it goes before opening it.
     AskLink { url: str },
     OpenLink,
@@ -155,6 +164,21 @@ pub fn conv_apply(mut s: State, move act: ConvAct) {
         }
         .CopyCode { item, block, code } => {
             if item < s.conv.views.len() { s.jobs.push(.Copy { text: s.conv.views[item].md.code(block, code) }) }
+        }
+        .FoldDiff { item, top } => {
+            let .Some(i) = s.open_index() else { return }
+            if item >= s.chats[i].items.len() { return }
+            let open = !s.chats[i].items[item].tool.open
+            s.chats[i].items[item].tool.open = open
+            // It opens downwards, also at the end of the conversation. Folded from its end, its first
+            // line is what is left to see.
+            s.conv.follow = false
+            s.conv.top = top
+            if !open {
+                for row in s.conv.rows {
+                    if row.kind == .Tool && row.item == item { s.conv.top = std.f32.min(top, row.y) }
+                }
+            }
         }
         .AskLink { url } => s.conv.link = url
         .OpenLink => {
@@ -246,6 +270,10 @@ priv const CONV_TOOL_H: f32 = 20.0
 priv const CONV_DIFF_GAP: f32 = 8.0
 priv const CONV_DIFF_LINE_H: f32 = 20.0
 priv const CONV_DIFF_PAD: f32 = 8.0
+/// How many lines of a long change show at its start and at its end until it is opened.
+priv const CONV_FOLD_HEAD: u64 = 5
+priv const CONV_FOLD_TAIL: u64 = 3
+priv const CONV_FOLD_H: f32 = 28.0
 priv const CONV_BUBBLE_PAD_X: f32 = 12.0
 priv const CONV_BUBBLE_PAD_Y: f32 = 8.0
 priv const CONV_TEXT_H: f32 = 22.0
@@ -385,6 +413,7 @@ priv fn conv_blank(kind: ItemKind) -> ConvItem {
     ConvItem {
         kind, text: "", streaming: false, clipped: false, tool_id: "", target: "", result: "", state: .Running,
         diff_len: 0u64, first_number: 0u64, md: MdAnswer.new(), lines: [], diff: [], number_w: 0.0,
+        open: false, fold: "", fold_at: 0u64,
     }
 }
 
@@ -400,7 +429,8 @@ priv fn conv_same_item(view: ConvItem, item: Item) -> bool {
     if view.kind != item.kind { return false }
     match item.kind {
         .Tool => view.tool_id == item.tool.id && view.target == item.tool.target
-        .Text => view.text == item.text || (view.streaming && item.text.starts_with(view.text))
+        // A reply that has ended takes no more: one that still comes is another, also with the same words.
+        .Text => if view.streaming { item.text.starts_with(view.text) } else { !item.streaming && view.text == item.text }
         .User | .Notice | .Failed => view.text == item.text
     }
 }
@@ -422,22 +452,38 @@ priv fn conv_digits(n: u64) -> u64 {
 
 priv fn conv_diff(mut view: ConvItem, tool: ToolUse, width: f32, measure: (str, f32, u8) -> f32) {
     let rows = std.Vec.new<ConvDiffRow>()
-    if !tool.diff.is_empty() {
+    let n = tool.diff.len()
+    // One line is not hidden: the row in its place would be taller.
+    let long = n > CONV_FOLD_HEAD + CONV_FOLD_TAIL + 1u64
+    view.fold = ""
+    view.fold_at = 0u64
+    if n > 0u64 {
         let digit = measure("0", tokens.TEXT_SMALL, tokens.FACE_CODE)
         let biggest = 0u64
         for line in tool.diff { biggest = std.num.max(biggest, line.number) }
         view.number_w = if biggest == 0u64 { 0.0 } else { std.f32.max(20.0, conv_digits(biggest).to_f32() * digit) }
         let room = width - conv_diff_x(view.number_w) - 12.0
-        for line in tool.diff {
-            if line.kind == .Gap {
+        for i in 0u64..n {
+            if long && !tool.open && i >= CONV_FOLD_HEAD && i < n - CONV_FOLD_TAIL {
+                if i == CONV_FOLD_HEAD { view.fold_at = rows.len() }
+                continue
+            }
+            if tool.diff[i].kind == .Gap {
                 rows.push(ConvDiffRow { kind: .Gap, text: "⋯" })
                 continue
             }
             let first = true
-            for part in conv_wrap(line.text, room, tokens.TEXT_SMALL, tokens.FACE_CODE, measure) {
-                rows.push(ConvDiffRow { kind: line.kind, text: part.clone(), number: if first { line.number } else { 0u64 } })
+            for part in conv_wrap(tool.diff[i].text, room, tokens.TEXT_SMALL, tokens.FACE_CODE, measure) {
+                rows.push(ConvDiffRow { kind: tool.diff[i].kind, text: part.clone(), number: if first { tool.diff[i].number } else { 0u64 } })
                 first = false
             }
+        }
+        if long && tool.open {
+            view.fold = "Ringkas lagi"
+            view.fold_at = rows.len()
+        } else if long {
+            let hidden = n - CONV_FOLD_HEAD - CONV_FOLD_TAIL
+            view.fold = "${hidden} baris disembunyikan${if tool.diff_cut { ", sisanya terpotong" } else { "" }} · Tampilkan"
         }
     }
     view.diff = rows
@@ -468,13 +514,15 @@ priv fn conv_update(mut view: ConvItem, item: Item, width: f32, fresh: bool, mut
             let changed = fresh
             if view.text != item.text {
                 if view.streaming && item.text.starts_with(view.text) {
-                    view.md.push(item.text[view.text.len()..item.text.len()])
+                    let had = view.text.len()
+                    view.md.push(item.text[had..item.text.len()])
+                    view.text.push(item.text[had..item.text.len()])
                 } else {
                     view.md = MdAnswer.new()
                     view.md.push(item.text)
                     view.streaming = true
+                    view.text = item.text.clone()
                 }
-                view.text = item.text.clone()
                 changed = true
             }
             if view.streaming && !item.streaming {
@@ -504,7 +552,8 @@ priv fn conv_update(mut view: ConvItem, item: Item, width: f32, fresh: bool, mut
             // Read in place: a call carries its whole output.
             let number = conv_first_number(item.tool)
             if !fresh && view.result == item.tool.result && view.state == item.tool.state && view.diff_len == item.tool.diff.len()
-                && view.first_number == number && view.clipped == item.tool.clipped && view.target == item.tool.target {
+                && view.first_number == number && view.clipped == item.tool.clipped && view.target == item.tool.target
+                && view.open == item.tool.open {
                 return false
             }
             view.tool_id = item.tool.id.clone()
@@ -514,6 +563,7 @@ priv fn conv_update(mut view: ConvItem, item: Item, width: f32, fresh: bool, mut
             view.diff_len = item.tool.diff.len()
             view.first_number = number
             view.clipped = item.tool.clipped
+            view.open = item.tool.open
             view.lines = [conv_tool_target(item.tool, width, measure)]
             conv_diff(mut view, item.tool, width, measure)
             true
@@ -595,13 +645,17 @@ priv fn conv_rows(mut c: ConvState) {
                 conv_add(mut b, .Tool, i, 0u64, CONV_TOOL_H)
                 let n = view.diff.len()
                 if n > 0u64 { conv_add(mut b, .Space, 0u64, 0u64, CONV_DIFF_GAP) }
+                let folds = !view.fold.is_empty()
                 for k in 0u64..n {
+                    if folds && k == view.fold_at { conv_add(mut b, .Fold, i, 0u64, CONV_FOLD_H) }
                     let first = k == 0u64
-                    let last = k + 1u64 == n
+                    // Under an opened one comes the row that folds it.
+                    let last = k + 1u64 == n && view.fold_at < n
                     let h = CONV_DIFF_LINE_H + (if first { CONV_DIFF_PAD } else { 0.0 })
                         + (if last { CONV_DIFF_PAD } else { 0.0 })
                     conv_add(mut b, .Diff, i, k, h, first, last)
                 }
+                if folds && view.fold_at == n { conv_add(mut b, .Fold, i, 0u64, CONV_FOLD_H + CONV_DIFF_PAD, false, true) }
             }
             .Notice | .Failed => {
                 for k in 0u64..view.lines.len() { conv_add(mut b, .Note, i, k, CONV_SMALL_H) }
@@ -638,37 +692,45 @@ priv fn conv_switch(mut c: ConvState, id: str) {
 priv fn conv_items(mut c: ConvState, chat: Chat, width: f32, measure: (str, f32, u8) -> f32) -> bool {
     let relaid = width != c.width
     c.width = width
-    let old = std.mem.take(mut c.views)
-    let changed = relaid || old.len() != chat.items.len() || c.omitted != chat.omitted || c.running != chat.busy
+    let changed = relaid || c.views.len() != chat.items.len() || c.omitted != chat.omitted || c.running != chat.busy
     c.running = chat.busy
-    let next = std.Vec.new<ConvItem>()
+    // Views that are where they were are brought up to date in place: nearly always all of them.
+    let same = 0u64
+    while same < c.views.len() && same < chat.items.len() && conv_same_item(c.views[same], chat.items[same]) { same += 1u64 }
+    // The others, for the items after them to be found in.
+    let old = std.Vec.new<ConvItem>()
+    while c.views.len() > same {
+        if c.views.try_pop() is .Some(view) { old.push(view) }
+    }
+    old.reverse()
     let j = 0u64
     let sent = false
     for i in 0u64..chat.items.len() {
-        // Items come and go a few places from where they were.
-        let found: Option<u64> = .None
-        let far = std.num.min(j + 4u64, old.len())
-        for k in j..far {
-            if conv_same_item(old[k], chat.items[i]) {
-                found = .Some(k)
-                break
+        let fresh = false
+        if i >= same {
+            // Items come and go a few places from where they were.
+            let found: Option<u64> = .None
+            let far = std.num.min(j + 4u64, old.len())
+            for k in j..far {
+                if conv_same_item(old[k], chat.items[i]) {
+                    found = .Some(k)
+                    break
+                }
             }
-        }
-        let fresh = found is .None
-        let view = if found is .Some(k) {
-            j = k + 1u64
-            std.mem.replace(mut old[k], conv_blank(chat.items[i].kind))
-        } else {
-            conv_blank(chat.items[i].kind)
+            fresh = found is .None
+            if found is .Some(k) {
+                j = k + 1u64
+                c.views.push(std.mem.replace(mut old[k], conv_blank(chat.items[i].kind)))
+            } else {
+                c.views.push(conv_blank(chat.items[i].kind))
+            }
         }
         // A message just sent is shown: the view goes back to the end.
         if fresh && i + 1u64 == chat.items.len() && chat.items[i].kind == .User && chat.items[i].sent == .Pending {
             sent = true
         }
-        if conv_update(mut view, chat.items[i], width, fresh || relaid, mut c.widths, measure) { changed = true }
-        next.push(view)
+        if conv_update(mut c.views[i], chat.items[i], width, fresh || relaid, mut c.widths, measure) { changed = true }
     }
-    c.views = next
     c.omitted = chat.omitted
     if sent { c.follow = true }
     if changed { conv_rows(mut c) }
@@ -722,6 +784,10 @@ pub fn conv_layout(mut s: State, win_w: f32, win_h: f32, now_ms: u64, measure: (
     }
     if !s.chats[i].asks.is_empty() {
         if ask_layout(mut s.conv.ask, s.chats[i], due, win_h, measure) { changed = true }
+    }
+    // The end came to where the user is, as when a change was folded: it is followed again.
+    if !s.conv.follow && s.link != .Down && s.conv.top >= s.conv.height - (win_h - tokens.HEADER_H - conv_bottom_h(s, i)) {
+        s.conv.follow = true
     }
     changed
 }
@@ -891,6 +957,22 @@ priv fn conv_diff_row(view: ConvItem, row: ConvRow, width: f32, mut v: ui.View<M
     }
 }
 
+// `at` is how far down the conversation is shown.
+priv fn conv_fold_row(view: ConvItem, row: ConvRow, width: f32, at: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let r: f32 = if row.last { tokens.RADIUS } else { 0.0 }
+    let outer = v.style(ui.Style { bg: .Some(p.strip), radii: .Some(ui.CornerRadii.new(0.0, 0.0, r, r)) })
+    let ink = v.style(ui.Style {
+        font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR)
+        color: .Some(p.text2)
+        hover_color: .Some(p.text)
+        text_align: .Some(.Center)
+    })
+    v.col("fold", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: outer }) { mut v =>
+        v.button_box("toggle", view.fold, .Fill, .Fixed { pt: CONV_FOLD_H }, ink, .Conv { act: .FoldDiff { item: row.item, top: at } })
+    }
+}
+
 priv fn conv_row_view(s: State, i: u64, row: ConvRow, top: f32, view_h: f32, mut v: ui.View<Msg>) {
     let p = tokens.palette()
     let width = s.conv.width
@@ -935,6 +1017,8 @@ priv fn conv_row_view(s: State, i: u64, row: ConvRow, top: f32, view_h: f32, mut
         }
         .Tool => conv_tool_row(s, i, item, width, mut v)
         .Diff => conv_diff_row(s.conv.views[item], row, width, mut v)
+        // `top` is less than that by the row's place, and by the space over a short conversation.
+        .Fold => conv_fold_row(s.conv.views[item], row, width, std.f32.max(top + row.y, 0.0), mut v)
         .Note => {
             if row.sub >= s.conv.views[item].lines.len() { return }
             let line = s.conv.views[item].lines[row.sub].clone()

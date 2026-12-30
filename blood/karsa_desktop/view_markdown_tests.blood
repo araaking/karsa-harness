@@ -578,3 +578,75 @@ test "struck-out words are not joined with the ones beside them" {
     }
     assert ok
 }
+
+// All of a layout that is drawn, to compare two of them.
+priv fn md_shown(a: MdAnswer) -> str {
+    let out = "${a.height}"
+    for l in a.layouts {
+        out.push("\n= ${l.height}")
+        for code in l.codes { out.push(" [${code}]") }
+        for row in l.rows {
+            out.push("\n${row.y} ${row.h} ${row.x} ${row.bars.len()} ${row.marks.len()} ")
+            match row.kind {
+                .Text { frags } => for f in frags { out.push("${f.text}|${f.w}|") }
+                .CodeHead { lang, code } => out.push("head ${lang} ${code}")
+                .CodeLine { text } => out.push("code ${text}")
+                .CodeFoot => out.push("foot")
+                .Table { .. } => out.push("table")
+                .Rule => out.push("rule")
+                .Gap => out.push("gap")
+            }
+        }
+    }
+    out
+}
+
+test "code laid out as it arrives is laid out as if it had come at once" {
+    let doc = "Lihat:\n\n```ts\nconst total = hitungOngkir(kota);\n\n\tif (total >= BATAS_GRATIS) return 0; // ${"y".repeat(60u64)}\n漢字漢字漢字漢字漢字漢字漢字 é\n    ```\n\n\nakhir\n```\n\nlalu\n\n~~~\nsatu\n  dua"
+    let bytes: [u8] = doc
+    let r = std.rand.seeded(7u64)
+    for most in [1u64, 1u64, 4u64, 11u64, 30u64, 90u64] {
+        let a = MdAnswer.new()
+        let widths = MdWidths.new()
+        let at = 0u64
+        let width: f32 = 200.0
+        while at < bytes.len {
+            let to = doc.floor_char_boundary(std.num.min(at + 4u64 + r.below(most), bytes.len))
+            a.push(doc[at..to])
+            at = to
+            // The window is made wider or narrower now and then.
+            if r.below(20u64) == 0u64 { width = 140.0 + r.below(200u64).to_f32() }
+            let _ = md_relayout(mut a, width, mut widths)
+            let once = MdAnswer.new()
+            once.push(doc[0u64..at])
+            let _ = md_relayout(mut once, width, mut widths)
+            assert md_shown(a) == md_shown(once)
+            // Nothing new: nothing to draw.
+            assert md_relayout(mut a, width, mut widths) == .None
+        }
+        a.finish()
+        let _ = md_relayout(mut a, width, mut widths)
+        assert md_shown(a) == md_shown(md_answer(doc, width))
+    }
+}
+
+// 100 lines more in a code block already `lines` long: how often memory was asked for.
+priv fn md_layout_allocs(lines: u64) -> u64 {
+    let a = MdAnswer.new()
+    let widths = MdWidths.new()
+    a.push("```\n${"const nilai_yang_panjang = hitung(total, kota);\n".repeat(lines)}")
+    let _ = md_relayout(mut a, 640.0, mut widths)
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..100u64 {
+        a.push("const nilai = hitungOngkir(total, kota_tujuan);\n")
+        assert md_relayout(mut a, 640.0, mut widths) == .Some(0u64)
+    }
+    std.perf.heap_allocs() - before
+}
+
+test "a line more of a long code block costs what the line does, not what the block does" {
+    let short = md_layout_allocs(30u64)
+    let long = md_layout_allocs(3000u64)
+    let _ = dbg((short, long))
+    assert long <= short + 50u64
+}

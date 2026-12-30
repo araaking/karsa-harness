@@ -135,11 +135,14 @@ pub struct MdLayout {
     pub rows: Vec<MdRow>
     /// The text of each code block in it, as written.
     pub codes: Vec<str>
+    // The row where the last written line of its last code block begins.
+    priv last: u64
 }
 
 priv struct MdLaying {
     priv rows: Vec<MdRow> = []
     priv codes: Vec<str> = []
+    priv last: u64 = 0
     priv y: f32 = 0.0
     priv width: f32
     // Waiting for the first row of their list entry.
@@ -157,8 +160,36 @@ priv fn md_layout(block: markdown.MdBlock, width: f32, mut widths: MdWidths, mea
     let l = MdLaying { width }
     let none: Vec<f32> = []
     lay_block(mut l, block, 0.0, none, mut widths, measure)
-    let MdLaying { rows, codes, y, .. } = move l
-    MdLayout { height: y, rows: move rows, codes: move codes }
+    let MdLaying { rows, codes, last, y, .. } = move l
+    MdLayout { height: y, rows: move rows, codes: move codes, last }
+}
+
+// `l` is a code block at `width` as it was before lines were added to its end, which made it
+// `text`: only its last line and the new ones are broken again.
+priv fn md_layout_more(mut l: MdLayout, text: str, width: f32, mut widths: MdWidths, measure: (str, f32, u8) -> f32) {
+    let had = l.codes[0].len()
+    let from = had
+    while from > 0u64 && text.byte(from - 1u64) != '\n' { from -= 1u64 }
+    let b = MdLaying { rows: std.mem.take(mut l.rows), codes: std.mem.take(mut l.codes), width }
+    b.rows.truncate(l.last)
+    b.y = b.rows[l.last - 1u64].y + b.rows[l.last - 1u64].h
+    b.codes[0].push(text[had..text.len()])
+    let none: Vec<f32> = []
+    lay_code(mut b, text[from..text.len()], 0.0, none, mut widths, measure)
+    let MdLaying { rows, codes, last, y, .. } = move b
+    l.rows = rows
+    l.codes = codes
+    l.last = last
+    l.height = y
+}
+
+// The lines of `code`, all of a block or the end of one, and the foot under them.
+priv fn lay_code(mut l: MdLaying, code: str, x: f32, bars: Vec<f32>, mut widths: MdWidths, measure: (str, f32, u8) -> f32) {
+    let room = std.num.max<f32>(l.width - x, MIN_COLUMN) - MD_CODE_PAD * 2.0
+    let (lines, last) = wrap_code(code, room, mut widths, measure)
+    l.last = l.rows.len() + last
+    for line in move lines { push_row(mut l, MD_CODE_LINE_H, x, bars, .CodeLine { text: move line }) }
+    push_row(mut l, MD_CODE_FOOT_H, x, bars, .CodeFoot)
 }
 
 priv fn head_size(level: u64) -> f32 {
@@ -210,10 +241,7 @@ priv fn lay_block(mut l: MdLaying, block: markdown.MdBlock, x: f32, bars: Vec<f3
             let code = l.codes.len()
             l.codes.push(text.clone())
             push_row(mut l, MD_CODE_HEAD_H, x, bars, .CodeHead { lang: lang.clone(), code })
-            for line in move wrap_code(text, room - MD_CODE_PAD * 2.0, mut widths, measure) {
-                push_row(mut l, MD_CODE_LINE_H, x, bars, .CodeLine { text: move line })
-            }
-            push_row(mut l, MD_CODE_FOOT_H, x, bars, .CodeFoot)
+            lay_code(mut l, text, x, bars, mut widths, measure)
         }
         .List { ordered, start, tight, items } => {
             let marks: Vec<str> = []
@@ -558,13 +586,15 @@ priv fn without_tabs(line: str) -> str {
 }
 
 // Code keeps its own line breaks; a line too long for the box goes on in the next, broken between
-// words when that does not leave it half empty.
-priv fn wrap_code(code: str, room: f32, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> Vec<str> {
+// words when that does not leave it half empty. Also returns where the last written line begins.
+priv fn wrap_code(code: str, room: f32, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> (Vec<str>, u64) {
     // In the code face every printable ASCII character is as wide as "0".
     let advance = width_of(mut widths, "0", CODE_FONT, measure)
     let columns = if advance > 0.0 { std.num.max((room / advance).to_u64(), 1u64) } else { 80u64 }
     let out: Vec<str> = []
+    let last = 0u64
     for written in code.split("\n") {
+        last = out.len()
         let line = without_tabs(written)
         let bytes: [u8] = line
         if bytes.len == 0u64 {
@@ -600,7 +630,7 @@ priv fn wrap_code(code: str, room: f32, mut widths: MdWidths, measure: (str, f32
             if spaced { at += 1u64 }
         }
     }
-    out
+    (out, last)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -674,13 +704,23 @@ pub fn MdAnswer.code(a: MdAnswer, block: u64, code: u64) -> str {
 /// as `measure`.
 pub fn MdAnswer.relayout(mut a: MdAnswer, width: f32, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> Option<u64> {
     let finished = a.stream.stable
-    if a.stream.update() { a.kept = std.num.min(a.kept, finished) }
+    let grew = false
+    if a.stream.update() {
+        grew = a.stream.grew
+        if !grew { a.kept = std.num.min(a.kept, finished) }
+    }
     if width != a.width {
         a.width = width
         a.kept = 0u64
     }
     let n = a.stream.blocks.len()
     let kept = std.num.min(a.kept, n)
+    if grew && kept == n {
+        let last = n - 1u64
+        if a.stream.blocks[last] is .Code { text, .. } { md_layout_more(mut a.layouts[last], text, width, mut widths, measure) }
+        a.height = a.tops[last] + a.layouts[last].height
+        return .Some(last)
+    }
     if kept == n && a.layouts.len() == n { return .None }
     a.layouts.truncate(kept)
     for i in kept..n {
