@@ -414,7 +414,7 @@ function withFailureHelp(r: ToolResult, failures: number): ToolResult {
   return { ...r, content: [{ type: "text", text }, ...r.content.slice(1)] };
 }
 
-export function createEditTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number; anchors?: boolean }): Tool {
+export function createEditTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number; diffPreviewLineChars?: number; anchors?: boolean }): Tool {
   const failures = new Map<string, number>();
   const parameters = options.anchors ? anchoredSchema : schema;
   // Without anchors the schema has no anchor fields, and whatever is sent for them is ignored.
@@ -470,7 +470,7 @@ export function createEditTool(options: { cwd: string; fileState?: FileStateStor
       }
       if (!planned.ok) return undefined;
       const mark = dec.bom ? "\uFEFF" : "";
-      const d = buildUnifiedDiff(abs, mark + dec.text, mark + planned.updated, { maxLines: options.diffPreviewLines, redact });
+      const d = buildUnifiedDiff(abs, mark + dec.text, mark + planned.updated, { maxLines: options.diffPreviewLines, maxLineChars: options.diffPreviewLineChars, redact });
       return { diff: d.diff, files: [abs], truncated: d.truncated };
     },
     async execute(_id, params): Promise<ToolResult> {

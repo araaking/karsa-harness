@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import permsWasm from "../../blood/karsa_perms/karsa_perms.wasm" with { type: "file" };
 import type { ToolCallInfo } from "../core/hooks";
 import type { FolderMove } from "./bash-analysis";
 import { actionAndResource, type DecidingStep, type Decision, type Explanation, type GuardedWrite, type PolicyContext, type Verdict } from "./policy";
@@ -97,26 +97,12 @@ export function isPermsWasmActive(): boolean {
   return getRuntime() !== null;
 }
 
-function findWasmPath(): string | undefined {
-  if (wasmPathOverride !== undefined) {
-    return existsSync(wasmPathOverride) ? wasmPathOverride : undefined;
-  }
-  const candidates = [
-    join(import.meta.dir, "..", "..", "blood", "karsa_perms", "karsa_perms.wasm"),
-    join(import.meta.dir, "karsa_perms.wasm"),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
-  }
-  return undefined;
-}
-
 function getRuntime(): WasmRuntime | null {
   if (disabledForTest) return null;
   if (runtime !== undefined) return runtime;
   try {
-    const wasmPath = findWasmPath();
-    if (!wasmPath) return (runtime = null);
+    const wasmPath = wasmPathOverride ?? permsWasm;
+    if (!existsSync(wasmPath)) return (runtime = null);
     const bytes = readFileSync(wasmPath);
     const mod = new WebAssembly.Module(bytes);
     const inst = new WebAssembly.Instance(mod, {});

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { listModelIds } from "../../src/llm/models";
+import { keyCheckStatus, listModelIds } from "../../src/llm/models";
 import type { FetchFn, FetchInit } from "../../src/llm/http";
 
 function fakeFetch(response: () => Response, calls: { url: string; init: FetchInit }[] = []): FetchFn {
@@ -69,5 +69,40 @@ describe("listModelIds", () => {
 
   test("openai-compat without a base URL cannot list", async () => {
     await expect(listModelIds("openai-compat", undefined, "", fakeFetch(json({ data: [] })))).rejects.toThrow("needs a base URL");
+  });
+});
+
+describe("keyCheckStatus", () => {
+  test("GETs the address with the key and reports only the status", async () => {
+    const calls: { url: string; init: FetchInit }[] = [];
+    const status = await keyCheckStatus("https://openrouter.ai/api/v1/key", "sk-test", fakeFetch(json({ error: "no" }, 401), calls));
+    expect(status).toBe(401);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://openrouter.ai/api/v1/key");
+    expect(calls[0]!.init.method).toBe("GET");
+    expect(calls[0]!.init.headers.authorization).toBe("Bearer sk-test");
+    expect(calls[0]!.init.redirect).toBe("error");
+  });
+
+  test("does not follow a redirect", async () => {
+    let followed = 0;
+    const other = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(String(++followed)) });
+    const first = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.redirect(`http://127.0.0.1:${other.port}/`, 302) });
+    try {
+      await expect(keyCheckStatus(`http://127.0.0.1:${first.port}/key`, "sk-fake")).rejects.toThrow();
+      expect(followed).toBe(0);
+    } finally {
+      await first.stop(true);
+      await other.stop(true);
+    }
+  });
+
+  test("gives up after its limit", async () => {
+    const silent = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Promise<Response>(() => {}) });
+    try {
+      await expect(keyCheckStatus(`http://127.0.0.1:${silent.port}/key`, "sk-fake", undefined, 50)).rejects.toThrow();
+    } finally {
+      await silent.stop(true);
+    }
   });
 });

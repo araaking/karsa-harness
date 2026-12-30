@@ -49,6 +49,8 @@ export interface CliDeps {
   createMemoryProvider?: (name: string, settings: Record<string, unknown>) => MemoryProvider;
   /** Test seam: list the models a provider offers during setup. Default queries the provider's models endpoint. */
   listModels?: (query: ListModelsQuery) => Promise<string[]>;
+  /** Test seam: the HTTP status a provider's key check answers with during setup. Default asks the provider. */
+  checkKey?: (query: { url: string; apiKey: string; timeoutMs: number }) => Promise<number>;
   /**
    * Subscribe to Ctrl+C style interrupts: SIGINT, and also SIGTERM and SIGHUP (a service stop or a
    * closed terminal), which take the same stop path. The handler is told which signal arrived, so a

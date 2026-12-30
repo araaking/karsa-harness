@@ -1,0 +1,298 @@
+// The model, effort and permission pickers (Task 18), rendered headless: what clicks and keys do.
+namespace karsa_desktop
+
+priv struct VpkApp {
+    pub s: State
+    pub env: ViewEnv
+}
+
+priv fn vpk_draw(app: VpkApp, mut v: ui.View<Msg>) { view(app.s, app.env, mut v) }
+
+priv fn vpk_on(mut app: VpkApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    update(mut app.s, move msg, mut out)
+    out
+}
+
+priv fn vpk_step(mut w: ui.Scene<Msg>, app: VpkApp, mut sh: ui.FakeShell) {
+    // A test also changes the state directly, which the scene cannot see.
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, vpk_draw)
+}
+
+priv fn vpk_open(app: VpkApp, mut sh: ui.FakeShell, width: f32 = 1200.0, height: f32 = 780.0) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(8192, width, height)
+    w.prefer(.Instant)
+    vpk_step(mut w, app, mut sh)
+    w
+}
+
+priv fn vpk_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    r
+}
+
+priv fn vpk_click(mut w: ui.Scene<Msg>, mut app: VpkApp, mut sh: ui.FakeShell, id: ui.Id) {
+    let r = vpk_rect(w, id)
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut app, .Move { x, y }, vpk_draw, vpk_on)
+    vpk_step(mut w, app, mut sh)
+    w.input_with(mut app, .Down { x, y }, vpk_draw, vpk_on)
+    w.input_with(mut app, .Up { x, y }, vpk_draw, vpk_on)
+    vpk_step(mut w, app, mut sh)
+    vpk_step(mut w, app, mut sh)
+}
+
+priv fn vpk_key(mut w: ui.Scene<Msg>, mut app: VpkApp, mut sh: ui.FakeShell, key: ui.KeyIn) {
+    w.input_with(mut app, .Key { key, mods: ui.Mods {} }, vpk_draw, vpk_on)
+    vpk_step(mut w, app, mut sh)
+}
+
+priv fn vpk_type(mut w: ui.Scene<Msg>, mut app: VpkApp, mut sh: ui.FakeShell, text: str) {
+    w.input_with(mut app, .Commit { text: text.clone() }, vpk_draw, vpk_on)
+    vpk_step(mut w, app, mut sh)
+}
+
+priv fn vpk_tool(key: str) -> ui.Id {
+    ui.key("app").child("window").child("main").child("content").child("conv").child("write").child("composer").child("tools").child("pickers").child(key)
+}
+
+priv fn vpk_panel() -> ui.Id { ui.key("app").child("pick").child("frame").child("middle").child("panel") }
+
+priv fn vpk_models() -> std.Vec<ModelRow> {
+    [
+        ModelRow { provider: "p1", provider_name: "Anthropic", model: "m-sonnet", section: "Anthropic (primary)", current: true },
+        ModelRow { provider: "p1", provider_name: "Anthropic", model: "m-opus", section: "Anthropic (primary)" },
+        ModelRow { provider: "p2", provider_name: "OpenRouter", model: "x/opus-clone", section: "OpenRouter (fallback)" },
+    ]
+}
+
+priv fn vpk_chat(busy: bool = false, model: str = "m-sonnet", effort: str = "high", mode: str = "ask") -> VpkApp {
+    let s = State {}
+    s.link = .Up
+    s.server = Server { known: true, configured: true, provider: "p1", model: "m-sonnet", effort: "medium", permission_mode: "ask" }
+    s.chats = [Chat {
+        id: "c1"
+        history: .Ready
+        live: true
+        feed: .On
+        busy
+        models: vpk_models()
+        settings: .Some(SessionView { model: model.clone(), provider: "p1", effort: effort.clone(), permission_mode: mode.clone() })
+    }]
+    s.open = "c1"
+    s.sessions = [SessionRow { id: "c1", cwd: "/w/toko" }]
+    VpkApp { s, env: ViewEnv {} }
+}
+
+// What was asked of the engine since the last look: "patch provider/model/effort/mode", "cancel".
+priv fn vpk_calls(mut s: State) -> str {
+    let lines = std.Vec.new<str>()
+    for cmd in std.mem.take(mut s.out) {
+        if cmd is .Call { call } {
+            if call is .Patch { model, provider, effort, mode, .. } { lines.push("patch ${provider}/${model}/${effort}/${mode}") }
+            if call is .Cancel { .. } { lines.push("cancel") }
+            if call is .OpenSession { .. } { lines.push("open") }
+        }
+    }
+    std.text.join(lines, "; ")
+}
+
+test "picker: the permission modes and efforts have the brief's words" {
+    assert mode_label("strict") == "tanya semua"
+    assert mode_label("ask") == "tanya dulu"
+    assert mode_label("auto-edit") == "edit otomatis"
+    assert mode_label("auto") == "otomatis"
+    assert effort_label("low") == "rendah"
+    assert effort_label("medium") == "sedang"
+    assert effort_label("high") == "tinggi"
+    assert effort_label("xhigh") == "sangat tinggi"
+    assert effort_label("max") == "maksimal"
+    assert effort_label("off") == "mati"
+}
+
+test "picker: typing filters the models, arrows and Enter choose one" {
+    let sh = ui.FakeShell {}
+    let app = vpk_chat()
+    let w = vpk_open(app, mut sh)
+    vpk_click(mut w, mut app, mut sh, vpk_tool("pick_model"))
+    assert app.s.pick.open == .Model && w.focused() == pick_search_id()
+    vpk_type(mut w, mut app, mut sh, "OPUS")
+    assert pick_rows(app.s).len() == 4u64
+    vpk_key(mut w, mut app, mut sh, .Down)
+    vpk_key(mut w, mut app, mut sh, .Enter)
+    assert app.s.pick.open == .None
+    assert vpk_calls(mut app.s) == "patch p2/x/opus-clone//"
+}
+
+test "picker: Esc closes each list without changing anything, and does not stop the task" {
+    for key in ["pick_model", "pick_effort", "pick_mode"] {
+        let sh = ui.FakeShell {}
+        let app = vpk_chat(true)
+        let w = vpk_open(app, mut sh)
+        vpk_click(mut w, mut app, mut sh, vpk_tool(key))
+        assert app.s.pick.open != .None
+        vpk_key(mut w, mut app, mut sh, .Down)
+        vpk_key(mut w, mut app, mut sh, .Escape)
+        assert app.s.pick.open == .None
+        let calls = vpk_calls(mut app.s)
+        assert !calls.contains("patch") && !calls.contains("cancel")
+    }
+}
+
+test "picker: arrows and Enter choose an effort" {
+    let sh = ui.FakeShell {}
+    let app = vpk_chat()
+    let w = vpk_open(app, mut sh)
+    vpk_click(mut w, mut app, mut sh, vpk_tool("pick_effort"))
+    vpk_key(mut w, mut app, mut sh, .Down)
+    vpk_key(mut w, mut app, mut sh, .Enter)
+    assert app.s.pick.open == .None
+    assert vpk_calls(mut app.s) == "patch //xhigh/"
+}
+
+test "picker: otomatis stays open to say what it means" {
+    let sh = ui.FakeShell {}
+    let app = vpk_chat()
+    let w = vpk_open(app, mut sh)
+    vpk_click(mut w, mut app, mut sh, vpk_tool("pick_mode"))
+    assert w.rect_of(vpk_panel().child("auto")) is .None
+    vpk_key(mut w, mut app, mut sh, .Down)
+    vpk_key(mut w, mut app, mut sh, .Down)
+    vpk_key(mut w, mut app, mut sh, .Enter)
+    assert app.s.pick.open == .Mode
+    assert w.rect_of(vpk_panel().child("auto")) is .Some(_)
+    assert PICK_AUTO_WARNING == "Karsa akan menjalankan perintah tanpa bertanya di sesi ini."
+    vpk_key(mut w, mut app, mut sh, .Enter)
+    assert app.s.pick.open == .None
+}
+
+test "picker: a running task keeps its model, says why, and stops saying it when the task ends" {
+    let sh = ui.FakeShell {}
+    let app = vpk_chat(true)
+    let w = vpk_open(app, mut sh)
+    vpk_click(mut w, mut app, mut sh, vpk_tool("pick_model"))
+    vpk_key(mut w, mut app, mut sh, .Down)
+    vpk_key(mut w, mut app, mut sh, .Enter)
+    assert app.s.pick.open == .Model
+    assert app.s.chats[0u64].error == "Tunggu tugas ini selesai untuk mengganti model."
+    assert w.rect_of(vpk_panel().child("error")) is .Some(_)
+    apply(mut app.s, .Streamed { session: "c1", event: .TurnResult { stop: "end_turn", explanation: "" } })
+    assert app.s.chats[0u64].error.is_empty()
+    // And with the list, when the task still runs.
+    app.s.chats[0u64].busy = true
+    vpk_step(mut w, app, mut sh)
+    vpk_key(mut w, mut app, mut sh, .Enter)
+    assert !app.s.chats[0u64].error.is_empty()
+    vpk_key(mut w, mut app, mut sh, .Escape)
+    assert app.s.chats[0u64].error.is_empty()
+}
+
+test "picker: a click beside the rows leaves the keys with the search field" {
+    let sh = ui.FakeShell {}
+    let app = vpk_chat()
+    let w = vpk_open(app, mut sh)
+    vpk_click(mut w, mut app, mut sh, vpk_tool("pick_model"))
+    // A section's name.
+    vpk_click(mut w, mut app, mut sh, vpk_panel().child("rows").child("list").index(0u64))
+    assert app.s.pick.open == .Model && w.focused() == pick_search_id()
+    // The panel's padding.
+    let r = vpk_rect(w, vpk_panel())
+    w.input_with(mut app, .Down { x: r.x + 4.0, y: r.y + 4.0 }, vpk_draw, vpk_on)
+    w.input_with(mut app, .Up { x: r.x + 4.0, y: r.y + 4.0 }, vpk_draw, vpk_on)
+    vpk_step(mut w, app, mut sh)
+    vpk_step(mut w, app, mut sh)
+    assert app.s.pick.open == .Model && w.focused() == pick_search_id()
+    // The line that says nothing matched.
+    vpk_type(mut w, mut app, mut sh, "zzzz")
+    vpk_click(mut w, mut app, mut sh, vpk_panel().child("empty"))
+    assert app.s.pick.open == .Model && w.focused() == pick_search_id()
+    vpk_key(mut w, mut app, mut sh, .Escape)
+    assert app.s.pick.open == .None
+}
+
+test "picker: five hundred models scroll, and the keys keep the lit row in sight" {
+    let sh = ui.FakeShell {}
+    let app = vpk_chat()
+    let many = std.Vec.new<ModelRow>()
+    for i in 0u64..500u64 { many.push(ModelRow { provider: "p1", provider_name: "A", model: "model-${i}", section: "A (primary)" }) }
+    app.s.chats[0u64].models = many
+    let w = vpk_open(app, mut sh)
+    vpk_click(mut w, mut app, mut sh, vpk_tool("pick_model"))
+    let r = vpk_rect(w, vpk_panel().child("rows"))
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut app, .Wheel { x, y, dx: 0.0, dy: 500.0 }, vpk_draw, vpk_on)
+    vpk_step(mut w, app, mut sh)
+    assert app.s.pick.scroll > 100.0
+    for _ in 0..40 { vpk_key(mut w, mut app, mut sh, .Down) }
+    assert pick_active(app.s.pick, pick_rows(app.s)) == 40u64
+    assert w.rect_of(vpk_panel().child("rows").child("list").index(41u64)) is .Some(_)
+}
+
+// The new-session screen, with a folder, before any session.
+priv fn vpk_home() -> VpkApp {
+    let s = State {}
+    s.link = .Up
+    s.server = Server { known: true, configured: true, provider: "p1", model: "m-sonnet", effort: "medium", permission_mode: "ask" }
+    s.folder = "/w/toko"
+    VpkApp { s, env: ViewEnv {} }
+}
+
+priv fn vpk_home_tool(key: str) -> ui.Id {
+    ui.key("app").child("window").child("main").child("content").child("home").child("page").child("column").child("composer").child("tools").child("pickers").child(key)
+}
+
+test "picker: on the new screen effort and mode are chosen without making a session" {
+    let sh = ui.FakeShell {}
+    let app = vpk_home()
+    let w = vpk_open(app, mut sh)
+    vpk_click(mut w, mut app, mut sh, vpk_home_tool("pick_effort"))
+    assert app.s.pick.open == .Effort
+    vpk_key(mut w, mut app, mut sh, .Down)
+    vpk_key(mut w, mut app, mut sh, .Enter)
+    vpk_click(mut w, mut app, mut sh, vpk_home_tool("pick_mode"))
+    vpk_key(mut w, mut app, mut sh, .Up)
+    vpk_key(mut w, mut app, mut sh, .Enter)
+    assert screen_of(app.s) == .Home && !app.s.creating
+    assert app.s.new_effort == "high" && app.s.new_mode == "strict"
+    assert vpk_calls(mut app.s) == ""
+    assert pick_now(app.s).effort == "high" && pick_now(app.s).mode == "strict"
+}
+
+test "picker: on the new screen the model list makes the session it is read from" {
+    let sh = ui.FakeShell {}
+    let app = vpk_home()
+    let w = vpk_open(app, mut sh)
+    vpk_click(mut w, mut app, mut sh, vpk_home_tool("pick_model"))
+    assert app.s.pick.open == .Model && app.s.creating
+    assert vpk_calls(mut app.s) == "open"
+}
+
+test "picker: a long model name gives way to the other controls in a narrow window" {
+    let long = "nousresearch/hermes-4-405b-with-a-very-long-name-and-then-some-more-of-it"
+    let widths = std.Vec.new<f32>()
+    for size in [1200.0f32, 800.0f32] {
+        let sh = ui.FakeShell {}
+        let app = vpk_chat(false, long, "xhigh", "auto-edit")
+        app.s.chats[0u64].error = "environment variable OPENROUTER_API_KEY is not set"
+        let w = vpk_open(app, mut sh, size, 560.0)
+        widths.push(vpk_rect(w, vpk_tool("pick_mode")).w)
+        assert w.rect_of(vpk_tool("pick_setup")) is .Some(_)
+        let tools = vpk_rect(w, vpk_tool("pick_effort"))
+        assert tools.x + tools.w <= size
+    }
+    // The permission mode is cut neither at the wide nor at the narrow size.
+    assert widths[0u64] == widths[1u64]
+}
+
+test "picker: the list stays clear of a write box of several lines" {
+    let pick = PickState { open: .Model, model_at: PickAnchor { known: true, on: .Chat, x: 900.0, y: 720.0, w: 80.0, h: 28.0 } }
+    let one = pick_place(pick, .Chat, ui.Size { w: 1200.0, h: 780.0 }, tokens.SIDEBAR_W)
+    let five = pick_place(pick, .Chat, ui.Size { w: 1200.0, h: 780.0 }, tokens.SIDEBAR_W, 110.0)
+    assert five.y == one.y + 88.0
+}

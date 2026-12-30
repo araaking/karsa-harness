@@ -1,5 +1,6 @@
-// The Server-Sent-Events fan-out of one web session. A subscriber that reads slowly gets its text
-// deltas merged until its socket drains, and is dropped when too much is waiting for it.
+// A Server-Sent-Events fan-out: one for each web session and one for the server. A subscriber that
+// reads slowly gets its text deltas merged until its socket drains, and is dropped when too much is
+// waiting for it.
 
 import type { ServerResponse } from "node:http";
 import type { StreamEvent } from "../../../core";
@@ -114,7 +115,11 @@ export function createSseHub(onChange: () => void): SseHub {
       for (const sub of [...subscribers]) if (!sub.blocked) write(sub, ": ping\n\n");
     },
     closeAll() {
-      for (const sub of subscribers) sub.res.end();
+      for (const sub of subscribers) {
+        // What was held back for a slow reader still goes: how its turn ended is in there.
+        for (const item of sub.queue) sub.res.write(render(item));
+        sub.res.end();
+      }
       subscribers.clear();
     },
   };

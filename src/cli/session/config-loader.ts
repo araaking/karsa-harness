@@ -15,7 +15,10 @@ export async function loadCliConfig(deps: CliDeps): Promise<LoadedConfig> {
     const config = await loadConfig(path, memoryConfigOptions);
     return { config, home, path };
   } catch (e) {
-    throw new CliError(errorMessage(e));
+    const error = new CliError(errorMessage(e));
+    // For a caller that treats a missing file differently (`karsa serve --allow-setup`).
+    error.cause = e;
+    throw error;
   }
 }
 

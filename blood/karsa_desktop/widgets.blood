@@ -1,0 +1,276 @@
+// Widgets every screen is built from, after the components of the design file.
+namespace karsa_desktop
+
+/// What a session is doing, shown by the mark before its title.
+@derive(Copy, Eq)
+pub enum SessionState { Idle, Working, Waiting }
+
+priv fn text_style<Msg>(mut v: ui.View<Msg>, size: f32, face: u8, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: tokens.font(size, face), color: .Some(ink) })
+}
+
+/// `text` if it fits `max_w` points, else its longest start that fits with "…" after it.
+pub fn fit_text<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32) -> str {
+    if v.measure_text(text, font) <= max_w { return text.clone() }
+    let low: u64 = 0u64
+    let high = text.len()
+    while low < high {
+        let mid = text.floor_char_boundary((low + high + 1u64) / 2u64)
+        let end = if mid <= low { next_boundary(text, low) } else { mid }
+        if end > high { break }
+        if v.measure_text("${text[0u64..end]}…", font) <= max_w {
+            low = end
+        } else {
+            high = end - 1u64
+        }
+    }
+    "${text[0u64..low]}…"
+}
+
+/// `text` if it fits `max_w` points, else its longest end that fits with "…" before it.
+pub fn fit_tail<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32) -> str {
+    if v.measure_text(text, font) <= max_w { return text.clone() }
+    let low: u64 = 0u64
+    let high = text.len()
+    // The first start whose rest fits.
+    while low < high {
+        let mid = text.floor_char_boundary((low + high) / 2u64)
+        let start = if mid < low { low } else { mid }
+        if v.measure_text("…${text[start..text.len()]}", font) <= max_w {
+            high = start
+        } else {
+            low = next_boundary(text, start)
+        }
+    }
+    "…${text[low..text.len()]}"
+}
+
+priv fn next_boundary(text: str, at: u64) -> u64 {
+    let end = at + 1u64
+    while end < text.len() && !text.is_char_boundary(end) { end += 1u64 }
+    end
+}
+
+/// One line of the session list: status mark, title, and how long ago it changed.
+pub fn session_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, time: str, state: SessionState, selected: bool, move msg: Msg) {
+    let p = tokens.palette()
+    let fill = v.style(ui.Style {
+        bg: .Some(if selected { p.raised } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { p.raised } else { p.panel })
+        radius: tokens.RADIUS
+        pad: ui.Insets.xy(8.0, 0.0)
+        focus_for: v.scope_id().child(key)
+    })
+    let title_font = tokens.font(tokens.TEXT_BODY, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    let ink = if selected || state == .Waiting { p.text } else { p.text2 }
+    let title_style = v.style(ui.Style { font: title_font, color: .Some(ink) })
+    let time_style = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(p.text3), text_align: .Some(.Right) })
+    // What is left of the row after its padding, the mark, the time and the two gaps.
+    let time_w = v.measure_text(time, tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR))
+    let title_w = tokens.SIDEBAR_ROW_W - 16.0 - tokens.ICON - 16.0 - time_w
+    let shown = fit_text(mut v, title, title_font, title_w)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { h: .Fixed { pt: tokens.ROW_H }, align: .Center, gap: 8.0, style: fill }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed { pt: tokens.ICON }, h: .Fixed { pt: tokens.ICON }, align: .Center, justify: .Center }) { mut v =>
+            match state {
+                .Idle => ()
+                .Working => icon(mut v, "spin", .Spinner, p.text2)
+                .Waiting => dot(mut v, "dot", p.wait)
+            }
+        }
+        // Fixed and clipped, so a title measured wrongly can never push the time out of the row.
+        v.row("name", ui.Box { w: .Fixed { pt: title_w }, align: .Center, style: clip }) { mut v => v.text("title", shown, title_style) }
+        // The rest of the row, so the time ends at its edge whatever the measure said.
+        v.text_box("time", time, .Fill, .Hug, time_style)
+    }
+    v.on_click(move msg)
+    // The mark is only a colour and a shape, so the name says it in words.
+    let said = match state {
+        .Idle => title.clone()
+        .Working => "${title}, sedang bekerja"
+        .Waiting => "${title}, menunggu jawaban"
+    }
+    v.describe_label(if time.is_empty() { said } else { "${said}, ${time}" })
+    if selected { v.describe(ui.SELECTED, "") }
+}
+
+priv fn dot<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let round = v.style(ui.Style { bg: .Some(color), radius: 4.0 })
+    v.rect(key, ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: round })
+}
+
+/// One of the design's icons, 16 pt square.
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, which: icons.Icon, ink: ui.Color) {
+    let size = ui.Size { w: tokens.ICON, h: tokens.ICON }
+    v.canvas_static(key, size) { mut c => icons.paint(which, ui.canvas.Pt.new(0.0, 0.0), ink, mut c) }
+}
+
+/// A working folder above its sessions.
+pub fn folder_row<Msg>(mut v: ui.View<Msg>, key: str, name: str, open: bool, move msg: Msg) {
+    let p = tokens.palette()
+    let fill = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.panel), radius: tokens.RADIUS, pad: ui.Insets.xy(8.0, 0.0), focus_for: v.scope_id().child(key) })
+    let font = tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR)
+    let style = text_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.text)
+    let shown = fit_text(mut v, name, font, tokens.SIDEBAR_ROW_W - 16.0 - tokens.ICON - 8.0)
+    v.row(key, ui.Box { h: .Fixed { pt: tokens.ROW_H }, align: .Center, gap: 8.0, style: fill }) { mut v =>
+        icon(mut v, "icon", if open { .FolderOpen } else { .Folder }, p.text2)
+        v.text("name", shown, style)
+    }
+    v.on_click(move msg)
+    // There is a flag for open but none for shut, so shut is said in words.
+    v.describe_label(if open { "Folder ${name}" } else { "Folder ${name}, tertutup" })
+    v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+}
+
+/// The surface a list row sits on. Its hover and selected fills are a step lighter than that.
+@derive(Copy, Eq)
+pub enum Surface { Strip, Panel, Raised }
+
+/// A row with a name and, at its end, a quiet note: providers, models, permission answers, and
+/// with `compact` the sidebar's own commands.
+pub struct ListRow {
+    pub label: str
+    pub info: str = ""
+    pub icon: Option<icons.Icon> = .None
+    pub selected: bool = false
+    /// 28 pt with 8 pt side padding, as in the sidebar; otherwise 36 pt with 12 pt.
+    pub compact: bool = false
+    pub on: Surface = .Panel
+    /// No focus ring: the app put the keys on this row itself, and it already looks chosen.
+    pub ringless: bool = false
+}
+
+pub fn list_row<Msg>(mut v: ui.View<Msg>, key: str, row: ListRow, move msg: Msg) {
+    let p = tokens.palette()
+    let (hot, chosen) = match row.on {
+        .Strip => (p.panel, p.raised)
+        .Panel => (p.raised, p.hover)
+        .Raised => (p.hover, p.hover)
+    }
+    let fill = v.style(ui.Style {
+        bg: .Some(if row.selected { chosen } else { ui.Color.clear() })
+        hover_bg: .Some(if row.selected { chosen } else { hot })
+        radius: tokens.RADIUS
+        pad: ui.Insets.xy(if row.compact { 8.0 } else { 12.0 }, 0.0)
+        focus_for: if row.ringless { ui.NO_KEY } else { v.scope_id().child(key) }
+    })
+    let id = v.scope_id().child(key)
+    // `text3` is too faint on the lighter fills.
+    let lit = row.selected || v.is_hovered(id)
+    let label = text_style(mut v, tokens.TEXT_BODY, if row.selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, p.text)
+    let info = text_style(mut v, tokens.TEXT_SMALL, ui.FACE_REGULAR, if lit { p.text2 } else { p.text3 })
+    let height = if row.compact { tokens.ROW_H } else { tokens.LIST_ROW_H }
+    let gap: f32 = if row.compact { 8.0 } else { 12.0 }
+    v.row(key, ui.Box { h: .Fixed { pt: height }, align: .Center, gap, style: fill }) { mut v =>
+        if row.icon is .Some(which) { icon(mut v, "icon", which, p.text2) }
+        v.row("name", ui.Box {}) { mut v => v.text("label", row.label, label) }
+        if !row.info.is_empty() { v.text("info", row.info, info) }
+    }
+    v.on_click(move msg)
+    // A screen reader stops on the row, not on the texts inside it.
+    v.describe_label(if row.info.is_empty() { row.label.clone() } else { "${row.label}, ${row.info}" })
+    if row.selected { v.describe(ui.SELECTED, "") }
+}
+
+// A filled button under the pointer: #363636, the lightest fill that keeps `bad` readable.
+priv fn lifted(p: tokens.Palette) -> ui.Color { tokens.over(p.raised, p.line) }
+
+/// The design's four buttons: Utama, Biasa, Hentikan and Polos.
+@derive(Copy, Eq)
+pub enum ButtonKind { Primary, Secondary, Danger, Plain }
+
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: ButtonKind, move msg: Msg) {
+    let p = tokens.palette()
+    let (bg, ink, hot) = match kind {
+        .Primary => (p.solid, p.solid_ink, tokens.over(p.solid, ui.Color.from_rgb(0x000000u32, 0.08)))
+        .Secondary => (p.hover, p.text, lifted(p))
+        .Danger => (p.hover, p.bad, lifted(p))
+        .Plain => (ui.Color.clear(), p.text2, p.hover)
+    }
+    let style = v.style(ui.Style {
+        font: tokens.font(tokens.TEXT_BODY, ui.FACE_MEDIUM)
+        color: .Some(ink)
+        bg: .Some(bg)
+        hover_bg: .Some(hot)
+        radius: tokens.RADIUS
+        pad: ui.Insets.xy(12.0, 0.0)
+        focus_for: v.scope_id().child(key)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: tokens.ROW_H }, style, move msg)
+}
+
+/// The design's icon buttons, by how loud they are. `Soft` and `Solid` are the send button with
+/// nothing to send and with something; `Stop` is it while a task runs.
+@derive(Copy, Eq)
+pub enum IconButtonKind { Plain, Quiet, Soft, Solid, Stop }
+
+pub struct IconButton {
+    pub icon: icons.Icon
+    /// What a screen reader says: the button shows no words.
+    pub label: str
+    pub kind: IconButtonKind = .Plain
+    pub size: f32 = 32.0
+    /// The amber dot that says another session is waiting for an answer.
+    pub badge: bool = false
+}
+
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, button: IconButton, move msg: Msg) {
+    let p = tokens.palette()
+    let (bg, ink, hot) = match button.kind {
+        .Plain => (ui.Color.clear(), p.text2, p.raised)
+        .Quiet => (ui.Color.clear(), p.text3, p.raised)
+        .Soft => (p.hover, p.text3, p.hover)
+        .Solid => (p.solid, p.solid_ink, tokens.over(p.solid, ui.Color.from_rgb(0x000000u32, 0.08)))
+        .Stop => (p.hover, p.text, lifted(p))
+    }
+    let fill = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hot), radius: tokens.RADIUS, focus_for: v.scope_id().child(key) })
+    let side = button.size
+    let which = button.icon
+    let badge = button.badge
+    let wait = p.wait
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: fill }) { mut v =>
+        v.canvas_static("art", ui.Size { w: side, h: side }) { mut c =>
+            let inset = (side - tokens.ICON) / 2.0
+            icons.paint(which, ui.canvas.Pt.new(inset, inset), ink, mut c)
+            // A disc of radius 4: a 4 pt pen round a circle of radius 2.
+            if badge {
+                c.arc(ui.canvas.Pt.new(side - 8.0, 8.0), 2.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 4.0, ink: wait })
+            }
+        }
+    }
+    v.on_click(move msg)
+    // The dot is drawn on the canvas, so only the name can tell a screen reader about it.
+    v.describe_label(if badge { "${button.label}, ada sesi menunggu jawaban" } else { button.label.clone() })
+}
+
+/// A value that opens a list to change it: permission mode, model, folder. A screen reader says
+/// `accessible_name` (e.g. "Model: …") if given, else what is shown.
+pub fn picker_label<Msg>(mut v: ui.View<Msg>, key: str, label: str, detail: str, move msg: Msg, accessible_name: str = "") {
+    let p = tokens.palette()
+    let fill = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        radius: tokens.RADIUS
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0 }
+        focus_for: v.scope_id().child(key)
+    })
+    let main = text_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.text2)
+    let id = v.scope_id().child(key)
+    let extra_ink = if v.is_hovered(id) { p.text2 } else { p.text3 }
+    let extra = text_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, extra_ink)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: tokens.ROW_H }, align: .Center, gap: 4.0, style: fill }) { mut v =>
+        v.text("label", label, main)
+        if !detail.is_empty() { v.text("detail", detail, extra) }
+        icon(mut v, "chevron", .ChevronDown, p.text3)
+    }
+    v.on_click(move msg)
+    let shown = if detail.is_empty() { label.clone() } else { "${label} ${detail}" }
+    v.describe_label(if accessible_name.is_empty() { shown } else { accessible_name.clone() })
+}
+
+/// The large "karsa" behind a new session.
+pub fn wordmark<Msg>(mut v: ui.View<Msg>) {
+    let ink = tokens.palette().ghost
+    v.canvas_static("wordmark", ui.Size { w: 364.0, h: 112.0 }) { mut c => icons.paint_wordmark(ink, mut c) }
+    v.describe_image("Karsa")
+}

@@ -1,0 +1,145 @@
+// The requests and answers of src/cli/frontends/web/web-routes.ts, without a network.
+namespace karsa_desktop
+
+priv fn api_line(c: Call) -> str {
+    let h = c.http()
+    "${h.method} ${h.path} ${h.body}".trim()
+}
+
+test "api: each call is the route, method and body the engine takes" {
+    assert api_line(.GetState) == "GET /api/state"
+    assert api_line(.GetSessions { offset: 100u64 }) == "GET /api/sessions?offset=100&limit=100"
+    assert api_line(.OpenSession { cwd: "/w/a \"b\"", resume: "" }) == r#"POST /api/sessions {"cwd":"/w/a \"b\""}"#
+    assert api_line(.OpenSession { cwd: "", resume: "s1" }) == r#"POST /api/sessions {"resumeId":"s1"}"#
+    assert api_line(.GetSession { id: "s1" }) == "GET /api/sessions/s1"
+    assert api_line(.GetModels { id: "s1" }) == "GET /api/sessions/s1/models"
+    assert api_line(.GetHistory { id: "a/b c" }) == "GET /api/sessions/a%2Fb%20c/history"
+    assert api_line(.Patch { id: "s1", model: "m", provider: "p", effort: "", mode: "" }) == r#"PATCH /api/sessions/s1 {"model":"m","provider":"p"}"#
+    assert api_line(.Patch { id: "s1", model: "", provider: "", effort: "high", mode: "auto-edit" }) == r#"PATCH /api/sessions/s1 {"effort":"high","permissionMode":"auto-edit"}"#
+    assert api_line(.Prompt { id: "s1", text: "halo\n" }) == r#"POST /api/sessions/s1/prompt {"text":"halo\n","wait":false}"#
+    assert api_line(.Cancel { id: "s1" }) == "POST /api/sessions/s1/cancel {}"
+    assert api_line(.Permit { id: "s1", ask: "q", option: "reject_once", feedback: "no" }) == r#"POST /api/sessions/s1/permission {"id":"q","optionId":"reject_once","feedback":"no"}"#
+    assert api_line(.Permit { id: "s1", ask: "q", option: "allow_once", feedback: "" }) == r#"POST /api/sessions/s1/permission {"id":"q","optionId":"allow_once"}"#
+    assert api_line(.Answer { id: "s1", ask: "q", option: "a", text: "", cancelled: false }) == r#"POST /api/sessions/s1/ask_user {"id":"q","optionId":"a"}"#
+    assert api_line(.Answer { id: "s1", ask: "q", option: "", text: "bebas", cancelled: false }) == r#"POST /api/sessions/s1/ask_user {"id":"q","text":"bebas"}"#
+    assert api_line(.Answer { id: "s1", ask: "q", option: "", text: "", cancelled: true }) == r#"POST /api/sessions/s1/ask_user {"id":"q","cancelled":true}"#
+    assert api_line(.SetupProviders) == "GET /api/setup/providers"
+    assert api_line(.SetupModels { preset: "openai", key: "k", base_url: "" }) == r#"POST /api/setup/models {"preset":"openai","apiKey":"k"}"#
+    assert api_line(.SetupSave { preset: "custom", model: "m", key: "", base_url: "http://x/v1" }) == r#"POST /api/setup {"preset":"custom","model":"m","baseUrl":"http://x/v1"}"#
+    // A command may call the model before it answers.
+    let prompt: Call = .Prompt { id: "s1", text: "/compact" }
+    assert prompt.http().long
+    let state: Call = .GetState
+    assert !state.http().long
+}
+
+test "api: the state of the server" {
+    let reply = decode_reply(.GetState, 200u16, r#"{"api":1,"version":"0.9.0","configured":true,"setup":true,"defaults":{"model":"m","provider":"p","effort":"medium","permissionMode":"ask"},"modes":["default","plan"],"new":1}"#)
+    assert reply is .State { .. }
+    if reply is .State { server } {
+        assert server.known && server.configured && server.setup_allowed
+        assert server.version == "0.9.0"
+        assert server.permission_mode == "ask"
+        assert server.effort == "medium"
+        assert server.modes.len() == 2u64
+    }
+    let bare = decode_reply(.GetState, 200u16, r#"{"api":1,"version":"0.9.0","configured":false,"problem":"bad config","setup":false,"modes":[]}"#)
+    if bare is .State { server } {
+        assert !server.configured
+        assert server.problem == "bad config"
+        assert server.model == ""
+    } else { assert false }
+}
+
+test "api: sessions, the opened one and its settings" {
+    let page = decode_reply(.GetSessions { offset: 0u64 }, 200u16, r#"{"sessions":[{"sessionId":"s1","cwd":"/w","title":"T","updatedAt":"2026-12-30T01:02:03.000Z","state":"waiting","engine":"x"},{"sessionId":"s2","cwd":"/w","updatedAt":"2026-12-29T00:00:00.000Z","state":"idle"}],"hasMore":true}"#)
+    if page is .Sessions { rows, more } {
+        assert more
+        assert rows.len() == 2u64
+        assert rows[0u64].title == "T"
+        assert rows[0u64].state == .Waiting
+        assert rows[1u64].title == ""
+    } else { assert false }
+    let opened = decode_reply(.OpenSession { cwd: "/w", resume: "" }, 200u16, r#"{"sessionId":"n1","mode":"default","model":"m"}"#)
+    assert opened is .Opened { id, model } && id == "n1" && model == "m"
+    let view = decode_reply(.GetSession { id: "s1" }, 200u16, r#"{"sessionId":"s1","cwd":"/w","model":"m","provider":"","effort":"off","permissionMode":"ask","mode":"default","state":"working","busy":true}"#)
+    if view is .Session { view: v, cwd, state } {
+        assert v.provider == "" && v.permission_mode == "ask"
+        assert cwd == "/w"
+        assert state == .Working
+    } else { assert false }
+    let models = decode_reply(.GetModels { id: "s1" }, 200u16, r#"{"models":[{"provider":"p","providerName":"P","model":"m","section":"Recently used","favorite":false,"current":true}]}"#)
+    if models is .Models { models: rows } {
+        assert rows.len() == 1u64
+        assert rows[0u64].provider_name == "P" && rows[0u64].current
+    } else { assert false }
+}
+
+test "api: history becomes items, with paths inside the folder made short" {
+    let body = r#"{"sessionId":"s1","cwd":"/w/toko","title":"T","omitted":3,"items":[
+        {"kind":"tool_result","id":"gone","isError":false,"text":"unpaired"},
+        {"kind":"user","text":"halo"},
+        {"kind":"assistant_text","text":"Saya ubah.","clipped":true},
+        {"kind":"tool_call","id":"t1","name":"edit","args":{"path":"/w/toko/src/a.ts","oldText":"a","newText":"a\nb"}},
+        {"kind":"tool_result","id":"t1","isError":false,"text":"Edited"},
+        {"kind":"tool_call","id":"t2","name":"bash","args":{"command":"ls /w/toko"},"clipped":true},
+        {"kind":"tool_result","id":"t2","isError":true,"text":"Permission denied: the user rejected this call: no"},
+        {"kind":"tool_call","id":"t3","name":"mcp__x","args":{"query":"q"}},
+        {"kind":"compaction","text":"summary"},
+        {"kind":"something_new","text":"?"}
+    ]}"#
+    let reply = decode_reply(.GetHistory { id: "s1" }, 200u16, body)
+    let items = match move reply {
+        .History { items, omitted, cwd, title } => {
+            assert omitted == 3u64 && cwd == "/w/toko" && title == "T"
+            items
+        }
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert items.len() == 6u64
+    assert items[0u64].kind == .User && items[0u64].sent == .Confirmed
+    assert items[1u64].kind == .Text && items[1u64].clipped && !items[1u64].streaming
+    assert items[2u64].tool.target == "src/a.ts"
+    assert items[2u64].tool.result == "1 baris ditambah"
+    assert items[2u64].tool.diff[1u64].number == 0u64
+    assert items[3u64].tool.action == "Jalankan" && items[3u64].tool.target == "ls /w/toko"
+    assert items[3u64].tool.state == .Failed && items[3u64].tool.result == "ditolak"
+    assert items[3u64].tool.clipped
+    assert items[4u64].tool.action == "mcp__x" && items[4u64].tool.state == .Running
+    assert items[5u64].kind == .Notice
+}
+
+test "api: a prompt that started a turn, joined one, or was answered at once" {
+    let call: Call = .Prompt { id: "s1", text: "x" }
+    assert decode_reply(call.clone(), 202u16, r#"{"mode":"started"}"#) is .Started { steer: false }
+    assert decode_reply(call.clone(), 202u16, r#"{"mode":"steer"}"#) is .Started { steer: true }
+    let handled = decode_reply(call.clone(), 200u16, r#"{"handled":true,"output":"ok"}"#)
+    assert handled is .Handled { output } && output == "ok"
+    assert decode_reply(.Cancel { id: "s1" }, 200u16, r#"{"ok":true}"#) is .Done
+    assert decode_reply(.SetupSave { preset: "p", model: "m", key: "", base_url: "" }, 200u16, r#"{"ok":true}"#) is .Done
+    assert decode_reply(.SetupSave { preset: "p", model: "m", key: "", base_url: "" }, 200u16, r#"{"ok":true,"notices":[]}"#) is .Done
+    let said = decode_reply(.SetupSave { preset: "p", model: "m", key: "", base_url: "" }, 200u16, r#"{"ok":true,"notices":["one","two"]}"#)
+    assert said is .Saved { notices } && notices.len() == 2u64 && notices[1u64] == "two"
+}
+
+test "api: setup answers" {
+    let providers = decode_reply(.SetupProviders, 200u16, r#"{"providers":[{"id":"ollama","needsKey":false,"hasKey":false},{"id":"custom","needsKey":false,"hasKey":true,"current":true,"baseUrl":"http://x/v1"}]}"#)
+    if providers is .Providers { providers: rows } {
+        assert rows[0u64].id == "ollama" && !rows[0u64].current && rows[0u64].base_url == ""
+        assert rows[1u64].current && rows[1u64].has_key && rows[1u64].base_url == "http://x/v1"
+    } else { assert false }
+    let listed = decode_reply(.SetupModels { preset: "p", key: "k", base_url: "" }, 200u16, r#"{"models":["a","b"]}"#)
+    assert listed is .ModelIds { models } && models.len() == 2u64
+}
+
+test "api: failures carry the status, the sentence and the code" {
+    let auth = decode_reply(.SetupModels { preset: "p", key: "k", base_url: "" }, 422u16, r#"{"error":"refused","code":"auth"}"#)
+    assert auth is .Failed { status, error, code } && status == 422u16 && error == "refused" && code == "auth"
+    let plain = decode_reply(.GetState, 502u16, "<html>")
+    assert plain is .Failed { status, error, .. } && status == 502u16 && error == "HTTP 502"
+    let broken = decode_reply(.GetState, 200u16, "not json")
+    assert broken is .Failed { .. }
+}

@@ -32,6 +32,10 @@ export interface SessionOptions {
   allowAll: boolean;
   /** Initial permission posture (`strict`, `ask`, `auto-edit`, `auto`). */
   permissionMode?: PermissionMode;
+  /** Permission questions show the whole change (20,000 lines) and not the configured preview. */
+  fullDiffPreview?: boolean;
+  /** The conversation already wrote into `.git`: no git command is allowed without asking. */
+  repoConfigTouched?: boolean;
   /** `--model`. */
   model?: string;
   /** Required for `interactive`. */
@@ -118,6 +122,8 @@ export interface Session {
   /** Active permission posture (`strict`, `ask`, `auto-edit`, `auto`). */
   readonly permissionMode: PermissionMode;
   setPermissionMode(mode: PermissionMode): void;
+  /** A gate of this session saw `.git` written; an external engine has no such gate. */
+  readonly repoConfigTouched?: boolean;
   config: Config;
   contextWindow: number | undefined;
   /** Effective context window for `modelId` (explicit config for primary model -> models.dev -> built-in). */

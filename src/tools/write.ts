@@ -31,7 +31,7 @@ const schema = Type.Object({
   content: Type.String({ description: "Full file content (UTF-8). Replaces any existing content." }),
 });
 
-export function createWriteTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number }): Tool {
+export function createWriteTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number; diffPreviewLineChars?: number }): Tool {
   return {
     name: "write",
     description:
@@ -65,6 +65,7 @@ export function createWriteTool(options: { cwd: string; fileState?: FileStateSto
       }
       const d = buildPatchDiff([{ label: abs, oldText: old.text, newText: v.value.content, created, note: old.note }], {
         maxLines: options.diffPreviewLines,
+        maxLineChars: options.diffPreviewLineChars,
         redact,
       });
       return { diff: d.diff, files: [abs], truncated: d.truncated };

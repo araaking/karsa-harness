@@ -1,0 +1,362 @@
+// The session list on the left: the app's own commands, then every folder with its sessions, and
+// Pengaturan at the bottom. What it keeps between frames is `State.sidebar`.
+namespace karsa_desktop
+
+/// Changed only by `sidebar_apply`, through `Msg.Sidebar`.
+pub struct SidebarState {
+    pub hidden: bool = false
+    /// How far the folder list is scrolled, in points.
+    pub scroll: f32 = 0.0
+    /// The folders the user shut; every other one is open.
+    pub shut: std.Vec<str> = []
+    /// Cari sesi was asked for (⌘K). Task 19 draws it.
+    pub searching: bool = false
+    /// The session that was just opened, to bring into sight ("" = none).
+    pub show: str = ""
+}
+
+pub enum SidebarAct {
+    /// Hide the sidebar, or show it.
+    Toggle,
+    /// A wheel over the list: `by` points down, where `max` is as far as the list goes.
+    Scroll { by: f32, max: f32 },
+    ToggleFolder { cwd: str },
+    /// Keyboard focus reached the row `top` points down the list: bring all of it into sight.
+    Reveal { top: f32, height: f32, view_h: f32, max: f32 },
+    Search,
+    CloseSearch,
+}
+
+pub fn sidebar_apply(mut side: SidebarState, move act: SidebarAct) {
+    match move act {
+        .Toggle => side.hidden = !side.hidden
+        .Scroll { by, max } => {
+            // What is stored may be past the end: the list got shorter, or the window taller.
+            side.scroll = std.f32.max(std.f32.min(std.f32.min(side.scroll, max) + by, max), 0.0)
+        }
+        .ToggleFolder { cwd } => {
+            if side.shut.contains(cwd) {
+                side.shut.retain { c => c != cwd }
+            } else {
+                side.shut.push(cwd)
+            }
+        }
+        .Reveal { top, height, view_h, max } => side.scroll = revealed(std.f32.min(side.scroll, max), top, height, view_h, max)
+        .Search => side.searching = true
+        .CloseSearch => side.searching = false
+    }
+}
+
+// The scroll nearest to `at` that shows all of a row `top` points down the list, and its ring.
+priv fn revealed(at: f32, top: f32, height: f32, view_h: f32, max: f32) -> f32 {
+    let above = top - RING_ROOM
+    let below = top + height + RING_ROOM - view_h
+    if at > above { return std.f32.max(above, 0.0) }
+    if at < below { return std.f32.min(below, max) }
+    at
+}
+
+/// Brings the session that was just opened into sight, in a window `win_h` high; true when that
+/// scrolled the list.
+pub fn sidebar_settle(mut s: State, win_h: f32) -> bool {
+    if s.sidebar.show.is_empty() { return false }
+    let id = std.mem.take(mut s.sidebar.show)
+    let rows = sidebar_rows(s)
+    let view_h = std.f32.max(win_h - CHROME_H, 0.0)
+    let total = RING_ROOM * 2.0
+    for row in rows { total += row_height(row) }
+    let max = std.f32.max(total - view_h, 0.0)
+    let top: f32 = RING_ROOM
+    for row in rows {
+        if row is .Session { at } {
+            if s.sessions[at].id == id {
+                let before = s.sidebar.scroll
+                s.sidebar.scroll = revealed(std.f32.min(before, max), top, tokens.ROW_H, view_h, max)
+                return s.sidebar.scroll != before
+            }
+        }
+        top += row_height(row)
+    }
+    false
+}
+
+/// What the view needs that `State` does not hold: the wall clock and the user's home folder.
+/// `main` reads them again for every frame.
+pub struct ViewEnv {
+    /// Seconds since 1970, UTC.
+    pub now_s: i64 = 0
+    /// Local time minus UTC, in seconds.
+    pub zone_s: i64 = 0
+    pub home: str = ""
+}
+
+priv const JUST_NOW: str = "baru saja"
+priv const DAY_S: i64 = 86400
+
+/// How long ago `updated_at` (ISO 8601; "" = it just began) was: "baru saja", "5 menit", "2 jam",
+/// "kemarin", "6 hari", "2 bulan", "1 tahun". "" for something that is not a time.
+pub fn age_text(updated_at: str, env: ViewEnv) -> str {
+    if updated_at.is_empty() { return JUST_NOW.clone() }
+    let then_s = try { std.i64.div_floor(std.time.parse_rfc3339(updated_at)?.ns, 1000000000) } catch {
+        std.Malformed { .. } => return ""
+    }
+    let age = env.now_s - then_s
+    if age < 60 { return JUST_NOW.clone() }
+    if age < 3600 { return "${age / 60} menit" }
+    if age < DAY_S { return "${age / 3600} jam" }
+    // From a day on, by the calendar of the user's time zone.
+    let days = std.i64.div_floor(env.now_s + env.zone_s, DAY_S) - std.i64.div_floor(then_s + env.zone_s, DAY_S)
+    if days <= 1 { return "kemarin" }
+    if days < 30 { return "${days} hari" }
+    if days < 360 { return "${days / 30} bulan" }
+    "${std.num.max(days / 365, 1)} tahun"
+}
+
+/// One row of the folder list.
+pub enum SideRow {
+    /// The space between two folders.
+    Gap,
+    Folder { cwd: str, open: bool },
+    /// The session the new-session screen is about to begin.
+    Draft,
+    /// `State.sessions[at]`.
+    Session { at: u64 },
+    /// The engine's list goes on.
+    More,
+}
+
+// The folder whose draft row shows: the one picked on the new-session screen.
+priv fn draft_folder(s: State) -> str {
+    if screen_of(s) == .Home { s.folder.clone() } else { "" }
+}
+
+/// The folder list, top to bottom. `State.sessions` is newest first, so folders come in the order
+/// of their newest session, and their sessions newest first.
+pub fn sidebar_rows(s: State) -> std.Vec<SideRow> {
+    let draft = draft_folder(s)
+    // Each folder, and where its sessions are. One pass: there can be thousands, read every frame.
+    let folders = std.Vec.new<str>()
+    let inside = std.Vec.new<std.Vec<u64>>()
+    let group = std.Map.new<str, u64>()
+    // A folder picked for a new session that has none yet comes first.
+    if !draft.is_empty() && !(s.sessions.any { r => r.cwd == draft }) {
+        group.insert(draft.clone(), 0u64)
+        folders.push(draft.clone())
+        inside.push(std.Vec.new<u64>())
+    }
+    for i in 0u64..s.sessions.len() {
+        let cwd = s.sessions[i].cwd.clone()
+        let g = group.get(cwd) ?? folders.len()
+        if g == folders.len() {
+            group.insert(cwd.clone(), g)
+            folders.push(cwd)
+            inside.push(std.Vec.new<u64>())
+        }
+        inside[g].push(i)
+    }
+    let rows = std.Vec.new<SideRow>()
+    for g in 0u64..folders.len() {
+        let cwd = folders[g].clone()
+        if !rows.is_empty() { rows.push(.Gap) }
+        let open = !s.sidebar.shut.contains(cwd)
+        rows.push(.Folder { cwd: cwd.clone(), open })
+        if !open { continue }
+        if cwd == draft { rows.push(.Draft) }
+        for i in inside[g] { rows.push(.Session { at: i.clone() }) }
+    }
+    if s.more_sessions { rows.push(.More) }
+    rows
+}
+
+// '/', between the parts of a path.
+priv const SLASH: u8 = 47u8
+
+// The last part of a path: what a folder is called.
+priv fn folder_name(cwd: str) -> str {
+    let end = cwd.len()
+    while end > 1u64 && cwd.byte(end - 1u64) == SLASH { end -= 1u64 }
+    let start = end
+    while start > 0u64 && cwd.byte(start - 1u64) != SLASH { start -= 1u64 }
+    if start == end { return cwd.clone() }
+    cwd[start..end].clone()
+}
+
+/// Whether a session that is not on screen waits for an answer while the list is hidden: the
+/// amber dot on the sidebar button.
+pub fn waiting_elsewhere(s: State) -> bool {
+    s.sidebar.hidden && (s.sessions.any { r => r.state == .Waiting && r.id != s.open })
+}
+
+/// The window's left edge of the sidebar button: right of the traffic lights.
+pub const TOGGLE_X: f32 = 82.0
+
+/// The sidebar button, the same one in the sidebar and, when that is hidden, in the header.
+pub fn toggle_button(s: State, mut v: ui.View<Msg>) {
+    let button = IconButton {
+        icon: .Sidebar,
+        label: if s.sidebar.hidden { "Tampilkan sidebar" } else { "Sembunyikan sidebar" },
+        badge: waiting_elsewhere(s),
+    }
+    icon_button(mut v, "toggle", button, .Sidebar { act: .Toggle })
+}
+
+priv const GAP_H: f32 = 8.0
+// Above the first row and below the last one, so the list does not clip their focus rings.
+priv const RING_ROOM: f32 = 4.0
+// The "Folder" line: with the room above the first row, as high as a row.
+priv const FOLDER_HEAD_H: f32 = tokens.ROW_H - RING_ROOM
+// Between the app's commands and the folders.
+priv const SECTION_H: f32 = 16.0
+// Between the sidebar's edges and its rows.
+priv const SIDE_PAD: f32 = 8.0
+priv const FOOT_H: f32 = 8.0
+// Everything of the sidebar that is not the folder list: the header, two commands, the space, the
+// "Folder" line, Pengaturan and the space under it.
+priv const CHROME_H: f32 = 176.0
+// Rows built above and below the visible ones.
+priv const OVERSCAN: f32 = 56.0
+
+priv fn row_height(row: SideRow) -> f32 {
+    if row is .Gap { GAP_H } else { tokens.ROW_H }
+}
+
+pub fn sidebar_view(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let strip = v.style(ui.Style { bg: .Some(p.strip) })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: tokens.SIDEBAR_W }, h: .Fill, style: strip }) { mut v =>
+        // The traffic lights are at the left of this strip.
+        let clear = ui.Insets { left: TOGGLE_X, top: 10.0, right: 0.0, bottom: 2.0 }
+        v.row("head", ui.Box { h: .Fixed { pt: tokens.HEADER_H }, pad: clear }) { mut v => toggle_button(s, mut v) }
+        let side = ui.Insets.xy(SIDE_PAD, 0.0)
+        v.col("commands", ui.Box { pad: side }) { mut v =>
+            list_row(mut v, "new", ListRow { label: "Sesi baru", info: "⌘N", icon: .Some(.Pen), compact: true, on: .Strip }, .NewSession)
+            list_row(mut v, "find", ListRow { label: "Cari sesi", info: "⌘K", icon: .Some(.Search), compact: true, on: .Strip }, .Sidebar { act: .Search })
+        }
+        v.spacer("section", .Fill, .Fixed { pt: SECTION_H })
+        let quiet = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(p.text3) })
+        let inset = ui.Insets { left: SIDE_PAD + 8.0, top: RING_ROOM, right: SIDE_PAD + 4.0, bottom: 0.0 }
+        v.row("folder_head", ui.Box { h: .Fixed { pt: FOLDER_HEAD_H }, align: .Center, pad: inset }) { mut v =>
+            v.text("label", "Folder", quiet)
+            v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+            // The chosen folder opens on the new-session screen; a cancelled dialog changes nothing.
+            icon_button(mut v, "add", IconButton { icon: .Plus, label: "Tambah folder", kind: .Quiet, size: 24.0 }, .PickFolder)
+        }
+        folder_list(s, env, mut v)
+        v.col("bottom", ui.Box { pad: side }) { mut v =>
+            list_row(mut v, "settings", ListRow { label: "Pengaturan", info: "⌘,", icon: .Some(.Settings), compact: true, on: .Strip }, .OpenSetup)
+        }
+        v.spacer("foot", .Fill, .Fixed { pt: FOOT_H })
+    }
+}
+
+// What tells a row of the list from the others, wherever it moves to.
+priv fn row_key(s: State, row: SideRow, ix: u64) -> str {
+    match row {
+        .Gap => "gap:${ix}"
+        .Folder { cwd, .. } => "folder:${cwd}"
+        .Draft => "draft_row"
+        .Session { at } => "session:${s.sessions[at].id}"
+        .More => "more_row"
+    }
+}
+
+// Only the rows in sight are built: there can be thousands of sessions.
+priv fn folder_list(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    let rows = sidebar_rows(s)
+    let view_h = std.f32.max(v.vp().h - CHROME_H, 0.0)
+    let total = RING_ROOM * 2.0
+    for row in rows { total += row_height(row) }
+    let max = std.f32.max(total - view_h, 0.0)
+    let box = ui.Box { h: .Fixed { pt: view_h } }
+    v.col("folders", box) { mut v =>
+        if rows.is_empty() { return }
+        // The first and last items are the room for a focus ring.
+        let count = rows.len() + 2u64
+        let list = ui.VList.from(count, 0u64, [], [], view_h, OVERSCAN)
+        for k in 0u64..count {
+            let h = if k == 0u64 || k == count - 1u64 { RING_ROOM } else { row_height(rows[k - 1u64]) }
+            let _ = list.push(h, false)
+        }
+        let _ = list.scroll_by(std.f32.min(s.sidebar.scroll, max))
+        let at = list.shown()
+        // How far down the list the row being built starts.
+        let top: f32 = RING_ROOM
+        for i in 0u64..std.num.min(at.first, rows.len() + 1u64) {
+            if i > 0u64 { top += row_height(rows[i - 1u64]) }
+        }
+        v.list("rows", box, at) { mut v =>
+            for k in at.first..at.end {
+                if k == 0u64 || k == count - 1u64 {
+                    v.spacer(if k == 0u64 { "above" } else { "below" }, .Fill, .Fixed { pt: RING_ROOM })
+                    continue
+                }
+                let i = k - 1u64
+                let h = row_height(rows[i])
+                let place = Reveal { top, height: h, view_h, max }
+                v.row(row_key(s, rows[i], i), ui.Box { h: .Fixed { pt: h }, pad: ui.Insets.xy(SIDE_PAD, 0.0) }) { mut v =>
+                    side_row(s, env, rows[i], place, mut v)
+                }
+                top += h
+            }
+        }
+    }
+    // The wheel makes the list a stop for Tab too: there it is named and scrolls by the arrows.
+    v.describe_label("Daftar sesi")
+    v.on_key(.Up, ui.Mods {}, .Sidebar { act: .Scroll { by: 0.0 - tokens.ROW_H, max } })
+    v.on_key(.Down, ui.Mods {}, .Sidebar { act: .Scroll { by: tokens.ROW_H, max } })
+    v.on_key(.PageUp, ui.Mods {}, .Sidebar { act: .Scroll { by: 0.0 - view_h, max } })
+    v.on_key(.PageDown, ui.Mods {}, .Sidebar { act: .Scroll { by: view_h, max } })
+    v.on_input_masked(ui.InputMask.of(.Wheel), { move event =>
+        match event.kind {
+            .Wheel { dy, .. } => .Send(.Sidebar { act: .Scroll { by: dy, max } })
+            _ => .Pass
+        }
+    })
+}
+
+// Where a row is in the list, for bringing it into sight.
+@derive(Copy)
+priv struct Reveal {
+    pub top: f32
+    pub height: f32
+    pub view_h: f32
+    pub max: f32
+}
+
+// The row just declared under `key` scrolls into sight when Tab reaches it. A click focuses a row
+// too, but the pointer is then over it: scrolling would move it from under the pointer.
+priv fn reveal_on_focus(mut v: ui.View<Msg>, key: str, place: Reveal) {
+    if v.is_hovered(v.scope_id().child(key)) { return }
+    let Reveal { top, height, view_h, max } = place
+    v.on_input_masked(ui.InputMask.of(.Focus), { move event =>
+        match event.kind {
+            .Focus => .Send(.Sidebar { act: .Reveal { top, height, view_h, max } })
+            _ => .Pass
+        }
+    })
+}
+
+priv fn side_row(s: State, env: ViewEnv, row: SideRow, place: Reveal, mut v: ui.View<Msg>) {
+    match row {
+        .Gap => ()
+        .Folder { cwd, open } => {
+            folder_row(mut v, "folder", folder_name(cwd), open, .Sidebar { act: .ToggleFolder { cwd: cwd.clone() } })
+            reveal_on_focus(mut v, "folder", place)
+        }
+        .Draft => {
+            session_row(mut v, "draft", "Sesi baru", "", .Idle, true, .NewSession)
+            reveal_on_focus(mut v, "draft", place)
+        }
+        .Session { at } => {
+            let line = s.sessions[at].clone()
+            let title = if line.title.is_empty() { "Sesi baru" } else { line.title.clone() }
+            session_row(mut v, "session", title, age_text(line.updated_at, env), line.state, s.open == line.id, .OpenSession { id: line.id.clone() })
+            reveal_on_focus(mut v, "session", place)
+        }
+        .More => {
+            let label = if s.loading_sessions { "Memuat…" } else { "Muat lebih banyak" }
+            list_row(mut v, "more", ListRow { label, compact: true, on: .Strip }, .MoreSessions)
+            reveal_on_focus(mut v, "more", place)
+        }
+    }
+}

@@ -1,30 +1,19 @@
 // `karsa setup`: memory provider, LLM settings, then `config.toml`.
 
-import { access, readFile } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import {
-  ConfigError,
-  DEFAULT_INSTRUCTIONS,
-  DEFAULT_MAX_TIMEOUT_S,
-  DEFAULT_MAX_TURNS,
-  DEFAULT_REVIEW,
-  DEFAULT_SKILLS,
-  DEFAULT_TIMEOUT_S,
   LLM_PROVIDERS,
   cleartextWarning,
   configPath,
   isEnvVarName,
   loadConfig,
-  parseConfig,
   resolveHome,
-  stringifyConfig,
-  writeConfig,
   type Config,
   type LlmConfig,
   type LlmProviderName,
 } from "../../config";
-import { writePrivateFile } from "../../shared/atomic-file";
 import {
   createMemoryProvider,
   defaultMemoryProviderName,
@@ -34,12 +23,16 @@ import {
   type MemoryProvider,
 } from "../../memory";
 import { CliError, errorMessage, type CliDeps } from "../deps";
+import { buildConfig, checkConfig, droppedNotice, pinSections, replaceConfig, type LlmAnswers } from "../session/llm-setup";
 import { fetchProviderModels } from "../session/model-catalog";
+import { endpoint, matchPreset, PRESETS, type ProviderPreset } from "../session/provider-presets";
 import { serverFolders } from "../session/session-toolset";
 import { envFilePath, saveEnvVar } from "../store/env-file";
 import { createPrompter } from "../ui/io";
 import { PromptCancelledError, renderBanner, renderStep, style } from "../ui/prompt-ui";
 import { disableMode } from "../ui/terminal-state";
+
+export { buildConfig };
 
 export const SETUP_HELP = `Usage: karsa setup [options]
 
@@ -95,13 +88,6 @@ const SETUP_OPTIONS = {
 const KEY_ENV_ERROR =
   "The API key variable must be the NAME of an environment variable (letters, digits and underscores), not the key itself.";
 
-interface LlmAnswers {
-  provider: LlmProviderName;
-  model: string;
-  baseUrl?: string;
-  apiKeyEnv: string;
-}
-
 interface Flags {
   provider?: string;
   model?: string;
@@ -109,52 +95,14 @@ interface Flags {
   keyEnv?: string;
 }
 
-/**
- * Provider presets for interactive setup: picking one fills in the provider, base URL and
- * the conventional API-key variable name, so nothing has to be typed. The endpoint and
- * variable pairs mirror the provider registry in hermes-agent (`hermes_cli/auth.py`).
- */
-interface ProviderPreset {
-  name: string;
-  provider: LlmProviderName;
-  baseUrl?: string;
-  apiKeyEnv: string;
-  hint: string;
-}
-
-const PRESETS: readonly ProviderPreset[] = [
-  { name: "anthropic", provider: "anthropic", apiKeyEnv: "ANTHROPIC_API_KEY", hint: "Anthropic (Claude)" },
-  { name: "openrouter", provider: "openai-compat", baseUrl: "https://openrouter.ai/api/v1", apiKeyEnv: "OPENROUTER_API_KEY", hint: "OpenRouter, incl. Hermes models" },
-  { name: "openai", provider: "openai-compat", baseUrl: "https://api.openai.com/v1", apiKeyEnv: "OPENAI_API_KEY", hint: "OpenAI API" },
-  { name: "deepseek", provider: "openai-compat", baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY", hint: "DeepSeek" },
-  { name: "ollama", provider: "openai-compat", baseUrl: "http://localhost:11434/v1", apiKeyEnv: "", hint: "Ollama on this machine (no key)" },
-  { name: "lmstudio", provider: "openai-compat", baseUrl: "http://127.0.0.1:1234/v1", apiKeyEnv: "", hint: "LM Studio on this machine (no key)" },
-  { name: "vercel", provider: "openai-compat", baseUrl: "https://ai-gateway.vercel.sh/v1", apiKeyEnv: "AI_GATEWAY_API_KEY", hint: "Vercel AI Gateway (incl. Token Pass)" },
-];
-
 const CUSTOM_PRESET_LABEL = "custom (type provider, base URL, and model yourself)";
 
 function presetLabel(p: ProviderPreset): string {
   return `${p.name} — ${p.hint}`;
 }
 
-function matchPreset(provider: LlmProviderName | undefined, baseUrl: string | undefined): ProviderPreset | undefined {
-  if (provider === undefined) return undefined;
-  return PRESETS.find((p) => p.provider === provider && (p.baseUrl === undefined || p.baseUrl === baseUrl));
-}
-
 function isProvider(v: string): v is LlmProviderName {
   return (LLM_PROVIDERS as readonly string[]).includes(v);
-}
-
-const ANTHROPIC_URL = "https://api.anthropic.com";
-
-/** Two spellings of one endpoint compare equal; no base URL means the provider's own API. */
-function endpoint(provider: LlmProviderName, baseUrl: string | undefined): string {
-  const url = baseUrl ?? (provider === "anthropic" ? ANTHROPIC_URL : "");
-  if (!URL.canParse(url)) return url;
-  const { protocol, host, pathname, search } = new URL(url);
-  return `${protocol}//${host}${pathname.replace(/\/+$/, "")}${search}`;
 }
 
 /**
@@ -300,17 +248,9 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     const built = buildConfig(existing, llm, memoryName, memorySettings);
     const { config, pinned } = existing ? pinSections(existing.llm, built) : { config: built, pinned: [] };
     for (const line of pinned) out(line);
-    if (existing !== undefined && existing.llm.provider !== llm.provider && Object.keys(pickExtras(existing.llm)).length > 0) {
-      warn(
-        `The provider changed from ${existing.llm.provider} to ${llm.provider}: the previous [[llm.fallback]] entries and provider-specific [llm] settings ` +
-          `(context window, max tokens, timeouts, ...) were not carried over. They are in config.toml.bak.`,
-      );
-    }
-    try {
-      parseConfig(stringifyConfig(config), memoryConfigOptions);
-    } catch (e) {
-      throw new CliError(e instanceof ConfigError ? e.message : errorMessage(e));
-    }
+    const dropped = existing && droppedNotice(existing.llm, llm.provider);
+    if (dropped !== undefined) warn(dropped);
+    checkConfig(config);
     if (fileExists && !yes) {
       const replace = await prompter.confirm(`A config already exists at ${path}. Replace it?`, false);
       if (!replace) {
@@ -320,21 +260,8 @@ export async function setupCommand(args: string[], deps: CliDeps): Promise<numbe
     }
     // The last point where a cancel still leaves everything as it was.
     if (cancel.signal.aborted) throw new PromptCancelledError();
-    let backup: string | undefined;
-    if (fileExists) {
-      // Always keep the file being replaced, valid or not (--yes and --force included).
-      backup = `${path}.bak`;
-      try {
-        await writePrivateFile(backup, await readFile(path, "utf8"));
-      } catch (e) {
-        throw new CliError(`Could not save the previous config as ${backup}: ${errorMessage(e)}\nThe config was left unchanged.`);
-      }
-    }
-    try {
-      await writeConfig(path, config);
-    } catch (e) {
-      throw new CliError(`Could not write ${path}: ${errorMessage(e)}`);
-    }
+    // Always keeps the file being replaced, valid or not (--yes and --force included).
+    const backup = await replaceConfig(path, config, fileExists);
     let savedEnvPath: string | undefined;
     for (const secret of pendingSecrets) {
       try {
@@ -574,80 +501,4 @@ async function resolveLlm(
   if (model === undefined) model = sameProvider ? old?.model : undefined;
   if (model === undefined || model.trim() === "") throw new CliError("A model id is required (--model <id>).");
   return { provider, model: model.trim(), ...(baseUrl !== undefined ? { baseUrl: baseUrl.trim() } : {}), apiKeyEnv };
-}
-
-/**
- * The new config: the WHOLE existing config, with only the answered keys overridden (`[llm]`
- * provider/model/base URL/key variable and `[memory]`). Every other section survives, and so do
- * the optional `[llm]` keys and the `[[llm.fallback]]` chain, as long as the provider stays the
- * same; a different provider starts with a clean `[llm]` (setup tells the user).
- */
-export function buildConfig(
-  existing: Config | undefined,
-  answers: LlmAnswers,
-  memoryName: string,
-  memorySettings: Record<string, Record<string, unknown>>,
-): Config {
-  const keepExtras = existing?.llm.provider === answers.provider;
-  const llm: LlmConfig = {
-    ...(keepExtras && existing ? pickExtras(existing.llm) : {}),
-    provider: answers.provider,
-    model: answers.model,
-    apiKeyEnv: answers.apiKeyEnv,
-    ...(answers.baseUrl !== undefined ? { baseUrl: answers.baseUrl } : {}),
-  };
-  const base: Config = existing ?? {
-    llm,
-    limits: { maxTurns: DEFAULT_MAX_TURNS },
-    bash: { timeoutS: DEFAULT_TIMEOUT_S, maxTimeoutS: DEFAULT_MAX_TIMEOUT_S, envPassthrough: [], condense: true },
-    instructions: { ...DEFAULT_INSTRUCTIONS, files: [...DEFAULT_INSTRUCTIONS.files] },
-    memory: { provider: memoryName, settings: memorySettings },
-    permissions: { rules: [] },
-    pricing: {},
-    skills: { ...DEFAULT_SKILLS },
-    review: { ...DEFAULT_REVIEW },
-  };
-  return { ...base, llm, memory: { provider: memoryName, settings: memorySettings } };
-}
-
-/**
- * `[review]` and `[[llm.fallback]]` entries without a base URL follow `[llm]`. When setup moves that
- * endpoint, one that names a key variable of its own would hand that key to the new host, so the old
- * endpoint is written into it (BUG-63). Sections on the primary's key, or on none, follow as before.
- */
-function pinSections(before: LlmConfig, config: Config): { config: Config; pinned: string[] } {
-  const after = config.llm;
-  const pinned: string[] = [];
-  const pin = <T extends { provider?: LlmProviderName; baseUrl?: string; apiKeyEnv?: string }>(section: T, name: string): T => {
-    const key = section.apiKeyEnv;
-    if (section.baseUrl !== undefined || !key || key === after.apiKeyEnv) return section;
-    const inherited = (llm: LlmConfig) => {
-      const provider = section.provider ?? llm.provider;
-      return { provider, baseUrl: provider === llm.provider ? llm.baseUrl : undefined };
-    };
-    const was = inherited(before);
-    const now = inherited(after);
-    if (was.provider === now.provider && endpoint(was.provider, was.baseUrl) === endpoint(now.provider, now.baseUrl)) return section;
-    const baseUrl = was.baseUrl ?? (was.provider === "anthropic" ? ANTHROPIC_URL : undefined);
-    if (baseUrl === undefined) return section; // It had no endpoint to stay on.
-    pinned.push(`${name} has its own key variable (${key}), so it stays on ${new URL(baseUrl).host}: the old base_url is written into it.`);
-    return { ...section, baseUrl, ...(was.provider !== now.provider ? { provider: was.provider } : {}) };
-  };
-  const review = pin(config.review, "[review]");
-  const fallbacks = after.fallbacks?.map((f, i) => pin(f, `[[llm.fallback]] #${i + 1}`));
-  return {
-    config: {
-      ...config,
-      llm: fallbacks ? { ...after, fallbacks } : after,
-      // A model id belongs to its endpoint: a pinned review keeps the model it ran on.
-      review: review === config.review ? review : { ...review, model: review.model ?? before.model },
-    },
-    pinned,
-  };
-}
-
-/** Optional LLM keys (and the fallback chain) worth keeping when the provider does not change. */
-function pickExtras(llm: LlmConfig): Partial<LlmConfig> {
-  const { provider: _p, model: _m, baseUrl: _b, apiKeyEnv: _k, ...rest } = llm;
-  return rest;
 }

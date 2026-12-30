@@ -1,0 +1,1010 @@
+// The write box, permission cards and questions (Task 16), headless: what is offered, what the keys
+// send, the 400 ms wait, and drafts.
+namespace karsa_desktop
+
+// ---------- helpers ----------
+
+priv struct AkApp {
+    pub s: State
+    pub env: ViewEnv
+}
+
+priv fn ak_measure(text: str, size: f32, face: u8) -> f32 {
+    let n: f32 = 0.0
+    for _ in text.chars() { n += 1.0 }
+    n * size / 2.0
+}
+
+priv fn ak_state() -> State {
+    let s = State {}
+    s.link = .Up
+    s.server.known = true
+    s.server.configured = true
+    s.sessions = [
+        SessionRow { id: "s1", cwd: "/w/toko-online", title: "Satu" },
+        SessionRow { id: "s2", cwd: "/w/toko-online", title: "Dua" },
+    ]
+    s.open = "s1"
+    s.chats = [
+        Chat { id: "s1", cwd: "/w/toko-online", title: "Satu", history: .Ready, live: true },
+        Chat { id: "s2", cwd: "/w/toko-online", title: "Dua", history: .Ready, live: true },
+    ]
+    s
+}
+
+priv fn ak_choice(id: str, kind: str, scope: str = "") -> Choice {
+    Choice { id: id.clone(), label: "en ${id}", kind: kind.clone(), scope_kind: if scope.is_empty() { "" } else { "bash_prefix" }, scope_value: scope.clone() }
+}
+
+priv fn ak_permission(id: str, text: str = "Run: npm test", detail: str = "", tool: str = "bash") -> Ask {
+    Ask {
+        id: id.clone(), kind: .Permission, text: text.clone(), tool: tool.clone(), tool_call: "c1", detail: detail.clone(),
+        choices: [
+            ak_choice("allow_once", "allow_once"),
+            ak_choice("allow_always", "allow_always", "npm test"),
+            ak_choice("allow_session", "allow_always"),
+            ak_choice("reject_once", "reject_once"),
+        ],
+    }
+}
+
+priv fn ak_question(id: str, free: bool = true, choices: bool = true) -> Ask {
+    let list: std.Vec<Choice> = []
+    if choices {
+        list.push(Choice { id: "o1", label: "Semua kota" })
+        list.push(Choice { id: "o2", label: "Hanya Pulau Jawa" })
+    }
+    Ask { id: id.clone(), kind: .Question, text: "Untuk kota mana?", choices: move list, free_text: free }
+}
+
+priv fn ak_ask(mut s: State, move ask: Ask) {
+    s.chats[0u64].busy = true
+    s.chats[0u64].asks.push(move ask)
+}
+
+priv fn ak_draw(app: AkApp, mut v: ui.View<Msg>) { view(app.s, app.env, mut v) }
+
+priv fn ak_on(mut app: AkApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    update(mut app.s, move msg, mut out)
+    out
+}
+
+// A run loop turn at `now_ms` without a window: the gate and the layout.
+priv fn ak_turn(mut app: AkApp, now_ms: u64) {
+    let _ = ask_gate(mut app.s, now_ms)
+    let _ = conv_layout(mut app.s, 1200.0, 780.0, now_ms, { text, size, face => ak_measure(text, size, face) })
+}
+
+priv fn ak_step(mut w: ui.Scene<Msg>, app: AkApp, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, ak_draw)
+}
+
+priv fn ak_scene(mut app: AkApp, mut sh: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(16384, 1200.0, 780.0)
+    w.prefer(.Instant)
+    ak_step(mut w, app, mut sh)
+    w
+}
+
+// What the run loop does after a turn: draws, and gives the question's first row the keys.
+priv fn ak_loop(mut w: ui.Scene<Msg>, mut app: AkApp, mut sh: ui.FakeShell, now_ms: u64) {
+    ak_turn(mut app, now_ms)
+    ak_step(mut w, app, mut sh)
+    if ask_focus_due(mut app.s) {
+        w.input_with(mut app, .Focus { id: ask_focus_id(app.s) }, ak_draw, ak_on)
+        ak_step(mut w, app, mut sh)
+    }
+}
+
+// Shown to the user for half a second, so it takes answers.
+priv fn ak_ready(mut w: ui.Scene<Msg>, mut app: AkApp, mut sh: ui.FakeShell, from: u64 = 1000u64) {
+    ak_loop(mut w, mut app, mut sh, from)
+    ak_loop(mut w, mut app, mut sh, from + ASK_WAIT_MS)
+}
+
+priv fn ak_key(mut w: ui.Scene<Msg>, mut app: AkApp, mut sh: ui.FakeShell, key: ui.KeyIn) {
+    w.input_with(mut app, .Key { key }, ak_draw, ak_on)
+    ak_loop(mut w, mut app, mut sh, 5000u64)
+}
+
+// What went to the engine, and empties the list.
+priv fn ak_sent(mut s: State) -> str {
+    let parts = std.Vec.new<str>()
+    for cmd in s.out {
+        if cmd is .Call { call } {
+            parts.push(match call {
+                .Permit { id, ask, option, feedback } => "permit ${id} ${ask} ${option} [${feedback}]"
+                .Answer { id, ask, option, text, cancelled } => "answer ${id} ${ask} ${option}|${text}|${cancelled}"
+                .Cancel { id } => "cancel ${id}"
+                .Prompt { id, text } => "prompt ${id} ${text}"
+                _ => "call"
+            })
+        }
+    }
+    s.out.clear()
+    std.text.join(parts, "; ")
+}
+
+priv fn ak_conv() -> ui.Id { ui.key("app").child("window").child("main").child("content").child("conv") }
+priv fn ak_write() -> ui.Id { ak_conv().child("write") }
+priv fn ak_card(id: str) -> ui.Id { ak_write().child("ask:${id}") }
+
+priv fn ak_labels(ask: Ask) -> str {
+    let parts = std.Vec.new<str>()
+    for option in ask_options(ask) { parts.push(option.label.clone()) }
+    std.text.join(parts, " | ")
+}
+
+// ---------- labels and offers ----------
+
+test "izin: the labels say what each option does" {
+    assert ak_labels(ak_permission("a1")) == "Izinkan sekali | Selalu izinkan npm test di proyek ini | Izinkan semua perintah bash di sesi ini | Tolak dan beri alasan"
+    let edit = Ask { id: "a2", kind: .Permission, tool: "edit", choices: [ak_choice("allow_once", "allow_once"), ak_choice("allow_session", "allow_always"), ak_choice("reject_once", "reject_once")] }
+    assert ak_labels(edit) == "Izinkan sekali | Izinkan edit di sesi ini | Tolak dan beri alasan"
+}
+
+test "izin: an option the engine did not send does not appear" {
+    let ask = Ask { id: "a1", kind: .Permission, tool: "bash", choices: [ak_choice("allow_once", "allow_once"), ak_choice("reject_once", "reject_once")] }
+    assert ak_labels(ask) == "Izinkan sekali | Tolak dan beri alasan"
+    assert ak_labels(ak_question("q", false)) == "Semua kota | Hanya Pulau Jawa | Lewati"
+}
+
+// ---------- the question takes the box's place ----------
+
+test "tanya: a question takes the write box's place and the draft comes back after it" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    app.s.chats[0u64].draft = "nanti tambahkan juga"
+    let sh = ui.FakeShell {}
+    ak_turn(mut app, 0u64)
+    let w = ak_scene(mut app, mut sh)
+    assert w.rect_of(ak_write().child("composer")) is .Some(_)
+    assert box_wants(app.s).map({ move x => x.1.clone() }) == .Some("nanti tambahkan juga")
+    ak_ask(mut app.s, ak_permission("a1"))
+    ak_ready(mut w, mut app, mut sh)
+    assert w.rect_of(ak_write().child("composer")) is .None
+    assert w.rect_of(ak_card("a1")) is .Some(_)
+    assert box_wants(app.s).is_none()
+    // Unsent words: Tab takes the card first.
+    ak_tab(mut w, mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh, 2000u64)
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert ak_sent(mut app.s) == "permit s1 a1 allow_once []"
+    apply(mut app.s, .Streamed { session: "s1", event: .Resolved { id: "a1" } })
+    ak_turn(mut app, 6000u64)
+    ak_step(mut w, app, mut sh)
+    assert w.rect_of(ak_write().child("composer")) is .Some(_)
+    assert box_wants(app.s).map({ move x => x.1.clone() }) == .Some("nanti tambahkan juga")
+}
+
+// ---------- keys ----------
+
+test "izin: numbers, Enter and Esc answer from the keyboard" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1"))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    ak_key(mut w, mut app, mut sh, .Char { ch: 50u32 })
+    assert ak_sent(mut app.s) == "permit s1 a1 allow_always []"
+    // Answered once: a second key does nothing.
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert ak_sent(mut app.s) == ""
+}
+
+test "izin: a second Enter does not answer the question that follows" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1"))
+    ak_ask(mut app.s, ak_permission("a2"))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert ak_sent(mut app.s) == "permit s1 a1 allow_once []"
+    apply(mut app.s, .Streamed { session: "s1", event: .Resolved { id: "a1" } })
+    // The next one comes up; an Enter before 400 ms is not its answer.
+    ak_loop(mut w, mut app, mut sh, 2000u64)
+    ak_loop(mut w, mut app, mut sh, 2000u64 + ASK_WAIT_MS - 1u64)
+    w.input_with(mut app, .Key { key: .Enter }, ak_draw, ak_on)
+    w.input_with(mut app, .Key { key: .Char { ch: 49u32 } }, ak_draw, ak_on)
+    assert ak_sent(mut app.s) == ""
+    ak_loop(mut w, mut app, mut sh, 2000u64 + ASK_WAIT_MS)
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert ak_sent(mut app.s) == "permit s1 a2 allow_once []"
+}
+
+test "izin: Enter on a row reached with Tab answers with that row, not the first" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1"))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    let last = ak_card("a1").child("option:3").child("row")
+    let n = 0u64
+    while w.focused() != last && n < 40u64 {
+        ak_key(mut w, mut app, mut sh, .Tab)
+        n += 1u64
+    }
+    assert w.focused() == last
+    assert ak_sent(mut app.s) == ""
+    ak_key(mut w, mut app, mut sh, .Enter)
+    // "Tolak dan beri alasan" opens the reason; nothing was allowed.
+    assert ak_sent(mut app.s) == ""
+    assert app.s.conv.ask.open
+}
+
+test "izin: Esc opens the reason, Enter there rejects with it" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1"))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    ak_key(mut w, mut app, mut sh, .Escape)
+    assert app.s.conv.ask.open && ak_sent(mut app.s) == ""
+    assert box_wants(app.s).map({ move x => x.0.clone() }) == .Some("ask:a1")
+    // What the text view holds, and its Enter.
+    app.s.conv.ask.text = "  pakai yarn saja \n"
+    let .Some(msg) = ask_submit(app.s) else { assert false; return }
+    apply(mut app.s, move msg)
+    assert ak_sent(mut app.s) == "permit s1 a1 reject_once [pakai yarn saja]"
+}
+
+test "tanya: without choices it is an input straight away, and Esc there skips it" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_question("q1", true, false))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    assert ask_input_shown(app.s, 0u64)
+    assert box_wants(app.s).map({ move x => x.2.clone() }) == .Some("Tulis jawabanmu")
+    // Nothing typed: nothing is sent.
+    assert ask_submit(app.s).is_none()
+    app.s.conv.ask.text = "Semua kota"
+    let .Some(msg) = ask_submit(app.s) else { assert false; return }
+    apply(mut app.s, move msg)
+    assert ak_sent(mut app.s) == "answer s1 q1 |Semua kota|false"
+}
+
+test "tanya: Lewati leaves it unanswered" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_question("q1"))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    ak_key(mut w, mut app, mut sh, .Escape)
+    assert ak_sent(mut app.s) == "answer s1 q1 ||true"
+}
+
+// ---------- the text of a question ----------
+
+priv fn ak_long() -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..60u64 { out.push_str("baris ${i}\n") }
+    out.push_str("rm -rf ./akhir")
+    out.to_str() catch { _ => "" }
+}
+
+test "izin: the whole command is there and can be scrolled, by wheel and by key" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1", "Run: baris 0 … (+100 more characters)", ak_long()))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    let a = app.s.conv.ask.body_shown
+    assert app.s.conv.ask.body.len() == 61u64
+    assert app.s.conv.ask.body[60u64].text == "rm -rf ./akhir"
+    assert a < 61u64
+    let lines = ak_card("a1").child("body").child("lines")
+    assert w.rect_of(lines.index(0u64)).is_some() && w.rect_of(lines.index(60u64)).is_none()
+    let .Some(r) = w.rect_of(lines) else { assert false; return }
+    w.input_with(mut app, .Wheel { x: r.x + 10.0, y: r.y + 10.0, dy: 100000.0 }, ak_draw, ak_on)
+    ak_step(mut w, app, mut sh)
+    assert w.rect_of(lines.index(60u64)).is_some() && w.rect_of(lines.index(0u64)).is_none()
+    // Arrows scroll it too, for someone without a wheel.
+    w.input_with(mut app, .Wheel { x: r.x + 10.0, y: r.y + 10.0, dy: -100000.0 }, ak_draw, ak_on)
+    ak_step(mut w, app, mut sh)
+    ak_key(mut w, mut app, mut sh, .Down)
+    assert w.rect_of(lines.index(0u64)).is_none() && w.rect_of(lines.index(a)).is_some()
+    for _ in 0u64..100u64 { ak_key(mut w, mut app, mut sh, .Down) }
+    assert w.rect_of(lines.index(60u64)).is_some()
+    ak_key(mut w, mut app, mut sh, .Up)
+    assert w.rect_of(lines.index(60u64)).is_none()
+    // Scrolling answers nothing.
+    assert ak_sent(mut app.s) == ""
+}
+
+priv fn ak_body(chat: Chat, ask: Ask) -> str {
+    let (lines, _) = ask_content(chat, ask)
+    let parts = std.Vec.new<str>()
+    for line in lines { parts.push(line.text.clone()) }
+    std.text.join(parts, " / ")
+}
+
+priv fn ak_tool(name: str, target: str) -> Chat {
+    Chat { id: "s1", cwd: "/w/toko", items: [Item { kind: .Tool, tool: ToolUse { id: "c1", name: name.clone(), target: target.clone() } }] }
+}
+
+test "izin: what the engine says is never left out" {
+    // A search: its summary says where, which the tool's line does not.
+    let grep = ak_permission("a1", "Search /Users/budi/rahasia for \"token\"", "", "grep")
+    assert ak_body(ak_tool("grep", "token"), grep) == "Search /Users/budi/rahasia for \"token\""
+    let read = ak_permission("a2", "Read /w/toko/src/a.ts", "", "read")
+    assert ak_body(ak_tool("read", "src/a.ts"), read) == "Read /w/toko/src/a.ts"
+    let other = ak_permission("a3", "server__delete {\"all\":true}", "", "server__delete")
+    assert ak_body(ak_tool("server__delete", "x.txt"), other) == "x.txt / server__delete {\"all\":true}"
+    // The address is the whole detail: not shown twice.
+    let fetch = ak_permission("a4", "Fetch x.id", "https://x.id/a", "web_fetch")
+    assert ak_body(ak_tool("web_fetch", "https://x.id/a"), fetch) == "https://x.id/a"
+    let edit = ak_permission("a5", "Edit a.ts", "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-satu\n+dua", "edit")
+    assert ak_body(ak_tool("edit", "a.ts"), edit) == "a.ts / --- a/a.ts / +++ b/a.ts / @@ -1 +1 @@ / -satu / +dua"
+}
+
+test "izin: the call's line that comes after the question still shows" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1", "Edit a.ts", "-satu\n+dua", "edit"))
+    ak_turn(mut app, 0u64)
+    assert app.s.conv.ask.body.len() == 2u64
+    // The history arrives, with the call.
+    app.s.chats[0u64].items.push(Item { kind: .Tool, tool: ToolUse { id: "c1", name: "edit", target: "a.ts" } })
+    ak_turn(mut app, 10u64)
+    assert app.s.conv.ask.body.len() == 3u64 && app.s.conv.ask.body[0u64].text == "a.ts"
+}
+
+// ---------- the link card over a question ----------
+
+test "izin: while a link is being confirmed, keys answer the link, not the question" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1"))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    w.input_with(mut app, .Focus { id: ak_card("a1").child("option:0").child("row") }, ak_draw, ak_on)
+    ak_link(mut w, mut app, mut sh, "https://x.id/a")
+    assert w.focused() == conv_link_focus("https://x.id/a")
+    // Space presses what has the keys: the link's own button, not "Izinkan sekali".
+    ak_key(mut w, mut app, mut sh, .Space)
+    assert ak_sent(mut app.s) == "" && app.s.conv.open_url == .Some("https://x.id/a")
+    app.s.conv.open_url = .None
+    ak_link(mut w, mut app, mut sh, "https://x.id/a")
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert ak_sent(mut app.s) == ""
+    assert app.s.conv.open_url == .Some("https://x.id/a")
+    // Gone, the question has the keys again, 400 ms after it is back in sight.
+    ak_loop(mut w, mut app, mut sh, 5000u64 + ASK_WAIT_MS)
+    assert w.focused() == ak_card("a1").child("option:0").child("row")
+    ak_link(mut w, mut app, mut sh, "https://x.id/b")
+    ak_key(mut w, mut app, mut sh, .Char { ch: 49u32 })
+    ak_key(mut w, mut app, mut sh, .Escape)
+    assert app.s.conv.link == "" && !app.s.conv.ask.open && ak_sent(mut app.s) == ""
+    // Enter on "Batal" does not open.
+    app.s.conv.open_url = .None
+    ak_link(mut w, mut app, mut sh, "https://x.id/c")
+    w.input_with(mut app, .Focus { id: ak_conv().child("link").child("buttons").child("cancel") }, ak_draw, ak_on)
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert app.s.conv.link == "" && app.s.conv.open_url.is_none()
+}
+
+// A link in a reply was clicked.
+priv fn ak_link(mut w: ui.Scene<Msg>, mut app: AkApp, mut sh: ui.FakeShell, url: str) {
+    apply(mut app.s, .Conv { act: .AskLink { url: url.clone() } })
+    ak_loop(mut w, mut app, mut sh, 5000u64)
+    w.input_with(mut app, .Focus { id: conv_link_focus(url) }, ak_draw, ak_on)
+    ak_step(mut w, app, mut sh)
+}
+
+// ---------- Esc and drafts ----------
+
+test "kotak tulis: Esc stops only while the session works" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    let sh = ui.FakeShell {}
+    ak_turn(mut app, 0u64)
+    let w = ak_scene(mut app, mut sh)
+    ak_key(mut w, mut app, mut sh, .Escape)
+    assert ak_sent(mut app.s) == ""
+    app.s.chats[0u64].busy = true
+    ak_turn(mut app, 0u64)
+    ak_step(mut w, app, mut sh)
+    ak_key(mut w, mut app, mut sh, .Escape)
+    assert ak_sent(mut app.s) == "cancel s1"
+}
+
+test "kotak tulis: the same from the text view" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let s = ak_state()
+        box_escape(mut r, mut s, "s1")
+        assert ak_sent(mut s) == ""
+        s.chats[0u64].busy = true
+        box_escape(mut r, mut s, "s1")
+        assert ak_sent(mut s) == "cancel s1"
+    }
+}
+
+test "kotak tulis: each session keeps its own draft" {
+    let s = ak_state()
+    box_store(mut s, "s1", "untuk satu")
+    apply(mut s, .OpenSession { id: "s2" })
+    assert box_wants(s).map({ move x => x.1.clone() }) == .Some("")
+    box_store(mut s, "s2", "untuk dua")
+    apply(mut s, .NewSession)
+    box_store(mut s, "", "sesi baru")
+    assert box_wants(s).map({ move x => x.1.clone() }) == .Some("sesi baru")
+    apply(mut s, .OpenSession { id: "s1" })
+    assert box_wants(s).map({ move x => x.1.clone() }) == .Some("untuk satu")
+    // Words typed just before the session changed still go to their own.
+    apply(mut s, .OpenSession { id: "s2" })
+    box_store(mut s, "s1", "untuk satu lagi")
+    assert s.chats[0u64].draft == "untuk satu lagi" && s.chats[1u64].draft == "untuk dua"
+}
+
+// ---------- the real run loop ----------
+
+priv fn ak_shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Karsa", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: 1200.0, h: 780.0 } } })
+}
+
+priv fn ak_turn_run(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) -> bool needs { ui.WindowHost } {
+    r.next(
+        mut s,
+        { s, mut sh => ak_shell(s, mut sh) },
+        { _, s, mut v => view(s, ViewEnv { now_s: 0, zone_s: 0, home: "" }, mut v) },
+        { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
+    )
+}
+
+priv fn ak_focused(mut r: ui.app.Runner<ui.app.Main, Msg>) -> ui.Id {
+    let id = ui.Id.none()
+    if r.take_slot(0u64) is .Some(slot) {
+        let lw = slot
+        id = lw.session.scene.focused()
+        r.restore_slot(0u64, move lw)
+    }
+    id
+}
+
+priv fn ak_run_to(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, now_ms: u64) needs { ui.WindowHost } {
+    if ask_gate(mut s, now_ms) { r.invalidate(ui.app.MAIN) }
+    if ask_focus_due(mut s) { take(mut r, mut s, .Conv { act: .AskFocus }) }
+    let _ = conv_layout(mut s, 1200.0, 780.0, now_ms, { text, size, face => ak_measure(text, size, face) })
+    r.invalidate(ui.app.MAIN)
+    assert ak_turn_run(mut r, mut s)
+}
+
+test "izin: in the run loop the first row has the keys once the question takes answers" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let s = ak_state()
+        ak_ask(mut s, ak_permission("a1"))
+        assert ak_turn_run(mut r, mut s)
+        ak_run_to(mut r, mut s, 0u64)
+        ak_run_to(mut r, mut s, 100u64)
+        assert ak_focused(mut r) != ask_focus_id(s)
+        ak_run_to(mut r, mut s, ASK_WAIT_MS)
+        assert ak_focused(mut r) == ask_focus_id(s)
+        // Back from typing a reason: the rows are new, and the first has the keys again.
+        apply(mut s, .Conv { act: .OpenInput })
+        ak_run_to(mut r, mut s, 500u64)
+        apply(mut s, .Conv { act: .CloseInput })
+        ak_run_to(mut r, mut s, 600u64)
+        ak_run_to(mut r, mut s, 700u64)
+        assert ak_focused(mut r) == ask_focus_id(s)
+        // A link clicked in a reply: its button takes the keys.
+        take(mut r, mut s, .Conv { act: .AskLink { url: "https://x.id/a" } })
+        ak_run_to(mut r, mut s, 800u64)
+        assert ak_focused(mut r) == conv_link_focus("https://x.id/a")
+    }
+}
+
+// ---------- words that would be lost ----------
+
+test "kotak tulis: what is typed while a new session starts goes along, the sent text does not" {
+    let s = ak_state()
+    apply(mut s, .NewSession)
+    s.folder = "/w/toko"
+    apply(mut s, .SetDraft { text: "buat laporan" })
+    apply(mut s, .Send)
+    apply(mut s, .SetDraft { text: "buat laporan\nlalu kirim" })
+    apply(mut s, .Replied { call: .OpenSession { cwd: "/w/toko", resume: "" }, reply: .Opened { id: "n1", model: "m1" } })
+    assert s.open == "n1" && s.draft == ""
+    assert s.chats[s.open_index() ?? 0u64].draft == "lalu kirim"
+}
+
+test "kotak tulis: a text given back while the user types is not written over" {
+    let s = ak_state()
+    s.conv.box.text = "baru"
+    s.chats[0u64].draft = "gagal terkirim\nbaru"
+    box_take(mut s, "s1", "baru lagi")
+    assert s.chats[0u64].draft == "gagal terkirim\nbaru lagi"
+    // Given back into an empty box.
+    s.conv.box.text = ""
+    s.chats[0u64].draft = "gagal terkirim"
+    box_take(mut s, "s1", "x")
+    assert s.chats[0u64].draft == "gagal terkirim\nx"
+    // The new session's words moved to the session that was just made.
+    s.conv.box.text = "tulis"
+    s.draft = ""
+    s.chats[0u64].draft = "tulis"
+    box_take(mut s, "", "tulisan")
+    assert s.draft == "" && s.chats[0u64].draft == "tulisan"
+    // Nothing moved: the words are the owner's.
+    s.conv.box.text = "satu"
+    s.draft = "satu"
+    box_take(mut s, "", "satu dua")
+    assert s.draft == "satu dua" && s.chats[0u64].draft == "tulisan"
+}
+
+test "izin: a space typed as the question appears allows nothing" {
+    let s = ak_state()
+    ak_ask(mut s, ak_permission("a1"))
+    let app = AkApp { s, env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    let w = ui.Scene.open<Msg>(2048, 820.0, 700.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    ak_step(mut w, app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    assert w.focused() == ak_card("a1").child("option:0").child("row")
+    ak_key(mut w, mut app, mut sh, .Space)
+    assert ak_sent(mut app.s) == ""
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert ak_sent(mut app.s) == "permit s1 a1 allow_once []"
+}
+
+test "izin: after an answer that could not be sent, Enter does not move to Izinkan sekali" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1"))
+    let w = ui.Scene.open<Msg>(2048, 820.0, 700.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    ak_step(mut w, app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    w.input_with(mut app, .Focus { id: ak_card("a1").child("option:2").child("row") }, ak_draw, ak_on)
+    ak_key(mut w, mut app, mut sh, .Enter)
+    let chosen = ak_sent(mut app.s)
+    assert chosen.starts_with("permit s1 a1 allow_session")
+    app.s.out.clear()
+    apply(mut app.s, .Replied { call: .Permit { id: "s1", ask: "a1", option: "allow_session", feedback: "" }, reply: .Failed { status: 500u16, error: "gagal", code: "" } })
+    ak_loop(mut w, mut app, mut sh, 6000u64)
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert ak_sent(mut app.s) == chosen
+}
+
+test "izin: the first row shows its ring only once the keys have been moved off it" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1"))
+    let w = ui.Scene.open<Msg>(2048, 820.0, 700.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    ak_step(mut w, app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    assert app.s.conv.ask.left == ""
+    ak_key(mut w, mut app, mut sh, .Tab)
+    assert w.focused() == ak_card("a1").child("option:1").child("row")
+    assert app.s.conv.ask.left == "a1"
+    // Put there by the app again, it has no ring again.
+    apply(mut app.s, .Conv { act: .AskFocus })
+    assert app.s.conv.ask.left == ""
+}
+
+// ---------- Tab out of the box and back ----------
+
+priv fn ak_tab(mut w: ui.Scene<Msg>, mut app: AkApp, mut sh: ui.FakeShell, back: bool = false) {
+    w.input_with(mut app, .Key { key: ui.KeyIn.Tab, mods: ui.Mods { shift: back } }, ak_draw, ak_on)
+    ak_step(mut w, app, mut sh)
+}
+
+// Puts Blood's Tab order on the box, as the run loop does when the text view got the keys.
+priv fn ak_on_box(mut w: ui.Scene<Msg>, mut app: AkApp, mut sh: ui.FakeShell) {
+    w.input_with(mut app, .Focus { id: box_stop_id(app.s) }, ak_draw, ak_on)
+    ak_step(mut w, app, mut sh)
+    assert w.focused() == box_stop_id(app.s)
+    app.s.conv.box.take_keys = false
+}
+
+// Whatever the key asked for, the text view reports that it has the keys.
+priv fn ak_box_keys(mut app: AkApp, move _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    update(mut app.s, .Conv { act: .BoxKeys }, mut out)
+    out
+}
+
+test "box: Tab goes to the tool row, and Shift+Tab comes back" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    app.s.server.provider = "anthropic"
+    app.s.server.model = "claude"
+    app.s.server.effort = "medium"
+    app.s.server.permission_mode = "ask"
+    app.s.chats[0u64].draft = "halo"
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_loop(mut w, mut app, mut sh, 1000u64)
+    ak_on_box(mut w, mut app, mut sh)
+
+    let tools = ak_conv().child("write").child("composer").child("tools")
+    let row = [tools.child("pickers").child("pick_mode"), tools.child("pickers").child("pick_model"),
+        tools.child("pickers").child("pick_effort"), tools.child("send")]
+    for id in row {
+        ak_tab(mut w, mut app, mut sh)
+        assert w.focused() == id
+        assert !app.s.conv.box.take_keys
+    }
+    for k in [2u64, 1u64, 0u64] {
+        ak_tab(mut w, mut app, mut sh, true)
+        assert w.focused() == row[k]
+    }
+    ak_tab(mut w, mut app, mut sh, true)
+    assert w.focused() == box_stop_id(app.s)
+    assert app.s.conv.box.take_keys
+    app.s.conv.box.take_keys = false
+
+    // Backwards out of the box is not a trap, and going forward again enters it.
+    ak_tab(mut w, mut app, mut sh, true)
+    assert w.focused() != box_stop_id(app.s) && !w.focused().is_none()
+    ak_tab(mut w, mut app, mut sh)
+    assert w.focused() == box_stop_id(app.s)
+    assert app.s.conv.box.take_keys
+
+    // A click in the text moves Blood's place in the order to the box as well.
+    w.input_with(mut app, .Focus { id: row[3u64] }, ak_draw, ak_on)
+    ak_step(mut w, app, mut sh)
+    w.input_with(mut app, .Key { key: ui.KeyIn.Enter }, ak_draw, ak_box_keys)
+    ak_step(mut w, app, mut sh)
+    assert w.focused() == box_stop_id(app.s)
+}
+
+test "box: the new session's box is in the Tab order too" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    app.s.open = ""
+    app.s.server.provider = "anthropic"
+    app.s.server.model = "claude"
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_on_box(mut w, mut app, mut sh)
+    ak_tab(mut w, mut app, mut sh)
+    let tools = ui.key("app").child("window").child("main").child("content").child("home").child("page")
+        .child("column").child("composer").child("tools")
+    assert w.focused() == tools.child("pickers").child("pick_mode")
+    ak_tab(mut w, mut app, mut sh, true)
+    assert w.focused() == box_stop_id(app.s) && app.s.conv.box.take_keys
+}
+
+test "box: Tab leaves the reason box for its buttons" {
+    let app = AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+    ak_ask(mut app.s, ak_permission("a1"))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    conv_apply(mut app.s, .OpenInput)
+    ak_loop(mut w, mut app, mut sh, 2000u64)
+    ak_on_box(mut w, mut app, mut sh)
+    ak_tab(mut w, mut app, mut sh)
+    let card = ak_conv().child("write").child("ask:a1")
+    assert w.focused() == card.child("send")
+    ak_tab(mut w, mut app, mut sh, true)
+    assert w.focused() == box_stop_id(app.s) && app.s.conv.box.take_keys
+    assert ak_sent(mut app.s) == ""
+}
+
+// ---------- a card that comes while the user types ----------
+
+priv fn ak_app() -> AkApp { AkApp { s: ak_state(), env: ViewEnv { now_s: 0, zone_s: 0, home: "" } } }
+
+// A card shown and ready while the write box holds words that were not sent.
+priv fn ak_held(mut app: AkApp, mut sh: ui.FakeShell, move ask: Ask) -> ui.Scene<Msg> {
+    app.s.chats[0u64].draft = "ubah juga file"
+    ak_ask(mut app.s, move ask)
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    w
+}
+
+priv fn ak_first(ask: str) -> ui.Id { ak_card(ask).child("option:0").child("row") }
+
+// A key with no turn after it, as one already on its way.
+priv fn ak_press(mut w: ui.Scene<Msg>, mut app: AkApp, key: ui.KeyIn) {
+    w.input_with(mut app, .Key { key }, ak_draw, ak_on)
+}
+
+priv fn ak_click(mut w: ui.Scene<Msg>, mut app: AkApp, mut sh: ui.FakeShell, x: f32, y: f32) {
+    w.input_with(mut app, .Down { x, y }, ak_draw, ak_on)
+    w.input_with(mut app, .Up { x, y }, ak_draw, ak_on)
+    ak_step(mut w, app, mut sh)
+}
+
+test "izin: with unsent text in the box the card takes no Enter, digit or Space" {
+    let app = ak_app()
+    let sh = ui.FakeShell {}
+    let w = ak_held(mut app, mut sh, ak_permission("a1"))
+    assert w.focused() != ak_first("a1")
+    assert w.rect_of(ak_card("a1").child("hint")) is .Some(_)
+    for code in [50u32, 49u32, 52u32] { ak_key(mut w, mut app, mut sh, .Char { ch: code }) }
+    ak_key(mut w, mut app, mut sh, .Enter)
+    ak_key(mut w, mut app, mut sh, .Space)
+    assert ak_sent(mut app.s) == ""
+    assert app.s.chats[0u64].draft == "ubah juga file"
+}
+
+test "izin: Tab takes the card, and what was already on its way is still not an answer" {
+    let app = ak_app()
+    let sh = ui.FakeShell {}
+    let w = ak_held(mut app, mut sh, ak_permission("a1"))
+    ak_press(mut w, mut app, .Tab)
+    ak_press(mut w, mut app, .Enter)
+    ak_loop(mut w, mut app, mut sh, 6000u64)
+    assert w.rect_of(ak_card("a1").child("hint")) is .None
+    ak_press(mut w, mut app, .Enter)
+    ak_press(mut w, mut app, .Char { ch: 49u32 })
+    ak_loop(mut w, mut app, mut sh, 6000u64 + ASK_WAIT_MS - 1u64)
+    ak_press(mut w, mut app, .Enter)
+    assert ak_sent(mut app.s) == ""
+    ak_loop(mut w, mut app, mut sh, 6000u64 + ASK_WAIT_MS)
+    assert w.focused() == ak_first("a1")
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert ak_sent(mut app.s) == "permit s1 a1 allow_once []"
+    assert app.s.chats[0u64].draft == "ubah juga file"
+}
+
+test "izin: a click on the card takes it too" {
+    let app = ak_app()
+    let sh = ui.FakeShell {}
+    let w = ak_held(mut app, mut sh, ak_permission("a1"))
+    let .Some(r) = w.rect_of(ak_card("a1").child("title")) else { assert false; return }
+    ak_click(mut w, mut app, mut sh, r.x + 40.0, r.y + r.h / 2.0)
+    ak_loop(mut w, mut app, mut sh, 6000u64)
+    assert w.rect_of(ak_card("a1").child("hint")) is .None
+    assert ak_sent(mut app.s) == ""
+    ak_loop(mut w, mut app, mut sh, 6000u64 + ASK_WAIT_MS)
+    assert w.focused() == ak_first("a1")
+    ak_key(mut w, mut app, mut sh, .Char { ch: 50u32 })
+    assert ak_sent(mut app.s) == "permit s1 a1 allow_always []"
+}
+
+test "izin: a click on a row is a choice, also on a card that holds its keys" {
+    let app = ak_app()
+    let sh = ui.FakeShell {}
+    let w = ak_held(mut app, mut sh, ak_permission("a1"))
+    let .Some(r) = w.rect_of(ak_card("a1").child("option:1").child("row")) else { assert false; return }
+    ak_click(mut w, mut app, mut sh, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    assert ak_sent(mut app.s) == "permit s1 a1 allow_always []"
+}
+
+test "izin: a held card still lets Esc ask for a reason, and Enter in flight does not send it" {
+    let app = ak_app()
+    let sh = ui.FakeShell {}
+    let w = ak_held(mut app, mut sh, ak_permission("a1"))
+    ak_press(mut w, mut app, .Escape)
+    assert app.s.conv.ask.open && ak_sent(mut app.s) == ""
+    assert ask_submit(app.s) is .None
+    ak_loop(mut w, mut app, mut sh, 6000u64)
+    assert ask_submit(app.s) is .None
+    ak_loop(mut w, mut app, mut sh, 6000u64 + ASK_WAIT_MS)
+    assert box_wants(app.s).map({ move x => x.0.clone() }) == .Some("ask:a1")
+    assert ask_submit(app.s) is .Some(_)
+}
+
+test "tanya: a held question is not skipped by Esc nor answered by a digit" {
+    let app = ak_app()
+    let sh = ui.FakeShell {}
+    let w = ak_held(mut app, mut sh, ak_question("q1"))
+    ak_key(mut w, mut app, mut sh, .Escape)
+    ak_key(mut w, mut app, mut sh, .Char { ch: 50u32 })
+    ak_key(mut w, mut app, mut sh, .Enter)
+    assert ak_sent(mut app.s) == ""
+}
+
+test "tanya: a question with only an input does not take the keys while the box has words" {
+    let app = ak_app()
+    let sh = ui.FakeShell {}
+    let w = ak_held(mut app, mut sh, ak_question("q1", true, false))
+    assert box_wants(app.s).is_none()
+    assert w.rect_of(ak_card("a1")) is .None && w.rect_of(ak_card("q1").child("hint")) is .Some(_)
+    ak_key(mut w, mut app, mut sh, .Escape)
+    assert ak_sent(mut app.s) == ""
+    ak_press(mut w, mut app, .Tab)
+    ak_loop(mut w, mut app, mut sh, 6000u64)
+    assert box_wants(app.s).map({ move x => x.0.clone() }) == .Some("ask:q1")
+    assert ask_submit(app.s) is .None
+}
+
+test "izin: typed in during the last 3 s holds the card; after that it does not" {
+    for (at, held) in [(3999u64, true), (4000u64, false)] {
+        let app = ak_app()
+        // Typed at 1000, then sent: the box is empty again.
+        box_take(mut app.s, "s1", "halo", 1000u64)
+        app.s.chats[0u64].draft = ""
+        ak_ask(mut app.s, ak_permission("a1"))
+        let sh = ui.FakeShell {}
+        let w = ak_scene(mut app, mut sh)
+        ak_ready(mut w, mut app, mut sh, at)
+        ak_key(mut w, mut app, mut sh, .Enter)
+        assert ak_sent(mut app.s) == if held { "" } else { "permit s1 a1 allow_once []" }
+    }
+}
+
+// ---------- not on screen ----------
+
+priv fn ak_cover(mut s: State, what: str, on: bool) {
+    match what {
+        "search" => s.sidebar.searching = on
+        "quit" => s.quit_asked = on
+        "picker" => s.pick.open = if on { .Mode } else { .None }
+        "setup" => s.setup.shown = on
+        _ => s.conv.link = if on { "https://x.id/a" } else { "" }
+    }
+}
+
+test "izin: a card that cannot be seen takes no answer, and its 400 ms start when it is back" {
+    for what in ["search", "quit", "picker", "setup", "link"] {
+        let app = ak_app()
+        ak_ask(mut app.s, ak_permission("a1"))
+        // The conversation is laid out first: opening one shuts a link card.
+        ak_turn(mut app, 0u64)
+        ak_cover(mut app.s, what, true)
+        let sh = ui.FakeShell {}
+        let w = ak_scene(mut app, mut sh)
+        ak_loop(mut w, mut app, mut sh, 1000u64)
+        ak_loop(mut w, mut app, mut sh, 2000u64)
+        assert app.s.conv.ask.ready == ""
+        assert !ask_waits(app.s)
+        assert !ask_focus_due(mut app.s)
+        ak_cover(mut app.s, what, false)
+        ak_loop(mut w, mut app, mut sh, 3000u64)
+        ak_loop(mut w, mut app, mut sh, 3000u64 + ASK_WAIT_MS - 1u64)
+        ak_press(mut w, mut app, .Enter)
+        ak_press(mut w, mut app, .Char { ch: 49u32 })
+        assert ak_sent(mut app.s) == ""
+        ak_loop(mut w, mut app, mut sh, 3000u64 + ASK_WAIT_MS)
+        assert w.focused() == ak_first("a1")
+        // Ready, covered again, and back: it waits again.
+        ak_cover(mut app.s, what, true)
+        ak_loop(mut w, mut app, mut sh, 7000u64)
+        ak_cover(mut app.s, what, false)
+        ak_loop(mut w, mut app, mut sh, 8000u64)
+        ak_press(mut w, mut app, .Enter)
+        assert ak_sent(mut app.s) == ""
+        assert app.s.conv.ask.ready == ""
+    }
+}
+
+// ---------- a big change ----------
+
+priv fn ak_change(lines: u64, cut: bool) -> Ask {
+    let text = "@@ -0,0 +1 @@"
+    for i in 0u64..lines { text.push("\n+baris ${i + 1u64} dari perubahan") }
+    let ask = ak_permission("a1", "Write: besar.txt", text, "write")
+    ask.cut = cut
+    ask
+}
+
+test "izin: a cut change says so above the lines and at their end" {
+    for cut in [true, false] {
+        let app = ak_app()
+        ak_ask(mut app.s, ak_change(50u64, cut))
+        let sh = ui.FakeShell {}
+        let w = ak_scene(mut app, mut sh)
+        ak_ready(mut w, mut app, mut sh)
+        let body = app.s.conv.ask.body
+        let last = body[body.len() - 1u64].text.clone()
+        let said = ""
+        for row in app.s.conv.ask.notes { said.push("${row.text} ") }
+        assert last.contains("dipotong") == cut
+        assert said.contains("dipotong") == cut
+        assert (w.rect_of(ak_card("a1").child("notes")) is .Some(_)) == cut
+    }
+}
+
+test "izin: a card with 5,000 lines is laid out and drawn without a stall" {
+    provide { std.sys.Host } {
+        let app = ak_app()
+        ak_ask(mut app.s, ak_change(5000u64, false))
+        let sh = ui.FakeShell {}
+        let start = std.sys.Clock.now()
+        let w = ak_scene(mut app, mut sh)
+        let first = (std.sys.Clock.now() - start) / 1000000u64
+        ak_ready(mut w, mut app, mut sh)
+        assert app.s.conv.ask.body.len() == 5001u64
+        let again = std.sys.Clock.now()
+        for i in 0u64..20u64 {
+            app.s.conv.ask.body_top += 40.0
+            ak_step(mut w, app, mut sh)
+        }
+        let twenty = (std.sys.Clock.now() - again) / 1000000u64
+        // Only the lines in sight are drawn (measured: 7 ms and 21 ms in a debug build); the bounds are
+        // wide for a loaded machine.
+        assert first < 1000u64 && twenty < 2000u64
+    }
+}
+
+test "izin: PageDown moves a long card, not the conversation, also from its write box" {
+    let app = ak_app()
+    for i in 0u64..80u64 { app.s.chats[0u64].items.push(Item { kind: .User, text: "pesan ${i}" }) }
+    ak_ask(mut app.s, ak_change(200u64, false))
+    let sh = ui.FakeShell {}
+    let w = ak_scene(mut app, mut sh)
+    ak_ready(mut w, mut app, mut sh)
+    ak_key(mut w, mut app, mut sh, .PageDown)
+    assert app.s.conv.ask.body_top > 0.0 && app.s.conv.follow
+    ak_key(mut w, mut app, mut sh, .PageUp)
+    assert app.s.conv.ask.body_top == 0.0 && app.s.conv.follow
+    // While a reason is being typed in the card's box.
+    let owner = "ask:a1"
+    assert box_scroll(app.s, owner, 256u32) is .Some(.Conv { act: .AskScroll { .. } })
+    // The ends stay the conversation's.
+    app.s.conv.box.win_h = 780.0
+    assert box_scroll(app.s, owner, 512u32) is .Some(.Conv { act: .Scroll { .. } })
+}
+
+// ---------- a held card, by other ways ----------
+
+test "izin: a held card that opened its box by Esc is held again when the box is left" {
+    for held in [true, false] {
+        let app = ak_app()
+        let sh = ui.FakeShell {}
+        app.s.chats[0u64].draft = if held { "ubah juga file" } else { "" }
+        ak_ask(mut app.s, ak_permission("a1"))
+        let w = ak_scene(mut app, mut sh)
+        ak_ready(mut w, mut app, mut sh)
+        ak_press(mut w, mut app, .Escape)
+        assert app.s.conv.ask.open
+        ak_ready(mut w, mut app, mut sh, 6000u64)
+        ak_press(mut w, mut app, .Escape)
+        assert !app.s.conv.ask.open
+        ak_ready(mut w, mut app, mut sh, 7000u64)
+        assert (w.rect_of(ak_card("a1").child("hint")) is .Some(_)) == held
+        assert (w.focused() == ak_first("a1")) == !held
+        ak_press(mut w, mut app, .Char { ch: 50u32 })
+        ak_press(mut w, mut app, .Enter)
+        assert ak_sent(mut app.s) == if held { "" } else { "permit s1 a1 allow_always []" }
+    }
+}
+
+// A press that is let go of somewhere else: no click, and the row keeps the keys.
+priv fn ak_drag_off(mut w: ui.Scene<Msg>, mut app: AkApp, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    w.input_with(mut app, .Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, ak_draw, ak_on)
+    w.input_with(mut app, .Up { x: 5.0, y: 5.0 }, ak_draw, ak_on)
+    ak_step(mut w, app, mut sh)
+    assert w.focused() == id
+    ak_press(mut w, mut app, .Enter)
+    ak_press(mut w, mut app, .Space)
+}
+
+test "izin: a row of a held card that was pressed but not clicked takes no Enter or Space" {
+    for row in [0u64, 1u64, 2u64] {
+        let app = ak_app()
+        let sh = ui.FakeShell {}
+        let w = ak_held(mut app, mut sh, ak_permission("a1"))
+        ak_drag_off(mut w, mut app, mut sh, ak_card("a1").child("option:${row}").child("row"))
+        assert ak_sent(mut app.s) == ""
+        assert !app.s.conv.ask.open
+        assert w.rect_of(ak_card("a1").child("hint")) is .Some(_)
+    }
+}
+
+test "tanya: the rows under a held input take no Enter or Space either" {
+    for row in ["send", "back"] {
+        let app = ak_app()
+        let sh = ui.FakeShell {}
+        let w = ak_held(mut app, mut sh, ak_question("q1", true, false))
+        ak_drag_off(mut w, mut app, mut sh, ak_card("q1").child(row))
+        assert ak_sent(mut app.s) == ""
+    }
+}
+
+test "tanya: a question under a link card does not take the write box's place" {
+    let app = ak_app()
+    app.s.chats[0u64].draft = "ubah juga file"
+    // The conversation is laid out first: opening one shuts a link card.
+    ak_turn(mut app, 0u64)
+    app.s.conv.link = "https://x.id/a"
+    ak_ask(mut app.s, ak_question("q1", true, false))
+    ak_turn(mut app, 1000u64)
+    assert box_wants(app.s) is .None
+    conv_apply(mut app.s, .CloseLink)
+    ak_turn(mut app, 2000u64)
+    // Words wait in the box, so the card holds its keys and the answer box does not come.
+    assert ask_held(app.s, 0u64)
+    assert box_wants(app.s) is .None
+}

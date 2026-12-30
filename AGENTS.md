@@ -1,14 +1,39 @@
 # AGENTS.md
 
-Instructions for coding agents working on Karsa Harness. The source of truth is `docs/PLAN.md`.
+Instructions for coding agents working on Karsa Harness. The source of truth is `docs/PLAN.md`; for the Mac app also `docs/desktop/PRD.md` and `docs/desktop/PLAN.md`.
 
 ## Commands
 - Test: `bun test` (parts: `bun run test:unit`, `bun run test:e2e`)
 - Typecheck: `bun run typecheck`
 - Dev run: `bun run dev`
+- Engine executable: `sh scripts/build-engine.sh <outfile>`. This is the only supported engine build: a plain `bun build --compile` silently loads the `.env` and runs the `bunfig.toml` preload of the folder the executable starts in.
+- Mac app and DMG (Apple Silicon): `sh scripts/build-desktop.sh`, output in `dist/`.
+
+## Mac app (`blood/karsa_desktop`)
+Blood `0.0.27`, pinned in `package.blood`; upgrading it is a task of its own (check `macos/composer.m` then: it uses `blood_mac_nswindow`, which is not public API, and replaces an `NSApplication` method). `bun test` and CI do not build or test the app.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CACHE_MAX_GB=3
+cd blood/karsa_desktop    # blood does not find the package from the repo root
+blood check
+BLOOD_NO_VERDICT_CACHE=1 blood test    # cached verdicts hide changes in tests that start processes
+```
+
+**Never run the app (`blood run`, a built binary, the bundle) without a temporary `HOME`:** it starts the engine, which would use the real `~/.karsa`. From the repo root:
+
+```sh
+T=$(mktemp -d)
+sh scripts/build-engine.sh "$T/karsa-engine"
+(cd blood/karsa_desktop && blood build karsa_desktop.main --release -o "$T/Karsa")
+HOME="$T" KARSA_HOME="$T/.karsa" INGATAN_HOME="$T/.ingatan" KARSA_ENGINE="$T/karsa-engine" "$T/Karsa"
+```
+
+- Names are package-wide, `priv` ones too: prefix a private helper with its screen (`ask_`, `conv_`, `pick_`, ...).
+- Text the app makes is Indonesian; engine and model text is shown as it is.
 
 ## Import rules (enforced by `test/architecture.test.ts`)
-- `shared` is the leaf layer: every module may import it, it imports nothing from the project and is as headless as `core`. Error text, atomic writes, process-tree kill, real paths and capped HTTP bodies live there once; do not write a second copy.
+- `shared` is the leaf layer: every module may import it, it imports nothing from the project (but see the kernel loaders below) and is as headless as `core`. Error text, atomic writes, process-tree kill, real paths and capped HTTP bodies live there once; do not write a second copy.
+- The kernel loaders in `shared` and `permissions` import `blood/*/*.wasm` as files (`with { type: "file" }`), so that the compiled engine embeds them. This is the only way `src/` reaches into `blood/`.
 - `core` imports only `core`, `shared` and `llm/types`.
 - `llm` and `config` import nothing else from the project except `shared`.
 - `tools`, `permissions`, `memory`, `prompt`, `skills` may import `core` and `config` (and themselves), never each other and never `cli`.

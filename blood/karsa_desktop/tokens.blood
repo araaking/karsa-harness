@@ -1,0 +1,83 @@
+// Colours and sizes from the design file (FigCraft, variables "Karsa v2"; docs/desktop/design).
+namespace karsa_desktop.tokens
+
+/// The design's colours. Blood blends translucent colours in linear light, unlike the design tool.
+/// Flatten `line` with `over` before drawing: raw, it is far too bright. `scrim` covers content it
+/// cannot be flattened against, and drawn as it is it dims much less than the design shows.
+@derive(Copy)
+pub struct Palette {
+    pub strip: ui.Color
+    pub panel: ui.Color
+    pub raised: ui.Color
+    pub hover: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub text2: ui.Color
+    pub text3: ui.Color
+    pub ghost: ui.Color
+    pub solid: ui.Color
+    pub solid_ink: ui.Color
+    pub wait: ui.Color
+    pub add: ui.Color
+    pub add_bg: ui.Color
+    pub bad: ui.Color
+    pub scrim: ui.Color
+}
+
+priv fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
+
+pub fn palette() -> Palette {
+    Palette {
+        strip: rgb(0x0B0B0Bu32)
+        panel: rgb(0x141414u32)
+        raised: rgb(0x1F1F1Fu32)
+        hover: rgb(0x2B2B2Bu32)
+        // 10% white, written `#FFFFFF1A` in the design.
+        line: ui.Color.from_rgb(0xFFFFFFu32, 26.0 / 255.0)
+        text: rgb(0xEDEDEDu32)
+        text2: rgb(0xA6A6A6u32)
+        text3: rgb(0x8C8C8Cu32)
+        ghost: rgb(0x212121u32)
+        solid: rgb(0xEDEDEDu32)
+        solid_ink: rgb(0x141414u32)
+        wait: rgb(0xE8B04Au32)
+        add: rgb(0x86C79Bu32)
+        add_bg: rgb(0x1A2A1Fu32)
+        bad: rgb(0xEE8F84u32)
+        scrim: ui.Color.from_rgb(0x000000u32, 0.65)
+    }
+}
+
+/// `fg` over an opaque `bg` the way the design tool composites it: in encoded sRGB.
+pub fn over(bg: ui.Color, fg: ui.Color) -> ui.Color {
+    ui.Color.over_srgb(bg, fg, fg.a)
+}
+
+pub const TEXT_SMALL: f32 = 12.0
+pub const TEXT_BODY: f32 = 13.0
+pub const TEXT_LARGE: f32 = 14.0
+
+pub const RADIUS: f32 = 8.0
+pub const RADIUS_LARGE: f32 = 12.0
+
+pub const SIDEBAR_W: f32 = 256.0
+/// A sidebar row: the sidebar less its 8 pt padding on both sides.
+pub const SIDEBAR_ROW_W: f32 = 240.0
+pub const COLUMN_W: f32 = 640.0
+pub const HEADER_H: f32 = 44.0
+
+/// Sidebar rows, buttons and pickers.
+pub const ROW_H: f32 = 28.0
+/// Rows of the provider, model and permission lists.
+pub const LIST_ROW_H: f32 = 36.0
+pub const ICON: f32 = 16.0
+
+/// The font slot `main` binds to Menlo. Blood's own mono face is SF Mono.
+pub const FACE_CODE: u8 = 16u8
+
+/// The system font (or `FACE_CODE`) with the design's line height: 22 pt for conversation text,
+/// 20 pt for everything else.
+pub fn font(size: f32, face: u8) -> ui.Font {
+    let line: f32 = if size >= TEXT_LARGE { 22.0 } else { 20.0 }
+    ui.Font { line_height: line, ..ui.Font.sized(size, face) }
+}

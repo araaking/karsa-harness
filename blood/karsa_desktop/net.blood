@@ -1,0 +1,423 @@
+// The run loop's hands. `update` asks through `State.out`; here the engine, each request and each
+// event stream run on their own tasks, and what comes back goes through a channel, with a byte on a
+// socket to wake the window. The token goes only into the `x-karsa-token` header.
+//
+// Three kinds of task: the engine keeper, a dispatcher, and one per request or stream that the
+// dispatcher starts. The dispatcher is its own task because the compiler refuses a `fork` inside a
+// loop that also calls a closure, as `drive`'s does.
+//
+// Nothing here calls `Task.cancel`: it cancels the whole scope of the task, so every other job and
+// the scope's own waits with it. A job races its work against a watcher instead, which returns when
+// the dispatcher asks for that job to stop.
+namespace karsa_desktop
+
+/// The engine pings every 15 s.
+priv const STREAM_IDLE_MS: u64 = 45000
+priv const CALL_MS: u64 = 30000
+/// For a command that calls the model, or a provider's model list.
+priv const LONG_CALL_MS: u64 = 600000
+/// How often a running engine is checked, in nanoseconds.
+priv const ENGINE_CHECK_NS: u64 = 500000000
+/// How often a job looks whether it has to stop.
+priv const STOP_CHECK_MS: i64 = 200
+
+/// Where the engine listens.
+pub struct Endpoint {
+    pub port: u16
+    pub token: str
+}
+
+/// The engine of `drive`: one to start and stop, or one that already listens (tests).
+pub enum EngineSource {
+    Start { bin: str, home: str },
+    At { port: u16, token: str },
+}
+
+priv enum Inbound {
+    /// `ticket` 0: a request's answer. Else it is of the stream with that ticket, and dropped when the
+    /// session is no longer followed by it.
+    Message { session: str, ticket: u64, msg: Msg },
+    EngineAt { port: u16, token: str },
+}
+
+@derive(Copy, Eq)
+priv enum EngineOrder { Restart, Quit }
+
+/// What the dispatcher is told.
+priv enum Order {
+    Request { to: Endpoint, call: Call },
+    Stream { to: Endpoint, session: str, delay_ms: u64, ticket: u64 },
+    /// Stop following a session.
+    Drop { session: str },
+}
+
+priv linear struct Job {
+    /// The followed session of a stream (`""`: the global events); `.None` is a request.
+    stream: Option<str>
+    number: u64
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+/// Which jobs have to stop.
+priv struct Stops {
+    all: bool = false
+    some: std.Map<u64, bool>
+}
+
+priv fn deliver(inbox: std.sync.Channel<Inbound>, bell: std.os.Fd, move item: Inbound) needs { std.sys.Net } {
+    let _ = inbox.try_send(move item)
+    // A full socket has woken the window already.
+    let _ = try std.sys.Net.send(bell, std.bytes.of_str("x"))
+}
+
+priv fn engine_request(method: http.Method, port: u16, path: str, token: str) -> Option<http.ClientRequest> {
+    let req = http.ClientRequest.new(method, "http://127.0.0.1:${port}${path}")
+    try { .Some(req.with_header("x-karsa-token", token)?) } catch { e => .None }
+}
+
+// Every phase gets the whole time: `headers_ms` left at its default ends a slow answer after 30 s.
+fn call_timeout(long: bool) -> http.ClientTimeout {
+    let ms = if long { LONG_CALL_MS } else { CALL_MS }
+    http.ClientTimeout { headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+/// Sends one request and reads its answer. No answer is `Failed` with status 0.
+pub fn call_engine(port: u16, token: str, call: Call) -> Reply needs { http.Client } {
+    let h = call.http()
+    let method: http.Method = if h.method == "POST" {
+        .Post
+    } else if h.method == "PATCH" {
+        .Patch
+    } else {
+        .Get
+    }
+    let .Some(req) = engine_request(method, port, h.path, token) else {
+        return .Failed { status: 0u16, error: "", code: "" }
+    }
+    req = req.with_timeout(call_timeout(h.long))
+    if !h.body.is_empty() { req = req.with_json_body(h.body) }
+    try {
+        let res = http.Client.execute(req)?
+        decode_reply(call, res.status, std.text.from_utf8_lossy(res.body.view_of()))
+    } catch {
+        e => .Failed { status: 0u16, error: "", code: "" }
+    }
+}
+
+// Reads a stream to its end. Returns the status that refused it, or 0 when the connection ended.
+priv fn read_events(
+    to: Endpoint,
+    session: str,
+    ticket: u64,
+    inbox: std.sync.Channel<Inbound>,
+    bell: std.os.Fd,
+) -> u16
+needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    let path = if session.is_empty() { "/api/events" } else { session_path(session, "/events") }
+    let .Some(req) = engine_request(.Get, to.port, path, to.token) else { return 0u16 }
+    req = req.with_timeout(http.ClientTimeout { total_ms: 0u64, idle_ms: STREAM_IDLE_MS })
+    let stream = try { http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true })? } catch {
+        e => return 0u16
+    }
+    defer http.HttpStream.close(move stream)
+    if !stream.is_ok() { return stream.status() }
+    deliver(inbox, bell, .Message { session: session.clone(), ticket, msg: .StreamOpened { session: session.clone() } })
+    let reader = SseReader.new(SSE_LINE_CAP)
+    while true {
+        let chunk = try { stream.next_chunk()? } catch { e => return 0u16 }
+        let .Some(bytes) = chunk else { break }
+        let frames = std.Vec.new<Sse>()
+        reader.feed(bytes.view_of(), mut frames)
+        for frame in frames {
+            if parse_event(frame.name, frame.data) is .Some(event) {
+                let msg: Msg = .Streamed { session: session.clone(), event: event.clone() }
+                deliver(inbox, bell, .Message { session: session.clone(), ticket, msg })
+            }
+        }
+    }
+    0u16
+}
+
+priv fn follow_stream(
+    to: Endpoint,
+    session: str,
+    delay_ms: u64,
+    ticket: u64,
+    inbox: std.sync.Channel<Inbound>,
+    bell: std.os.Fd,
+)
+needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    if delay_ms > 0u64 {
+        let slept = try std.tasks.sleep(std.time.millis(delay_ms.to_i64()))
+        if slept.is_err() { return }
+    }
+    let status = read_events(to, session, ticket, inbox, bell)
+    deliver(inbox, bell, .Message { session: session.clone(), ticket, msg: .StreamEnded { session: session.clone(), status } })
+}
+
+priv fn request_task(to: Endpoint, move call: Call, inbox: std.sync.Channel<Inbound>, bell: std.os.Fd)
+needs { http.Client, std.sys.Net }
+{
+    let reply = call_engine(to.port, to.token, call)
+    deliver(inbox, bell, .Message { session: "", ticket: 0u64, msg: .Replied { call, reply } })
+}
+
+// A task cannot take owned values along, so it takes its order from a shared list by number.
+priv fn work_task(
+    number: u64,
+    waiting: std.sync.Mutex<std.Map<u64, Order>>,
+    inbox: std.sync.Channel<Inbound>,
+    bell: std.os.Fd,
+)
+needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    let order = waiting.with { mut m => m.remove(number) }
+    match move order {
+        .Some(.Request { to, call }) => request_task(to, move call, inbox, bell)
+        .Some(.Stream { to, session, delay_ms, ticket }) => follow_stream(to, session, delay_ms, ticket, inbox, bell)
+        _ => {}
+    }
+}
+
+priv fn wait_stop(number: u64, stops: std.sync.Mutex<Stops>) needs { std.tasks.Tasks } {
+    while !(stops.with { m => m.all || m.some.contains(number) }) {
+        let slept = try std.tasks.sleep(std.time.millis(STOP_CHECK_MS))
+        if slept.is_err() { return }
+    }
+}
+
+priv fn job_task(
+    number: u64,
+    waiting: std.sync.Mutex<std.Map<u64, Order>>,
+    stops: std.sync.Mutex<Stops>,
+    inbox: std.sync.Channel<Inbound>,
+    bell: std.os.Fd,
+)
+needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    race { work_task(number, waiting, inbox, bell), wait_stop(number, stops) }
+}
+
+// Asks the stream of `session` to stop, and drops the jobs that are done. A stopped one is dropped
+// once it is done: joining it now could run another job's work on this thread.
+priv fn prune(move jobs: std.Vec<Job>, session: Option<str>, stops: std.sync.Mutex<Stops>) -> std.Vec<Job>
+needs { std.tasks.Tasks }
+{
+    let list = jobs
+    let kept = std.Vec.new_linear<Job>()
+    while list.len() > 0u64 {
+        let job = try { list.pop_linear()? } catch { std.NotFound { .. } => break }
+        let Job { stream, number, task } = move job
+        if session is .Some(_) && stream == session {
+            stops.with { mut m => m.some.insert(number, true) }
+        }
+        if std.tasks.Task.is_finished(task) {
+            std.tasks.Task.join_ok<()>(move task)
+            stops.with { mut m => { let _ = m.some.remove(number) } }
+        } else {
+            kept.push_linear(Job { stream, number, task })
+        }
+    }
+    std.Vec.drain_with(move list) { move job => join_job(move job) }
+    kept
+}
+
+priv fn join_job(move job: Job) needs { std.tasks.Tasks } {
+    let Job { task, .. } = move job
+    std.tasks.Task.join_ok<()>(move task)
+}
+
+// Runs each order on a task of its own, until `orders` closes; then stops what still runs.
+priv fn dispatch(orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Inbound>, bell: std.os.Fd)
+needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    let waiting = std.sync.Mutex.new(std.Map.new<u64, Order>())
+    let stops = std.sync.Mutex.new(Stops { some: std.Map.new<u64, bool>() })
+    scope {
+        let jobs = std.Vec.new_linear<Job>()
+        let last: u64 = 0u64
+        while true {
+            let order = try { orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+            let stream: Option<str> = match order {
+                .Request { .. } => .None
+                .Stream { session, .. } => .Some(session.clone())
+                .Drop { session } => .Some(session.clone())
+            }
+            // One stream per session: a new one, like a drop, ends the one before.
+            jobs = prune(move jobs, stream.clone(), stops)
+            if order is .Drop { .. } { continue }
+            last += 1u64
+            let number = last
+            waiting.with { mut m => m.insert(number, order.clone()) }
+            jobs.push_linear(Job { stream, number, task: fork { job_task(number, waiting, stops, inbox, bell) } })
+        }
+        stops.with { mut m => m.all = true }
+        std.Vec.drain_with(move jobs) { move job => join_job(move job) }
+    }
+    let _ = std.sync.Mutex.into_inner(move waiting)
+    let _ = std.sync.Mutex.into_inner(move stops)
+}
+
+priv fn why_not_started(e: EngineError) -> str {
+    match e {
+        .NotFound => "Mesin Karsa tidak ditemukan di dalam aplikasi."
+        .NotReady { log } => log.clone()
+        .WrongApi { found } => "Mesin Karsa tidak cocok dengan aplikasi ini (api ${found})."
+    }
+}
+
+priv fn next_order(orders: std.sync.Channel<EngineOrder>) -> EngineOrder {
+    try { orders.recv()? } catch { std.sync.ChannelClosed { .. } => .Quit }
+}
+
+// One engine, from its start until an order ends it. Returns that order.
+priv fn run_engine(
+    bin: str,
+    home: str,
+    orders: std.sync.Channel<EngineOrder>,
+    inbox: std.sync.Channel<Inbound>,
+    bell: std.os.Fd,
+) -> EngineOrder
+needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net }
+{
+    let engine = try { Engine.start(bin, home)? } catch {
+        e => {
+            let why = why_not_started(e)
+            deliver(inbox, bell, .Message { session: "", ticket: 0u64, msg: .EngineDown { why } })
+            return next_order(orders)
+        }
+    }
+    let info = engine.info()
+    deliver(inbox, bell, .EngineAt { port: info.port, token: info.token.clone() })
+    deliver(inbox, bell, .Message { session: "", ticket: 0u64, msg: .EngineUp })
+    let order: Option<EngineOrder> = .None
+    while order is .None {
+        if orders.recv_timeout(ENGINE_CHECK_NS) is .Ok(o) {
+            order = .Some(o)
+        } else if !engine.alive() {
+            deliver(inbox, bell, .Message { session: "", ticket: 0u64, msg: .EngineDown { why: engine.log_tail() } })
+            order = .Some(next_order(orders))
+        }
+    }
+    Engine.stop(move engine)
+    order ?? .Quit
+}
+
+// Starts the engine and starts it again when asked. Never cancelled: it owns the child process.
+// `env` is the app's environment, read before the tasks began: a task cannot read it.
+priv fn keep_engine(
+    source: EngineSource,
+    env: std.sys.EnvMap,
+    orders: std.sync.Channel<EngineOrder>,
+    inbox: std.sync.Channel<Inbound>,
+    bell: std.os.Fd,
+)
+needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net }
+{
+    while true {
+        let order = match source {
+            .Start { bin, home } => {
+                provide { std.sys.Env.Fixed(env.clone()) } { run_engine(bin, home, orders, inbox, bell) }
+            }
+            .At { port, token } => {
+                deliver(inbox, bell, .EngineAt { port, token: token.clone() })
+                deliver(inbox, bell, .Message { session: "", ticket: 0u64, msg: .EngineUp })
+                next_order(orders)
+            }
+        }
+        if order == .Quit { return }
+    }
+}
+
+// What has arrived. Empties the wake socket first, so that nothing is left unannounced.
+priv fn collect(
+    wake: std.os.Fd,
+    inbox: std.sync.Channel<Inbound>,
+    tickets: std.Map<str, u64>,
+    mut at: Endpoint,
+) -> std.Vec<Msg>
+needs { std.sys.Net }
+{
+    let rung = std.bytes.Bytes.new()
+    while true {
+        let n = try { std.sys.Net.recv(wake, mut rung)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        rung.clear()
+    }
+    let msgs = std.Vec.new<Msg>()
+    while inbox.try_recv() is .Ok(item) {
+        match item {
+            .Message { session, ticket, msg } => {
+                if ticket == 0u64 || tickets.lookup(session) == .Some(ticket) { msgs.push(msg.clone()) }
+            }
+            .EngineAt { port, token } => at = Endpoint { port, token: token.clone() }
+        }
+    }
+    msgs
+}
+
+/// Runs the engine, the requests and the streams `update` asks for, for as long as `turn` returns true.
+/// Each call of `turn` gets the messages that arrived, to put through `update`; then what it left in
+/// `State.out` is done. `wake` becomes readable when messages arrive; `bell` is its other end.
+///
+/// `turn` may wait for input (the window's `next`), but not while `State.out` still holds something.
+/// `@inline` lets it use what a task may not, such as the window.
+@inline
+pub fn drive(
+    move source: EngineSource,
+    wake: std.os.Fd,
+    bell: std.os.Fd,
+    mut st: State,
+    turn: |mut State, move std.Vec<Msg>| -> bool,
+)
+needs {
+    std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    std.tasks.Tasks, http.Tls, http.HostLookup, http.Client,
+}
+{
+    let inbox = std.sync.Channel.unbounded<Inbound>()
+    let orders = std.sync.Channel.unbounded<Order>()
+    let engine_orders = std.sync.Channel.unbounded<EngineOrder>()
+    let env = std.sys.Env.snapshot()
+    scope {
+        let keeper = fork { keep_engine(source, env, engine_orders, inbox, bell) }
+        let dispatcher = fork { dispatch(orders, inbox, bell) }
+        // The stream each session is followed by; what an earlier one still sends is dropped.
+        let tickets = std.Map.new<str, u64>()
+        let last_ticket: u64 = 0u64
+        // Port 0 until the engine listens: a request made before then gets no answer.
+        let at = Endpoint { port: 0u16, token: "" }
+        while true {
+            let msgs = collect(wake, inbox, tickets, mut at)
+            if !turn(mut st, move msgs) { break }
+            let asked = std.mem.take(mut st.out)
+            for cmd in move asked {
+                match move cmd {
+                    .Call { call } => {
+                        let _ = orders.try_send(.Request { to: at.clone(), call })
+                    }
+                    .Watch { session, delay_ms } => {
+                        last_ticket += 1u64
+                        tickets.insert(session.clone(), last_ticket)
+                        let _ = orders.try_send(.Stream { to: at.clone(), session, delay_ms, ticket: last_ticket })
+                    }
+                    .Unwatch { session } => {
+                        let _ = tickets.remove(session)
+                        let _ = orders.try_send(.Drop { session })
+                    }
+                    .Restart => { let _ = engine_orders.try_send(.Restart) }
+                }
+            }
+        }
+        std.sync.Channel.close(orders)
+        std.tasks.Task.join_ok<()>(move dispatcher)
+        // Stops the engine before the app ends.
+        let _ = engine_orders.try_send(.Quit)
+        std.tasks.Task.join_ok<()>(move keeper)
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move engine_orders)
+}

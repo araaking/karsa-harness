@@ -1577,3 +1577,48 @@ describe("a very long bash command", () => {
     expect(await classify({ allowAll: true }, bash(`${atLimit}a`))).toBe("deny");
   });
 });
+
+describe("scope: what an always-allow answer covers, as data", () => {
+  /** Answers "always", and gives back both what was offered and what was stored. */
+  async function always(call: Parameters<typeof verdictOf>[1]) {
+    const { ask, requests } = answering(select("allow_always"));
+    const { gate, store } = makeGate({ mode: "interactive", ask });
+    await gate(call, signal);
+    return { options: requests[0]!.options, saved: store.list() };
+  }
+  const scoped = (options: Awaited<ReturnType<typeof always>>["options"]) =>
+    options.flatMap((o) => ("scope" in o ? [[o.id, o.scope]] : []));
+  const web: Parameters<typeof verdictOf>[1] = {
+    id: "c1",
+    name: "web_fetch",
+    args: { url: "https://example.com/docs" },
+    describe: { action: "web", resource: "example.com", summary: "fetch https://example.com/docs" },
+  };
+
+  test.each([
+    ["a bash command", bash("npm test"), { kind: "bash_prefix", value: "npm test" }, { kind: "bash_prefix", prefix: "npm test" }],
+    ["a write", fileCall("write", `${CWD}/a.ts`), { kind: "tool_in_cwd", value: "write" }, { kind: "tool_in_cwd", tool: "write", cwd: CWD }],
+    ["a web call", web, { kind: "tool_resource", value: "example.com" }, { kind: "tool_resource", tool: "web_fetch", resource: "example.com" }],
+    ["another tool", plain("mystery"), { kind: "tool", value: "mystery" }, { kind: "tool", tool: "mystery" }],
+  ] as const)("%s: the scope is the rule that gets stored, on that option only", async (_what, call, scope, rule) => {
+    const { options, saved } = await always(call);
+    expect(scoped(options)).toEqual([["allow_always", scope]]);
+    expect(saved).toEqual([rule]);
+  });
+
+  test("a longer command: the value is the stored prefix, not the command that was asked about", async () => {
+    const { options, saved } = await always(bash("git push origin main"));
+    expect(saved).toEqual([{ kind: "bash_prefix", prefix: "git push" }]);
+    expect(scoped(options)).toEqual([["allow_always", { kind: "bash_prefix", value: "git push" }]]);
+  });
+
+  test("no saved rule, no scope", async () => {
+    const { asked } = await verdictOf({}, bash("git status; rm x"));
+    expect(asked!.options.filter((o) => "scope" in o)).toEqual([]);
+  });
+
+  test("invisible characters are spelled out in the value, as in the name", async () => {
+    const { asked } = await verdictOf({}, bash("git \u200bpush"));
+    expect(asked!.options.find((o) => o.id === "allow_always")!.scope).toEqual({ kind: "bash_prefix", value: "git \\u{200B}push" });
+  });
+});

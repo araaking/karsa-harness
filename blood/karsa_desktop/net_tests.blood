@@ -1,0 +1,389 @@
+// The run loop's hands against a small server that answers like the engine, and against a stand-in
+// engine script (engine_tests.blood).
+namespace karsa_desktop
+
+priv fn nt_hex(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let rest = n
+    while true {
+        let d = rest % 16u64
+        out = "${digits[d..d + 1u64]}${out}"
+        rest = rest / 16u64
+        if rest == 0u64 { break }
+    }
+    out
+}
+
+priv fn nt_send(conn: std.os.Fd, text: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(conn, std.bytes.of_str(text))
+}
+
+priv fn nt_chunk(conn: std.os.Fd, text: str) needs { std.sys.Net } {
+    nt_send(conn, "${nt_hex(text.len())}\r\n${text}\r\n")
+}
+
+priv fn nt_json(conn: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    nt_send(conn, "HTTP/1.1 ${status}\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n${body}")
+}
+
+priv fn nt_stream(conn: std.os.Fd) needs { std.sys.Net } {
+    nt_send(conn, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n")
+    nt_chunk(conn, ": connected\n\n")
+}
+
+// The whole request: its head and as much body as the head announces.
+priv fn nt_request(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while true {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let parts = text.split("\r\n\r\n")
+        if parts.len() > 1u64 {
+            let want: u64 = 0u64
+            for line in parts[0u64].lines() {
+                let lower = std.text.ascii_lower_str(line)
+                if lower.starts_with("content-length:") {
+                    want = std.num.parse_u64(line[15u64..line.len()].trim()) ?? 0u64
+                }
+            }
+            if parts[1u64].len() >= want { return text }
+        }
+        let n = try { std.sys.Net.recv(conn, mut got)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+// One of several workers: answers one connection at a time until it is cancelled. `seen` gets every
+// request; the session's stream holds its answer back until `prompted` says the prompt arrived.
+priv fn nt_serve(
+    listener: std.os.Fd,
+    seen: std.sync.Channel<str>,
+    prompted: std.sync.Channel<u64>,
+    hung_up: std.sync.Channel<u64>,
+)
+needs { std.sys.Net }
+{
+    while true {
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+        let request = nt_request(conn)
+        let _ = seen.try_send(request.clone())
+        let line = request.split("\r\n")[0u64].clone()
+        if line.starts_with("GET /api/state ") {
+            nt_json(conn, "200 OK", r#"{"api":1,"version":"1","configured":true,"setup":true,"modes":[]}"#)
+        } else if line.starts_with("GET /api/sessions?") {
+            nt_json(conn, "200 OK", r#"{"sessions":[{"sessionId":"s1","cwd":"/w","updatedAt":"x","state":"idle"}],"hasMore":false}"#)
+        } else if line.starts_with("GET /api/sessions/s1/history ") {
+            nt_json(conn, "200 OK", r#"{"sessionId":"s1","cwd":"/w","items":[],"omitted":0}"#)
+        } else if line.starts_with("POST /api/sessions ") {
+            nt_json(conn, "200 OK", r#"{"sessionId":"s1","mode":"default","model":"m"}"#)
+        } else if line.starts_with("GET /api/sessions/s1 ") {
+            nt_json(conn, "200 OK", r#"{"sessionId":"s1","cwd":"/w","model":"m","provider":"p","effort":"off","permissionMode":"ask","mode":"default","state":"idle","busy":false}"#)
+        } else if line.starts_with("POST /api/sessions/s1/prompt ") {
+            let _ = prompted.try_send(1u64)
+            nt_json(conn, "202 Accepted", r#"{"mode":"started"}"#)
+        } else if line.starts_with("GET /api/sessions/s1/events ") {
+            nt_stream(conn)
+            if prompted.recv_timeout(10000000000u64) is .Ok(_) {
+                nt_chunk(conn, "event: agent\ndata: {\"type\":\"agent_start\"}\n\n: ping\n\n")
+                nt_chunk(conn, "event: agent\ndata: {\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"halo\"}]}}\n\n")
+                nt_chunk(conn, "event: agent\ndata: {\"type\":\"message_update\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Ha")
+                nt_chunk(conn, "i.\"}}\n\nevent: turn_result\ndata: {\"stopReason\":\"end_turn\"}\n\n")
+            }
+            // Held open: only the app ends it, which reads here as the end of its side.
+            let more = std.bytes.Bytes.new()
+            let n = try { std.sys.Net.recv(conn, mut more)? } catch { std.sys.IoError { .. } => std.u64.MAX }
+            if n == 0u64 { let _ = hung_up.try_send(1u64) }
+        } else if line.starts_with("GET /api/events ") {
+            nt_stream(conn)
+            let more = std.bytes.Bytes.new()
+            let n = try { std.sys.Net.recv(conn, mut more)? } catch { std.sys.IoError { .. } => std.u64.MAX }
+            if n == 0u64 { let _ = hung_up.try_send(2u64) }
+        } else {
+            nt_json(conn, "404 Not Found", r#"{"error":"not found"}"#)
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn nt_done(s: State) -> bool {
+    let .Some(i) = s.chat_index("s1") else { return false }
+    let answered = false
+    for item in s.chats[i].items {
+        if item.kind == .Text && item.text == "Hai." { answered = true }
+    }
+    answered && !s.chats[i].busy
+}
+
+test "net: a prompt goes through, its answer streams back and leaving closes the stream" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.TlsNone, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let seen = std.sync.Channel.unbounded<str>()
+        let prompted = std.sync.Channel.unbounded<u64>()
+        let hung_up = std.sync.Channel.unbounded<u64>()
+        let step: u64 = 0u64
+        let turns: u64 = 0u64
+        let st = State {}
+        let started = std.sys.Clock.now()
+        scope {
+            let workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..6u64 {
+                workers.push_linear(fork { nt_serve(listener, seen, prompted, hung_up) })
+            }
+            drive(.At { port, token: "tok" }, wake, bell, mut st) { mut s, move msgs =>
+                for msg in move msgs { apply(mut s, move msg) }
+                if step == 0u64 && s.sessions.len() == 1u64 {
+                    apply(mut s, .OpenSession { id: "s1" })
+                    apply(mut s, .SetDraft { text: "halo" })
+                    apply(mut s, .Send)
+                    step = 1u64
+                } else if step == 1u64 && nt_done(s) {
+                    apply(mut s, .NewSession)
+                    step = 2u64
+                } else if step == 2u64 && hung_up.try_recv() is .Ok(_) {
+                    // While the app still runs.
+                    step = 3u64
+                }
+                turns += 1u64
+                let _ = try std.tasks.sleep(std.time.millis(5i64))
+                step < 3u64 && turns < 2000u64
+            }
+            std.Vec.drain_with(move workers) { move task => std.tasks.Task.cancel(move task) }
+        }
+        // Every blocked read was woken: nothing was left to wait out.
+        assert (std.sys.Clock.now() - started) / 1000000u64 < 15000u64
+        assert step == 3u64
+        assert st.link == .Up
+        let i = st.chat_index("s1") ?? 99u64
+        assert st.chats[i].items.len() == 2u64
+        assert st.chats[i].items[0u64].sent == .Confirmed
+        assert st.chats[i].feed == .Off
+        let requests = std.Vec.new<str>()
+        while seen.try_recv() is .Ok(r) { requests.push(r.clone()) }
+        let all = std.text.join(requests, "\n----\n")
+        for r in requests { assert std.text.ascii_lower_str(r).contains("x-karsa-token: tok\r\n") }
+        assert all.contains("{\"text\":\"halo\",\"wait\":false}")
+        // Followed before the prompt was posted.
+        let followed = try { all.find("GET /api/sessions/s1/events ")? } catch { std.NotFound { .. } => std.u64.MAX }
+        let posted = try { all.find("POST /api/sessions/s1/prompt ")? } catch { std.NotFound { .. } => 0u64 }
+        assert followed < posted
+        std.sync.Channel.release(move seen)
+        std.sync.Channel.release(move prompted)
+        std.sync.Channel.release(move hung_up)
+    }
+}
+
+test "net: dropping one stream leaves the others open and requests answered" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.TlsNone, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let seen = std.sync.Channel.unbounded<str>()
+        let prompted = std.sync.Channel.unbounded<u64>()
+        let hung_up = std.sync.Channel.unbounded<u64>()
+        let step: u64 = 0u64
+        let turns: u64 = 0u64
+        let up = false
+        let opened: u64 = 0u64
+        let after: u64 = 0u64
+        let gone = std.Vec.new<u64>()
+        let st = State {}
+        scope {
+            let workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..4u64 {
+                workers.push_linear(fork { nt_serve(listener, seen, prompted, hung_up) })
+            }
+            drive(.At { port, token: "tok" }, wake, bell, mut st) { mut s, move msgs =>
+                for msg in move msgs {
+                    if msg is .EngineUp { up = true }
+                    if msg is .StreamOpened { .. } { opened += 1u64 }
+                    if msg is .Replied { .. } { step = 3u64 }
+                }
+                // Only what closes while the app runs; quitting closes the rest.
+                while hung_up.try_recv() is .Ok(who) { gone.push(who) }
+                if up {
+                    up = false
+                    // The fake session's stream sends its events once a prompt is here.
+                    let _ = prompted.try_send(1u64)
+                    s.out.push(.Watch { session: "", delay_ms: 0u64 })
+                    s.out.push(.Watch { session: "s1", delay_ms: 0u64 })
+                } else if step == 0u64 && opened == 2u64 {
+                    s.out.push(.Unwatch { session: "s1" })
+                    step = 1u64
+                } else if step == 1u64 && !gone.is_empty() {
+                    s.out.push(.Call { call: .GetState })
+                    step = 2u64
+                }
+                if step == 3u64 { after += 1u64 }
+                turns += 1u64
+                let _ = try std.tasks.sleep(std.time.millis(5i64))
+                // Some turns more, for a sibling that was wrongly stopped to show.
+                after < 100u64 && turns < 1000u64
+            }
+            std.Vec.drain_with(move workers) { move task => std.tasks.Task.cancel(move task) }
+        }
+        assert step == 3u64
+        let w = std.Vec.new<str>()
+        for g in gone { w.push("${g}") }
+        // The session's stream, and not the global one.
+        assert std.text.join(w, ",") == "1"
+        std.sync.Channel.release(move seen)
+        std.sync.Channel.release(move prompted)
+        std.sync.Channel.release(move hung_up)
+    }
+}
+
+test "net: a request with no engine there answers with status 0, a refused stream with its status" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.TlsNone, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let seen = std.sync.Channel.unbounded<str>()
+        let prompted = std.sync.Channel.unbounded<u64>()
+        let hung_up = std.sync.Channel.unbounded<u64>()
+        let got = std.Vec.new<str>()
+        let st = State {}
+        let turns: u64 = 0u64
+        scope {
+            let worker = fork { nt_serve(listener, seen, prompted, hung_up) }
+            drive(.At { port, token: "tok" }, wake, bell, mut st) { mut s, move msgs =>
+                for msg in move msgs {
+                    if msg is .EngineUp { s.out.push(.Watch { session: "gone", delay_ms: 10u64 }) }
+                    if msg is .StreamEnded { session, status } { got.push("${session}:${status}") }
+                }
+                turns += 1u64
+                let _ = try std.tasks.sleep(std.time.millis(5i64))
+                got.is_empty() && turns < 1000u64
+            }
+            std.tasks.Task.cancel(move worker)
+        }
+        assert got.len() == 1u64 && got[0u64] == "gone:404"
+        // Nothing listens on port 1.
+        assert call_engine(1u16, "tok", .GetState) is .Failed { status, .. } && status == 0u16
+        std.sync.Channel.release(move seen)
+        std.sync.Channel.release(move prompted)
+        std.sync.Channel.release(move hung_up)
+    }
+}
+
+// Takes `total` streams and answers every other request, holding all connections open.
+priv fn nt_hold(listener: std.os.Fd) needs { std.sys.Net } {
+    let held = std.Vec.new_linear<std.os.Fd>()
+    while true {
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        if nt_request(conn).starts_with("GET /api/state ") {
+            nt_json(conn, "200 OK", r#"{"api":1}"#)
+        } else {
+            nt_stream(conn)
+        }
+        held.push_linear(conn)
+    }
+    std.Vec.drain_with(move held) { move c => std.sys.Net.close_quiet(move c) }
+}
+
+test "net: forty open streams leave room for a request" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.TlsNone, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let opened: u64 = 0u64
+        let up = false
+        let asked = false
+        let answered = false
+        let turns: u64 = 0u64
+        let st = State {}
+        scope {
+            let server = fork { nt_hold(listener) }
+            drive(.At { port, token: "tok" }, wake, bell, mut st) { mut s, move msgs =>
+                for msg in move msgs {
+                    if msg is .EngineUp { up = true }
+                    if msg is .StreamOpened { .. } { opened += 1u64 }
+                    if msg is .Replied { .. } { answered = true }
+                }
+                if up {
+                    up = false
+                    for i in 0u64..40u64 { s.out.push(.Watch { session: "s${i}", delay_ms: 0u64 }) }
+                } else if opened == 40u64 && !asked {
+                    s.out.push(.Call { call: .GetState })
+                    asked = true
+                }
+                turns += 1u64
+                let _ = try std.tasks.sleep(std.time.millis(5i64))
+                !answered && turns < 1000u64
+            }
+            std.tasks.Task.cancel(move server)
+        }
+        assert opened == 40u64 && answered
+    }
+}
+
+test "net: the engine is started, its death is told with its log, and it starts again on request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch()?
+        defer scrap(dir)
+        // Lives for a second the first time, then until its stdin closes.
+        let bin = stub(dir, "echo $$$$ >> \"$$T/starts\"\nready 1\nif [ ! -f \"$$T/once\" ]; then touch \"$$T/once\"; sleep 1; echo boom >&2; exit 1; fi\n${UNTIL_CLOSED}")?
+        provide {
+            std.sys.Env.Overlay(plain_env(dir)?), tls.Disabled, http.TlsNone, http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+        } {
+            let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move wake)
+            defer std.sys.Net.close_quiet(move bell)
+            let got = std.Vec.new<str>()
+            let st = State {}
+            let turns: u64 = 0u64
+            drive(.Start { bin, home: "${dir}/home" }, wake, bell, mut st) { mut s, move msgs =>
+                for msg in move msgs {
+                    if msg is .EngineUp { got.push("up") }
+                    if msg is .EngineDown { why } {
+                        got.push("down ${why}")
+                        s.out.push(.Restart)
+                    }
+                }
+                turns += 1u64
+                let _ = try std.tasks.sleep(std.time.millis(10i64))
+                got.len() < 3u64 && turns < 1500u64
+            }
+            assert got == ["up", "down boom", "up"]
+            // Ended by the app closing its stdin, not left behind.
+            assert there("${dir}/eof")
+        }
+    }
+}
+
+test "net: no phase of a request gives up before the request does" {
+    // A /compact may answer after minutes: its headers come with the answer.
+    for long in [false, true] {
+        let t = call_timeout(long)
+        assert t.headers_ms == t.total_ms
+        assert t.idle_ms == t.total_ms
+    }
+    assert call_timeout(true).total_ms == 600000
+}

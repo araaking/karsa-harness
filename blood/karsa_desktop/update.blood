@@ -1,0 +1,1784 @@
+// Every change of `State`. No network and no clock here: what must happen outside is appended to
+// `State.out`, and its answer comes back as a `Msg`.
+namespace karsa_desktop
+
+pub enum Msg {
+    Quit,
+    // From the run loop.
+    /// Messages wait in the run loop's channel: the window only has to wake.
+    Wake,
+    EngineUp,
+    EngineDown { why: str },
+    Replied { call: Call, reply: Reply },
+    StreamOpened { session: str },
+    Streamed { session: str, event: Event },
+    /// `status` 404: the engine does not hold the session. 0: the connection was lost.
+    StreamEnded { session: str, status: u16 },
+    // From the user.
+    OpenSession { id: str },
+    NewSession,
+    SetFolder { path: str },
+    SetDraft { text: str },
+    Send,
+    Stop,
+    /// Answers the open session's first question, `ask`. Permission: `option` and, to reject with a
+    /// reason, `text`. Question: `option`, or `text`, or `cancel`.
+    Answer { ask: str, option: str, text: str, cancel: bool },
+    PickModel { provider: str, model: str },
+    SetEffort { effort: str },
+    SetPermissionMode { mode: str },
+    /// The model or permission picker opened: a session is made or started for it.
+    LoadModels,
+    MoreSessions,
+    RestartEngine,
+    OpenSetup,
+    /// Tab reached something that is no stop of its own: the focus goes to `id`.
+    FocusOn { id: ui.Id },
+    CloseSetup,
+    SetupProvider { id: str },
+    SetupKey { key: str },
+    SetupBaseUrl { url: str },
+    SetupList,
+    SetupModel { model: str },
+    SetupSave,
+    /// What was said about a save has been read.
+    DismissNotices,
+    /// "Ganti" on the stored key; `focus` is the field that appears.
+    SetupReplaceKey { focus: ui.Id },
+    /// The model, effort and permission pickers.
+    Pick { act: PickAct },
+    // What only the window itself keeps.
+    Sidebar { act: SidebarAct },
+    Conv { act: ConvAct },
+    // The new-session screen and Cari sesi.
+    Home { act: HomeAct },
+    Search { act: SearchAct },
+    /// Ask macOS for a folder; the answer is `FolderPicked`.
+    PickFolder,
+    /// The folder dialog's answer; "" = cancelled, which changes nothing.
+    FolderPicked { path: str },
+    /// The chosen folder is not on the disk.
+    FolderMissing { path: str },
+    // Quitting, and the stopped engine's card.
+    CancelQuit,
+    ConfirmQuit,
+    CopyLog,
+    /// A wheel over the log: `by` points down, `max` is as far up as it goes.
+    ScrollLog { by: f32, max: f32 },
+}
+
+/// What the run loop (net.blood) does for `update`.
+pub enum Cmd {
+    /// Answered by `Msg.Replied`.
+    Call { call: Call },
+    /// Follow the events of `session` ("" = `/api/events`) after `delay_ms`: `StreamOpened`,
+    /// `Streamed`, `StreamEnded`.
+    Watch { session: str, delay_ms: u64 },
+    /// Stop following; no message of that stream comes after it.
+    Unwatch { session: str },
+    /// Start the engine again.
+    Restart,
+}
+
+priv const STOPPED_TEXT: str = "Tugas berhenti sebelum selesai."
+priv const COMPACTED_TEXT: str = "Percakapan lama diringkas."
+priv const CUT_TEXT: str = "Jawaban di atas terpotong karena mesin berhenti, dan tidak tersimpan."
+priv const NO_FOLDER_TEXT: str = "Pilih folder dulu."
+priv const BUSY_MODEL_TEXT: str = "Tunggu tugas ini selesai untuk mengganti model."
+/// `config_changed`: the session still runs with the settings from before a save, until its task ends.
+priv const OLD_SETUP_TEXT: str = "Pengaturan sudah diganti. Tunggu tugas di sesi ini selesai atau hentikan, lalu kirim lagi."
+/// How many times a queued prompt starts its session again before it is given back.
+priv const RESUME_TRIES: u64 = 2
+/// How many sessions that are idle and not open keep their conversation in memory.
+priv const KEEP_CHATS: u64 = 6
+
+// What to show for a request that failed.
+priv fn say(status: u16, error: str) -> str {
+    if status == 0u16 { return "Mesin Karsa tidak menjawab." }
+    if status == 429u16 {
+        return "Terlalu banyak sesi yang masih berjalan atau menunggu jawaban. Jawab salah satu, lalu coba lagi."
+    }
+    error.clone()
+}
+
+// ---------- the conversation ----------
+
+// An id is not one call: from a server that sends none, the engine makes up "call_0" in every reply.
+// This is the newest call with it.
+priv fn find_tool(items: std.Vec<Item>, id: str) -> Option<u64> {
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if items[i].kind == .Tool && items[i].tool.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn running_tool(items: std.Vec<Item>, id: str) -> Option<u64> {
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if items[i].kind == .Tool && items[i].tool.id == id && items[i].tool.state == .Running { return .Some(i) }
+    }
+    .None
+}
+
+priv fn same_call(a: ToolUse, b: ToolUse) -> bool {
+    a.id == b.id && a.name == b.name && a.target == b.target
+}
+
+// Whether the two are one thing, the first as the engine logs it.
+priv fn same_item(logged: Item, seen: Item) -> bool {
+    if logged.kind != seen.kind { return false }
+    match logged.kind {
+        .User => logged.text == (if seen.logged_as.is_empty() { seen.text } else { seen.logged_as })
+        .Text => logged.text == seen.text
+        .Tool => same_call(logged.tool, seen.tool)
+        // The one notice the engine logs.
+        .Notice => logged.text == COMPACTED_TEXT && seen.text == COMPACTED_TEXT
+        .Failed => false
+    }
+}
+
+// Whether the item is something the engine logs, and whole.
+priv fn logs(item: Item) -> bool {
+    match item.kind {
+        .User => item.sent == .Confirmed
+        .Text => !item.streaming
+        .Tool => true
+        .Notice => item.text == COMPACTED_TEXT
+        .Failed => false
+    }
+}
+
+// Whether no reported user message comes after the item at `at`.
+priv fn in_last_turn(items: std.Vec<Item>, at: u64) -> bool {
+    for i in at + 1u64..items.len() {
+        if items[i].kind == .User && items[i].sent == .Confirmed { return false }
+    }
+    true
+}
+
+// An item of the conversation that comes now.
+priv fn arrive(mut chat: Chat, move item: Item) {
+    let next = item
+    next.late = chat.history == .Loading
+    chat.items.push(move next)
+}
+
+// The reply that grows now. Lines the app added after it (a steering prompt) do not end it.
+priv fn streaming_text(items: std.Vec<Item>) -> Option<u64> {
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if items[i].kind == .Text && items[i].streaming { return .Some(i) }
+        if items[i].kind == .User && items[i].sent == .Confirmed { return .None }
+    }
+    .None
+}
+
+priv fn finish_streaming(mut chat: Chat) {
+    for item in mut chat.items { item.streaming = false }
+}
+
+priv fn abandon_tools(mut items: std.Vec<Item>) {
+    for item in mut items {
+        if item.kind == .Tool { tool_abandon(mut item.tool) }
+    }
+}
+
+priv fn add_notice(mut chat: Chat, text: str) {
+    chat.items.push(Item { kind: .Notice, text: text.clone() })
+}
+
+priv fn grow(mut item: Item, piece: str) {
+    if item.clipped { return }
+    item.text.push(piece)
+    if item.text.len() > CLIP_MESSAGE {
+        let (text, lost) = clip(item.text, CLIP_MESSAGE)
+        if lost {
+            item.text = text
+            item.clipped = true
+        }
+    }
+}
+
+priv fn add_delta(mut chat: Chat, piece: str) {
+    let at = match streaming_text(chat.items) {
+        .Some(j) => j
+        .None => {
+            arrive(mut chat, Item { kind: .Text, streaming: true })
+            chat.items.len() - 1u64
+        }
+    }
+    grow(mut chat.items[at], piece)
+}
+
+// Whether all of `reply` is in the last turn of the history that was just loaded.
+priv fn already_shown(shown: std.Vec<Item>, reply: std.Vec<Item>) -> bool {
+    for want in reply {
+        let found = false
+        let i = shown.len()
+        while i > 0u64 && !found {
+            i -= 1u64
+            if shown[i].kind == .User && shown[i].sent == .Confirmed { break }
+            found = same_item(shown[i], want)
+        }
+        if !found { return false }
+    }
+    !reply.is_empty()
+}
+
+// The whole reply takes the place of what streamed of it.
+priv fn add_answer(mut chat: Chat, move reply: std.Vec<Item>) {
+    let at = chat.items.len()
+    if streaming_text(chat.items) is .Some(j) {
+        let _ = try std.Vec.remove(mut chat.items, j)
+        at = j
+    }
+    chat.response.clear()
+    for item in mut reply {
+        if item.kind != .Tool { continue }
+        tool_relative(mut item.tool, chat.cwd)
+        chat.response.push(item.tool.id.clone())
+    }
+    let again = chat.fresh_history && already_shown(chat.items, reply)
+    chat.fresh_history = false
+    if again { return }
+    let late = chat.history == .Loading
+    for item in move reply {
+        let next = item
+        if next.kind == .Tool && running_tool(chat.items, next.tool.id) is .Some(j) {
+            if same_call(chat.items[j].tool, next.tool) { continue }
+        }
+        next.late = late
+        if at >= chat.items.len() {
+            chat.items.push(move next)
+        } else {
+            let _ = try std.Vec.insert(mut chat.items, at, move next)
+        }
+        at += 1u64
+    }
+}
+
+// The oldest line of `text` that is not reported yet.
+priv fn pending_line(items: std.Vec<Item>, text: str) -> Option<u64> {
+    for i in 0u64..items.len() {
+        if items[i].kind == .User && items[i].sent == .Pending && items[i].text == text { return .Some(i) }
+    }
+    .None
+}
+
+// The oldest line that was posted and is not reported yet: one that still waits here is not it.
+priv fn posted_line(chat: Chat) -> Option<u64> {
+    for i in 0u64..chat.items.len() {
+        if chat.items[i].kind == .User && chat.items[i].sent == .Pending && chat.items[i].text != chat.queued {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// The engine has a user message. It goes where the engine has it: after what came before.
+priv fn add_user(mut chat: Chat, text: str) {
+    let found = pending_line(chat.items, text)
+    // A command reaches the history as the prompt it stands for, first thing in its turn.
+    if found is .None && chat.turn_started { found = posted_line(chat) }
+    chat.turn_started = false
+    if found is .Some(i) {
+        let item = try { std.Vec.remove(mut chat.items, i)? } catch { std.NotFound { .. } => return }
+        item.sent = .Confirmed
+        if item.text != text { item.logged_as = text.clone() }
+        arrive(mut chat, move item)
+        return
+    }
+    if chat.fresh_history && last_user_is(chat.items, text) { return }
+    arrive(mut chat, Item { kind: .User, text: text.clone() })
+}
+
+priv fn last_user_is(items: std.Vec<Item>, text: str) -> bool {
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if items[i].kind == .User && items[i].sent == .Confirmed { return items[i].text == text }
+    }
+    false
+}
+
+// Whether the call at `at`, which is not running, is the one that the latest reply or a history
+// that was just loaded named: its events may still come.
+priv fn current_call(chat: Chat, at: u64) -> bool {
+    (chat.fresh_history || chat.response.contains(chat.items[at].tool.id)) && in_last_turn(chat.items, at)
+}
+
+priv fn add_tool(mut chat: Chat, move tool: ToolUse) {
+    if running_tool(chat.items, tool.id) is .Some(_) { return }
+    let next = tool
+    tool_relative(mut next, chat.cwd)
+    if find_tool(chat.items, next.id) is .Some(j) {
+        if current_call(chat, j) && same_call(chat.items[j].tool, next) { return }
+    }
+    arrive(mut chat, Item { kind: .Tool, tool: next })
+}
+
+// The line a tool's end is for, when none with its id runs: one that has its answer already, or
+// was taken as stopped by a reload. `.None` for a call that was not seen.
+priv fn answered_line(chat: Chat, id: str, name: str) -> Option<u64> {
+    let .Some(j) = find_tool(chat.items, id) else { return .None }
+    if chat.items[j].tool.name != name { return .None }
+    if current_call(chat, j) { .Some(j) } else { .None }
+}
+
+priv fn end_tool(mut chat: Chat, id: str, name: str, output: str, failed: bool, start_line: u64) {
+    let found = running_tool(chat.items, id)
+    if found is .None { found = answered_line(chat, id, name) }
+    let at = match found {
+        .Some(j) => j
+        .None => {
+            arrive(mut chat, Item { kind: .Tool, tool: tool_use(id, name, .None) })
+            chat.items.len() - 1u64
+        }
+    }
+    tool_finish(mut chat.items[at].tool, output, failed, start_line)
+}
+
+// ---------- history and what is on screen ----------
+
+// How often the conversation has the user say `text`, leaving out the items marked in `skip`.
+priv fn said(items: std.Vec<Item>, text: str, skip: std.Vec<bool>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..items.len() {
+        if i < skip.len() && skip[i] { continue }
+        if items[i].kind == .User && items[i].sent == .Confirmed && items[i].text == text { n += 1u64 }
+    }
+    n
+}
+
+// Which items of `old` came while the history was asked for and are not in it. A history ends where
+// the log was read, so what it has of them is its own end and their beginning.
+priv fn unread(history: std.Vec<Item>, old: std.Vec<Item>) -> std.Vec<bool> {
+    let late = std.Vec.new<u64>()
+    for i in 0u64..old.len() {
+        if old[i].late && logs(old[i]) { late.push(i) }
+    }
+    let logged = std.Vec.new<u64>()
+    for i in 0u64..history.len() {
+        if logs(history[i]) { logged.push(i) }
+    }
+    let have = std.num.min(late.len(), logged.len())
+    while have > 0u64 {
+        let from = logged.len() - have
+        let same = true
+        for j in 0u64..have {
+            if !same_item(history[logged[from + j]], old[late[j]]) {
+                same = false
+                break
+            }
+        }
+        if same { break }
+        have -= 1u64
+    }
+    let missing = std.Vec.filled<bool>(old.len(), false)
+    for j in have..late.len() { missing[late[j]] = true }
+    missing
+}
+
+priv fn same_change(a: ToolUse, b: ToolUse) -> bool {
+    if a.diff.len() != b.diff.len() { return false }
+    for i in 0u64..a.diff.len() {
+        if a.diff[i].kind != b.diff[i].kind || a.diff[i].text != b.diff[i].text { return false }
+    }
+    true
+}
+
+// A call's answer is the history's, whatever the screen made of it. From the screen come only the
+// line numbers, which the history does not keep, and an answer it does not have yet.
+priv fn keep_answers(mut history: std.Vec<Item>, old: std.Vec<Item>, missing: std.Vec<bool>) {
+    // Newest first: calls that look alike pair up from the end.
+    let used = std.Vec.filled<bool>(old.len(), false)
+    let i = history.len()
+    while i > 0u64 {
+        i -= 1u64
+        if history[i].kind != .Tool { continue }
+        let j = old.len()
+        while j > 0u64 {
+            j -= 1u64
+            if used[j] || missing[j] || old[j].kind != .Tool { continue }
+            if !same_call(history[i].tool, old[j].tool) { continue }
+            used[j] = true
+            if history[i].tool.state != .Running {
+                if same_change(history[i].tool, old[j].tool) { history[i].tool.diff = old[j].tool.diff.clone() }
+            } else if old[j].tool.state != .Running && !tool_abandoned(old[j].tool) && read_turn(old, missing, j) {
+                history[i].tool = old[j].tool.clone()
+            }
+            break
+        }
+    }
+}
+
+// `in_last_turn` as far as the history was read.
+priv fn read_turn(old: std.Vec<Item>, missing: std.Vec<bool>, at: u64) -> bool {
+    for i in at + 1u64..old.len() {
+        if !missing[i] && old[i].kind == .User && old[i].sent == .Confirmed { return false }
+    }
+    true
+}
+
+// Puts a line of the app's own before the `after`-th user message from the end.
+priv fn place(mut fresh: std.Vec<Item>, move item: Item, after: u64, mut at_end: std.Vec<Item>) {
+    if after == 0u64 {
+        at_end.push(move item)
+        return
+    }
+    let seen: u64 = 0u64
+    let at: u64 = 0u64
+    let i = fresh.len()
+    while i > 0u64 {
+        i -= 1u64
+        if fresh[i].kind == .User && fresh[i].sent == .Confirmed {
+            seen += 1u64
+            if seen == after {
+                at = i
+                break
+            }
+        }
+    }
+    let _ = try std.Vec.insert(mut fresh, at, move item)
+}
+
+// Whether `history` ends in a prompt the screen was not told of: more of the last one than it has.
+priv fn newer_prompt(history: std.Vec<Item>, old: std.Vec<Item>, missing: std.Vec<bool>) -> bool {
+    let i = history.len()
+    while i > 0u64 {
+        i -= 1u64
+        if history[i].kind != .User { continue }
+        let seen: u64 = 0u64
+        for j in 0u64..old.len() {
+            if missing[j] || old[j].kind != .User || old[j].sent != .Confirmed { continue }
+            if old[j].text == history[i].text || old[j].logged_as == history[i].text { seen += 1u64 }
+        }
+        return said(history, history[i].text, []) > seen
+    }
+    false
+}
+
+// The history replaces what is shown, except what it cannot hold: notices and failures, commands the
+// engine answered itself, prompts it has not logged, the reply that streams, and what came after it
+// was read.
+priv fn merge_history(mut chat: Chat, move fresh: std.Vec<Item>) {
+    let old = std.mem.take(mut chat.items)
+    let history = fresh
+    let missing = unread(history, old)
+    keep_answers(mut history, old, missing)
+    // A pending prompt is in the history when that says it more often than the screen did.
+    let logged = std.Vec.filled<bool>(old.len(), false)
+    for i in 0u64..old.len() {
+        if old[i].kind == .User && old[i].sent == .Pending && old[i].text != chat.queued {
+            logged[i] = said(history, old[i].text, []) > said(old, old[i].text, missing)
+                // A command is logged as the prompt it stands for.
+                || (old[i].accepted && newer_prompt(history, old, missing))
+        }
+    }
+    // For each line: how many of the history's user messages come after it.
+    let after = std.Vec.filled<u64>(old.len(), 0u64)
+    let users: u64 = 0u64
+    let i = old.len()
+    while i > 0u64 {
+        i -= 1u64
+        after[i] = users
+        if old[i].kind == .User && !missing[i] && (old[i].sent == .Confirmed || logged[i]) { users += 1u64 }
+    }
+    let at_end = std.Vec.new<Item>()
+    let waiting = std.Vec.new<Item>()
+    let n: u64 = 0u64
+    for item in move old {
+        let line = item
+        if missing[n] {
+            at_end.push(move line)
+        } else {
+            match line.kind {
+                // The history has the compaction itself: a second copy each time it is read otherwise.
+                // Both are said again below, or by the history.
+                .Notice => if line.text != COMPACTED_TEXT && line.text != CUT_TEXT {
+                    place(mut history, move line, after[n], mut at_end)
+                }
+                .Failed => place(mut history, move line, after[n], mut at_end)
+                .User => {
+                    if line.sent == .Local {
+                        place(mut history, move line, after[n], mut at_end)
+                    } else if line.sent == .Pending && !logged[n] {
+                        waiting.push(move line)
+                    }
+                }
+                .Tool => {
+                    if line.tool.state == .Running && !(history.any { h => h.kind == .Tool && same_call(h.tool, line.tool) }) {
+                        at_end.push(move line)
+                    }
+                }
+                .Text => {
+                    if line.streaming && !continued(history, line.text) {
+                        at_end.push(move line)
+                    } else if line.cut && !logged_reply(history, after[n], line.text) {
+                        // Not so when the engine logged the whole message just before it died.
+                        place(mut history, move line, after[n], mut at_end)
+                        place(mut history, Item { kind: .Notice, text: CUT_TEXT.clone() }, after[n], mut at_end)
+                    }
+                }
+            }
+        }
+        n += 1u64
+    }
+    // Nothing runs, so a call without an answer will not get one.
+    if !chat.busy { abandon_tools(mut history) }
+    for item in move at_end { history.push(move item) }
+    for item in move waiting { history.push(move item) }
+    chat.items = history
+    chat.history = .Ready
+    // The next events may tell of what the history has; not when they are already past it.
+    chat.fresh_history = !missing.contains(true)
+}
+
+// Whether the turn with `after` turns behind it holds a reply that begins with `text`.
+priv fn logged_reply(history: std.Vec<Item>, after: u64, text: str) -> bool {
+    let seen: u64 = 0u64
+    let i = history.len()
+    while i > 0u64 {
+        i -= 1u64
+        if history[i].kind == .User && history[i].sent == .Confirmed {
+            seen += 1u64
+        } else if seen == after && history[i].kind == .Text && history[i].text.starts_with(text) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether a reply since the last user message begins with `text`.
+priv fn continued(items: std.Vec<Item>, text: str) -> bool {
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if items[i].kind == .Text && items[i].text.starts_with(text) { return true }
+        if items[i].kind == .User { return false }
+    }
+    false
+}
+
+// ---------- the session ----------
+
+priv fn row_state(s: State, id: str) -> SessionState {
+    if s.row_index(id) is .Some(r) { s.sessions[r].state } else { .Idle }
+}
+
+priv fn set_row(mut s: State, id: str, state: SessionState) {
+    if s.row_index(id) is .Some(r) { s.sessions[r].state = state }
+}
+
+// The session's line goes first with the time of now, as the engine would list it: it took a message.
+priv fn touch_row(mut s: State, id: str) {
+    let .Some(r) = s.row_index(id) else { return }
+    let row = try { std.Vec.remove(mut s.sessions, r)? } catch { std.NotFound { .. } => return }
+    // Without a time, "" reads as "just now".
+    row.updated_at = if s.now_s > 0 { std.time.format_rfc3339(std.time.Timestamp { ns: s.now_s * 1000000000 }) } else { "" }
+    let _ = try std.Vec.insert(mut s.sessions, 0u64, move row)
+}
+
+priv fn ensure_chat(mut s: State, id: str) -> u64 {
+    if s.chat_index(id) is .Some(i) { return i }
+    let chat = Chat { id: id.clone() }
+    if s.row_index(id) is .Some(r) {
+        chat.cwd = s.sessions[r].cwd.clone()
+        chat.title = s.sessions[r].title.clone()
+    }
+    s.chats.push(move chat)
+    s.chats.len() - 1u64
+}
+
+priv fn request(mut out: std.Vec<Cmd>, move call: Call) {
+    out.push(.Call { call })
+}
+
+priv fn watch(mut chat: Chat, mut out: std.Vec<Cmd>) {
+    if chat.feed != .Off { return }
+    chat.feed = .Connecting
+    out.push(.Watch { session: chat.id.clone(), delay_ms: 0u64 })
+}
+
+priv fn unwatch(mut chat: Chat, mut out: std.Vec<Cmd>) {
+    if chat.feed == .Off { return }
+    chat.feed = .Off
+    out.push(.Unwatch { session: chat.id.clone() })
+}
+
+// Whether something of this session still waits for its stream.
+priv fn engaged(chat: Chat) -> bool {
+    chat.busy || chat.posting || !chat.asks.is_empty() || !chat.queued.is_empty()
+}
+
+/// The folder of every task that quitting would stop: a session that works or waits, one whose
+/// prompt is still on its way, and a new session with its first prompt.
+pub fn quit_tasks(s: State) -> std.Vec<str> {
+    let out = std.Vec.new<str>()
+    let counted = std.Set.new<str>()
+    for row in s.sessions {
+        if row.state != .Idle {
+            counted.insert(row.id.clone())
+            out.push(row.cwd.clone())
+        }
+    }
+    for chat in s.chats {
+        if engaged(chat) && !counted.contains(chat.id) { out.push(chat.cwd.clone()) }
+    }
+    if s.creating && !s.new_prompt.is_empty() { out.push(s.folder.clone()) }
+    out
+}
+
+priv fn load_history(mut chat: Chat, mut out: std.Vec<Cmd>) {
+    if chat.history == .Loading { return }
+    chat.history = .Loading
+    // What is here now was logged before the history is read.
+    for item in mut chat.items { item.late = false }
+    chat.response.clear()
+    request(mut out, .GetHistory { id: chat.id.clone() })
+}
+
+priv fn resume(mut chat: Chat, mut out: std.Vec<Cmd>) {
+    if chat.resuming { return }
+    chat.resuming = true
+    request(mut out, .OpenSession { cwd: "", resume: chat.id.clone() })
+}
+
+// The next step of what waits: start the session, follow it, then post the prompt.
+priv fn advance(mut chat: Chat, mut out: std.Vec<Cmd>) {
+    if chat.queued.is_empty() && !chat.want_models { return }
+    if !chat.live {
+        resume(mut chat, mut out)
+        return
+    }
+    // Settings first: the turn must run with them.
+    if chat.patching { return }
+    if chat.want_models {
+        chat.want_models = false
+        chat.loading_models = true
+        request(mut out, .GetModels { id: chat.id.clone() })
+    }
+    if chat.queued.is_empty() || chat.ending || chat.posting { return }
+    // Followed before the prompt: `turn_result` is not replayed.
+    watch(mut chat, mut out)
+    if chat.feed != .On { return }
+    chat.steering = chat.busy
+    chat.busy = true
+    chat.posting = true
+    chat.stopping = false
+    chat.checking = false
+    request(mut out, .Prompt { id: chat.id.clone(), text: std.mem.take(mut chat.queued) })
+}
+
+// A prompt that did not go: back to the composer, its line off the conversation.
+priv fn give_back(mut chat: Chat, text: str) {
+    let i = chat.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if chat.items[i].kind == .User && chat.items[i].sent == .Pending && chat.items[i].text == text {
+            let _ = try std.Vec.remove(mut chat.items, i)
+            break
+        }
+    }
+    if chat.draft.is_empty() {
+        chat.draft = text.clone()
+    } else {
+        chat.draft = "${text}\n${chat.draft}"
+    }
+}
+
+priv fn drop_queued(mut chat: Chat) {
+    if chat.queued.is_empty() { return }
+    let text = std.mem.take(mut chat.queued)
+    give_back(mut chat, text)
+}
+
+priv fn no_turn(mut chat: Chat) {
+    chat.busy = false
+    chat.ending = false
+    chat.stopping = false
+    chat.turn_started = false
+    chat.asks.clear()
+    chat.answering = ""
+    chat.tail = ""
+    chat.checking = false
+    // "Wait for this task": it is over.
+    if chat.error == BUSY_MODEL_TEXT || chat.error == OLD_SETUP_TEXT { chat.error = "" }
+}
+
+// The engine let go of the session.
+priv fn retired(mut chat: Chat, mut out: std.Vec<Cmd>) {
+    chat.live = false
+    no_turn(mut chat)
+    finish_streaming(mut chat)
+    abandon_tools(mut chat.items)
+    unwatch(mut chat, mut out)
+    advance(mut chat, mut out)
+}
+
+// The reply that streams in a chat that is left goes to `tail`, where what comes of it next is kept.
+priv fn set_aside(mut chat: Chat) {
+    let .Some(j) = streaming_text(chat.items) else { return }
+    let item = try { std.Vec.remove(mut chat.items, j)? } catch { std.NotFound { .. } => return }
+    chat.tail = item.text
+}
+
+// Leaving the open session: its stream goes when nothing of it waits.
+priv fn leave(mut s: State) {
+    let .Some(i) = s.open_index() else { return }
+    set_aside(mut s.chats[i])
+    if !engaged(s.chats[i]) && row_state(s, s.open) == .Idle { unwatch(mut s.chats[i], mut s.out) }
+}
+
+// A conversation that can be read again, of a session that is idle and not looked at.
+priv fn releasable(s: State, chat: Chat) -> bool {
+    chat.id != s.open && chat.history == .Ready && chat.feed == .Off && !engaged(chat) && row_state(s, chat.id) == .Idle
+        && !chat.resuming && !chat.patching && !chat.loading_models && !chat.want_models
+}
+
+// Keeps the conversations of the sessions opened last; the draft and settings of the others stay.
+priv fn release_old(mut s: State) {
+    for i in 0u64..s.chats.len() {
+        if !releasable(s, s.chats[i]) { continue }
+        let newer: u64 = 0u64
+        for j in 0u64..s.chats.len() {
+            if s.chats[j].used > s.chats[i].used && releasable(s, s.chats[j]) { newer += 1u64 }
+        }
+        if newer < KEEP_CHATS { continue }
+        s.chats[i].items = []
+        s.chats[i].history = .Nothing
+        s.chats[i].omitted = 0u64
+        s.chats[i].tail = ""
+        s.chats[i].response.clear()
+    }
+}
+
+priv fn open_session(mut s: State, id: str) {
+    if s.open != id { leave(mut s) }
+    // It may have been picked in Cari sesi.
+    s.sidebar.searching = false
+    s.search = SearchState {}
+    s.home.menu = false
+    s.open = id.clone()
+    s.error = ""
+    // Its folder opens and its row comes into sight.
+    if s.row_index(id) is .Some(r) {
+        let cwd = s.sessions[r].cwd.clone()
+        s.sidebar.shut.retain { c => c != cwd }
+    }
+    s.sidebar.show = id.clone()
+    let i = ensure_chat(mut s, id)
+    let state = row_state(s, id)
+    s.chats[i].error = ""
+    load_history(mut s.chats[i], mut s.out)
+    if !s.chats[i].tail.is_empty() {
+        let tail = std.mem.take(mut s.chats[i].tail)
+        add_delta(mut s.chats[i], tail)
+    }
+    if state != .Idle {
+        s.chats[i].live = true
+        if s.chats[i].feed == .Off {
+            s.chats[i].busy = true
+            watch(mut s.chats[i], mut s.out)
+        }
+    }
+    if s.chats[i].live && s.chats[i].settings.is_none() { request(mut s.out, .GetSession { id: id.clone() }) }
+    s.opens += 1u64
+    s.chats[i].used = s.opens
+    release_old(mut s)
+}
+
+priv fn create_session(mut s: State, move prompt: str) {
+    if s.folder.is_empty() {
+        s.error = NO_FOLDER_TEXT.clone()
+        return
+    }
+    s.creating = true
+    s.new_prompt = prompt
+    s.error = ""
+    request(mut s.out, .OpenSession { cwd: s.folder.clone(), resume: "" })
+}
+
+priv fn first_line(text: str) -> str {
+    let trimmed = text.trim()
+    for line in trimmed.lines() {
+        let (title, _) = clip(line, 80u64)
+        return title
+    }
+    ""
+}
+
+priv fn created(mut s: State, id: str, cwd: str) {
+    s.creating = false
+    let prompt = std.mem.take(mut s.new_prompt)
+    let title = first_line(prompt)
+    if s.row_index(id) is .Some(r) {
+        s.sessions[r].title = title.clone()
+    } else {
+        let _ = try std.Vec.insert(mut s.sessions, 0u64, SessionRow { id: id.clone(), cwd: cwd.clone(), title: title.clone() })
+    }
+    let i = ensure_chat(mut s, id)
+    s.chats[i].cwd = cwd.clone()
+    s.chats[i].title = title
+    s.chats[i].live = true
+    s.chats[i].history = .Ready
+    s.chats[i].want_models = s.new_models
+    s.new_models = false
+    s.chats[i].want_effort = std.mem.take(mut s.new_effort)
+    s.chats[i].want_mode = std.mem.take(mut s.new_mode)
+    // The user may have opened another session meanwhile.
+    if s.open.is_empty() {
+        s.open = id.clone()
+        // What was typed goes along; a text that is being sent is handled below.
+        if prompt.is_empty() { s.chats[i].draft = std.mem.take(mut s.draft) }
+    }
+    if !prompt.is_empty() {
+        // What was typed after Enter goes along; the text that is being sent does not.
+        if s.draft.starts_with(prompt) {
+            let rest = s.draft[prompt.len()..s.draft.len()].trim()
+            if s.open == id {
+                s.chats[i].draft = rest.clone()
+                s.draft = ""
+            } else {
+                s.draft = rest.clone()
+            }
+        }
+        s.chats[i].items.push(Item { kind: .User, text: prompt.clone(), sent: .Pending })
+        s.chats[i].queued = prompt
+    }
+    read_or_set(mut s.chats[i], mut s.out)
+    if s.open == id { watch(mut s.chats[i], mut s.out) }
+    advance(mut s.chats[i], mut s.out)
+}
+
+// A session that was just made or started: what the user chose is sent, else its settings are read.
+priv fn read_or_set(mut chat: Chat, mut out: std.Vec<Cmd>) {
+    if chat.want_effort.is_empty() && chat.want_mode.is_empty() && chat.want_model.is_empty() {
+        request(mut out, .GetSession { id: chat.id.clone() })
+        return
+    }
+    chat.patching = true
+    request(mut out, .Patch {
+        id: chat.id.clone(),
+        model: chat.want_model.clone(),
+        provider: chat.want_provider.clone(),
+        effort: chat.want_effort.clone(),
+        mode: chat.want_mode.clone(),
+    })
+}
+
+priv fn resumed(mut s: State, id: str, model: str) {
+    let i = ensure_chat(mut s, id)
+    // A save can bring the session back on another model: the effort was not chosen for that one.
+    let runs = if s.chats[i].want_model.is_empty() { model } else { s.chats[i].want_model.clone() }
+    if !runs.is_empty() && !s.chats[i].effort_for.is_empty() && runs != s.chats[i].effort_for { s.chats[i].want_effort = "" }
+    s.chats[i].resuming = false
+    s.chats[i].live = true
+    // Effort and permission mode come from the config again; the model stays with the session.
+    read_or_set(mut s.chats[i], mut s.out)
+    if s.open == id { watch(mut s.chats[i], mut s.out) }
+    advance(mut s.chats[i], mut s.out)
+}
+
+priv fn open_failed(mut s: State, resume_id: str, move why: str) {
+    if resume_id.is_empty() {
+        s.creating = false
+        s.new_models = false
+        // `new_effort` and `new_mode` stay, like the text: the next session must not run more freely.
+        let prompt = std.mem.take(mut s.new_prompt)
+        if s.draft.is_empty() { s.draft = prompt }
+        s.error = why
+        return
+    }
+    let .Some(i) = s.chat_index(resume_id) else { return }
+    s.chats[i].resuming = false
+    s.chats[i].want_models = false
+    drop_queued(mut s.chats[i])
+    s.chats[i].error = why
+}
+
+priv fn list_sessions(mut s: State, offset: u64) {
+    s.loading_sessions = true
+    request(mut s.out, .GetSessions { offset })
+}
+
+priv fn got_sessions(mut s: State, offset: u64, move rows: std.Vec<SessionRow>, more: bool) {
+    s.loading_sessions = false
+    s.more_sessions = more
+    s.listed = offset + rows.len()
+    let next = std.Vec.new<SessionRow>()
+    if offset == 0u64 {
+        // A session that just began is not stored yet: its line stays.
+        for old in s.sessions {
+            if (old.state != .Idle || old.id == s.open) && !(rows.any { r => r.id == old.id }) { next.push(old.clone()) }
+        }
+    } else {
+        next = s.sessions.clone()
+    }
+    for row in move rows {
+        let line = row
+        // What the server stream said is newer than the list.
+        if s.row_index(line.id) is .Some(r) { line.state = s.sessions[r].state }
+        if !(next.any { n => n.id == line.id }) { next.push(move line) }
+    }
+    s.sessions = next
+    if s.folder.is_empty() && !s.sessions.is_empty() {
+        s.folder = s.sessions[0u64].cwd.clone()
+        home_check_folder(mut s)
+    }
+    for r in 0u64..s.sessions.len() {
+        if s.sessions[r].state != .Idle { follow(mut s, r) }
+    }
+    // Cari sesi looks through all of them, not only what the sidebar has.
+    if s.sidebar.searching && more && s.listed > offset { list_sessions(mut s, s.listed) }
+}
+
+// Cari sesi opened or closed: it starts empty.
+priv fn search_toggled(mut s: State) {
+    s.search = SearchState {}
+    if !s.sidebar.searching { return }
+    s.home.menu = false
+    if s.more_sessions && !s.loading_sessions && s.link == .Up { list_sessions(mut s, s.listed) }
+}
+
+// A session that works or waits is followed, open or not: its questions and end are only there.
+priv fn follow(mut s: State, r: u64) {
+    let id = s.sessions[r].id.clone()
+    let i = ensure_chat(mut s, id)
+    if s.chats[i].cwd.is_empty() { s.chats[i].cwd = s.sessions[r].cwd.clone() }
+    s.chats[i].live = true
+    if s.chats[i].feed == .Off {
+        s.chats[i].busy = true
+        watch(mut s.chats[i], mut s.out)
+    }
+}
+
+// ---------- answers ----------
+
+priv fn open_setup(mut s: State) {
+    s.setup = Setup { shown: true }
+    request(mut s.out, .SetupProviders)
+}
+
+priv fn drop_ask(mut chat: Chat, id: str) {
+    chat.asks.retain { a => a.id != id }
+    if chat.answering == id { chat.answering = "" }
+}
+
+priv fn setup_failed(mut setup: Setup, status: u16, error: str, code: str) {
+    setup.code = if code.is_empty() { "failed" } else { code.clone() }
+    setup.error = say(status, error)
+}
+
+// Whether the screen still shows the provider, address, key and model the config has.
+priv fn setup_is_in_use(s: State) -> bool {
+    if !s.setup.key.is_empty() || s.setup.replacing_key { return false }
+    for row in s.setup.providers {
+        if row.id == s.setup.provider { return row.current && row.base_url == s.setup.base_url && s.setup.model == s.server.model }
+    }
+    false
+}
+
+priv fn got_state(mut s: State, move reply: Reply) {
+    match move reply {
+        .State { server } => {
+            s.server = server
+            if s.server.configured {
+                list_sessions(mut s, 0u64)
+            } else if s.server.setup_allowed && !s.setup.shown {
+                open_setup(mut s)
+            }
+        }
+        .Failed { status, error, .. } => app_failed(mut s, say(status, error))
+        _ => {}
+    }
+}
+
+// A failure that is no session's own shows where the user is: under the open conversation, else on
+// the new-session screen.
+priv fn app_failed(mut s: State, move why: str) {
+    if s.open_index() is .Some(i) { s.chats[i].error = why } else { s.error = why }
+}
+
+priv fn got_session_reply(mut s: State, id: str, move call: Call, move reply: Reply) {
+    let .Some(i) = s.chat_index(id) else { return }
+    match move call {
+        .GetSession { .. } => match move reply {
+            .Session { view, cwd, state } => {
+                s.chats[i].settings = .Some(view)
+                if s.chats[i].cwd.is_empty() { s.chats[i].cwd = cwd }
+                if s.chats[i].checking {
+                    believe(mut s, i, state)
+                } else if state != .Idle && s.chats[i].feed != .On {
+                    s.chats[i].busy = true
+                }
+            }
+            .Failed { status, .. } => {
+                s.chats[i].checking = false
+                if status == 404u16 { s.chats[i].live = false }
+            }
+            _ => {}
+        }
+        .Patch { model, provider, effort, mode, .. } => {
+            s.chats[i].patching = false
+            match move reply {
+                .Session { view, .. } => {
+                    if !effort.is_empty() { s.chats[i].effort_for = view.model.clone() }
+                    s.chats[i].settings = .Some(view)
+                    // The engine keeps a model with the session.
+                    if !model.is_empty() {
+                        s.chats[i].want_model = ""
+                        s.chats[i].want_provider = ""
+                    }
+                }
+                .Failed { status, error, .. } => {
+                    if status == 404u16 {
+                        // The engine dropped the session: the choice waits for its next start.
+                        s.chats[i].live = false
+                        if !model.is_empty() {
+                            s.chats[i].want_model = model.clone()
+                            s.chats[i].want_provider = provider.clone()
+                        }
+                    } else {
+                        // Not sent with other settings than the chosen ones.
+                        drop_queued(mut s.chats[i])
+                        if !model.is_empty() {
+                            s.chats[i].want_model = ""
+                            s.chats[i].want_provider = ""
+                        }
+                        if !effort.is_empty() { s.chats[i].want_effort = "" }
+                        if !mode.is_empty() { s.chats[i].want_mode = "" }
+                    }
+                    s.chats[i].error = if status == 409u16 { BUSY_MODEL_TEXT.clone() } else { say(status, error) }
+                }
+                _ => {}
+            }
+            advance(mut s.chats[i], mut s.out)
+        }
+        .GetModels { .. } => {
+            s.chats[i].loading_models = false
+            match move reply {
+                .Models { models } => s.chats[i].models = models
+                .Failed { status, error, .. } => s.chats[i].error = say(status, error)
+                _ => {}
+            }
+        }
+        .GetHistory { .. } => match move reply {
+            .History { items, omitted, cwd, title } => {
+                if s.chats[i].cwd.is_empty() { s.chats[i].cwd = cwd }
+                if s.chats[i].title.is_empty() { s.chats[i].title = title.clone() }
+                if s.row_index(id) is .Some(r) {
+                    if s.sessions[r].title.is_empty() { s.sessions[r].title = title }
+                }
+                s.chats[i].omitted = omitted
+                merge_history(mut s.chats[i], move items)
+            }
+            .Failed { status, error, .. } => {
+                // A session without a log yet has an empty history.
+                if status == 404u16 {
+                    s.chats[i].history = .Ready
+                } else {
+                    s.chats[i].history = .Failed
+                    s.chats[i].error = say(status, error)
+                }
+            }
+            _ => {}
+        }
+        .Prompt { text, .. } => {
+            s.chats[i].posting = false
+            let stopped = s.chats[i].cancel_posted
+            s.chats[i].cancel_posted = false
+            if s.chats[i].checking { request(mut s.out, .GetSession { id: id.clone() }) }
+            match move reply {
+                // The first Stop may have reached the engine before the turn began.
+                .Started { steer } => {
+                    // Not while a history is being read: that one may be from before the prompt.
+                    if !steer && s.chats[i].history == .Ready {
+                        if pending_line(s.chats[i].items, text) is .Some(j) { s.chats[i].items[j].accepted = true }
+                    }
+                    // The engine can make a session anew (its settings changed) after its stream closed:
+                    // what happens meanwhile is then only in the history.
+                    if s.chats[i].feed == .Off && s.link == .Up {
+                        s.chats[i].live = true
+                        s.chats[i].busy = true
+                        s.chats[i].stale = true
+                        watch(mut s.chats[i], mut s.out)
+                    }
+                    if stopped {
+                        s.chats[i].stopping = s.chats[i].busy
+                        request(mut s.out, .Cancel { id: id.clone() })
+                    }
+                    touch_row(mut s, id)
+                }
+                .Handled { output } => {
+                    if pending_line(s.chats[i].items, text) is .Some(j) { s.chats[i].items[j].sent = .Local }
+                    if !s.chats[i].steering { no_run(mut s.chats[i]) }
+                    if !output.is_empty() { add_notice(mut s.chats[i], output) }
+                }
+                .Failed { status, error, code } => {
+                    if !s.chats[i].steering { no_run(mut s.chats[i]) }
+                    if status == 404u16 { s.chats[i].live = false }
+                    give_back(mut s.chats[i], text)
+                    s.chats[i].error = if code == "config_changed" {
+                        OLD_SETUP_TEXT.clone()
+                    } else if status == 409u16 {
+                        "Sesi sedang menjalankan perintah lain. Coba lagi setelah selesai."
+                    } else {
+                        say(status, error)
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Cancel { .. } => {
+            if reply is .Failed { status, error, .. } {
+                s.chats[i].stopping = false
+                s.chats[i].error = say(status, error)
+            }
+        }
+        .Permit { ask, .. } => answered(mut s.chats[i], ask, move reply)
+        .Answer { ask, .. } => answered(mut s.chats[i], ask, move reply)
+        _ => {}
+    }
+}
+
+// The prompt that was posted did not begin a turn.
+priv fn no_run(mut chat: Chat) {
+    chat.busy = false
+    chat.stopping = false
+}
+
+priv fn answered(mut chat: Chat, ask: str, move reply: Reply) {
+    match move reply {
+        .Failed { status, error, .. } => {
+            // Gone already: answered elsewhere, or the turn ended.
+            if status == 404u16 {
+                drop_ask(mut chat, ask)
+            } else {
+                chat.answering = ""
+                chat.error = say(status, error)
+            }
+        }
+        _ => drop_ask(mut chat, ask)
+    }
+}
+
+priv fn replied(mut s: State, move call: Call, move reply: Reply) {
+    match move call {
+        .GetState => got_state(mut s, move reply)
+        .GetSessions { offset } => match move reply {
+            .Sessions { rows, more } => got_sessions(mut s, offset, move rows, more)
+            .Failed { status, error, .. } => {
+                s.loading_sessions = false
+                app_failed(mut s, say(status, error))
+            }
+            _ => {}
+        }
+        .OpenSession { cwd, resume: resume_id } => match move reply {
+            .Opened { id, model } => if resume_id.is_empty() {
+                created(mut s, id, cwd)
+            } else {
+                resumed(mut s, resume_id, model)
+            }
+            .Failed { status, error, code } => open_failed(mut s, resume_id, folder_error(status, error, code) ?? say(status, error))
+            _ => {}
+        }
+        .SetupProviders => match move reply {
+            .Providers { providers } => {
+                let fresh = s.setup.provider.is_empty()
+                if fresh {
+                    for row in providers {
+                        if row.current || s.setup.provider.is_empty() {
+                            s.setup.provider = row.id.clone()
+                            s.setup.base_url = row.base_url.clone()
+                        }
+                        if row.current { break }
+                    }
+                }
+                s.setup.providers = providers
+                if fresh { setup_prepare(mut s) }
+            }
+            .Failed { status, error, code } => setup_failed(mut s.setup, status, error, code)
+            _ => {}
+        }
+        .SetupModels { preset, key, base_url } => {
+            // For what was typed before: not of interest any more.
+            if preset != s.setup.provider || key != s.setup.key || base_url != s.setup.base_url { return }
+            s.setup.listing = false
+            match move reply {
+                .ModelIds { models } => {
+                    let empty = models.is_empty()
+                    // The model in use stays chosen even when the provider's list leaves it out.
+                    if !empty && !models.contains(s.setup.model) && !setup_is_in_use(s) { s.setup.model = "" }
+                    s.setup.typed = empty && preset == "custom"
+                    if empty && !s.setup.typed { s.setup.model = "" }
+                    s.setup.models = models
+                    s.setup.code = if empty { "empty" } else { "" }
+                    s.setup.error = ""
+                    if empty && s.pick.open == .Setup { pick_close(mut s) }
+                }
+                .Failed { status, error, code } => {
+                    // A server of the user's own need not have a list at all.
+                    if preset == "custom" && (code == "unsupported" || code == "invalid_response" || code == "http") {
+                        s.setup.typed = true
+                    }
+                    // What was chosen before is not offered with a refused key.
+                    if !s.setup.typed { s.setup.model = "" }
+                    setup_failed(mut s.setup, status, error, code)
+                    // Nothing to choose from: the screen says why.
+                    if s.pick.open == .Setup { pick_close(mut s) }
+                }
+                _ => {}
+            }
+        }
+        .SetupSave { .. } => {
+            s.setup.saving = false
+            match move reply {
+                .Done => {
+                    s.setup = Setup {}
+                    pick_close(mut s)
+                    request(mut s.out, .GetState)
+                }
+                // Saved, and there is something to read first: the screen stays for it.
+                .Saved { notices } => {
+                    s.setup = Setup { shown: true, notices }
+                    pick_close(mut s)
+                    request(mut s.out, .GetState)
+                }
+                .Failed { status, error, code } => setup_failed(mut s.setup, status, error, code)
+                _ => {}
+            }
+        }
+        .GetSession { id } => got_session_reply(mut s, id.clone(), .GetSession { id }, move reply)
+        .Patch { id, model, provider, effort, mode } =>
+            got_session_reply(mut s, id.clone(), .Patch { id, model, provider, effort, mode }, move reply)
+        .GetModels { id } => got_session_reply(mut s, id.clone(), .GetModels { id }, move reply)
+        .GetHistory { id } => got_session_reply(mut s, id.clone(), .GetHistory { id }, move reply)
+        .Prompt { id, text } => got_session_reply(mut s, id.clone(), .Prompt { id, text }, move reply)
+        .Cancel { id } => got_session_reply(mut s, id.clone(), .Cancel { id }, move reply)
+        .Permit { id, ask, option, feedback } =>
+            got_session_reply(mut s, id.clone(), .Permit { id, ask, option, feedback }, move reply)
+        .Answer { id, ask, option, text, cancelled } =>
+            got_session_reply(mut s, id.clone(), .Answer { id, ask, option, text, cancelled }, move reply)
+    }
+}
+
+// ---------- events ----------
+
+priv fn stream_opened(mut s: State, session: str) {
+    if session.is_empty() {
+        // What was removed while away is not replayed; the snapshot that follows says who is busy.
+        for row in mut s.sessions { row.state = .Idle }
+        return
+    }
+    let .Some(i) = s.chat_index(session) else { return }
+    if s.chats[i].feed == .Off { return }
+    s.chats[i].feed = .On
+    s.chats[i].lost = 0u64
+    if s.chats[i].stale {
+        s.chats[i].stale = false
+        s.chats[i].busy = row_state(s, session) != .Idle
+        // The history that is loading was asked before the stream was lost.
+        s.chats[i].history = .Ready
+        load_history(mut s.chats[i], mut s.out)
+        // The row may be as old as the lost stream, and no `turn_result` will correct it.
+        s.chats[i].checking = true
+        request(mut s.out, .GetSession { id: session.clone() })
+    }
+    advance(mut s.chats[i], mut s.out)
+}
+
+priv fn stream_ended(mut s: State, session: str, status: u16) {
+    if session.is_empty() {
+        if s.link == .Up { s.out.push(.Watch { session: "", delay_ms: 1000u64 }) }
+        return
+    }
+    let .Some(i) = s.chat_index(session) else { return }
+    if s.chats[i].feed == .Off { return }
+    let wanted = s.open == session || engaged(s.chats[i]) || row_state(s, session) != .Idle
+    s.chats[i].feed = .Off
+    s.chats[i].lost += 1u64
+    // `turn_result` is not replayed: as far as this stream goes, the turn is over.
+    no_turn(mut s.chats[i])
+    if status == 404u16 {
+        s.chats[i].live = false
+        set_row(mut s, session, .Idle)
+        if s.chats[i].lost > RESUME_TRIES { drop_queued(mut s.chats[i]) }
+        advance(mut s.chats[i], mut s.out)
+        return
+    }
+    s.chats[i].stale = true
+    if !wanted || s.link != .Up { return }
+    s.chats[i].feed = .Connecting
+    let delay_ms = std.num.min(500u64 * s.chats[i].lost, 5000u64)
+    s.out.push(.Watch { session: session.clone(), delay_ms })
+}
+
+// What the engine says runs now, asked after a lost stream.
+priv fn believe(mut s: State, i: u64, state: SessionState) {
+    // A prompt on its way may begin a turn after this was read: asked again once it is answered.
+    if s.chats[i].posting { return }
+    s.chats[i].checking = false
+    let id = s.chats[i].id.clone()
+    set_row(mut s, id, state)
+    if state != .Idle {
+        s.chats[i].busy = true
+        return
+    }
+    no_turn(mut s.chats[i])
+    finish_streaming(mut s.chats[i])
+    abandon_tools(mut s.chats[i].items)
+    advance(mut s.chats[i], mut s.out)
+    if s.open != id && !engaged(s.chats[i]) { unwatch(mut s.chats[i], mut s.out) }
+}
+
+priv fn turn_over(mut s: State, i: u64, stop: str, explanation: str) {
+    no_turn(mut s.chats[i])
+    s.chats[i].tail = ""
+    finish_streaming(mut s.chats[i])
+    if stop != "end_turn" {
+        abandon_tools(mut s.chats[i].items)
+        let text = if explanation.is_empty() { STOPPED_TEXT.clone() } else { explanation.clone() }
+        s.chats[i].items.push(Item { kind: .Failed, text, stop: stop.clone() })
+    }
+    set_row(mut s, s.chats[i].id, .Idle)
+    advance(mut s.chats[i], mut s.out)
+    if s.open != s.chats[i].id && !engaged(s.chats[i]) { unwatch(mut s.chats[i], mut s.out) }
+}
+
+priv fn server_event(mut s: State, move event: Event) {
+    match move event {
+        .Session { id, cwd, state } => {
+            if s.row_index(id) is .Some(r) {
+                s.sessions[r].state = state
+            } else {
+                let _ = try std.Vec.insert(mut s.sessions, 0u64, SessionRow { id: id.clone(), cwd, state })
+            }
+            let .Some(r) = s.row_index(id) else { return }
+            if state != .Idle {
+                follow(mut s, r)
+            } else if s.chat_index(id) is .Some(i) {
+                s.chats[i].live = true
+                if s.chats[i].feed != .On { s.chats[i].busy = false }
+                // While its turn is open here, `turn_result` is still to come.
+                if s.open != id && !engaged(s.chats[i]) { unwatch(mut s.chats[i], mut s.out) }
+            }
+        }
+        .Removed { id } => {
+            set_row(mut s, id, .Idle)
+            if s.chat_index(id) is .Some(i) { retired(mut s.chats[i], mut s.out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn session_event(mut s: State, session: str, move event: Event) {
+    let .Some(i) = s.chat_index(session) else { return }
+    // Of a session that is not open only what its line, its questions and its end need is kept.
+    let shown = s.open == session
+    match move event {
+        .AgentStart => {
+            s.chats[i].busy = true
+            s.chats[i].ending = false
+            if !s.chats[i].cancel_posted { s.chats[i].stopping = false }
+            s.chats[i].turn_started = true
+            s.chats[i].checking = false
+        }
+        .AgentEnd => s.chats[i].ending = true
+        .Delta { text } => {
+            if shown {
+                add_delta(mut s.chats[i], text)
+            } else if s.chats[i].tail.len() < CLIP_MESSAGE {
+                s.chats[i].tail.push(text)
+            }
+        }
+        .Answered { items } => {
+            s.chats[i].tail = ""
+            if shown { add_answer(mut s.chats[i], move items) }
+        }
+        .UserMessage { text } => {
+            // A command comes back as other words: the first message of a turn is the line that was sent.
+            let ours = pending_line(s.chats[i].items, text).is_some()
+                || (s.chats[i].turn_started && posted_line(s.chats[i]).is_some())
+            if shown || ours { add_user(mut s.chats[i], text) } else { s.chats[i].turn_started = false }
+        }
+        .ToolStart { tool } => { if shown { add_tool(mut s.chats[i], move tool) } }
+        .ToolEnd { id, name, output, failed, start_line } => {
+            if shown {
+                end_tool(mut s.chats[i], id, name, output, failed, start_line)
+            } else if running_tool(s.chats[i].items, id) is .Some(j) {
+                // A line that was seen here still gets its answer.
+                tool_finish(mut s.chats[i].items[j].tool, output, failed, start_line)
+            }
+        }
+        .Compacted => { if shown { arrive(mut s.chats[i], Item { kind: .Notice, text: COMPACTED_TEXT.clone() }) } }
+        .Notice { text } => add_notice(mut s.chats[i], text)
+        .Asked { ask } => {
+            if !(s.chats[i].asks.any { a => a.id == ask.id }) { s.chats[i].asks.push(move ask) }
+            s.chats[i].checking = false
+            set_row(mut s, session, .Waiting)
+        }
+        .Resolved { id } => {
+            drop_ask(mut s.chats[i], id)
+            if s.chats[i].asks.is_empty() && row_state(s, session) == .Waiting { set_row(mut s, session, .Working) }
+        }
+        .Closed => {
+            set_row(mut s, session, .Idle)
+            retired(mut s.chats[i], mut s.out)
+        }
+        .TurnResult { stop, explanation } => turn_over(mut s, i, stop, explanation)
+        .Session { .. } | .Removed { .. } => {}
+    }
+}
+
+// ---------- the engine ----------
+
+priv fn engine_up(mut s: State) {
+    s.link = .Up
+    s.link_error = ""
+    request(mut s.out, .GetState)
+    s.out.push(.Watch { session: "", delay_ms: 0u64 })
+    if s.open_index() is .Some(i) { load_history(mut s.chats[i], mut s.out) }
+}
+
+priv fn engine_down(mut s: State, move why: str) {
+    note_death(mut s)
+    s.link = .Down
+    s.link_error = why
+    s.loading_sessions = false
+    s.setup.listing = false
+    s.setup.saving = false
+    if s.creating {
+        s.creating = false
+        s.new_models = false
+        let prompt = std.mem.take(mut s.new_prompt)
+        if s.draft.is_empty() { s.draft = prompt }
+    }
+    for row in mut s.sessions { row.state = .Idle }
+    for chat in mut s.chats {
+        chat.feed = .Off
+        chat.live = false
+        chat.resuming = false
+        chat.posting = false
+        chat.cancel_posted = false
+        chat.patching = false
+        chat.want_models = false
+        chat.loading_models = false
+        chat.stale = false
+        if chat.history == .Loading { chat.history = .Nothing }
+        keep_cut_reply(mut chat)
+        no_turn(mut chat)
+        finish_streaming(mut chat)
+        abandon_tools(mut chat.items)
+        drop_queued(mut chat)
+    }
+}
+
+// The reply on screen that was still being written is in no history: marked, so that reading the
+// history again does not take it away. (One of a chat that was left, in `tail`, was not on screen.)
+priv fn keep_cut_reply(mut chat: Chat) {
+    let .Some(j) = streaming_text(chat.items) else { return }
+    chat.items[j].cut = true
+}
+
+// ---------- the user ----------
+
+priv fn send(mut s: State) {
+    if s.link != .Up { return }
+    let .Some(i) = s.open_index() else {
+        if s.draft.trim().is_empty() { return }
+        if !s.creating {
+            create_session(mut s, s.draft.clone())
+        } else if s.new_prompt.is_empty() {
+            // The picker is making the session: the text goes to it.
+            s.new_prompt = s.draft.clone()
+        }
+        return
+    }
+    // One prompt at a time waits, and a question takes the composer.
+    if !s.chats[i].queued.is_empty() || s.chats[i].posting || !s.chats[i].asks.is_empty() { return }
+    if s.chats[i].draft.trim().is_empty() { return }
+    let text = std.mem.take(mut s.chats[i].draft)
+    s.chats[i].error = ""
+    s.chats[i].items.push(Item { kind: .User, text: text.clone(), sent: .Pending })
+    if s.row_index(s.open) is .Some(r) {
+        if s.sessions[r].title.is_empty() { s.sessions[r].title = first_line(text) }
+    }
+    s.chats[i].queued = text
+    s.chats[i].lost = 0u64
+    advance(mut s.chats[i], mut s.out)
+}
+
+priv fn stop(mut s: State) {
+    let .Some(i) = s.open_index() else { return }
+    drop_queued(mut s.chats[i])
+    if s.chats[i].posting { s.chats[i].cancel_posted = true }
+    if s.chats[i].busy || s.chats[i].posting {
+        s.chats[i].stopping = true
+        request(mut s.out, .Cancel { id: s.chats[i].id.clone() })
+    }
+}
+
+priv fn answer_ask(mut s: State, ask: str, option: str, text: str, cancel: bool) {
+    let .Some(i) = s.open_index() else { return }
+    // Only the question on screen, and once: a second Enter must not answer the next one.
+    if s.chats[i].asks.is_empty() || s.chats[i].asks[0u64].id != ask || s.chats[i].answering == ask { return }
+    s.chats[i].answering = ask.clone()
+    s.chats[i].error = ""
+    let id = s.chats[i].id.clone()
+    if s.chats[i].asks[0u64].kind == .Permission {
+        request(mut s.out, .Permit { id, ask: ask.clone(), option: option.clone(), feedback: text.clone() })
+    } else {
+        request(mut s.out, .Answer { id, ask: ask.clone(), option: option.clone(), text: text.clone(), cancelled: cancel })
+    }
+}
+
+priv fn pick_model(mut s: State, provider: str, model: str) {
+    // As `send`: an engine that is not up gets nothing.
+    if s.link != .Up { return }
+    let .Some(i) = s.open_index() else { return }
+    if s.chats[i].busy {
+        s.chats[i].error = BUSY_MODEL_TEXT.clone()
+        return
+    }
+    s.chats[i].error = ""
+    // A model change resets the effort.
+    s.chats[i].want_effort = ""
+    if !s.chats[i].live {
+        s.chats[i].want_model = model.clone()
+        s.chats[i].want_provider = provider.clone()
+        resume(mut s.chats[i], mut s.out)
+        return
+    }
+    s.chats[i].want_model = ""
+    s.chats[i].want_provider = ""
+    s.chats[i].patching = true
+    request(mut s.out, .Patch {
+        id: s.chats[i].id.clone(),
+        model: model.clone(),
+        provider: provider.clone(),
+        effort: "",
+        mode: "",
+    })
+}
+
+// Effort or permission mode: remembered, and sent now or after the resume.
+priv fn choose(mut s: State, effort: str, mode: str) {
+    let .Some(i) = s.open_index() else {
+        // The new-session screen: kept for the session that will be made, so the folder can still change.
+        if !effort.is_empty() { s.new_effort = effort.clone() }
+        if !mode.is_empty() { s.new_mode = mode.clone() }
+        return
+    }
+    if s.link != .Up { return }
+    if !effort.is_empty() {
+        s.chats[i].want_effort = effort.clone()
+        let shown = if s.chats[i].settings is .Some(set) { set.model.clone() } else { "" }
+        s.chats[i].effort_for = if s.chats[i].want_model.is_empty() { shown } else { s.chats[i].want_model.clone() }
+    }
+    if !mode.is_empty() { s.chats[i].want_mode = mode.clone() }
+    s.chats[i].error = ""
+    if !s.chats[i].live {
+        resume(mut s.chats[i], mut s.out)
+        return
+    }
+    s.chats[i].patching = true
+    request(mut s.out, .Patch {
+        id: s.chats[i].id.clone(),
+        model: "",
+        provider: "",
+        effort: effort.clone(),
+        mode: mode.clone(),
+    })
+}
+
+priv fn load_models(mut s: State) {
+    if s.link != .Up { return }
+    let .Some(i) = s.open_index() else {
+        if !s.creating { create_session(mut s, "") }
+        if s.creating { s.new_models = true }
+        return
+    }
+    s.chats[i].want_models = true
+    s.chats[i].lost = 0u64
+    advance(mut s.chats[i], mut s.out)
+}
+
+priv fn pick_provider(mut setup: Setup, id: str) {
+    setup.provider = id.clone()
+    setup.key = ""
+    setup.base_url = ""
+    setup.replacing_key = false
+    for row in setup.providers {
+        if row.id == id { setup.base_url = row.base_url.clone() }
+    }
+    reset_listing(mut setup)
+}
+
+// What was listed belongs to what was typed then.
+priv fn reset_listing(mut setup: Setup) {
+    setup.models.clear()
+    setup.model = ""
+    setup.typed = false
+    setup.listing = false
+    setup.code = ""
+    setup.error = ""
+}
+
+/// `update` without the window's commands, which only `Quit` needs.
+pub fn apply(mut s: State, move msg: Msg) {
+    // Going somewhere else shuts an open list.
+    if msg is .NewSession || msg is .OpenSession { .. } || msg is .OpenSetup || msg is .CloseSetup || msg is .EngineDown { .. } || msg is .Quit || msg is .Sidebar { act: .Search } {
+        pick_close(mut s)
+    }
+    // What is being saved stays as it was sent: a refusal is about that.
+    if s.setup.saving && (msg is .SetupProvider { .. } || msg is .SetupKey { .. } || msg is .SetupBaseUrl { .. } || msg is .SetupModel { .. } || msg is .SetupReplaceKey { .. } || msg is .SetupList) {
+        return
+    }
+    // The notes of a save stay until they are read.
+    if !s.setup.notices.is_empty() && (msg is .OpenSetup || msg is .CloseSetup) { return }
+    match move msg {
+        // With nothing running `update` quits at once.
+        .Quit => s.quit_asked = !quit_tasks(s).is_empty()
+        .CancelQuit => s.quit_asked = false
+        .ConfirmQuit => {}
+        .Wake => {}
+        .FocusOn { .. } => {}
+        .DismissNotices => {
+            s.setup = Setup {}
+            // Asked again when the save did not leave a usable config: that brings the setup back.
+            if !s.server.configured { request(mut s.out, .GetState) }
+        }
+        .EngineUp => engine_up(mut s)
+        .EngineDown { why } => engine_down(mut s, why)
+        .Replied { call, reply } => replied(mut s, move call, move reply)
+        .StreamOpened { session } => stream_opened(mut s, session)
+        .Streamed { session, event } => {
+            if session.is_empty() {
+                server_event(mut s, move event)
+            } else {
+                session_event(mut s, session, move event)
+            }
+        }
+        .StreamEnded { session, status } => stream_ended(mut s, session, status)
+        .OpenSession { id } => open_session(mut s, id)
+        .NewSession => {
+            leave(mut s)
+            s.open = ""
+            s.error = ""
+            s.home.menu = false
+            home_check_folder(mut s)
+        }
+        .SetFolder { path } => {
+            s.folder = path
+            s.error = ""
+            s.home.menu = false
+            home_check_folder(mut s)
+        }
+        .PickFolder => home_pick_folder(mut s)
+        .FolderPicked { path } => {
+            if !path.is_empty() {
+                leave(mut s)
+                s.open = ""
+                s.folder = path
+                s.error = ""
+            }
+        }
+        .FolderMissing { path } => { if s.folder == path { s.error = FOLDER_GONE_TEXT.clone() } }
+        .Home { act } => home_apply(mut s, move act)
+        .Search { act } => search_apply(mut s.search, move act)
+        .CopyLog => s.jobs.push(.Copy { text: s.link_error.clone() })
+        .ScrollLog { by, max } => s.log_up = std.f32.max(std.f32.min(std.f32.min(s.log_up, max) - by, max), 0.0)
+        .SetDraft { text } => {
+            if s.open_index() is .Some(i) { s.chats[i].draft = text } else { s.draft = text }
+        }
+        .Send => send(mut s)
+        .Stop => stop(mut s)
+        .Answer { ask, option, text, cancel } => answer_ask(mut s, ask, option, text, cancel)
+        .PickModel { provider, model } => pick_model(mut s, provider, model)
+        .SetEffort { effort } => choose(mut s, effort, "")
+        .SetPermissionMode { mode } => choose(mut s, "", mode)
+        .LoadModels => load_models(mut s)
+        .MoreSessions => { if s.more_sessions && !s.loading_sessions { list_sessions(mut s, s.listed) } }
+        .RestartEngine => {
+            s.link = .Starting
+            s.link_error = ""
+            s.out.push(.Restart)
+        }
+        // Without the engine there are no providers to list.
+        .OpenSetup => {
+            if s.link != .Up { return }
+            s.home.menu = false
+            open_setup(mut s)
+        }
+        // Without a config there is nothing to go back to.
+        .CloseSetup => { if s.server.configured { s.setup = Setup {} } }
+        .SetupProvider { id } => {
+            pick_provider(mut s.setup, id)
+            setup_prepare(mut s)
+        }
+        .SetupKey { key } => {
+            s.setup.key = key
+            // A typed model name is not of the key.
+            let named = if s.setup.typed { s.setup.model.clone() } else { "" }
+            let typed = s.setup.typed
+            reset_listing(mut s.setup)
+            s.setup.typed = typed
+            s.setup.model = named
+        }
+        .SetupBaseUrl { url } => {
+            s.setup.base_url = url
+            reset_listing(mut s.setup)
+        }
+        .SetupList => {
+            if s.link != .Up || s.setup.listing || s.setup.provider.is_empty() { return }
+            s.setup.listing = true
+            s.setup.code = ""
+            s.setup.error = ""
+            request(mut s.out, .SetupModels {
+                preset: s.setup.provider.clone(),
+                key: s.setup.key.clone(),
+                base_url: s.setup.base_url.clone(),
+            })
+        }
+        .SetupModel { model } => s.setup.model = model
+        .Conv { act } => conv_apply(mut s, move act)
+        .SetupReplaceKey { .. } => setup_replace_key(mut s.setup)
+        .Pick { act } => pick_apply(mut s, move act)
+        .Sidebar { act } => {
+            let searching = s.sidebar.searching
+            sidebar_apply(mut s.sidebar, move act)
+            if s.sidebar.searching != searching { search_toggled(mut s) }
+        }
+        .SetupSave => {
+            if s.link != .Up || !setup_can_save(s.setup) { return }
+            s.setup.saving = true
+            request(mut s.out, .SetupSave {
+                preset: s.setup.provider.clone(),
+                model: s.setup.model.clone(),
+                key: s.setup.key.clone(),
+                base_url: s.setup.base_url.clone(),
+            })
+        }
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    // With tasks running or waiting, the app asks first.
+    if msg is .Quit {
+        if quit_tasks(s).is_empty() { cmds.quit() } else { cmds.focus(quit_cancel_id()) }
+    }
+    if msg is .ConfirmQuit { cmds.quit() }
+    if msg is .Sidebar { act: .Search } { cmds.focus(search_field_id()) }
+    if msg is .SetupReplaceKey { focus } { cmds.focus(focus) }
+    if msg is .FocusOn { id } { cmds.focus(id) }
+    if pick_focus(msg) is .Some(id) { cmds.focus(id) }
+    if msg is .Conv { act: .AskFocus } { cmds.focus(ask_focus_id(s)) }
+    if msg is .Conv { act: .BoxKeys } { cmds.focus(box_stop_id(s)) }
+    if msg is .Conv { act: .AskLink { url } } { cmds.focus(conv_link_focus(url)) }
+    apply(mut s, move msg)
+}

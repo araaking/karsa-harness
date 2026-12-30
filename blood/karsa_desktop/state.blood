@@ -1,0 +1,363 @@
+// What the screens draw. `update` (update.blood) is the only writer; a view reads it and sends a `Msg`.
+namespace karsa_desktop
+
+/// Tool output, and each string of a live tool call, is cut at this many characters, as history does.
+pub const CLIP_CHARS: u64 = 8000
+/// A message is cut only when it is enormous, as history does.
+pub const CLIP_MESSAGE: u64 = 200000
+/// The most of a question's detail kept: it is what is read before a change is allowed.
+pub const CLIP_DETAIL: u64 = 4000000
+
+/// The engine process: starting, answering, or gone (`State.link_error` says why).
+@derive(Copy, Eq)
+pub enum Link { Starting, Up, Down }
+
+/// What `GET /api/state` says. `known` is false until it has answered.
+pub struct Server {
+    pub known: bool = false
+    pub configured: bool = false
+    /// Why a config that is there cannot be used.
+    pub problem: str = ""
+    /// The setup routes are served.
+    pub setup_allowed: bool = false
+    pub version: str = ""
+    // What a new session starts with.
+    pub model: str = ""
+    pub provider: str = ""
+    pub effort: str = ""
+    pub permission_mode: str = ""
+    /// Work modes (not permission modes).
+    pub modes: std.Vec<str> = []
+}
+
+/// One line of the sidebar, in the order the engine lists them: newest first.
+pub struct SessionRow {
+    pub id: str
+    pub cwd: str = ""
+    pub title: str = ""
+    /// ISO 8601; "" for a session that began just now.
+    pub updated_at: str = ""
+    pub state: SessionState = .Idle
+}
+
+@derive(Copy, Eq)
+pub enum ToolState { Running, Done, Failed }
+
+/// `File` names the file of the lines below it; `Gap` separates two changes of one file.
+@derive(Copy, Eq)
+pub enum DiffKind { Context, Added, Removed, File, Gap }
+
+pub struct DiffLine {
+    pub kind: DiffKind
+    pub text: str = ""
+    /// The line in the file (in the old one for `Removed`). 0 = unknown: show no number.
+    pub number: u64 = 0
+}
+
+/// One use of a tool: one line of the conversation, with the change under it for a file tool.
+pub struct ToolUse {
+    pub id: str = ""
+    /// The engine's name of the tool.
+    pub name: str = ""
+    /// "Baca", "Tulis", "Ubah", "Jalankan", "Cari", "Lihat", "Web"; any other tool keeps its name.
+    pub action: str = ""
+    /// The path (relative to the session's folder), command, pattern or address.
+    pub target: str = ""
+    /// "42 baris", "3 hasil", "2 baris ditambah", "gagal", "ditolak"; "" while it runs.
+    pub result: str = ""
+    /// What the tool answered.
+    pub output: str = ""
+    pub diff: std.Vec<DiffLine> = []
+    pub state: ToolState = .Running
+    /// `output` or an argument was too long and is cut.
+    pub clipped: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum ItemKind { User, Text, Tool, Notice, Failed }
+
+/// A user message the engine has not reported yet, one it has, or one it never will (a command it
+/// answered itself).
+@derive(Copy, Eq)
+pub enum Sent { Pending, Confirmed, Local }
+
+/// One thing in a conversation, oldest first. Which fields count depends on `kind`.
+pub struct Item {
+    pub kind: ItemKind
+    /// `User`: the prompt. `Text`: the reply's markdown. `Notice` and `Failed`: what to show.
+    pub text: str = ""
+    /// `Text` that still grows.
+    pub streaming: bool = false
+    /// `Text` the engine was writing when it stopped: no history has it.
+    pub cut: bool = false
+    pub clipped: bool = false
+    /// `User` only.
+    pub sent: Sent = .Confirmed
+    /// `Failed` only: the turn's stopReason (`error`, `cancelled`, `max_turns`, ...).
+    pub stop: str = ""
+    /// `Tool` only.
+    pub tool: ToolUse = ToolUse {}
+    /// It came while the history was asked for, which may be too early to have it.
+    pub late: bool = false
+    /// `User`: the engine's words, when they are not the ones shown (a command); else "".
+    pub logged_as: str = ""
+    /// `User`, still pending: the engine took it as a new turn, so a history may have it in other words.
+    pub accepted: bool = false
+}
+
+/// The conversation's history: not asked for, asked for, here, or the request failed.
+@derive(Copy, Eq)
+pub enum Load { Nothing, Loading, Ready, Failed }
+
+/// The session's event stream.
+@derive(Copy, Eq)
+pub enum Feed { Off, Connecting, On }
+
+@derive(Copy, Eq)
+pub enum AskKind { Permission, Question }
+
+pub struct Choice {
+    pub id: str
+    /// Permission: the option's English name (word it by `id`). Question: what to show.
+    pub label: str
+    /// Permission only: `allow_once`, `allow_always` or `reject_once`.
+    pub kind: str = ""
+    /// What an "always allow" answer covers: `bash_prefix`, `tool_in_cwd`, `tool`, `tool_resource`.
+    pub scope_kind: str = ""
+    pub scope_value: str = ""
+}
+
+/// A question the turn waits on. It takes the composer's place until it is answered.
+pub struct Ask {
+    pub id: str
+    pub kind: AskKind
+    /// Permission: one line that may be cut (`detail` is whole). Question: the question.
+    pub text: str = ""
+    /// Permission only: the tool, and its call's id (the `Tool` item with the diff).
+    pub tool: str = ""
+    pub tool_call: str = ""
+    pub detail: str = ""
+    /// `detail` is not all of it, here or in the engine: the card says so.
+    pub cut: bool = false
+    pub choices: std.Vec<Choice> = []
+    /// Question only: an answer in the user's own words is taken (always so without choices).
+    pub free_text: bool = false
+}
+
+/// A row of the model picker; its key is `section` + `provider` + `model`.
+pub struct ModelRow {
+    pub provider: str
+    pub provider_name: str = ""
+    pub model: str
+    pub section: str = ""
+    pub favorite: bool = false
+    pub current: bool = false
+}
+
+/// What a live session runs with.
+pub struct SessionView {
+    pub model: str = ""
+    /// "" = an external engine: there are no model, effort or permission controls.
+    pub provider: str = ""
+    pub effort: str = ""
+    pub permission_mode: str = ""
+    pub mode: str = ""
+}
+
+/// What the app holds about one session: the open one, those that run or wait, and those opened
+/// before.
+pub struct Chat {
+    pub id: str
+    pub cwd: str = ""
+    pub title: str = ""
+    pub items: std.Vec<Item> = []
+    /// How many older items the engine left out.
+    pub omitted: u64 = 0
+    pub history: Load = .Nothing
+    pub feed: Feed = .Off
+    /// The engine holds the session: it takes prompts and has settings and models.
+    pub live: bool = false
+    /// A request to start it again is on its way.
+    pub resuming: bool = false
+    /// A turn runs: Stop is offered and text sent now steers it.
+    pub busy: bool = false
+    /// The turn said `agent_end` but not yet `turn_result`: text is not sent meanwhile.
+    pub ending: bool = false
+    pub stopping: bool = false
+    /// Questions waiting for an answer, oldest first.
+    pub asks: std.Vec<Ask> = []
+    /// The id of the question whose answer is on its way.
+    pub answering: str = ""
+    pub draft: str = ""
+    /// A prompt that waits for the session and its stream ("" = none).
+    pub queued: str = ""
+    /// A prompt is being posted.
+    pub posting: bool = false
+    pub settings: Option<SessionView> = .None
+    // What the user chose, applied again after a resume ("" = nothing chosen).
+    pub want_effort: str = ""
+    /// The model `want_effort` was chosen on ("" = not known yet): it is not sent for another.
+    pub effort_for: str = ""
+    pub want_mode: str = ""
+    /// A model picked while the engine did not hold the session ("" = none).
+    pub want_model: str = ""
+    pub want_provider: str = ""
+    pub patching: bool = false
+    /// The model picker waits for the session.
+    pub want_models: bool = false
+    pub models: std.Vec<ModelRow> = []
+    pub loading_models: bool = false
+    /// Why the last action in this session failed.
+    pub error: str = ""
+    // Bookkeeping of update.blood.
+    /// The text of the reply that streams while the session is not open.
+    pub tail: str = ""
+    /// History just replaced the items: the next reply's event may be in them already.
+    pub fresh_history: bool = false
+    /// The stream was lost: load the history again when it is back.
+    pub stale: bool = false
+    /// `agent_start` was seen and no user message since.
+    pub turn_started: bool = false
+    /// A turn already ran when the prompt being posted was sent.
+    pub steering: bool = false
+    /// Failed stream connections in a row.
+    pub lost: u64 = 0
+    /// The ids of the calls of the latest reply: they are the ones its tool events are about.
+    pub response: std.Vec<str> = []
+    /// Asked after a lost stream whether a turn runs; no event has said since.
+    pub checking: bool = false
+    /// Stop came while a prompt was being posted: cancelled again once the engine has it.
+    pub cancel_posted: bool = false
+    /// When it was last opened (`State.opens`), to know whose items to let go.
+    pub used: u64 = 0
+}
+
+pub struct ProviderRow {
+    pub id: str
+    pub needs_key: bool = false
+    pub has_key: bool = false
+    /// The config uses it now.
+    pub current: bool = false
+    pub base_url: str = ""
+}
+
+/// The setup screen.
+pub struct Setup {
+    pub shown: bool = false
+    pub providers: std.Vec<ProviderRow> = []
+    pub provider: str = ""
+    /// The typed API key; emptied once it is saved. Never show or log it.
+    pub key: str = ""
+    pub base_url: str = ""
+    pub models: std.Vec<str> = []
+    pub model: str = ""
+    pub listing: bool = false
+    pub saving: bool = false
+    /// The engine's error code (`auth`, `network`, `timeout`, ...; "" = none) and sentence.
+    pub code: str = ""
+    pub error: str = ""
+    /// "Ganti": a new key is typed although one is stored.
+    pub replacing_key: bool = false
+    /// "Lainnya" whose server lists no models: the model's name is typed.
+    pub typed: bool = false
+    /// What the engine said about the last save, shown until it is read.
+    pub notices: std.Vec<str> = []
+}
+
+pub struct State {
+    /// Seconds since 1970, UTC, as the run loop last read it (0 = not read): `update` has no clock.
+    pub now_s: i64 = 0
+    /// `--shot PATH`: write the window to a PNG and quit.
+    pub shot: str = ""
+    pub link: Link = .Starting
+    /// `Down`: why, with the engine's last log lines.
+    pub link_error: str = ""
+    pub server: Server = Server {}
+    pub sessions: std.Vec<SessionRow> = []
+    /// How many the engine's list has given: where the next page starts.
+    pub listed: u64 = 0
+    pub more_sessions: bool = false
+    pub loading_sessions: bool = false
+    /// The open session; "" = the new-session screen.
+    pub open: str = ""
+    // The new-session screen.
+    pub folder: str = ""
+    pub draft: str = ""
+    /// A new session is being created, with `new_prompt` to send first ("" = for the picker).
+    pub creating: bool = false
+    pub new_prompt: str = ""
+    pub new_models: bool = false
+    /// Chosen on the new-session screen, sent once the session is made ("" = not chosen).
+    pub new_effort: str = ""
+    pub new_mode: str = ""
+    /// Why the last action of the new-session screen or the sidebar failed.
+    pub error: str = ""
+    pub chats: std.Vec<Chat> = []
+    pub setup: Setup = Setup {}
+    /// The open picker (view_picker.blood).
+    pub pick: PickState = PickState {}
+    pub sidebar: SidebarState = SidebarState {}
+    /// What the conversation, the write box and the questions keep between frames.
+    pub conv: ConvState = ConvState {}
+    /// The new-session screen's list of folders.
+    pub home: HomeState = HomeState {}
+    pub search: SearchState = SearchState {}
+    /// The quit dialog is up: tasks ran when the app was asked to quit.
+    pub quit_asked: bool = false
+    /// How many times a session was opened.
+    pub opens: u64 = 0
+    /// When the engine died (`now_s`), of the last minute only.
+    pub deaths: std.Vec<i64> = []
+    /// How far up from its end the stopped card's log is scrolled, in points.
+    pub log_up: f32 = 0.0
+    /// What the run loop does with the window (window_jobs.blood).
+    pub jobs: std.Vec<WindowJob> = []
+    /// What the run loop must do; it takes them after every `update`.
+    pub out: std.Vec<Cmd> = []
+}
+
+/// Where the session `id` is in `chats`.
+pub fn State.chat_index(s: State, id: str) -> Option<u64> {
+    for i in 0u64..s.chats.len() {
+        if s.chats[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the session `id` is in `sessions`.
+pub fn State.row_index(s: State, id: str) -> Option<u64> {
+    for i in 0u64..s.sessions.len() {
+        if s.sessions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the open session is in `chats`; `.None` on the new-session screen.
+pub fn State.open_index(s: State) -> Option<u64> {
+    if s.open.is_empty() { return .None }
+    s.chat_index(s.open)
+}
+
+/// How many sessions work or wait for an answer.
+pub fn State.running(s: State) -> u64 {
+    let n: u64 = 0u64
+    for row in s.sessions {
+        if row.state != .Idle { n += 1u64 }
+    }
+    n
+}
+
+/// The longest start of `text` with at most `max` characters, and whether anything was left out.
+pub fn clip(text: str, max: u64) -> (str, bool) {
+    // A character is at least one byte.
+    if text.len() <= max { return (text.clone(), false) }
+    let seen: u64 = 0u64
+    for i in 0u64..text.len() {
+        // Not a UTF-8 continuation byte: a character starts here.
+        if (text.byte(i) & 0xC0u8) != 0x80u8 {
+            if seen == max { return (text[0u64..i].clone(), true) }
+            seen += 1u64
+        }
+    }
+    (text.clone(), false)
+}

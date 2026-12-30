@@ -27,7 +27,13 @@ export interface BaseToolsInputs {
   model: string;
   toolOverrides?: SessionOptions["toolOverrides"];
   onWarning: (message: string) => void;
+  /** `SessionOptions.fullDiffPreview`. */
+  fullDiffPreview?: boolean | undefined;
 }
+
+/** What a permission question shows of a change when the whole of it is wanted. */
+const FULL_DIFF_LINES = 20_000;
+const FULL_DIFF_LINE_CHARS = 20_000;
 
 export interface SessionBaseTools {
   /** What the main agent has read (edit/write check it). */
@@ -45,7 +51,10 @@ export function buildBaseTools(i: BaseToolsInputs): SessionBaseTools {
   // other agent, whose history is not the main one's.
   const overridesFor = (fileState: FileStateStore) => new Map((i.toolOverrides?.(fileState) ?? []).map((t) => [t.name, t]));
   const fileState = createFileStateStore(); // empty again after a resume
-  const diffPreviewLines = config.permissions.diffPreviewLines ?? 200;
+  const full = i.fullDiffPreview === true;
+  const configured = config.permissions.diffPreviewLines;
+  const diffPreviewLines = full ? Math.max(configured ?? 0, FULL_DIFF_LINES) : (configured ?? 200);
+  const diffPreviewLineChars = full ? FULL_DIFF_LINE_CHARS : undefined;
   const toolOptions: Parameters<typeof createTools>[0] = {
     cwd,
     outputsDir: i.outputsDir,
@@ -64,6 +73,7 @@ export function buildBaseTools(i: BaseToolsInputs): SessionBaseTools {
     maxImageBytes: imageByteLimitForConfig(config),
     searchBackend: config.search?.backend ?? "builtin",
     diffPreviewLines,
+    ...(diffPreviewLineChars !== undefined ? { diffPreviewLineChars } : {}),
     editAnchors: config.edit?.anchors === true,
   };
   const created = createTools(toolOptions);
@@ -89,7 +99,7 @@ export function buildBaseTools(i: BaseToolsInputs): SessionBaseTools {
   // Optional `apply_patch` tool when model matches `[edit] patch_models` (F2-13).
   const patchModels = config.edit?.patchModels ?? [];
   const patchTools: Tool[] = patchModels.includes(i.model) || patchModels.includes("*")
-    ? [createApplyPatchTool({ cwd, fileState, diffPreviewLines })]
+    ? [createApplyPatchTool({ cwd, fileState, diffPreviewLines, ...(diffPreviewLineChars !== undefined ? { diffPreviewLineChars } : {}) })]
     : [];
   const ownFileTools = (worktree?: ChildFolders): Tool[] =>
     childOwnTools({ base: toolOptions, patch: patchTools.length > 0, overrides: overridesFor }, worktree);

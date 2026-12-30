@@ -1,0 +1,647 @@
+// The questions that take the write box's place (Task 16): leave for a tool to run, and what the
+// agent asks the user (ask_user). The text is wrapped outside `draw` (`ask_layout`); the reason of a
+// rejection and an answer of one's own are typed into the write box's text view.
+namespace karsa_desktop
+
+/// What a row of a question does.
+@derive(Copy, Eq)
+pub enum AskPick {
+    /// Answers with the engine's option.
+    Choose,
+    /// Rejects, after a reason is typed.
+    Reason,
+    /// An answer in the user's own words.
+    Own,
+    /// Leaves the question unanswered.
+    Skip,
+}
+
+pub struct AskOption {
+    pub pick: AskPick
+    /// The engine's option ("" for an answer of one's own and for "Lewati").
+    pub id: str = ""
+    pub label: str = ""
+}
+
+/// What the question on screen keeps (`ConvState.ask`).
+pub struct AskState {
+    /// The question laid out ("" = none).
+    pub id: str = ""
+    // A question takes an answer only after it has been on screen for a moment, so that a second
+    // Enter does not answer the one that follows.
+    pub seen: str = ""
+    pub since_ms: u64 = 0
+    pub ready: str = ""
+    // What was laid out, and for which window, conversation and folder.
+    pub width: f32 = 0.0
+    pub win_h: f32 = 0.0
+    pub items: u64 = 0
+    pub cwd: str = ""
+    /// The question whose first row was given the keys ("" = none).
+    pub focused: str = ""
+    /// The question whose first row has lost them since ("" = none): from then on its ring shows.
+    pub left: str = ""
+    // A card that appears while the write box is in use takes no key until the user turns to it
+    // (Tab, a click): what is being typed is meant for the box.
+    pub held: str = ""
+    /// The question the user turned to; it is not held back again.
+    pub armed: str = ""
+    /// The question whose card was held when its box was opened: it is held again when the box is left.
+    pub opened_held: str = ""
+    pub title: std.Vec<ConvDiffRow> = []
+    pub notes: std.Vec<ConvDiffRow> = []
+    pub body: std.Vec<ConvDiffRow> = []
+    /// How many lines of `title` and `body` show at once.
+    pub title_shown: u64 = 1
+    pub body_shown: u64 = 0
+    // Scrolled by, in points.
+    pub title_top: f32 = 0.0
+    pub body_top: f32 = 0.0
+    /// The reason of a rejection, or an answer of one's own, is being typed.
+    pub open: bool = false
+    pub text: str = ""
+}
+
+pub const ASK_WAIT_MS: u64 = 400
+
+priv const ASK_LINE_H: f32 = 20.0
+priv const ASK_PAD_TOP: f32 = 12.0
+priv const ASK_PAD: f32 = 8.0
+priv const ASK_GAP: f32 = 8.0
+priv const ASK_BOX_PAD: f32 = 12.0
+priv const ASK_TITLE_LINES: u64 = 8
+priv const ASK_BODY_H: f32 = 320.0
+
+// ---------- what is asked ----------
+
+/// The last part of a folder's path.
+pub fn ask_folder(cwd: str) -> str {
+    let name = ""
+    for part in cwd.split("/") {
+        if !part.is_empty() { name = part.clone() }
+    }
+    if name.is_empty() { cwd.clone() } else { name }
+}
+
+pub fn ask_title(tool: str, folder: str) -> str {
+    match tool {
+        "bash" => "Jalankan perintah ini di ${folder}?"
+        "write" => "Tulis file ini di ${folder}?"
+        "edit" | "apply_patch" => "Ubah file ini di ${folder}?"
+        "read" => "Baca file ini?"
+        "web_fetch" => "Buka alamat ini?"
+        "web_search" => "Cari di web?"
+        _ => "Izinkan ${tool} di ${folder}?"
+    }
+}
+
+/// The engine's summary split into what it says and the notes it puts after it (a shell scan, a
+/// guarded file, where a link really goes). "Run: " is left out.
+pub fn ask_summary(summary: str) -> (str, str) {
+    let at = summary.len()
+    for mark in [" [agent instructions", " [.git or Karsa", " [shell scan:", " [link:"] {
+        at = std.num.min(at, std.text.find(summary, mark) ?? summary.len())
+    }
+    let said = summary[0u64..at].clone()
+    let notes = summary[at..summary.len()].trim().clone()
+    if said.starts_with("Run: ") { (said[5u64..said.len()].clone(), notes) } else { (said, notes) }
+}
+
+priv fn ask_option_label(choice: Choice, ask: Ask) -> str {
+    match choice.id {
+        "allow_once" => "Izinkan sekali"
+        "allow_always" => {
+            if choice.scope_value.is_empty() { return choice.label.clone() }
+            "Selalu izinkan ${choice.scope_value} di proyek ini"
+        }
+        "allow_session" => {
+            if ask.tool == "bash" { return "Izinkan semua perintah bash di sesi ini" }
+            // A web tool's session grant covers one host, the same as its saved rule.
+            for other in ask.choices {
+                if other.id == "allow_always" && other.scope_kind == "tool_resource" && !other.scope_value.is_empty() {
+                    return "Izinkan ${ask.tool} untuk ${other.scope_value} di sesi ini"
+                }
+            }
+            "Izinkan ${ask.tool} di sesi ini"
+        }
+        "reject_once" => "Tolak dan beri alasan"
+        _ => choice.label.clone()
+    }
+}
+
+/// The rows of a question, in order. Only what the engine offers appears.
+pub fn ask_options(ask: Ask) -> std.Vec<AskOption> {
+    let out = std.Vec.new<AskOption>()
+    match ask.kind {
+        .Permission => {
+            for choice in ask.choices {
+                let pick: AskPick = if choice.id == "reject_once" || choice.kind == "reject_once" { .Reason } else { .Choose }
+                out.push(AskOption { pick, id: choice.id.clone(), label: ask_option_label(choice, ask) })
+            }
+        }
+        .Question => {
+            for choice in ask.choices { out.push(AskOption { pick: .Choose, id: choice.id.clone(), label: choice.label.clone() }) }
+            if ask.free_text && !ask.choices.is_empty() { out.push(AskOption { pick: .Own, label: "Tulis jawaban lain" }) }
+            out.push(AskOption { pick: .Skip, label: "Lewati" })
+        }
+    }
+    out
+}
+
+// The path or other target of the call a permission question is about.
+priv fn ask_target(chat: Chat, call: str) -> str {
+    let i = chat.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if chat.items[i].kind == .Tool && chat.items[i].tool.id == call { return chat.items[i].tool.target.clone() }
+    }
+    ""
+}
+
+/// What has to be read before the call is allowed: its file, then all the engine sent (without a
+/// detail, what its summary says: where a search looks, what a tool of a server is given).
+pub fn ask_content(chat: Chat, ask: Ask) -> (std.Vec<ConvDiffRow>, str) {
+    let (said, notes) = ask_summary(ask.text)
+    let out = std.Vec.new<ConvDiffRow>()
+    let file = ask.tool == "write" || ask.tool == "edit" || ask.tool == "apply_patch"
+    if ask.tool != "bash" {
+        let target = ask_target(chat, ask.tool_call)
+        // Not said twice, as the address of a page that is the whole detail.
+        let repeated = if ask.detail.is_empty() {
+            said.contains(target)
+        } else {
+            ask.detail.split("\n").any { line => line == target }
+        }
+        if !target.is_empty() && !repeated { out.push(ConvDiffRow { kind: .File, text: target }) }
+    }
+    if !ask.detail.is_empty() {
+        for raw in ask.detail.split("\n") {
+            let kind: DiffKind = if !file {
+                .Context
+            } else if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@") {
+                .Gap
+            } else if raw.starts_with("+") {
+                .Added
+            } else if raw.starts_with("-") {
+                .Removed
+            } else {
+                .Context
+            }
+            out.push(ConvDiffRow { kind, text: raw.clone() })
+        }
+    } else {
+        for raw in said.split("\n") { out.push(ConvDiffRow { kind: .Context, text: raw.clone() }) }
+    }
+    if ask.cut { out.push(ConvDiffRow { kind: .Gap, text: "… dipotong: sisanya tidak ditampilkan" }) }
+    (out, notes)
+}
+
+// ---------- layout ----------
+
+priv fn ask_wrapped(lines: std.Vec<ConvDiffRow>, room: f32, size: f32, face: u8, measure: (str, f32, u8) -> f32) -> std.Vec<ConvDiffRow> {
+    let out = std.Vec.new<ConvDiffRow>()
+    for line in lines {
+        for part in conv_wrap(line.text, room, size, face, measure) {
+            out.push(ConvDiffRow { kind: line.kind, text: part.clone() })
+        }
+    }
+    out
+}
+
+/// Lays out the first question of `chat` for a column `width` wide in a window `win_h` tall. True
+/// when something changed.
+pub fn ask_layout(mut a: AskState, chat: Chat, width: f32, win_h: f32, measure: (str, f32, u8) -> f32) -> bool {
+    if chat.asks.is_empty() { return false }
+    // The call's line may come after the question (a history that is still loading).
+    if a.id == chat.asks[0u64].id && a.width == width && a.win_h == win_h && a.items == chat.items.len() && a.cwd == chat.cwd {
+        return false
+    }
+    if a.id != chat.asks[0u64].id {
+        a.id = chat.asks[0u64].id.clone()
+        a.open = false
+        a.text = ""
+        a.title_top = 0.0
+        a.body_top = 0.0
+    }
+    a.width = width
+    a.win_h = win_h
+    a.items = chat.items.len()
+    a.cwd = chat.cwd.clone()
+    let ask = chat.asks[0u64]
+    // Past the card's padding, the dot and the gaps.
+    let title_room = width - 52.0
+    let body_room = width - ASK_PAD * 2.0 - ASK_BOX_PAD * 2.0
+    if ask.kind == .Permission {
+        let title = ask_title(ask.tool, ask_folder(chat.cwd))
+        a.title = [ConvDiffRow { kind: .Context, text: conv_fit(title, title_room, tokens.TEXT_BODY, ui.FACE_MEDIUM, measure) }]
+        let (content, notes) = ask_content(chat, ask)
+        a.body = ask_wrapped(content, body_room, tokens.TEXT_BODY, tokens.FACE_CODE, measure)
+        let under = std.Vec.new<ConvDiffRow>()
+        // Above the lines, where it is read before them.
+        if ask.cut { under.push(ConvDiffRow { kind: .Context, text: "Perubahan ini terlalu besar dan dipotong: tidak semuanya ditampilkan di bawah." }) }
+        if !notes.is_empty() { under.push(ConvDiffRow { kind: .Context, text: notes }) }
+        a.notes = ask_wrapped(under, width - 32.0, tokens.TEXT_SMALL, ui.FACE_REGULAR, measure)
+    } else {
+        a.title = ask_wrapped([ConvDiffRow { kind: .Context, text: ask.text.clone() }], title_room, tokens.TEXT_BODY, ui.FACE_MEDIUM, measure)
+        a.body = []
+        a.notes = []
+    }
+    a.title_shown = std.num.max(std.num.min(a.title.len(), ASK_TITLE_LINES), 1u64)
+    // What is left for the lines, keeping some of the conversation in sight.
+    // The one line more is the hint of a card that holds its keys.
+    let rest = tokens.HEADER_H + 200.0 + ask_options(ask).len().to_f32() * tokens.LIST_ROW_H + (a.notes.len() + 1u64).to_f32() * ASK_LINE_H
+    let room = std.f32.max(std.f32.min(win_h - rest, ASK_BODY_H), ASK_LINE_H * 3.0)
+    a.body_shown = std.num.min(a.body.len(), (room / ASK_LINE_H).to_u64())
+    true
+}
+
+// ---------- the gate ----------
+
+/// The question that can be seen ("" = none): no overlay, dialog or link card lies over it.
+pub fn ask_on_screen(s: State) -> str {
+    let .Some(i) = s.open_index() else { return "" }
+    if s.chats[i].asks.is_empty() || screen_of(s) != .Chat || overlay_open(s) || !s.conv.link.is_empty() { return "" }
+    s.chats[i].asks[0u64].id.clone()
+}
+
+// Words wait in the write box, or were typed in it a moment ago.
+priv fn ask_box_in_use(s: State, now_ms: u64) -> bool {
+    now_ms < s.conv.box.typed_until_ms || !composer_draft(s).trim().is_empty()
+}
+
+/// Whether the open session's question holds its keys back.
+pub fn ask_held(s: State, i: u64) -> bool {
+    !s.chats[i].asks.is_empty() && s.conv.ask.held == s.chats[i].asks[0u64].id
+}
+
+/// The user turned to a card that held its keys back. It takes them 400 ms from now, so that what
+/// was already on its way does not answer it.
+pub fn ask_take(mut a: AskState) {
+    if a.held.is_empty() { return }
+    a.armed = std.mem.take(mut a.held)
+    a.seen = ""
+    a.ready = ""
+}
+
+/// Opens the box for a reason or an own answer. The box is the user's to type in, so the card is
+/// taken; `ask_close` gives back what it held.
+pub fn ask_open(mut a: AskState) {
+    if a.held == a.id { a.opened_held = a.id.clone() }
+    ask_take(mut a)
+    a.armed = a.id.clone()
+    a.open = true
+}
+
+/// Back from the box. Esc alone opens it on a held card, so that is no turn to the card: its keys
+/// are held again.
+pub fn ask_close(mut a: AskState) {
+    a.open = false
+    if a.opened_held != a.id { return }
+    a.held = std.mem.take(mut a.opened_held)
+    a.armed = ""
+}
+
+/// Opens the question on screen to answers once it has been there for a moment.
+pub fn ask_gate(mut s: State, now_ms: u64) -> bool {
+    let id = ask_on_screen(s)
+    if id != s.conv.ask.seen {
+        s.conv.ask.seen = id.clone()
+        s.conv.ask.since_ms = now_ms
+        s.conv.ask.ready = ""
+        if !id.is_empty() {
+            s.conv.ask.held = if s.conv.ask.armed != id && ask_box_in_use(s, now_ms) { id } else { "" }
+        }
+        return true
+    }
+    if id.is_empty() || s.conv.ask.ready == id || now_ms < s.conv.ask.since_ms + ASK_WAIT_MS { return false }
+    s.conv.ask.ready = id
+    true
+}
+
+pub fn ask_waits(s: State) -> bool {
+    let id = ask_on_screen(s)
+    !id.is_empty() && s.conv.ask.ready != id
+}
+
+/// True when the question's first row is to be given the keys, once for each time it starts to
+/// take answers: Enter answers with the row that has them, never with a row the user left.
+pub fn ask_focus_due(mut s: State) -> bool {
+    let key = ""
+    let id = ask_on_screen(s)
+    if !id.is_empty() && s.open_index() is .Some(i) {
+        // Not for `answering`: an answer that fails leaves the keys on the row that was chosen.
+        if s.conv.ask.ready == id && !ask_held(s, i) && !ask_input_shown(s, i) { key = id }
+    }
+    if key == s.conv.ask.focused { return false }
+    s.conv.ask.focused = key.clone()
+    !key.is_empty()
+}
+
+/// Where the first row of the open session's question is.
+pub fn ask_focus_id(s: State) -> ui.Id {
+    let id = ""
+    if s.open_index() is .Some(i) && !s.chats[i].asks.is_empty() { id = s.chats[i].asks[0u64].id.clone() }
+    ui.key("app").child("window").child("main").child("content").child("conv").child("write")
+        .child("ask:${id}").child("option:0").child("row")
+}
+
+// ---------- typing an answer ----------
+
+pub fn ask_input_shown(s: State, i: u64) -> bool {
+    if s.chats[i].asks.is_empty() || s.chats[i].asks[0u64].id != s.conv.ask.id { return false }
+    s.conv.ask.open || (s.chats[i].asks[0u64].kind == .Question && s.chats[i].asks[0u64].choices.is_empty())
+}
+
+pub fn ask_placeholder(ask: Ask) -> str {
+    if ask.kind == .Permission { "Alasan menolak (boleh kosong)" } else { "Tulis jawabanmu" }
+}
+
+/// Enter in the text view: the rejection with its reason, or the answer. `.None` when there is
+/// nothing to send yet.
+pub fn ask_submit(s: State) -> Option<Msg> {
+    let .Some(i) = s.open_index() else { return .None }
+    if !ask_input_shown(s, i) || s.conv.ask.ready != s.conv.ask.id { return .None }
+    let text = s.conv.ask.text.trim().clone()
+    let ask = s.conv.ask.id.clone()
+    if s.chats[i].asks[0u64].kind == .Permission {
+        for option in ask_options(s.chats[i].asks[0u64]) {
+            if option.pick == .Reason { return .Some(.Answer { ask, option: option.id.clone(), text, cancel: false }) }
+        }
+        return .None
+    }
+    if text.is_empty() { return .None }
+    .Some(.Answer { ask, option: "", text, cancel: false })
+}
+
+/// Esc while typing: back to the choices, or, with none to go back to, the question is skipped.
+pub fn ask_escape(s: State) -> Option<Msg> {
+    let .Some(i) = s.open_index() else { return .None }
+    if !ask_input_shown(s, i) { return .None }
+    if s.chats[i].asks[0u64].kind == .Question && s.chats[i].asks[0u64].choices.is_empty() {
+        if s.conv.ask.ready != s.conv.ask.id { return .None }
+        return .Some(.Answer { ask: s.conv.ask.id.clone(), option: "", text: "", cancel: true })
+    }
+    .Some(.Conv { act: .CloseInput })
+}
+
+// ---------- drawing ----------
+
+priv fn ask_body_h(a: AskState) -> f32 {
+    if a.body.is_empty() { return 0.0 }
+    // With more below, one line says so.
+    let more = if a.body.len() > a.body_shown { 1u64 } else { 0u64 }
+    (a.body_shown + more).to_f32() * ASK_LINE_H + ASK_BOX_PAD * 2.0
+}
+
+/// What the card of the open session's question takes of the window's height.
+pub fn ask_height(s: State, i: u64) -> f32 {
+    if s.chats[i].asks.is_empty() || s.conv.ask.id != s.chats[i].asks[0u64].id { return 0.0 }
+    let h = ASK_PAD_TOP + s.conv.ask.title_shown.to_f32() * ASK_LINE_H
+    if !s.conv.ask.notes.is_empty() { h += ASK_GAP + s.conv.ask.notes.len().to_f32() * ASK_LINE_H }
+    if !s.conv.ask.body.is_empty() { h += ASK_GAP + ask_body_h(s.conv.ask) }
+    h += ASK_GAP
+    if ask_held(s, i) { h += ASK_LINE_H }
+    if ask_input_shown(s, i) {
+        h += s.conv.box.text_h + ASK_PAD * 2.0 + ASK_GAP + tokens.LIST_ROW_H * 2.0
+    } else {
+        h += ask_options(s.chats[i].asks[0u64]).len().to_f32() * tokens.LIST_ROW_H
+    }
+    h + ASK_PAD
+}
+
+// `shown` lines of `lines` from `top`, moved by the wheel. `area` says which scroll it is.
+priv fn ask_lines(key: str, lines: std.Vec<ConvDiffRow>, shown: u64, top: f32, area: u64, font: ui.Font, ink: ui.Color, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let max = if lines.len() > shown { (lines.len() - shown).to_f32() * ASK_LINE_H } else { 0.0 }
+    let first = (std.f32.min(top, max) / ASK_LINE_H).to_u64()
+    let plain = v.style(ui.Style { font, color: .Some(ink) })
+    let added = v.style(ui.Style { font, color: .Some(p.add) })
+    let removed = v.style(ui.Style { font, color: .Some(p.bad) })
+    let strong = v.style(ui.Style { font, color: .Some(p.text) })
+    let quiet = v.style(ui.Style { font, color: .Some(p.text3) })
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col(key, ui.Box { h: .Fixed { pt: shown.to_f32() * ASK_LINE_H }, style: clip }) { mut v =>
+        for k in first..std.num.min(first + shown, lines.len()) {
+            let style = match lines[k].kind {
+                .Context => plain
+                .Added => added
+                .Removed => removed
+                .File => strong
+                .Gap => quiet
+            }
+            v.row_ix(k, ui.Box { h: .Fixed { pt: ASK_LINE_H }, align: .Center }) { mut v =>
+                if !lines[k].text.is_empty() { v.text("line", lines[k].text, style) }
+            }
+        }
+    }
+    if max > 0.0 {
+        v.on_input_masked(ui.InputMask.of(.Wheel), { move event =>
+            match event.kind {
+                .Wheel { dy, .. } => .Send(.Conv { act: .AskScroll { area, by: dy, max } })
+                _ => .Pass
+            }
+        })
+    }
+}
+
+priv fn ask_msg(ask: str, option: AskOption) -> Msg {
+    match option.pick {
+        .Choose => .Answer { ask: ask.clone(), option: option.id.clone(), text: "", cancel: false }
+        .Reason | .Own => .Conv { act: .OpenInput }
+        .Skip => .Answer { ask: ask.clone(), option: "", text: "", cancel: true }
+    }
+}
+
+priv fn ask_row(mut v: ui.View<Msg>, key: str, label: str, info: str, selected: bool, ringless: bool, width: f32, move msg: Msg) {
+    let font = tokens.font(tokens.TEXT_BODY, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    let info_w = v.measure_text(info, tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR))
+    // The card's and the row's padding, the note and the gap before it.
+    let shown = fit_text(mut v, label, font, width - ASK_PAD * 2.0 - 24.0 - info_w - 16.0)
+    list_row(mut v, key, ListRow { label: shown, info: info.clone(), selected, ringless, on: .Raised }, move msg)
+}
+
+// A row of a held card, which a press let go of elsewhere leaves with the keys: Enter and, with
+// `space`, Space do nothing there.
+priv fn ask_deaf(mut v: ui.View<Msg>, space: bool) {
+    v.on_key(.Enter, ui.Mods {}, .Wake)
+    if space { v.on_key(.Space, ui.Mods {}, .Wake) }
+}
+
+// The rows of the question, each with its key; with `keys` the keys are bound. A held card shows no
+// key it does not take; `reason` still binds its Esc, which only opens the box for the reason.
+priv fn ask_choices(s: State, i: u64, ready: bool, keys: bool, reason: bool, mut v: ui.View<Msg>) {
+    let ask = s.chats[i].asks[0u64].id.clone()
+    let options = ask_options(s.chats[i].asks[0u64])
+    let width = s.conv.ask.width
+    let held = ask_held(s, i)
+    for k in 0u64..options.len() {
+        let msg: Msg = if ready { ask_msg(ask, options[k]) } else { .Wake }
+        let escape = options[k].pick == .Reason || options[k].pick == .Skip
+        let shown = if held { options[k].pick == .Reason } else { true }
+        let info = if !shown { "" } else if k == 0u64 { "Enter" } else if escape { "Esc" } else { "${k + 1u64}" }
+        v.col("option:${k}", ui.Box {}) { mut v =>
+            let ringless = k == 0u64 && s.conv.ask.left != ask
+            ask_row(mut v, "row", options[k].label, info, k == 0u64 && !held, ringless, width, move msg)
+            if k == 0u64 {
+                let left = ask.clone()
+                v.on_input_masked(ui.InputMask.of(.Blur), { move _event => .Send(.Conv { act: .AskLeft { ask: left.clone() } }) })
+            }
+            // Bound to the row, not to the window: with the keys elsewhere (another row, the
+            // sidebar, a link) Enter must not allow anything.
+            if keys { v.on_key(.Enter, ui.Mods {}, ask_msg(ask, options[k])) }
+            // The first row is given the keys unasked: a space still being typed for the write box
+            // must not press it.
+            if k == 0u64 { v.on_key(.Space, ui.Mods {}, .Wake) }
+            if held { ask_deaf(mut v, k != 0u64) }
+        }
+        if !keys {
+            if reason && options[k].pick == .Reason { v.key(.Escape, ui.Mods {}, ask_msg(ask, options[k])) }
+            continue
+        }
+        if k < 9u64 { v.key(.Char { ch: 49u32 + k.to_u32() }, ui.Mods {}, ask_msg(ask, options[k])) }
+        if escape { v.key(.Escape, ui.Mods {}, ask_msg(ask, options[k])) }
+    }
+}
+
+// The reason or the own answer: the text view in a frame, then how to send it and how to leave.
+priv fn ask_input(s: State, i: u64, keys: bool, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let permission = s.chats[i].asks[0u64].kind == .Permission
+    let skips = !permission && s.chats[i].asks[0u64].choices.is_empty()
+    let width = s.conv.ask.width
+    let frame = v.style(ui.Style {
+        radius: tokens.RADIUS
+        border: .Some(tokens.over(p.raised, p.line))
+        border_w: 1.0
+        // The text view is laid over the slot: inside the frame's line, its words under the labels.
+        pad: ui.Insets.xy(4.0, ASK_PAD)
+    })
+    let height = s.conv.box.text_h
+    v.col("input", ui.Box { h: .Fixed { pt: height + ASK_PAD * 2.0 }, style: frame }) { mut v =>
+        composer_words(s, s.conv.ask.text, ask_placeholder(s.chats[i].asks[0u64]), height, mut v)
+    }
+    v.spacer("under_input", .Fill, .Fixed { pt: ASK_GAP })
+    let held = ask_held(s, i)
+    let send: Msg = if ask_submit(s) is .Some(msg) { move msg } else { .Wake }
+    ask_row(mut v, "send", if permission { "Tolak" } else { "Kirim jawaban" }, if held { "" } else { "Enter" }, !held, false, width, move send)
+    if held { ask_deaf(mut v, true) }
+    let back: Msg = if ask_escape(s) is .Some(msg) { move msg } else { .Wake }
+    ask_row(mut v, "back", if skips { "Lewati" } else { "Kembali" }, if held { "" } else { "Esc" }, false, false, width, move back)
+    if held { ask_deaf(mut v, true) }
+    // For when the keys are not in the text view.
+    if keys {
+        if ask_escape(s) is .Some(msg) { v.key(.Escape, ui.Mods {}, move msg) }
+    }
+}
+
+/// The part of the card too long to be seen at once: which scroll it is, how far it goes and how
+/// long a page is.
+priv fn ask_scrolls(a: AskState) -> Option<(u64, f32, f32)> {
+    let body = a.body.len() > a.body_shown
+    let area = if body { 1u64 } else { 0u64 }
+    let lines = if body { a.body.len() } else { a.title.len() }
+    let shown = if body { a.body_shown } else { a.title_shown }
+    if lines <= shown { return .None }
+    .Some((area, (lines - shown).to_f32() * ASK_LINE_H, shown.to_f32() * ASK_LINE_H))
+}
+
+/// A page of the card, for the page keys typed in its write box; `.None` when all of it shows.
+pub fn ask_page(s: State, down: bool) -> Option<Msg> {
+    let .Some((area, max, page)) = ask_scrolls(s.conv.ask) else { return .None }
+    .Some(.Conv { act: .AskScroll { area, by: if down { page } else { 0.0 - page }, max } })
+}
+
+// The arrows and page keys move through a command or a question too long to be seen at once:
+// without a wheel that is the only way to read all of it before allowing it.
+priv fn ask_scroll_keys(s: State, mut v: ui.View<Msg>) {
+    let .Some((area, max, page)) = ask_scrolls(s.conv.ask) else { return }
+    v.key(.Down, ui.Mods {}, .Conv { act: .AskScroll { area, by: ASK_LINE_H, max } })
+    v.key(.Up, ui.Mods {}, .Conv { act: .AskScroll { area, by: -ASK_LINE_H, max } })
+    v.key(.PageDown, ui.Mods {}, .Conv { act: .AskScroll { area, by: page, max } })
+    v.key(.PageUp, ui.Mods {}, .Conv { act: .AskScroll { area, by: -page, max } })
+}
+
+/// The card that stands where the write box was until the question is answered.
+fn ask_card(s: State, i: u64, mut v: ui.View<Msg>) {
+    // Not laid out yet: the next turn does.
+    if s.chats[i].asks.is_empty() || s.conv.ask.id != s.chats[i].asks[0u64].id { return }
+    let p = tokens.palette()
+    let id = s.chats[i].asks[0u64].id.clone()
+    let ready = s.conv.ask.ready == id && s.chats[i].answering != id
+    let clear = !overlay_open(s) && s.conv.link.is_empty()
+    let held = ask_held(s, i)
+    let keys = ready && !held && clear
+    if !overlay_open(s) { ask_scroll_keys(s, mut v) }
+    if held && clear {
+        v.key(.Tab, ui.Mods {}, .Conv { act: .AskTake })
+        v.key(.Tab, ui.Mods { shift: true }, .Conv { act: .AskTake })
+    }
+    let card = v.style(ui.Style {
+        bg: .Some(p.raised)
+        radius: tokens.RADIUS_LARGE
+        border: .Some(tokens.over(p.raised, p.line))
+        border_w: 1.0
+        pad: ui.Insets { left: ASK_PAD, top: ASK_PAD_TOP, right: ASK_PAD, bottom: ASK_PAD }
+        // A click that takes a held card puts the focus on it for a moment: without a ring.
+        focus_for: ui.NO_KEY
+    })
+    let dot = v.style(ui.Style { bg: .Some(p.wait), radius: 4.0 })
+    // Keyed by the question, so that nothing of the last one (a focused row) carries over.
+    v.col("ask:${id}", ui.Box { h: .Fixed { pt: ask_height(s, i) }, style: card }) { mut v =>
+        let title_h = s.conv.ask.title_shown.to_f32() * ASK_LINE_H
+        v.row("title", ui.Box { h: .Fixed { pt: title_h }, gap: 8.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            v.col("mark", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: ASK_LINE_H }, justify: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+            }
+            v.col("words", ui.Box {}) { mut v =>
+                let font = tokens.font(tokens.TEXT_BODY, ui.FACE_MEDIUM)
+                ask_lines("lines", s.conv.ask.title, s.conv.ask.title_shown, s.conv.ask.title_top, 0u64, font, p.text, mut v)
+            }
+        }
+        if !s.conv.ask.notes.is_empty() {
+            v.spacer("over_notes", .Fill, .Fixed { pt: ASK_GAP })
+            let font = tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR)
+            v.col("notes", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                ask_lines("lines", s.conv.ask.notes, s.conv.ask.notes.len(), 0.0, 2u64, font, p.text2, mut v)
+            }
+        }
+        if !s.conv.ask.body.is_empty() {
+            v.spacer("over_body", .Fill, .Fixed { pt: ASK_GAP })
+            let strip = v.style(ui.Style { bg: .Some(p.strip), radius: tokens.RADIUS, pad: ui.Insets.xy(ASK_BOX_PAD, ASK_BOX_PAD), clip_children: true })
+            v.col("body", ui.Box { h: .Fixed { pt: ask_body_h(s.conv.ask) }, style: strip }) { mut v =>
+                let font = tokens.font(tokens.TEXT_BODY, tokens.FACE_CODE)
+                ask_lines("lines", s.conv.ask.body, s.conv.ask.body_shown, s.conv.ask.body_top, 1u64, font, p.text, mut v)
+                // All of it must be read before it is allowed: say that there is more.
+                if s.conv.ask.body.len() > s.conv.ask.body_shown {
+                    let below = s.conv.ask.body.len() - s.conv.ask.body_shown
+                    let gone = std.num.min((s.conv.ask.body_top / ASK_LINE_H).to_u64(), below)
+                    let left = below - gone
+                    let said = if left == 0u64 { "Akhir dari ${s.conv.ask.body.len()} baris" } else { "${left} baris lagi, gulir untuk melihat" }
+                    let ink = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(p.wait) })
+                    v.row("more", ui.Box { h: .Fixed { pt: ASK_LINE_H }, align: .Center }) { mut v => v.text("text", said, ink) }
+                }
+            }
+        }
+        v.spacer("over_options", .Fill, .Fixed { pt: ASK_GAP })
+        if held {
+            let ink = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(p.wait) })
+            v.row("hint", ui.Box { h: .Fixed { pt: ASK_LINE_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.text("text", "Kamu sedang mengetik: tekan Tab atau klik kartu ini untuk menjawab.", ink)
+            }
+        }
+        if ask_input_shown(s, i) {
+            ask_input(s, i, keys, mut v)
+        } else {
+            ask_choices(s, i, ready, keys, ready && held && clear, mut v)
+        }
+    }
+    // A press beside the rows (a row's own press is the row's) takes a held card.
+    if held {
+        v.on_input_masked(ui.InputMask.of(.Down), { move event =>
+            match event.kind {
+                .Down { .. } => .Send(.Conv { act: .AskTake })
+                _ => .Pass
+            }
+        })
+    }
+}

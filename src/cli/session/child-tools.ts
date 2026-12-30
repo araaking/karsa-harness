@@ -105,7 +105,10 @@ export function childOwnTools(inputs: ChildToolsInputs, worktree?: ChildFolders)
       : sandbox;
   const { resumeMessages: _resumed, ...options } = base;
   const tools = createTools({ ...options, cwd, fileState, bash: { ...bash, ...(confined ? { sandbox: confined } : {}) } });
-  if (inputs.patch) tools.push(createApplyPatchTool({ cwd, fileState, ...(base.diffPreviewLines !== undefined ? { diffPreviewLines: base.diffPreviewLines } : {}) }));
+  if (inputs.patch) {
+    const { diffPreviewLines: lines, diffPreviewLineChars: chars } = base;
+    tools.push(createApplyPatchTool({ cwd, fileState, ...(lines !== undefined ? { diffPreviewLines: lines } : {}), ...(chars !== undefined ? { diffPreviewLineChars: chars } : {}) }));
+  }
   // A delegated tool acts on the client's copy of the session folder, never on a worktree.
   const delegated = worktree === undefined ? inputs.overrides(fileState) : new Map<string, Tool>();
   return tools.map((t) => foregroundOnly(delegated.get(t.name) ?? t));

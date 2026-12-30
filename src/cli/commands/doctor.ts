@@ -7,7 +7,10 @@ import { delimiter, extname, isAbsolute, join } from "node:path";
 import { configPath, loadConfig, resolveHome, type Config } from "../../config";
 import { estimateToolSpecsTokens } from "../../core";
 import { memoryConfigOptions, type Check } from "../../memory";
+import { isPermsWasmActive } from "../../permissions/perms-wasm";
+import { isComputeWasmActive } from "../../shared/compute-wasm";
 import { detectSandbox, sandboxInstallHint } from "../../shared/sandbox";
+import { isSearchWasmAvailable } from "../../shared/search-wasm";
 import { createTools, isShFallback, resolveShell, SH_FALLBACK_WARNING } from "../../tools";
 import { errorMessage, type CliDeps } from "../deps";
 import { loadModelRegistry, pendingRegistryRefresh, registryCacheExists } from "../store/models-cache";
@@ -18,8 +21,8 @@ import { engineChecks } from "../session/engine-doctor";
 export const DOCTOR_HELP = `Usage: karsa doctor
 
 Checks that Karsa can run: the Bun version, the config, the API key variable, the shell,
-the built-in tool schema token estimate, any cached/fetched models.dev registry, and whatever
-the active memory provider checks. Prints one line per check:
+the built-in tool schema token estimate, the native (WASM) kernels, any cached/fetched models.dev
+registry, and whatever the active memory provider checks. Prints one line per check:
 
   [pass|warn|FAIL|skip] name: detail
 
@@ -130,6 +133,15 @@ export async function doctorCommand(args: string[], deps: CliDeps): Promise<numb
   } catch (e) {
     add("tools", "warn", `could not estimate tool schema size: ${errorMessage(e)}`);
   }
+
+  const kernels = { search: isSearchWasmAvailable(), compute: isComputeWasmActive(), permissions: isPermsWasmActive() };
+  add(
+    "native kernels",
+    Object.values(kernels).every(Boolean) ? "pass" : "warn",
+    Object.entries(kernels)
+      .map(([name, wasm]) => `${name}=${wasm ? "wasm" : "ts"}`)
+      .join(" "),
+  );
 
   if (deps.fetchModelsDev !== undefined || registryCacheExists(home)) {
     let reg = await loadModelRegistry(home, deps.fetchModelsDev, deps.now);

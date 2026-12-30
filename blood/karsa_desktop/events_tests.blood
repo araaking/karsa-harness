@@ -1,0 +1,155 @@
+namespace karsa_desktop
+
+// The events of `bytes`, fed in pieces of `step` bytes, as "name=data" joined with "|".
+priv fn events_read(bytes: str, step: u64, cap: u64) -> str {
+    let reader = SseReader.new(cap)
+    let out = std.Vec.new<Sse>()
+    let all = std.bytes.of_str(bytes)
+    let at: u64 = 0u64
+    while at < all.len() {
+        let end = std.num.min(at + step, all.len())
+        reader.feed(all[at..end], mut out)
+        at = end
+    }
+    let parts = std.Vec.new<str>()
+    for e in out { parts.push("${e.name}=${e.data}") }
+    std.text.join(parts, "|")
+}
+
+priv fn events_parse(name: str, data: str) -> Event {
+    match move parse_event(name, data) {
+        .Some(e) => e
+        .None => {
+            assert false
+            .Closed
+        }
+    }
+}
+
+priv fn events_none(name: str, data: str) -> bool {
+    parse_event(name, data).is_none()
+}
+
+test "events: a stream cut anywhere, with pings, comments and CRs" {
+    let stream = ": connected\n\nevent: agent\ndata: {\"a\":\"é\"}\n\n: ping\n\nevent: notice\r\ndata: \"x\"\r\n\r\ndata: one\ndata:two\n\nevent: closed\ndata: {}\n"
+    let want = "agent={\"a\":\"é\"}|notice=\"x\"|=one\ntwo"
+    for step in [1u64, 2u64, 7u64, 1000u64] {
+        assert events_read(stream, step, SSE_LINE_CAP) == want
+    }
+}
+
+test "events: a line over the limit drops its event, not the stream" {
+    let stream = "event: agent\ndata: ${"x".repeat(100u64)}\n\nevent: ok\ndata: 1\n\n"
+    for step in [1u64, 9u64, 1000u64] {
+        assert events_read(stream, step, 64u64) == "ok=1"
+    }
+}
+
+test "events: a tool result of 3 MB arrives whole" {
+    let data = "y".repeat(3000000u64)
+    let got = events_read("event: agent\ndata: ${data}\n\n", 16384u64, SSE_LINE_CAP)
+    assert got.len() == 3000000u64 + 6u64
+}
+
+test "events: the server stream" {
+    let session = events_parse("session", r#"{"sessionId":"s1","cwd":"/w","state":"waiting"}"#)
+    assert session is .Session { id, cwd, state } && id == "s1" && cwd == "/w" && state == .Waiting
+    let removed = events_parse("removed", r#"{"sessionId":"s1"}"#)
+    assert removed is .Removed { id } && id == "s1"
+}
+
+test "events: the parts of a turn" {
+    assert events_parse("agent", r#"{"type":"agent_start"}"#) is .AgentStart
+    assert events_parse("agent", r#"{"type":"agent_end","stopReason":"end_turn"}"#) is .AgentEnd
+    let delta = events_parse("agent", r#"{"type":"message_update","delta":{"type":"text_delta","text":"a\n"}}"#)
+    assert delta is .Delta { text } && text == "a\n"
+    assert events_parse("agent", r#"{"type":"compaction","droppedMessages":3,"summary":"s"}"#) is .Compacted
+    // What the app has no use for.
+    assert events_none("agent", r#"{"type":"message_update","delta":{"type":"thinking_delta","text":"a"}}"#)
+    assert events_none("agent", r#"{"type":"turn_start"}"#)
+    assert events_none("agent", r#"{"type":"turn_end","message":{"#)
+    assert events_none("agent", r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#)
+    assert events_none("agent", r#"{"type":"tool_execution_update","toolCallId":"t"}"#)
+    assert events_none("agent", r#"{"type":"message_end","message":{"role":"tool","content":[]}}"#)
+    assert events_none("agent", r#"{"type":"images_removed","removed":1,"reason":"r"}"#)
+    assert events_none("agent", "{broken")
+    assert events_none("mystery", "{}")
+}
+
+test "events: a reply keeps its text and tool calls in order, a user message its last text" {
+    let reply = events_parse("agent", r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"A"},{"type":"opaque","data":{}},{"type":"tool_call","id":"t1","name":"read","args":{"path":"x"}},{"type":"text","text":""},{"type":"text","text":"B"}]}}"#)
+    if reply is .Answered { items } {
+        assert items.len() == 3u64
+        assert items[0u64].text == "A" && !items[0u64].streaming
+        assert items[1u64].tool.id == "t1" && items[1u64].tool.target == "x"
+        assert items[2u64].text == "B"
+    } else { assert false }
+    let user = events_parse("agent", r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"context"},{"type":"image","data":"","mediaType":"image/png"},{"type":"text","text":"halo"}]}}"#)
+    assert user is .UserMessage { text } && text == "halo"
+}
+
+test "events: a long reply is cut at 200,000 characters" {
+    let long = "é".repeat(200001u64)
+    let reply = events_parse("agent", "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"${long}\"}]}}")
+    if reply is .Answered { items } {
+        assert items[0u64].clipped
+        assert items[0u64].text.len() == 400000u64
+    } else { assert false }
+}
+
+test "events: a tool's end carries its text, the error flag and the start line" {
+    let end = events_parse("agent", r#"{"type":"tool_execution_end","toolCallId":"t1","toolName":"edit","result":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"details":{"startLine":12,"diff":{}}},"isError":false,"durationMs":3}"#)
+    assert end is .ToolEnd { id, name, output, failed, start_line } && id == "t1" && name == "edit" && output == "ab" && !failed && start_line == 12u64
+    let failed = events_parse("agent", r#"{"type":"tool_execution_end","toolCallId":"t2","toolName":"bash","result":{"content":[],"details":{"startLine":"x"}},"isError":true}"#)
+    assert failed is .ToolEnd { failed: f, start_line, output, .. } && f && start_line == 0u64 && output == ""
+}
+
+test "events: questions keep ids, kinds, scopes and the whole detail" {
+    let asked = events_parse("permission", r#"{"id":"q","toolCallId":"t","tool":"bash","summary":"sum","detail":"line1\nline2","options":[{"id":"allow_once","name":"Allow once","kind":"allow_once"},{"id":"allow_always","name":"Always","kind":"allow_always","scope":{"kind":"tool_in_cwd","value":"bash"}}]}"#)
+    if asked is .Asked { ask } {
+        assert ask.id == "q" && ask.kind == .Permission && ask.tool == "bash" && ask.tool_call == "t"
+        assert ask.text == "sum" && ask.detail == "line1\nline2"
+        assert ask.choices.len() == 2u64
+        assert ask.choices[0u64].id == "allow_once" && ask.choices[0u64].scope_kind == ""
+        assert ask.choices[1u64].scope_kind == "tool_in_cwd" && ask.choices[1u64].scope_value == "bash"
+        assert ask.choices[1u64].label == "Always" && ask.choices[1u64].kind == "allow_always"
+    } else { assert false }
+    let free = events_parse("ask_user", r#"{"id":"u","question":"Why?"}"#)
+    assert free is .Asked { ask } && ask.kind == .Question && ask.free_text && ask.choices.is_empty()
+    // As the engine takes it: words of one's own are allowed unless it says they are not.
+    let open = events_parse("ask_user", r#"{"id":"u","question":"Which?","options":[{"id":"a","label":"A"}]}"#)
+    assert open is .Asked { ask } && ask.free_text && ask.choices[0u64].label == "A"
+    let closed = events_parse("ask_user", r#"{"id":"u","question":"Which?","options":[{"id":"a","label":"A"}],"allowFreeText":false}"#)
+    assert closed is .Asked { ask } && !ask.free_text
+    let resolved = events_parse("resolved", r#"{"id":"q"}"#)
+    assert resolved is .Resolved { id } && id == "q"
+}
+
+test "events: notices, the end of a session and of a turn" {
+    let notice = events_parse("notice", r#""hati-hati\nya""#)
+    assert notice is .Notice { text } && text == "hati-hati\nya"
+    assert events_parse("closed", "{}") is .Closed
+    let result = events_parse("turn_result", r#"{"stopReason":"error","explanation":"boom"}"#)
+    assert result is .TurnResult { stop, explanation } && stop == "error" && explanation == "boom"
+    let fine = events_parse("turn_result", r#"{"stopReason":"end_turn"}"#)
+    assert fine is .TurnResult { stop, explanation } && stop == "end_turn" && explanation == ""
+}
+
+// The engine sends a change whole (`--full-diffs`); what is still left out is said on the card.
+test "events: a change of 1.2 million characters arrives whole" {
+    let long = "x".repeat(1200000u64)
+    let asked = events_parse("permission", "{\"id\":\"q\",\"toolCallId\":\"t\",\"tool\":\"write\",\"summary\":\"s\",\"detail\":\"${long}\",\"options\":[]}")
+    if asked is .Asked { ask } {
+        assert ask.detail.len() == 1200000u64 && !ask.cut
+    } else { assert false }
+}
+
+test "events: a detail cut here or by the engine is marked as cut" {
+    let long = "x".repeat(CLIP_DETAIL + 1u64)
+    let here = events_parse("permission", "{\"id\":\"q\",\"toolCallId\":\"t\",\"tool\":\"write\",\"summary\":\"s\",\"detail\":\"${long}\",\"options\":[]}")
+    if here is .Asked { ask } {
+        assert ask.detail.len() == CLIP_DETAIL && ask.cut
+    } else { assert false }
+    let there = events_parse("permission", r#"{"id":"q","toolCallId":"t","tool":"write","summary":"s","detail":"a","detailCut":true,"options":[]}"#)
+    assert there is .Asked { ask: other } && other.cut && other.detail == "a"
+}

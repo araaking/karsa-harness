@@ -1,0 +1,162 @@
+// Entry point: opens the window and runs the event loop. `drive` (net.blood) keeps the engine and
+// the network; what it brings goes through `update`, like what the user does.
+//
+// What the window shows is in view_shell.blood; each part of the screen has its own view_*.blood.
+namespace karsa_desktop
+
+/// The whole window (view_shell.blood). `env` is what it needs and `State` does not hold.
+pub fn view(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    shell_view(s, env, mut v)
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: 1200.0, h: 780.0 }
+            min: .Some(ui.Size { w: 800.0, h: 560.0 })
+            // The design's sidebar is flat, so no width is given to macOS vibrancy.
+            toolbar: .Unified { sidebar_w: 0.0 }
+            // Keep the window until `update` has decided, so Task 20 can ask first.
+            close: .Ask
+        }
+        capacity: 16384u64
+    }
+    sh.window_with(ui.app.MAIN, "Karsa", spec)
+    sh.on_quit(.Quit)
+}
+
+/// `--shot PATH` writes the window to a PNG and quits.
+priv fn parse_args() -> State needs { std.sys.Env } {
+    let s = State {}
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == "--shot" {
+            s.shot = (std.sys.Env.arg(i + 1u64) ?? "").clone()
+            i += 1u64
+        }
+        i += 1u64
+    }
+    s
+}
+
+// How many turns a settled window gets to appear before `--shot` captures it.
+priv const SHOT_AFTER_TURNS: u64 = 3u64
+// `--shot` captures whatever is there after this long, in nanoseconds.
+priv const SHOT_WAIT_NS: u64 = 20000000000
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.TlsNone, http.DnsLookup,
+        // Plain HTTP to the engine on 127.0.0.1.
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        // The folder dialog.
+        provide { ui.WindowHost, ui.desktop.Host.Live, Composer } {
+            // Outside a bundle and with no KARSA_ENGINE there is no engine: `Engine.start` says so.
+            let source: EngineSource = .Start {
+                bin: engine_path() ?? "",
+                home: std.sys.Env.var_non_empty("HOME") ?? "/",
+            }
+            run(parse_args(), move source)
+        }
+    }
+}
+
+priv fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, wake: i32) {
+    shell(s, mut sh)
+    sh.fd(wake, .Wake)
+    // The sidebar's "2 jam" grows old on its own.
+    sh.every("clock", std.time.seconds(30), .Wake)
+    conv_timers(s, mut sh)
+}
+
+// Read for every frame: the wall clock, the time zone and the home folder, for the views.
+priv fn view_env(home: str) -> ViewEnv needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let zone = try { std.sys.Clock.zone_offset(now)? } catch { std.sys.IoError { .. } => 0 }
+    ViewEnv { now_s: std.i64.div_floor(now.ns, 1000000000), zone_s: zone, home: home.clone() }
+}
+
+// Puts a message of the run loop through `update`. Before the window's first turn there is no
+// window yet, and `Runner.send` would drop the message: the engine can be faster than the window.
+fn take(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, move msg: Msg) needs { ui.WindowHost } {
+    if r.is_open(ui.app.MAIN) {
+        let _ = r.send(mut s, ui.app.MAIN, move msg, update)
+    } else {
+        // Only `.Quit` needs the window's commands, and the run loop never sends it.
+        apply(mut s, move msg)
+    }
+}
+
+priv fn run(move state: State, move source: EngineSource) -> u8
+needs {
+    ui.WindowHost, ui.desktop.Host, Composer, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock,
+    std.sys.Net, std.sys.Poll, std.sys.Unix, std.tasks.Tasks, http.Tls, http.HostLookup, http.Client,
+}
+{
+    let st = state
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Ask)
+    r.font(tokens.FACE_CODE, "Menlo")
+    md_fonts(mut r)
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    // `wake` turns readable when the run loop has messages; the window waits on it too.
+    let (wake, bell) = try { std.sys.Unix.pair_nonblocking()? } catch { e => return 1u8 }
+    defer std.sys.Net.close_quiet(move wake)
+    defer std.sys.Net.close_quiet(move bell)
+    let wake_fd = wake.borrow().raw_fd()
+    // The text view rings the same socket when something is typed or pressed in it.
+    Composer.bell(bell.borrow().raw_fd())
+    // Something went through `update` in the last window turn: what it shows may have moved.
+    let touched = true
+    let started = std.sys.Clock.now()
+    let turns: u64 = 0u64
+    let failed: u8 = 0u8
+    drive(move source, wake, bell, mut st) { mut s, move msgs =>
+        let news = !msgs.is_empty()
+        // For the time of a session's line: `update` has no clock.
+        s.now_s = std.i64.div_floor(std.sys.Clock.wall().ns, 1000000000)
+        for msg in move msgs { take(mut r, mut s, move msg) }
+        run_window_jobs(mut r, mut s)
+        let moved = conv_turn(mut r, mut s)
+        // A session picked in Cari sesi may be far down the list.
+        let listed = if r.window(ui.app.MAIN) is .Some(info) { sidebar_settle(mut s, info.h) } else { false }
+        // `send` leaves the window as it was drawn.
+        if news || moved || listed { r.invalidate(ui.app.MAIN) }
+        // The text view is placed after its slot was drawn: one more turn, without waiting.
+        if news || moved || listed || touched { r.wake_now() }
+        touched = false
+        if !s.out.is_empty() {
+            // What those asked for goes out before the window waits again.
+            true
+        } else {
+            let go = r.next(
+                mut s,
+                { s, mut sh => declare(s, mut sh, wake_fd) },
+                { _, s, mut v => view(s, view_env(home), mut v) },
+                { mut s, move msg, mut cmds =>
+                    touched = true
+                    update(mut s, move msg, mut cmds)
+                },
+            )
+            if go && !s.jobs.is_empty() {
+                run_window_jobs(mut r, mut s)
+                r.wake_now()
+            }
+            if go && !s.shot.is_empty() {
+                let settled = s.link == .Down || (s.server.known && !s.loading_sessions)
+                if settled || std.sys.Clock.now() - started > SHOT_WAIT_NS { turns += 1u64 }
+                if turns == SHOT_AFTER_TURNS {
+                    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                        if !sh.screenshot(s.shot) { failed = 1u8 }
+                    }
+                    r.request_quit()
+                }
+                r.wake_now()
+            }
+            go
+        }
+    }
+    failed
+}

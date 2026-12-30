@@ -1,0 +1,434 @@
+// The new-session screen (designs 3 and 12) and Cari sesi (⌘K). "Terakhir diubah Karsa" is not
+// built.
+namespace karsa_desktop
+
+/// The new-session screen's own state. Changed only by `home_apply`, through `Msg.Home`.
+pub struct HomeState {
+    /// The list of used folders is open.
+    pub menu: bool = false
+    /// Its highlighted row; one past the folders is "Pilih folder lain…".
+    pub at: u64 = 0
+}
+
+pub enum HomeAct {
+    /// The folder button: opens or shuts the list; without a used folder, the macOS dialog at once.
+    Menu,
+    /// The highlight goes `by` rows.
+    Move { by: i64 },
+    CloseMenu,
+}
+
+/// Cari sesi, open while `State.sidebar.searching`; emptied every time it opens or closes.
+pub struct SearchState {
+    pub query: str = ""
+    /// The highlighted result.
+    pub at: u64 = 0
+    /// How far the results are scrolled, in points.
+    pub scroll: f32 = 0.0
+}
+
+pub enum SearchAct {
+    Query { text: str },
+    /// The highlight goes `by` rows through `count` results, of which `seen` are in sight.
+    Move { by: i64, count: u64, seen: u64 },
+    /// A wheel over the results, `by` points down.
+    Scroll { by: f32, count: u64, seen: u64 },
+}
+
+pub const FOLDER_GONE_TEXT: str = "Folder ini sudah tidak ada."
+pub const FOLDER_DENIED_TEXT: str = "macOS belum mengizinkan Karsa membuka folder ini. Buka System Settings > Privacy & Security > Files and Folders, lalu izinkan Karsa."
+
+// The folders the list offers: older ones are reached through the macOS dialog.
+priv const HOME_FOLDERS: u64 = 8
+
+// ---------- what happens ----------
+
+/// What to show when a session cannot be opened because of its folder; `.None` for another reason.
+pub fn folder_error(status: u16, error: str, code: str) -> Option<str> {
+    if code == "folder_forbidden" { return .Some(FOLDER_DENIED_TEXT.clone()) }
+    if status == 400u16 && error.starts_with("cwd is not an existing folder") { return .Some(FOLDER_GONE_TEXT.clone()) }
+    .None
+}
+
+/// Whether the way out of `error` is in Pengaturan: the config names a key that is not there, or
+/// there is no usable config.
+pub fn home_needs_setup(error: str) -> bool {
+    (error.contains("environment variable") && error.contains("is not set")) || error.contains("not set up yet")
+}
+
+/// The folders that were used, newest first, after the chosen one when it has no session yet.
+pub fn folder_choices(s: State) -> std.Vec<str> {
+    let out = std.Vec.new<str>()
+    let seen = std.Set.new<str>()
+    if !s.folder.is_empty() && !(s.sessions.any { r => r.cwd == s.folder }) {
+        out.push(s.folder.clone())
+        seen.insert(s.folder.clone())
+    }
+    for row in s.sessions {
+        if out.len() >= HOME_FOLDERS { break }
+        if !row.cwd.is_empty() && !seen.contains(row.cwd) {
+            seen.insert(row.cwd.clone())
+            out.push(row.cwd.clone())
+        }
+    }
+    out
+}
+
+// `at` moved `by` rows through `count` of them, around both ends.
+priv fn home_wrap(at: u64, by: i64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    let n = count.to_i64()
+    ((at.to_i64() + by % n + n) % n).to_u64()
+}
+
+/// Asks the run loop for the macOS folder dialog; its answer is `Msg.FolderPicked`.
+pub fn home_pick_folder(mut s: State) {
+    s.home.menu = false
+    if !(s.jobs.any { j => j is .PickFolder }) { s.jobs.push(.PickFolder) }
+}
+
+/// Asks the run loop whether the chosen folder is still there: `Msg.FolderMissing` when not.
+pub fn home_check_folder(mut s: State) {
+    if !s.folder.is_empty() { s.jobs.push(.CheckFolder { path: s.folder.clone() }) }
+}
+
+pub fn home_apply(mut s: State, move act: HomeAct) {
+    match move act {
+        .Menu => {
+            if s.home.menu {
+                s.home.menu = false
+                return
+            }
+            let folders = folder_choices(s)
+            if folders.is_empty() {
+                home_pick_folder(mut s)
+                return
+            }
+            let at: u64 = 0u64
+            for i in 0u64..folders.len() {
+                if folders[i] == s.folder {
+                    at = i
+                    break
+                }
+            }
+            s.home.at = at
+            s.home.menu = true
+        }
+        .Move { by } => {
+            // One more row than the folders: "Pilih folder lain…".
+            if s.home.menu { s.home.at = home_wrap(s.home.at, by, folder_choices(s).len() + 1u64) }
+        }
+        .CloseMenu => s.home.menu = false
+    }
+}
+
+// ---------- the new-session screen ----------
+
+// The wordmark, the space under it, the folder button, the space and the empty write box.
+priv const HOME_BLOCK_H: f32 = 278.0
+priv const HOME_MARK_H: f32 = 112.0
+priv const HOME_MARK_GAP: f32 = 48.0
+priv const HOME_FOLDER_GAP: f32 = 4.0
+
+/// The column's width in a content area `content_w` wide: 640 pt, less in a narrow window.
+pub fn home_column_w(content_w: f32) -> f32 {
+    std.f32.max(std.f32.min(tokens.COLUMN_W, content_w - 32.0), 0.0)
+}
+
+/// Where the wordmark starts under the header: a little above the middle, as design 12 has it. It
+/// does not depend on the write box, so typing several lines moves nothing above it.
+pub fn home_top(content_h: f32) -> f32 {
+    std.f32.max((content_h - HOME_BLOCK_H) / 2.0 - 12.0, 16.0)
+}
+
+// '/', between the parts of a path.
+priv const HOME_SLASH: u8 = 47u8
+
+// The last part of a path, and what is before it.
+priv fn home_split(path: str) -> (str, str) {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == HOME_SLASH { end -= 1u64 }
+    let start = end
+    while start > 0u64 && path.byte(start - 1u64) != HOME_SLASH { start -= 1u64 }
+    if start == end { return (path.clone(), "") }
+    let parent = if start > 1u64 { path[0u64..start - 1u64].clone() } else { path[0u64..start].clone() }
+    (path[start..end].clone(), parent)
+}
+
+fn screen_home(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let content_w = vp.w - (if s.sidebar.hidden { 0.0 } else { tokens.SIDEBAR_W })
+    let content_h = vp.h - tokens.HEADER_H
+    let col_w = home_column_w(content_w)
+    let top = home_top(content_h)
+    v.stack("home", ui.Box { h: .Fill }) { mut v =>
+        v.col("page", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.spacer("top", .Fixed { pt: 1.0 }, .Fixed { pt: top })
+            wordmark(mut v)
+            v.spacer("under_mark", .Fixed { pt: 1.0 }, .Fixed { pt: HOME_MARK_GAP })
+            v.col("column", ui.Box { w: .Fixed { pt: col_w } }) { mut v =>
+                home_folder_button(s, col_w, mut v)
+                v.spacer("under_folder", .Fixed { pt: 1.0 }, .Fixed { pt: HOME_FOLDER_GAP })
+                composer_view(s, env, mut v)
+                home_problem(s, mut v)
+            }
+        }
+        if s.home.menu {
+            let below = top + HOME_MARK_H + HOME_MARK_GAP + tokens.ROW_H + HOME_FOLDER_GAP
+            home_folder_menu(s, env, below, content_h, col_w, mut v)
+        }
+    }
+}
+
+priv fn home_folder_button(s: State, col_w: f32, mut v: ui.View<Msg>) {
+    let font = tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR)
+    let (name, _) = home_split(s.folder)
+    let shown = if s.folder.is_empty() { "Pilih folder" } else { fit_text(mut v, name, font, col_w - 48.0) }
+    let spoken = if s.folder.is_empty() { "Pilih folder" } else { "Folder kerja: ${s.folder}. Ganti folder" }
+    let inset = ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    v.row("folder", ui.Box { h: .Fixed { pt: tokens.ROW_H }, pad: inset }) { mut v =>
+        picker_label(mut v, "pick", shown, "", .Home { act: .Menu }, spoken)
+    }
+}
+
+// Why the last try failed, under the write box, and the way out when there is one.
+priv fn home_problem(s: State, mut v: ui.View<Msg>) {
+    if s.error.is_empty() { return }
+    let p = tokens.palette()
+    let bad = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.bad) })
+    let pad = ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 0.0 }
+    v.col("problem", ui.Box { pad, gap: 8.0 }) { mut v =>
+        v.text("why", s.error, bad)
+        // For a missing key the write box already has this button (`composer_pickers`).
+        if home_needs_setup(s.error) && !picker_needs_setup(s.error) {
+            v.row("way_out", ui.Box { h: .Hug }) { mut v =>
+                button(mut v, "setup", "Buka Pengaturan", .Secondary, .OpenSetup)
+            }
+        }
+    }
+}
+
+priv const HOME_MENU_W: f32 = 340.0
+
+// The used folders, then the macOS dialog, over the write box.
+priv fn home_folder_menu(s: State, env: ViewEnv, below: f32, content_h: f32, col_w: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let folders = folder_choices(s)
+    let count = folders.len()
+    let at = std.num.min(s.home.at, count)
+    let chosen: Msg = if at < count { .SetFolder { path: folders[at].clone() } } else { .PickFolder }
+    let height = (count + 1u64).to_f32() * tokens.LIST_ROW_H + 10.0
+    // Higher than its place when the window is short, so all of it shows.
+    let top = std.f32.max(std.f32.min(below, content_h - height - 8.0), 8.0)
+    let panel = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.raised)
+        border_w: 1.0
+        border: .Some(tokens.over(p.raised, p.line))
+        radius: tokens.RADIUS_LARGE
+        pad: ui.Insets.all(5.0)
+    })
+    let list = v.scope_id().child("menu").child("frame").child("place").child("panel")
+    let first = if count == 0u64 { list.child("other") } else { list.index(0u64).child("choice") }
+    dialog_layer(mut v, "menu", ui.Color.clear(), .Home { act: .CloseMenu }, first, list.child("other")) { mut v =>
+        v.col("frame", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .Home { act: .CloseMenu })
+            v.key(.Up, ui.Mods {}, .Home { act: .Move { by: -1 } })
+            v.key(.Down, ui.Mods {}, .Home { act: .Move { by: 1 } })
+            // Tab moves the highlight too: out in the window, Enter would still choose a folder.
+            v.key(.Tab, ui.Mods {}, .Home { act: .Move { by: 1 } })
+            v.key(.Tab, ui.Mods { shift: true }, .Home { act: .Move { by: -1 } })
+            v.key(.Enter, ui.Mods {}, chosen.clone())
+            v.spacer("top", .Fixed { pt: 1.0 }, .Fixed { pt: top })
+            v.col("place", ui.Box { w: .Fixed { pt: col_w }, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let width = std.f32.min(HOME_MENU_W, col_w - 8.0)
+                v.col("panel", ui.Box { w: .Fixed { pt: width }, style: panel }) { mut v =>
+                    v.describe_dialog()
+                    for i in 0u64..count {
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: tokens.LIST_ROW_H } }) { mut v =>
+                            home_folder_row(s, env, folders[i], i == at, width, mut v)
+                        }
+                    }
+                    let other = ListRow { label: "Pilih folder lain…", icon: .Some(.Plus), selected: at == count, on: .Raised }
+                    list_row(mut v, "other", other, .PickFolder)
+                    v.on_key(.Enter, ui.Mods {}, .PickFolder)
+                }
+            }
+        }
+    }
+}
+
+priv fn home_folder_row(s: State, env: ViewEnv, path: str, lit: bool, width: f32, mut v: ui.View<Msg>) {
+    let (name, parent) = home_split(path)
+    let small = tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR)
+    // Where it is, so that two folders of one name can be told apart.
+    let info = fit_text(mut v, home_relative(parent, env.home), small, width * 0.45)
+    let font = tokens.font(tokens.TEXT_BODY, ui.FACE_MEDIUM)
+    let room = width - 10.0 - 24.0 - tokens.ICON - 24.0 - v.measure_text(info, small) - 4.0
+    let label = fit_text(mut v, name, font, room)
+    let icon: icons.Icon = if path == s.folder { .FolderOpen } else { .Folder }
+    let row = ListRow { label, info, icon: .Some(icon), selected: lit, on: .Raised }
+    list_row(mut v, "choice", row, .SetFolder { path: path.clone() })
+    // A row reached with Tab answers for itself, not the highlighted one.
+    v.on_key(.Enter, ui.Mods {}, .SetFolder { path: path.clone() })
+}
+
+// ---------- Cari sesi ----------
+
+priv const SEARCH_W: f32 = 560.0
+priv const SEARCH_ROWS: u64 = 8
+
+// What the sidebar calls a session.
+priv fn search_title(title: str) -> str {
+    if title.is_empty() { "Sesi baru" } else { title.clone() }
+}
+
+/// The sessions whose title or folder has every word of the query, whatever the case (of ASCII
+/// letters): where they are in `State.sessions`, newest first. All of them for an empty query.
+pub fn search_hits(s: State, home: str) -> std.Vec<u64> {
+    let words = std.text.split_whitespace(std.text.ascii_lower_str(s.search.query))
+    let out = std.Vec.new<u64>()
+    for i in 0u64..s.sessions.len() {
+        let title = std.text.ascii_lower_str(search_title(s.sessions[i].title))
+        let folder = std.text.ascii_lower_str(home_relative(s.sessions[i].cwd, home))
+        let hit = words.all { w => title.contains(w) || folder.contains(w) }
+        if hit { out.push(i) }
+    }
+    out
+}
+
+priv fn search_most(count: u64, seen: u64) -> f32 {
+    (count - std.num.min(count, seen)).to_f32() * tokens.LIST_ROW_H
+}
+
+pub fn search_apply(mut search: SearchState, move act: SearchAct) {
+    match move act {
+        .Query { text } => {
+            search.query = text
+            search.at = 0u64
+            search.scroll = 0.0
+        }
+        .Move { by, count, seen } => {
+            if count == 0u64 { return }
+            search.at = home_wrap(std.num.min(search.at, count - 1u64), by, count)
+            // The highlight stays in sight.
+            let top = search.at.to_f32() * tokens.LIST_ROW_H
+            let bottom = top + tokens.LIST_ROW_H
+            let view = std.num.min(count, seen).to_f32() * tokens.LIST_ROW_H
+            if top < search.scroll { search.scroll = top }
+            if bottom > search.scroll + view { search.scroll = bottom - view }
+        }
+        .Scroll { by, count, seen } => {
+            let most = search_most(count, seen)
+            search.scroll = std.f32.max(std.f32.min(std.f32.min(search.scroll, most) + by, most), 0.0)
+        }
+    }
+}
+
+/// The search field, for the focus when Cari sesi opens.
+pub fn search_field_id() -> ui.Id {
+    ui.key("app").child("search").child("frame").child("panel").child("query")
+}
+
+fn overlay_search(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let vp = v.vp()
+    let width = std.f32.min(SEARCH_W, vp.w - 32.0)
+    let top = std.f32.min(std.f32.max(vp.h * 0.12, 48.0), 112.0)
+    let hits = search_hits(s, env.home)
+    let count = hits.len()
+    // Rows that fit under the field, with room left below the panel.
+    let fit = (std.f32.max(vp.h - top - 140.0, 0.0) / tokens.LIST_ROW_H).to_i64().to_u64()
+    let seen = std.num.max(std.num.min(fit, SEARCH_ROWS), 1u64)
+    let at = if count == 0u64 { 0u64 } else { std.num.min(s.search.at, count - 1u64) }
+    let scroll = std.f32.min(s.search.scroll, search_most(count, seen))
+    let first = (scroll / tokens.LIST_ROW_H).to_i64().to_u64()
+    let end = std.num.min(first + seen, count)
+    let close: Msg = .Sidebar { act: .CloseSearch }
+    let up: Msg = .Search { act: .Move { by: -1, count, seen } }
+    let down: Msg = .Search { act: .Move { by: 1, count, seen } }
+    let open: Option<Msg> = if count == 0u64 { .None } else { .Some(.OpenSession { id: s.sessions[hits[at]].id.clone() }) }
+    let panel = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.raised)
+        border_w: 1.0
+        border: .Some(tokens.over(p.raised, p.line))
+        radius: tokens.RADIUS_LARGE
+        pad: ui.Insets.all(8.0)
+    })
+    let field = v.style(ui.Style {
+        font: tokens.font(tokens.TEXT_LARGE, ui.FACE_REGULAR)
+        color: .Some(p.text)
+        bg: .Some(p.strip)
+        radius: tokens.RADIUS
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let quiet = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.text2) })
+    let box = v.scope_id().child("search").child("frame").child("panel")
+    let ends = box.child("query")
+    let tail = if count == 0u64 { ends } else { box.child("hits").index(end - 1u64).child("hit") }
+    dialog_layer(mut v, "search", DIALOG_SCRIM, close.clone(), ends, tail) { mut v =>
+        v.col("frame", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.key(.Escape, ui.Mods {}, close.clone())
+            v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, close.clone())
+            v.key(.Up, ui.Mods {}, up.clone())
+            v.key(.Down, ui.Mods {}, down.clone())
+            if open is .Some(msg) { v.key(.Enter, ui.Mods {}, msg.clone()) }
+            v.spacer("top", .Fixed { pt: 1.0 }, .Fixed { pt: top })
+            v.col("panel", ui.Box { w: .Fixed { pt: width }, style: panel, gap: 4.0 }) { mut v =>
+                v.describe_dialog()
+                v.field("query", "Cari sesi", s.search.query, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: field }) { move text =>
+                    .Search { act: .Query { text } }
+                }
+                // Arrows in the field would move its caret.
+                v.on_key(.Up, ui.Mods {}, up.clone())
+                v.on_key(.Down, ui.Mods {}, down.clone())
+                if open is .Some(msg) { v.on_key(.Enter, ui.Mods {}, msg.clone()) }
+                if count == 0u64 {
+                    let none = if s.search.query.is_empty() { "Belum ada sesi." } else { "Tidak ada sesi yang cocok." }
+                    v.row("none", ui.Box { h: .Fixed { pt: tokens.LIST_ROW_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text("text", none, quiet)
+                    }
+                } else {
+                    v.col("hits", ui.Box { h: .Hug }) { mut v =>
+                        for k in first..end {
+                            v.row_ix(k, ui.Box { h: .Fixed { pt: tokens.LIST_ROW_H } }) { mut v =>
+                                search_row(s, env, hits[k], k == at, width, mut v)
+                            }
+                        }
+                    }
+                    // The wheel makes the results a stop for Tab too.
+                    v.describe_label("Hasil pencarian")
+                    v.on_input_masked(ui.InputMask.of(.Wheel), { move event =>
+                        match event.kind {
+                            .Wheel { dy, .. } => .Send(.Search { act: .Scroll { by: dy, count, seen } })
+                            _ => .Pass
+                        }
+                    })
+                }
+                if s.loading_sessions {
+                    v.row("loading", ui.Box { h: .Fixed { pt: tokens.ROW_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text("text", "Memuat sesi lama…", quiet)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn search_row(s: State, env: ViewEnv, i: u64, lit: bool, width: f32, mut v: ui.View<Msg>) {
+    let small = tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR)
+    let (name, _) = home_split(s.sessions[i].cwd)
+    let where = fit_text(mut v, name, small, width * 0.3)
+    let age = age_text(s.sessions[i].updated_at, env)
+    let info = if age.is_empty() { where } else { "${where} · ${age}" }
+    let font = tokens.font(tokens.TEXT_BODY, ui.FACE_MEDIUM)
+    let room = width - 16.0 - 24.0 - 12.0 - v.measure_text(info, small) - 4.0
+    let label = fit_text(mut v, search_title(s.sessions[i].title), font, room)
+    let msg: Msg = .OpenSession { id: s.sessions[i].id.clone() }
+    list_row(mut v, "hit", ListRow { label, info, selected: lit, on: .Raised }, msg.clone())
+    // A row reached with Tab answers for itself, not the highlighted one.
+    v.on_key(.Enter, ui.Mods {}, move msg)
+}

@@ -405,6 +405,14 @@ describe("permission mapping", () => {
     });
   });
 
+  test("the scope of an always-allow option stays inside Karsa: the client gets the name only", () => {
+    const req = request();
+    req.options[1] = { ...req.options[1]!, scope: { kind: "bash_prefix", value: "npm test" } };
+    const params = permissionParams("s1", req, { toolCallId: "c1", title: "Run: npm test", kind: "execute" });
+    expect(params.options).toEqual(request().options.map((o) => ({ optionId: o.id, name: o.name, kind: o.kind })));
+    expect(JSON.stringify(params)).not.toContain("scope");
+  });
+
   test("the full text of a long command is shown as content, with terminal controls stripped", () => {
     const req = { ...request(), detail: "echo start\n\u001b[2Jrm -rf build" };
     const params = permissionParams("s1", req, { toolCallId: "c1", title: "Run: echo start…", kind: "execute" });

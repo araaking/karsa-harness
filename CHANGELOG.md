@@ -7,6 +7,28 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added — Karsa Desktop, a Mac app (owner request)
+
+- `blood/karsa_desktop`: a Mac app (macOS 15+, Apple Silicon) written in Blood 0.0.27, with an Indonesian UI:
+  first-run setup, sessions per folder with search, streaming markdown, tool lines and diffs, permission and
+  `ask_user` cards, model/effort/permission pickers, quit confirmation and engine restart. It runs the engine as
+  `karsa serve` on 127.0.0.1 with a token per launch and the login shell's environment (without `BUN_OPTIONS`
+  and `BUN_BE_BUN`).
+- `sh scripts/build-desktop.sh` makes `dist/Karsa.app` and a DMG, signed ad hoc and not notarized.
+  `sh scripts/build-engine.sh <outfile>` makes the engine as one executable that does not load the `.env` or
+  `bunfig.toml` of the folder it starts in. It embeds the WASM kernels and `grep` with a regex works in it.
+- `karsa serve` flags, off by default: `--allow-setup` (with `/api/setup*`, loopback only), `--ready-file`,
+  `--exit-on-stdin-close`, `--full-diffs`.
+- `karsa serve` API: `GET /api/state`, `GET /api/events`, a session's history without starting it, its model list
+  and `PATCH` of model, effort and permission mode, prompts with `wait: false` and a `turn_result` event, and the
+  `scope` of an "always allow" option. The web page is unchanged.
+- Changes outside the app: `karsa doctor` prints a `native kernels` line; the line `karsa setup` prints when it
+  keeps `[review]` on its old host now names the model too; on a Mac whose `git` is only Apple's stand-in,
+  checkpoints are off with one warning; `karsa serve` answers 403 `folder_forbidden` for a folder macOS does not
+  let it read.
+- Not verified: another Mac, installing a downloaded DMG, VoiceOver, real input devices throughout, real
+  providers. Known limits are listed in the README.
+
 ### Fixed — keyboard dead in `karsa chat` after a permission question (owner report, Windows)
 
 - The chat now takes the terminal once: raw mode on and one stdin listener from start to exit. The composer, the

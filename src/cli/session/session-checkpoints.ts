@@ -20,6 +20,7 @@ import {
   type UndoMode,
 } from "../store/checkpoints";
 import { pruneCheckpoints } from "../store/checkpoint-retention";
+import { gitIsStandIn } from "../store/git-standin";
 import { errorMessage, type Env } from "../deps";
 
 export type { RedoResult, UndoMode };
@@ -103,6 +104,8 @@ export interface CheckpointInputs {
   /** Returns the current session log sequence number right before the prompt's `user/message`. */
   getLogSeq?: () => number;
   onWarning: (message: string) => void;
+  /** Test seam: by default the machine is asked (`git-standin.ts`). */
+  gitIsStandIn?: (env: Env) => boolean;
 }
 
 /** How long closing a session waits for a snapshot. */
@@ -139,7 +142,11 @@ export function createCheckpointController(inputs: CheckpointInputs): Checkpoint
     ...(limits !== undefined ? { limits } : {}),
   });
   let warned = false;
-  const refused = isRefusedCheckpointCwd(inputs.cwd, inputs.env);
+  const refused =
+    isRefusedCheckpointCwd(inputs.cwd, inputs.env) ??
+    ((inputs.gitIsStandIn ?? gitIsStandIn)(inputs.env ?? process.env)
+      ? "git is not installed (macOS offers its developer tools instead)"
+      : undefined);
   if (refused !== undefined) {
     store.disabled = refused;
     warned = true;

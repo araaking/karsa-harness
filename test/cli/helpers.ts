@@ -111,6 +111,8 @@ export interface HarnessOptions {
   createMemoryProvider?: CliDeps["createMemoryProvider"];
   /** Model listing for setup. Default returns no models, so tests never hit the network. */
   listModels?: CliDeps["listModels"];
+  /** A provider's key check in setup. Default accepts every key, so tests never hit the network. */
+  checkKey?: CliDeps["checkKey"];
 }
 
 /** Builds CliDeps over a sandbox. The memory factory only ever returns `none` or the injected fake. */
@@ -151,6 +153,7 @@ export function makeHarness(sb: Sandbox, o: HarnessOptions = {}): Harness {
         throw new Error(`test guard: refusing to create memory provider "${name}"`);
       }),
     listModels: o.listModels ?? (async () => []),
+    checkKey: o.checkKey ?? (async () => 200),
     interrupts(h) {
       handlers.add(h);
       return () => handlers.delete(h);

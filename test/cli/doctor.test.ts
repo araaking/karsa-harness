@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { runCli } from "../../src/cli";
 import { commandAvailable } from "../../src/cli/commands/doctor";
+import { setPermsWasmDisabledForTest } from "../../src/permissions/perms-wasm";
+import { setComputeWasmEnabledForTest } from "../../src/shared/compute-wasm";
+import { setSearchWasmTestConfig } from "../../src/shared/search-wasm";
 import { KEY_NAME, fakeMemory, makeHarness, makeSandbox, writeTestConfig, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
@@ -34,9 +37,41 @@ describe("karsa doctor", () => {
       `[pass] config: ${sb.home}${sb.home.includes("\\") ? "\\" : "/"}config.toml is valid`,
       `[pass] api key: ${KEY_NAME} is set`,
       `[pass] shell: ${process.execPath}`,
+      "[pass] native kernels: search=wasm compute=wasm permissions=wasm",
       "[skip] memory: provider is none; no memory checks",
     ]);
     expect(h.out.text()).toContain("No check failed.");
+  });
+
+  test("a kernel on its TypeScript fallback is named `ts` and only warns", async () => {
+    await writeTestConfig(sb, { extra: `\n${SHELL}` });
+    const cases = [
+      {
+        detail: "search=ts compute=wasm permissions=wasm",
+        off: () => setSearchWasmTestConfig({ forceFallback: true }),
+        on: () => setSearchWasmTestConfig({}),
+      },
+      {
+        detail: "search=wasm compute=ts permissions=wasm",
+        off: () => setComputeWasmEnabledForTest(false),
+        on: () => setComputeWasmEnabledForTest(true),
+      },
+      {
+        detail: "search=wasm compute=wasm permissions=ts",
+        off: () => setPermsWasmDisabledForTest(true),
+        on: () => setPermsWasmDisabledForTest(false),
+      },
+    ];
+    for (const c of cases) {
+      const h = makeHarness(sb);
+      c.off();
+      try {
+        expect(await runCli(["doctor"], h.deps)).toBe(0);
+      } finally {
+        c.on();
+      }
+      expect(lines(h.out.text())).toContain(`[warn] native kernels: ${c.detail}`);
+    }
   });
 
   test("the key value is never printed, only the variable name", async () => {

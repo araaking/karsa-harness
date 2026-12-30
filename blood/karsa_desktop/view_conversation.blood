@@ -1,0 +1,1126 @@
+// The conversation of the open session (Task 15): the user's messages, the replies as markdown, one
+// line per tool use with its change under it, notices and failures, and what runs now. The rows are
+// laid out outside `draw` (`conv_layout`, called by the run loop), so a frame builds only the rows
+// in view, however long the conversation is.
+namespace karsa_desktop
+
+/// What one row of the conversation shows.
+@derive(Copy, Eq)
+pub enum RowKind {
+    /// The space between two items.
+    Space,
+    /// "N pesan lama tidak ditampilkan".
+    Omitted,
+    /// One line of a user message.
+    Bubble,
+    /// One markdown block of a reply.
+    Answer,
+    /// "Salin" under a finished reply, in the space after it.
+    CopyBar,
+    Tool,
+    /// One line of a tool's change.
+    Diff,
+    /// One line of a notice or a failure.
+    Note,
+    /// "Dipotong, terlalu panjang untuk ditampilkan".
+    Clipped,
+}
+
+@derive(Copy)
+pub struct ConvRow {
+    pub kind: RowKind
+    /// Which of `chat.items`, and which line or block of it.
+    pub item: u64 = 0
+    pub sub: u64 = 0
+    /// Its top, from the top of the conversation.
+    pub y: f32 = 0.0
+    pub h: f32 = 0.0
+    /// The first and last line of a bubble or of a change.
+    pub first: bool = false
+    pub last: bool = false
+}
+
+/// One line of a change as drawn: a long line of the file takes several.
+pub struct ConvDiffRow {
+    pub kind: DiffKind
+    pub text: str = ""
+    /// 0: no number (unknown, or the line goes on).
+    pub number: u64 = 0
+}
+
+/// One item laid out, with what it was laid out from.
+pub struct ConvItem {
+    pub kind: ItemKind
+    pub text: str
+    pub streaming: bool
+    pub clipped: bool
+    // A tool's line.
+    pub tool_id: str
+    pub target: str
+    pub result: str
+    pub state: ToolState
+    pub diff_len: u64
+    pub first_number: u64
+    /// `Text`: the reply.
+    pub md: MdAnswer
+    /// The lines of a message, notice or failure; a tool's shown target.
+    pub lines: std.Vec<str>
+    pub diff: std.Vec<ConvDiffRow>
+    /// Room the line numbers take; 0 when there are none.
+    pub number_w: f32
+}
+
+/// When a busy session began, in wall seconds.
+pub struct ConvBusy {
+    pub id: str
+    pub since_s: i64
+}
+
+/// What the conversation, the write box and the questions keep between frames (`State.conv`).
+pub struct ConvState {
+    /// The session the rows are of ("" = none).
+    pub chat: str = ""
+    /// The column width they were laid out at; 0 = not yet.
+    pub width: f32 = 0.0
+    pub rows: std.Vec<ConvRow> = []
+    pub height: f32 = 0.0
+    pub views: std.Vec<ConvItem> = []
+    pub omitted: u64 = 0
+    /// The last turn still runs: its answer has no "Salin" yet.
+    pub running: bool = false
+    pub widths: MdWidths = MdWidths.new()
+    // A new column width waits until it stays: a window being resized passes many.
+    pub want_w: f32 = 0.0
+    pub want_since_ms: u64 = 0
+    // Scroll: at the end and following new text, or `top` points from the top.
+    pub follow: bool = true
+    pub top: f32 = 0.0
+    // The session's error and the link to confirm, wrapped.
+    pub error_of: str = ""
+    pub error_lines: std.Vec<str> = []
+    pub link: str = ""
+    pub link_of: str = ""
+    pub link_lines: std.Vec<str> = []
+    /// A link to open in the browser; the run loop does it.
+    pub open_url: Option<str> = .None
+    /// The item whose "Salin" was just pressed, shown as "Tersalin" until `copied_until_ms`.
+    pub copied: Option<u64> = .None
+    pub copied_until_ms: u64 = 0
+    pub busy: std.Vec<ConvBusy> = []
+    pub box: BoxState = BoxState {}
+    pub ask: AskState = AskState {}
+}
+
+/// What the views of the conversation send.
+pub enum ConvAct {
+    /// A wheel over the conversation: `by` points down, `max` as far as it goes.
+    Scroll { by: f32, max: f32 },
+    CopyItem { item: u64 },
+    CopyCode { item: u64, block: u64, code: u64 },
+    /// A link was clicked: show where it goes before opening it.
+    AskLink { url: str },
+    OpenLink,
+    CloseLink,
+    /// The question began to take answers: its first row gets the keys.
+    AskFocus,
+    /// Tab or a click took a question that held its keys back.
+    AskTake,
+    /// The keys went off the question's first row.
+    AskLeft { ask: str },
+    /// Tab reached the box: the text view gets the keys.
+    BoxFocus,
+    /// The text view got the keys: Tab goes on from the box.
+    BoxKeys,
+    /// The question's input: the reason of a rejection, or an answer of one's own.
+    OpenInput,
+    CloseInput,
+    /// A wheel over the question's text (`area` 0) or its command (1).
+    AskScroll { area: u64, by: f32, max: f32 },
+}
+
+pub fn conv_apply(mut s: State, move act: ConvAct) {
+    match move act {
+        .Scroll { by, max } => {
+            let (follow, top) = conv_scrolled(s.conv.follow, s.conv.top, by, max)
+            s.conv.follow = follow
+            s.conv.top = top
+        }
+        .CopyItem { item } => {
+            let .Some(i) = s.open_index() else { return }
+            if conv_copy_text(s.chats[i], item) is .Some(text) {
+                s.jobs.push(.Copy { text })
+                s.conv.copied = .Some(item)
+                s.conv.copied_until_ms = 0u64
+            }
+        }
+        .CopyCode { item, block, code } => {
+            if item < s.conv.views.len() { s.jobs.push(.Copy { text: s.conv.views[item].md.code(block, code) }) }
+        }
+        .AskLink { url } => s.conv.link = url
+        .OpenLink => {
+            if conv_opens(s.conv.link) { s.conv.open_url = .Some(std.mem.take(mut s.conv.link)) }
+        }
+        .CloseLink => s.conv.link = ""
+        // Keys the app puts there show no ring.
+        .AskFocus => s.conv.ask.left = ""
+        .AskLeft { ask } => s.conv.ask.left = ask
+        .AskTake => ask_take(mut s.conv.ask)
+        .BoxFocus => s.conv.box.take_keys = true
+        .BoxKeys => {}
+        .OpenInput => ask_open(mut s.conv.ask)
+        .CloseInput => ask_close(mut s.conv.ask)
+        .AskScroll { area, by, max } => {
+            let at = if area == 0u64 { s.conv.ask.title_top } else { s.conv.ask.body_top }
+            let next = std.f32.max(std.f32.min(std.f32.min(at, max) + by, max), 0.0)
+            if area == 0u64 { s.conv.ask.title_top = next } else { s.conv.ask.body_top = next }
+        }
+    }
+}
+
+/// Whether the app hands `url` to the system: a web or mail address. Anything else (a file, another
+/// app's own scheme) could run something.
+pub fn conv_opens(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url)
+    low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:")
+}
+
+/// What "Salin" of item `item` copies: a command, or the answer that ends at `item` — the markdown
+/// of every reply of its turn, as it arrived.
+pub fn conv_copy_text(chat: Chat, item: u64) -> Option<str> {
+    if item >= chat.items.len() { return .None }
+    if chat.items[item].kind == .Tool { return .Some(chat.items[item].tool.target.clone()) }
+    if chat.items[item].kind != .Text { return .Some(chat.items[item].text.clone()) }
+    let from = item
+    while from > 0u64 && chat.items[from - 1u64].kind != .User { from -= 1u64 }
+    let out = ""
+    for i in from..item + 1u64 {
+        if chat.items[i].kind != .Text || chat.items[i].text.is_empty() { continue }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(chat.items[i].text)
+    }
+    .Some(out)
+}
+
+// ---------- scrolling ----------
+
+/// How far down the conversation is shown, `max` being its end.
+pub fn conv_offset(follow: bool, top: f32, max: f32) -> f32 {
+    if follow { std.f32.max(max, 0.0) } else { std.f32.max(std.f32.min(top, max), 0.0) }
+}
+
+/// A scroll by `by`: whether the end is followed after it, and where the top is. New text is
+/// followed only while the user is at the end.
+pub fn conv_scrolled(follow: bool, top: f32, by: f32, max: f32) -> (bool, f32) {
+    let next = std.f32.max(std.f32.min(conv_offset(follow, top, max) + by, max), 0.0)
+    (next >= max - 0.5, next)
+}
+
+/// A page or an end of the conversation, by key.
+@derive(Copy, Eq)
+pub enum ConvStep { PageUp, PageDown, Top, Bottom }
+
+/// What `step` does to open session `i`'s conversation in a window `win_h` tall with a stopped card
+/// `card_h` tall; `.None` when all of it shows.
+pub fn conv_key_scroll(s: State, i: u64, win_h: f32, card_h: f32, step: ConvStep) -> Option<Msg> {
+    // Not laid out yet: its height is another session's.
+    if s.conv.chat != s.chats[i].id { return .None }
+    let view_h = std.f32.max(win_h - tokens.HEADER_H - conv_bottom_h(s, i) - card_h, 0.0)
+    let max = std.f32.max(s.conv.height - view_h, 0.0)
+    if view_h <= 0.0 || max <= 0.0 { return .None }
+    // A little of what was in sight stays.
+    let page = std.f32.max(view_h - CONV_TEXT_H * 2.0, view_h / 2.0)
+    let by = match step {
+        .PageUp => 0.0 - page
+        .PageDown => page
+        .Top => 0.0 - max
+        .Bottom => max
+    }
+    .Some(.Conv { act: .Scroll { by, max } })
+}
+
+// ---------- sizes ----------
+
+pub const CONV_GAP: f32 = 16.0
+priv const CONV_TOOL_GAP: f32 = 4.0
+priv const CONV_TOOL_H: f32 = 20.0
+priv const CONV_DIFF_GAP: f32 = 8.0
+priv const CONV_DIFF_LINE_H: f32 = 20.0
+priv const CONV_DIFF_PAD: f32 = 8.0
+priv const CONV_BUBBLE_PAD_X: f32 = 12.0
+priv const CONV_BUBBLE_PAD_Y: f32 = 8.0
+priv const CONV_TEXT_H: f32 = 22.0
+priv const CONV_SMALL_H: f32 = 20.0
+/// The space under the last row.
+priv const CONV_END: f32 = 12.0
+priv const CONV_STATUS_H: f32 = 28.0
+priv const CONV_STATUS_GAP: f32 = 20.0
+/// Below the write box.
+priv const CONV_FOOT: f32 = 16.0
+// Rows built above and below the ones in view.
+priv const CONV_OVERSCAN: f32 = 200.0
+priv const CONV_CLIPPED_TEXT: str = "Dipotong, terlalu panjang untuk ditampilkan"
+
+/// The content area's width: the window less the sidebar.
+pub fn conv_content_w(win_w: f32, sidebar_hidden: bool) -> f32 {
+    std.f32.max(win_w - (if sidebar_hidden { 0.0 } else { tokens.SIDEBAR_W }), 0.0)
+}
+
+/// The column of the conversation and of the write box.
+pub fn conv_column_w(content_w: f32) -> f32 {
+    std.f32.max(std.f32.min(tokens.COLUMN_W, content_w - 32.0), 240.0)
+}
+
+/// The width to lay out at: a new one waits until it has stayed for 150 ms, so a resize does not lay
+/// everything out on every step.
+pub fn conv_width_due(mut c: ConvState, width: f32, now_ms: u64) -> f32 {
+    if width != c.want_w {
+        c.want_w = width
+        c.want_since_ms = now_ms
+    }
+    if c.width == 0.0 || (c.want_w != c.width && now_ms >= c.want_since_ms + 150u64) { return c.want_w }
+    c.width
+}
+
+// ---------- plain text ----------
+
+priv fn conv_tabs(line: str) -> str {
+    let out = if line.contains("\t") { std.text.replace(line, "\t", "    ") } else { line.clone() }
+    if out.ends_with("\r") { out[0u64..out.len() - 1u64].clone() } else { out }
+}
+
+// `line[from..to]` without the spaces at its end.
+priv fn conv_cut(line: str, from: u64, to: u64) -> str {
+    let end = to
+    while end > from && line.byte(end - 1u64) == ' ' { end -= 1u64 }
+    line[from..end].clone()
+}
+
+priv fn conv_word_w(word: str, size: f32, face: u8, mut cache: std.Map<str, f32>, measure: (str, f32, u8) -> f32) -> f32 {
+    if word.is_empty() { return 0.0 }
+    // Surely wider than a line: it is cut, and measuring it whole would cost a frame.
+    if word.len() > 512u64 { return 1.0e9 }
+    if cache.get_view_str(word) is .Some(known) { return known }
+    let w = measure(word, size, face)
+    if word.len() <= 64u64 { cache.insert(word.clone(), w) }
+    w
+}
+
+/// `text` broken into lines no wider than `room`, keeping its own line breaks and spaces (a tab is
+/// four). A word wider than a line is cut between characters.
+pub fn conv_wrap(text: str, room: f32, size: f32, face: u8, measure: (str, f32, u8) -> f32) -> std.Vec<str> {
+    let out = std.Vec.new<str>()
+    let cache = std.Map.new<str, f32>()
+    let space = measure(" ", size, face)
+    for raw in text.split("\n") {
+        let line = conv_tabs(raw)
+        if line.len() <= 400u64 && measure(line, size, face) <= room {
+            out.push(line)
+            continue
+        }
+        let bytes: [u8] = line
+        let n = bytes.len
+        // Where the line being filled begins, and how wide it is.
+        let start = 0u64
+        let used: f32 = 0.0
+        let i = 0u64
+        while i < n {
+            let end = i
+            while end < n && bytes[end] != ' ' { end += 1u64 }
+            let next = end
+            while next < n && bytes[next] == ' ' { next += 1u64 }
+            let w = conv_word_w(line[i..end].clone(), size, face, mut cache, measure)
+            let trail = (next - end).to_f32() * space
+            if used + w <= room {
+                used += w + trail
+                i = next
+                continue
+            }
+            if i > start {
+                out.push(conv_cut(line, start, i))
+                start = i
+                used = 0.0
+                continue
+            }
+            // Wider than a line: cut between characters.
+            let k = i
+            let part: f32 = 0.0
+            while k < end {
+                let after = ui.next_utf8_cluster(bytes, k, n)
+                let one = conv_word_w(line[k..after].clone(), size, face, mut cache, measure)
+                if part + one > room && k > start {
+                    out.push(line[start..k].clone())
+                    start = k
+                    part = 0.0
+                }
+                part += one
+                k = after
+            }
+            used = part + trail
+            i = next
+        }
+        out.push(conv_cut(line, start, n))
+    }
+    out
+}
+
+/// `text` if it fits `room`, else its longest start that fits with "…" after it.
+pub fn conv_fit(text: str, room: f32, size: f32, face: u8, measure: (str, f32, u8) -> f32) -> str {
+    // No column holds more than this.
+    let cut = text.len() > 400u64
+    let base = if cut { text[0u64..text.floor_char_boundary(400u64)].clone() } else { text.clone() }
+    if !cut && measure(base, size, face) <= room { return base }
+    let low = 0u64
+    let high = base.len()
+    while low < high {
+        let mid = base.floor_char_boundary((low + high + 1u64) / 2u64)
+        if mid <= low { break }
+        if measure("${base[0u64..mid]}…", size, face) <= room { low = mid } else { high = mid - 1u64 }
+    }
+    "${base[0u64..low]}…"
+}
+
+// ---------- layout ----------
+
+priv fn conv_blank(kind: ItemKind) -> ConvItem {
+    ConvItem {
+        kind, text: "", streaming: false, clipped: false, tool_id: "", target: "", result: "", state: .Running,
+        diff_len: 0u64, first_number: 0u64, md: MdAnswer.new(), lines: [], diff: [], number_w: 0.0,
+    }
+}
+
+priv fn conv_first_number(tool: ToolUse) -> u64 {
+    for line in tool.diff {
+        if line.number > 0u64 { return line.number }
+    }
+    0u64
+}
+
+// Whether `view` is what `item` was before: the same words, or the reply that has grown.
+priv fn conv_same_item(view: ConvItem, item: Item) -> bool {
+    if view.kind != item.kind { return false }
+    match item.kind {
+        .Tool => view.tool_id == item.tool.id && view.target == item.tool.target
+        .Text => view.text == item.text || (view.streaming && item.text.starts_with(view.text))
+        .User | .Notice | .Failed => view.text == item.text
+    }
+}
+
+/// Where a change's text begins: past the line numbers, when there are any.
+priv fn conv_diff_x(number_w: f32) -> f32 {
+    if number_w == 0.0 { 12.0 } else { 8.0 + number_w + 12.0 }
+}
+
+priv fn conv_digits(n: u64) -> u64 {
+    let left = n
+    let digits = 1u64
+    while left >= 10u64 {
+        left /= 10u64
+        digits += 1u64
+    }
+    digits
+}
+
+priv fn conv_diff(mut view: ConvItem, tool: ToolUse, width: f32, measure: (str, f32, u8) -> f32) {
+    let rows = std.Vec.new<ConvDiffRow>()
+    if !tool.diff.is_empty() {
+        let digit = measure("0", tokens.TEXT_SMALL, tokens.FACE_CODE)
+        let biggest = 0u64
+        for line in tool.diff { biggest = std.num.max(biggest, line.number) }
+        view.number_w = if biggest == 0u64 { 0.0 } else { std.f32.max(20.0, conv_digits(biggest).to_f32() * digit) }
+        let room = width - conv_diff_x(view.number_w) - 12.0
+        for line in tool.diff {
+            if line.kind == .Gap {
+                rows.push(ConvDiffRow { kind: .Gap, text: "⋯" })
+                continue
+            }
+            let first = true
+            for part in conv_wrap(line.text, room, tokens.TEXT_SMALL, tokens.FACE_CODE, measure) {
+                rows.push(ConvDiffRow { kind: line.kind, text: part.clone(), number: if first { line.number } else { 0u64 } })
+                first = false
+            }
+        }
+    }
+    view.diff = rows
+}
+
+priv fn conv_tool_target(tool: ToolUse, width: f32, measure: (str, f32, u8) -> f32) -> str {
+    let first = ""
+    let more = false
+    let count = 0u64
+    for line in tool.target.split("\n") {
+        if count == 0u64 { first = conv_tabs(line) } else { more = true }
+        count += 1u64
+        if more { break }
+    }
+    if more { first.push(" …") }
+    let room = width - measure(tool.action, tokens.TEXT_BODY, ui.FACE_REGULAR) - 8.0
+    room -= measure(tool.result, tokens.TEXT_SMALL, ui.FACE_REGULAR) + 16.0
+    // "Salin" of a command.
+    if tool.name == "bash" { room -= 52.0 }
+    conv_fit(first, std.f32.max(room, 40.0), tokens.TEXT_SMALL, tokens.FACE_CODE, measure)
+}
+
+// Brings `view` up to `item` at `width`. True when what it shows changed. `fresh`: a new view, or a
+// new width.
+priv fn conv_update(mut view: ConvItem, item: Item, width: f32, fresh: bool, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> bool {
+    match item.kind {
+        .Text => {
+            let changed = fresh
+            if view.text != item.text {
+                if view.streaming && item.text.starts_with(view.text) {
+                    view.md.push(item.text[view.text.len()..item.text.len()])
+                } else {
+                    view.md = MdAnswer.new()
+                    view.md.push(item.text)
+                    view.streaming = true
+                }
+                view.text = item.text.clone()
+                changed = true
+            }
+            if view.streaming && !item.streaming {
+                view.md.finish()
+                changed = true
+            }
+            view.streaming = item.streaming
+            if view.clipped != item.clipped {
+                view.clipped = item.clipped
+                changed = true
+            }
+            // Reads all that came since the last time, once.
+            if view.md.relayout(width, mut widths, measure) is .Some(_) { changed = true }
+            changed
+        }
+        .User | .Notice | .Failed => {
+            if !fresh && view.text == item.text && view.clipped == item.clipped { return false }
+            view.text = item.text.clone()
+            view.clipped = item.clipped
+            let user = item.kind == .User
+            let room = if user { width - CONV_BUBBLE_PAD_X * 2.0 } else { width }
+            let size = if user { tokens.TEXT_LARGE } else { tokens.TEXT_BODY }
+            view.lines = conv_wrap(item.text, room, size, ui.FACE_REGULAR, measure)
+            true
+        }
+        .Tool => {
+            // Read in place: a call carries its whole output.
+            let number = conv_first_number(item.tool)
+            if !fresh && view.result == item.tool.result && view.state == item.tool.state && view.diff_len == item.tool.diff.len()
+                && view.first_number == number && view.clipped == item.tool.clipped && view.target == item.tool.target {
+                return false
+            }
+            view.tool_id = item.tool.id.clone()
+            view.target = item.tool.target.clone()
+            view.result = item.tool.result.clone()
+            view.state = item.tool.state
+            view.diff_len = item.tool.diff.len()
+            view.first_number = number
+            view.clipped = item.tool.clipped
+            view.lines = [conv_tool_target(item.tool, width, measure)]
+            conv_diff(mut view, item.tool, width, measure)
+            true
+        }
+    }
+}
+
+priv struct ConvRows {
+    priv rows: std.Vec<ConvRow> = []
+    priv y: f32 = 0.0
+}
+
+priv fn conv_add(mut b: ConvRows, kind: RowKind, item: u64, sub: u64, h: f32, first: bool = false, last: bool = false) {
+    b.rows.push(ConvRow { kind, item, sub, y: b.y, h, first, last })
+    b.y += h
+}
+
+priv fn conv_gap_between(prev: ConvItem, next: ConvItem) -> f32 {
+    if prev.kind == .Tool && next.kind == .Tool && prev.diff.is_empty() { CONV_TOOL_GAP } else { CONV_GAP }
+}
+
+priv fn conv_item_shows(view: ConvItem) -> bool {
+    view.kind != .Text || view.md.blocks() > 0u64 || view.clipped
+}
+
+// Which items get "Salin" in the space after them: the last reply of each turn that is over.
+priv fn conv_copyable(c: ConvState) -> std.Vec<bool> {
+    let out = std.Vec.filled<bool>(c.views.len(), false)
+    let over = !c.running
+    let found = false
+    let i = c.views.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.views[i].kind == .User {
+            found = false
+            over = true
+        } else if !found && c.views[i].kind == .Text && c.views[i].md.blocks() > 0u64 {
+            found = true
+            out[i] = over && !c.views[i].streaming
+        }
+    }
+    out
+}
+
+priv fn conv_rows(mut c: ConvState) {
+    let copyable = conv_copyable(c)
+    let b = ConvRows {}
+    if c.omitted > 0u64 { conv_add(mut b, .Omitted, 0u64, 0u64, CONV_SMALL_H) }
+    let prev: Option<u64> = .None
+    for i in 0u64..c.views.len() {
+        if !conv_item_shows(c.views[i]) { continue }
+        if prev is .Some(p) {
+            let gap = conv_gap_between(c.views[p], c.views[i])
+            if copyable[p] {
+                conv_add(mut b, .CopyBar, p, 0u64, gap)
+            } else {
+                conv_add(mut b, .Space, 0u64, 0u64, gap)
+            }
+        } else if c.omitted > 0u64 {
+            conv_add(mut b, .Space, 0u64, 0u64, CONV_GAP)
+        }
+        prev = .Some(i)
+        let view = c.views[i]
+        match view.kind {
+            .User => {
+                let n = view.lines.len()
+                for k in 0u64..n {
+                    let first = k == 0u64
+                    let last = k + 1u64 == n
+                    let h = CONV_TEXT_H + (if first { CONV_BUBBLE_PAD_Y } else { 0.0 })
+                        + (if last { CONV_BUBBLE_PAD_Y } else { 0.0 })
+                    conv_add(mut b, .Bubble, i, k, h, first, last)
+                }
+            }
+            .Text => {
+                for k in 0u64..view.md.blocks() { conv_add(mut b, .Answer, i, k, view.md.block_height(k)) }
+            }
+            .Tool => {
+                conv_add(mut b, .Tool, i, 0u64, CONV_TOOL_H)
+                let n = view.diff.len()
+                if n > 0u64 { conv_add(mut b, .Space, 0u64, 0u64, CONV_DIFF_GAP) }
+                for k in 0u64..n {
+                    let first = k == 0u64
+                    let last = k + 1u64 == n
+                    let h = CONV_DIFF_LINE_H + (if first { CONV_DIFF_PAD } else { 0.0 })
+                        + (if last { CONV_DIFF_PAD } else { 0.0 })
+                    conv_add(mut b, .Diff, i, k, h, first, last)
+                }
+            }
+            .Notice | .Failed => {
+                for k in 0u64..view.lines.len() { conv_add(mut b, .Note, i, k, CONV_SMALL_H) }
+            }
+        }
+        if view.clipped { conv_add(mut b, .Clipped, i, 0u64, CONV_SMALL_H) }
+    }
+    if prev is .Some(p) {
+        if copyable[p] {
+            conv_add(mut b, .CopyBar, p, 0u64, CONV_GAP)
+        } else {
+            conv_add(mut b, .Space, 0u64, 0u64, CONV_END)
+        }
+    }
+    let ConvRows { rows, y } = move b
+    c.rows = rows
+    c.height = y
+}
+
+// Another conversation is shown: from its end, without the old one's link.
+priv fn conv_switch(mut c: ConvState, id: str) {
+    c.chat = id.clone()
+    c.views.clear()
+    c.rows.clear()
+    c.height = 0.0
+    c.omitted = 0u64
+    c.follow = true
+    c.top = 0.0
+    c.link = ""
+    c.copied = .None
+}
+
+// Lays out the items of `chat` at `width`, keeping what did not change. True when the rows changed.
+priv fn conv_items(mut c: ConvState, chat: Chat, width: f32, measure: (str, f32, u8) -> f32) -> bool {
+    let relaid = width != c.width
+    c.width = width
+    let old = std.mem.take(mut c.views)
+    let changed = relaid || old.len() != chat.items.len() || c.omitted != chat.omitted || c.running != chat.busy
+    c.running = chat.busy
+    let next = std.Vec.new<ConvItem>()
+    let j = 0u64
+    let sent = false
+    for i in 0u64..chat.items.len() {
+        // Items come and go a few places from where they were.
+        let found: Option<u64> = .None
+        let far = std.num.min(j + 4u64, old.len())
+        for k in j..far {
+            if conv_same_item(old[k], chat.items[i]) {
+                found = .Some(k)
+                break
+            }
+        }
+        let fresh = found is .None
+        let view = if found is .Some(k) {
+            j = k + 1u64
+            std.mem.replace(mut old[k], conv_blank(chat.items[i].kind))
+        } else {
+            conv_blank(chat.items[i].kind)
+        }
+        // A message just sent is shown: the view goes back to the end.
+        if fresh && i + 1u64 == chat.items.len() && chat.items[i].kind == .User && chat.items[i].sent == .Pending {
+            sent = true
+        }
+        if conv_update(mut view, chat.items[i], width, fresh || relaid, mut c.widths, measure) { changed = true }
+        next.push(view)
+    }
+    c.views = next
+    c.omitted = chat.omitted
+    if sent { c.follow = true }
+    if changed { conv_rows(mut c) }
+    changed
+}
+
+/// Lays out what the window shows of the open conversation and of its question. True when something
+/// changed, so the window has to be drawn again. Called outside `draw`, with `Window.measure_text`
+/// as `measure`.
+pub fn conv_layout(mut s: State, win_w: f32, win_h: f32, now_ms: u64, measure: (str, f32, u8) -> f32) -> bool {
+    let width = conv_column_w(conv_content_w(win_w, s.sidebar.hidden))
+    let .Some(i) = s.open_index() else {
+        if s.conv.chat.is_empty() { return false }
+        conv_switch(mut s.conv, "")
+        return true
+    }
+    let changed = false
+    if s.conv.chat != s.chats[i].id {
+        let id = s.chats[i].id.clone()
+        conv_switch(mut s.conv, id)
+        changed = true
+    }
+    let due = conv_width_due(mut s.conv, width, now_ms)
+    if conv_items(mut s.conv, s.chats[i], due, measure) { changed = true }
+    if s.conv.error_of != s.chats[i].error {
+        s.conv.error_of = s.chats[i].error.clone()
+        let lines = std.Vec.new<str>()
+        if !s.conv.error_of.is_empty() {
+            for line in conv_wrap(s.conv.error_of, due, tokens.TEXT_BODY, ui.FACE_REGULAR, measure) {
+                if lines.len() == 3u64 { break }
+                lines.push(line.clone())
+            }
+        }
+        s.conv.error_lines = lines
+        changed = true
+    }
+    if s.conv.link_of != s.conv.link {
+        s.conv.link_of = s.conv.link.clone()
+        let lines = std.Vec.new<str>()
+        if !s.conv.link.is_empty() {
+            for line in conv_wrap(s.conv.link, due - 26.0, tokens.TEXT_SMALL, tokens.FACE_CODE, measure) {
+                if lines.len() == 6u64 {
+                    lines.push("…")
+                    break
+                }
+                lines.push(line.clone())
+            }
+        }
+        s.conv.link_lines = lines
+        changed = true
+    }
+    if !s.chats[i].asks.is_empty() {
+        if ask_layout(mut s.conv.ask, s.chats[i], due, win_h, measure) { changed = true }
+    }
+    changed
+}
+
+// ---------- what runs now ----------
+
+priv fn conv_verb(name: str) -> str {
+    match name {
+        "read" => "Membaca"
+        "write" | "edit" | "apply_patch" => "Menyimpan"
+        "bash" => "Menjalankan"
+        "grep" | "glob" => "Mencari"
+        "ls" => "Melihat"
+        "web_fetch" => "Membuka"
+        "web_search" => "Mencari di web"
+        "ask_user" => "Menunggu jawaban"
+        _ => "Menjalankan ${name}"
+    }
+}
+
+/// The line under the conversation while the session works; `.None` when it does not.
+pub fn conv_status(chat: Chat) -> Option<str> {
+    if !chat.asks.is_empty() { return .None }
+    if chat.stopping { return .Some("Menghentikan…") }
+    if !chat.busy && !chat.posting {
+        if chat.queued.is_empty() { return .None }
+        return .Some("Menyalakan sesi…")
+    }
+    let i = chat.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if chat.items[i].kind == .Tool && chat.items[i].tool.state == .Running {
+            let verb = conv_verb(chat.items[i].tool.name)
+            let (target, _) = clip(chat.items[i].tool.target, 120u64)
+            let first = ""
+            for line in target.split("\n") {
+                first = line.clone()
+                break
+            }
+            if first.is_empty() || chat.items[i].tool.name == "ask_user" { return .Some("${verb}…") }
+            return .Some("${verb} ${first}")
+        }
+    }
+    if !chat.items.is_empty() {
+        let last = chat.items.len() - 1u64
+        if chat.items[last].kind == .Text && chat.items[last].streaming { return .Some("Menulis jawaban…") }
+    }
+    .Some("Berpikir…")
+}
+
+/// "12 detik", "2 menit 5 detik", "1 jam 3 menit".
+pub fn conv_elapsed(seconds: i64) -> str {
+    let s = std.num.max(seconds, 0i64)
+    if s < 60 { return "${s} detik" }
+    if s < 3600 { return "${s / 60} menit ${s % 60} detik" }
+    "${s / 3600} jam ${(s % 3600) / 60} menit"
+}
+
+/// Remembers when each busy session began.
+pub fn conv_busy_track(mut c: ConvState, chats: std.Vec<Chat>, now_s: i64) {
+    for chat in chats {
+        let working = chat.busy || chat.posting
+        let known = c.busy.any { b => b.id == chat.id }
+        if working && !known { c.busy.push(ConvBusy { id: chat.id.clone(), since_s: now_s }) }
+        if !working && known {
+            let id = chat.id.clone()
+            c.busy.retain { b => b.id != id }
+        }
+    }
+}
+
+priv fn conv_since(c: ConvState, id: str) -> Option<i64> {
+    for b in c.busy {
+        if b.id == id { return .Some(b.since_s) }
+    }
+    .None
+}
+
+// ---------- drawing ----------
+
+priv fn conv_style<Msg>(mut v: ui.View<Msg>, size: f32, face: u8, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: tokens.font(size, face), color: .Some(ink) })
+}
+
+/// A small quiet button with a word on it, as "Salin".
+priv fn conv_small_button(mut v: ui.View<Msg>, key: str, label: str, name: str, move msg: Msg) {
+    let p = tokens.palette()
+    let style = v.style(ui.Style {
+        font: tokens.font(11.0, ui.FACE_REGULAR)
+        color: .Some(p.text3)
+        hover_color: .Some(p.text)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.raised)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 16.0 }, style, move msg)
+    v.describe_label(name)
+}
+
+priv fn conv_copy_label(c: ConvState, item: u64) -> str {
+    if c.copied == .Some(item) { "Tersalin" } else { "Salin" }
+}
+
+// What a click in a reply asks for.
+priv fn conv_md_msg(item: u64, move act: MdAction) -> Msg {
+    match move act {
+        .Open { url } => .Conv { act: .AskLink { url } }
+        .Copy { block, code } => .Conv { act: .CopyCode { item, block, code } }
+    }
+}
+
+priv fn conv_tool_row(s: State, i: u64, item: u64, width: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let target = if s.conv.views[item].lines.is_empty() { "" } else { s.conv.views[item].lines[0u64].clone() }
+    let action = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.text3)
+    let code = conv_style(mut v, tokens.TEXT_SMALL, tokens.FACE_CODE, p.text2)
+    let result_text = s.chats[i].items[item].tool.result.clone()
+    let bad = result_text == "gagal" || result_text == "ditolak"
+    let result = conv_style(mut v, tokens.TEXT_SMALL, ui.FACE_REGULAR, if bad { p.bad } else { p.text3 })
+    let copy = conv_copy_label(s.conv, item)
+    v.row("tool", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: CONV_TOOL_H }, align: .Center, gap: 8.0 }) { mut v =>
+        v.text("action", s.chats[i].items[item].tool.action, action)
+        if !target.is_empty() { v.text("target", target, code) }
+        if s.chats[i].items[item].tool.name == "bash" && !s.chats[i].items[item].tool.target.is_empty() {
+            conv_small_button(mut v, "copy", copy, "Salin perintah", .Conv { act: .CopyItem { item } })
+        }
+        v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+        if !result_text.is_empty() { v.text("result", result_text, result) }
+    }
+}
+
+priv fn conv_diff_row(view: ConvItem, row: ConvRow, width: f32, mut v: ui.View<Msg>) {
+    if row.sub >= view.diff.len() { return }
+    let p = tokens.palette()
+    let line = view.diff[row.sub].kind
+    let text = view.diff[row.sub].text.clone()
+    let number = view.diff[row.sub].number
+    let (tint, ink, number_ink) = match line {
+        .Added => (p.add_bg, p.text, p.add)
+        .Removed => (ui.Color.from_rgb(0x2A1B1Au32, 1.0), p.text, p.bad)
+        .File => (p.strip, p.text, p.text3)
+        .Context | .Gap => (p.strip, p.text2, p.text3)
+    }
+    let top: f32 = if row.first { CONV_DIFF_PAD } else { 0.0 }
+    let bottom: f32 = if row.last { CONV_DIFF_PAD } else { 0.0 }
+    let r = tokens.RADIUS
+    let outer = v.style(ui.Style {
+        bg: .Some(p.strip)
+        radii: .Some(ui.CornerRadii.new(if row.first { r } else { 0.0 }, if row.first { r } else { 0.0 }, if row.last { r } else { 0.0 }, if row.last { r } else { 0.0 }))
+        pad: ui.Insets { left: 0.0, top, right: 0.0, bottom }
+    })
+    let fill = v.style(ui.Style { bg: .Some(tint) })
+    let code = conv_style(mut v, tokens.TEXT_SMALL, tokens.FACE_CODE, ink)
+    let num = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, tokens.FACE_CODE), color: .Some(number_ink), text_align: .Some(.Right) })
+    let number_w = view.number_w
+    let left: f32 = if number_w == 0.0 { 12.0 } else { 8.0 }
+    v.col("diff", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: outer }) { mut v =>
+        let pad = ui.Insets { left, top: 0.0, right: 12.0, bottom: 0.0 }
+        v.row("line", ui.Box { h: .Fixed { pt: CONV_DIFF_LINE_H }, align: .Center, gap: 12.0, pad, style: fill }) { mut v =>
+            if number_w > 0.0 {
+                let shown = if number == 0u64 { "" } else { "${number}" }
+                v.text_box("number", shown, .Fixed { pt: number_w }, .Hug, num)
+            }
+            v.text("text", text, code)
+        }
+    }
+}
+
+priv fn conv_row_view(s: State, i: u64, row: ConvRow, top: f32, view_h: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let width = s.conv.width
+    let item = row.item
+    if row.kind == .Space { return }
+    if row.kind == .Omitted {
+        let quiet = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(p.text3), text_align: .Some(.Center) })
+        v.text_box("omitted", "${s.conv.omitted} pesan lama tidak ditampilkan", .Fixed { pt: width }, .Hug, quiet)
+        return
+    }
+    // The items may have moved since the rows were laid out; the next layout follows at once.
+    if item >= s.conv.views.len() || item >= s.chats[i].items.len() { return }
+    if s.conv.views[item].kind != s.chats[i].items[item].kind { return }
+    match row.kind {
+        .Bubble => {
+            if row.sub >= s.conv.views[item].lines.len() { return }
+            let line = s.conv.views[item].lines[row.sub].clone()
+            let r = tokens.RADIUS
+            let fill = v.style(ui.Style {
+                bg: .Some(p.raised)
+                radii: .Some(ui.CornerRadii.new(if row.first { r } else { 0.0 }, if row.first { r } else { 0.0 }, if row.last { r } else { 0.0 }, if row.last { r } else { 0.0 }))
+                pad: ui.Insets {
+                    left: CONV_BUBBLE_PAD_X, top: if row.first { CONV_BUBBLE_PAD_Y } else { 0.0 },
+                    right: CONV_BUBBLE_PAD_X, bottom: if row.last { CONV_BUBBLE_PAD_Y } else { 0.0 },
+                }
+            })
+            let ink = conv_style(mut v, tokens.TEXT_LARGE, ui.FACE_REGULAR, p.text)
+            v.col("bubble", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: fill }) { mut v =>
+                v.row("line", ui.Box { h: .Fixed { pt: CONV_TEXT_H }, align: .Center }) { mut v => v.text("text", line, ink) }
+            }
+        }
+        .Answer => {
+            let low = top - CONV_OVERSCAN
+            let high = top + view_h + CONV_OVERSCAN
+            draw_md_block(mut v, "block", s.conv.views[item].md, row.sub, low, high, { move act => conv_md_msg(item, move act) })
+        }
+        .CopyBar => {
+            let label = conv_copy_label(s.conv, item)
+            v.row("copybar", ui.Box { w: .Fixed { pt: width }, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                conv_small_button(mut v, "copy", label, "Salin jawaban", .Conv { act: .CopyItem { item } })
+            }
+        }
+        .Tool => conv_tool_row(s, i, item, width, mut v)
+        .Diff => conv_diff_row(s.conv.views[item], row, width, mut v)
+        .Note => {
+            if row.sub >= s.conv.views[item].lines.len() { return }
+            let line = s.conv.views[item].lines[row.sub].clone()
+            let bad = s.conv.views[item].kind == .Failed
+            let ink = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, if bad { p.bad } else { p.text3 })
+            v.row("note", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: CONV_SMALL_H }, align: .Center }) { mut v => v.text("text", line, ink) }
+        }
+        .Clipped => {
+            let ink = conv_style(mut v, tokens.TEXT_SMALL, ui.FACE_REGULAR, p.text3)
+            v.row("clipped", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: CONV_SMALL_H }, align: .Center }) { mut v =>
+                v.text("text", CONV_CLIPPED_TEXT, ink)
+            }
+        }
+        .Space | .Omitted => ()
+    }
+}
+
+// The rows in view, over the end while the user is there; a short conversation sits at the bottom.
+priv fn conv_list(s: State, i: u64, width: f32, view_h: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let box = ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: view_h } }
+    if s.conv.chat != s.chats[i].id || s.conv.rows.is_empty() {
+        let loading = s.chats[i].history == .Loading && s.chats[i].items.is_empty()
+        let quiet = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.text3)
+        v.col("list", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: view_h }, align: .Center, justify: .Center }) { mut v =>
+            if loading { v.text("loading", "Memuat percakapan…", quiet) }
+        }
+        return
+    }
+    let pad = std.f32.max(view_h - s.conv.height, 0.0)
+    let max = std.f32.max(s.conv.height - view_h, 0.0)
+    let offset = conv_offset(s.conv.follow, s.conv.top, max)
+    v.col("list", box) { mut v =>
+        let count = s.conv.rows.len() + 1u64
+        let list = ui.VList.from(count, 0u64, [], [], view_h, CONV_OVERSCAN)
+        let _ = list.push(pad, false)
+        for row in s.conv.rows { let _ = list.push(row.h, false) }
+        let _ = list.scroll_by(offset)
+        let at = list.shown()
+        v.list("rows", box, at) { mut v =>
+            for ix in at.first..at.end {
+                if ix == 0u64 {
+                    v.row_ix(0u64, ui.Box { h: .Fixed { pt: pad } }) { mut _v => }
+                    continue
+                }
+                let row = s.conv.rows[ix - 1u64]
+                // What of the row is in view, from its own top.
+                let top = offset - pad - row.y
+                v.row_ix(ix, ui.Box { h: .Fixed { pt: row.h } }) { mut v => conv_row_view(s, i, row, top, view_h, mut v) }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel), { move event =>
+        match event.kind {
+            .Wheel { dy, .. } => .Send(.Conv { act: .Scroll { by: dy, max } })
+            _ => .Pass
+        }
+    })
+}
+
+/// The button of the link card that has the keys when it appears.
+pub fn conv_link_focus(url: str) -> ui.Id {
+    ui.key("app").child("window").child("main").child("content").child("conv").child("link").child("buttons")
+        .child(if conv_opens(url) { "open" } else { "cancel" })
+}
+
+priv fn conv_link_h(c: ConvState) -> f32 {
+    if c.link.is_empty() { return 0.0 }
+    let refused = if conv_opens(c.link) { 0.0 } else { CONV_SMALL_H + 8.0 }
+    13.0 + 22.0 + 8.0 + c.link_lines.len().to_f32() * 18.0 + refused + 8.0 + tokens.ROW_H + 9.0 + 8.0
+}
+
+// Where a link goes, before it is opened: what the model wrote over it may say another address.
+priv fn conv_link_card(s: State, width: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let card = v.style(ui.Style {
+        bg: .Some(p.raised)
+        radius: tokens.RADIUS_LARGE
+        border: .Some(tokens.over(p.raised, p.line))
+        border_w: 1.0
+        pad: ui.Insets { left: 13.0, top: 13.0, right: 13.0, bottom: 9.0 }
+    })
+    let title = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_MEDIUM, p.text)
+    let code = conv_style(mut v, tokens.TEXT_SMALL, tokens.FACE_CODE, p.text2)
+    let quiet = conv_style(mut v, tokens.TEXT_SMALL, ui.FACE_REGULAR, p.text3)
+    let opens = conv_opens(s.conv.link)
+    let h = conv_link_h(s.conv) - 8.0
+    v.col("link", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: h }, gap: 8.0, style: card }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v => v.text("text", "Buka tautan ini?", title) }
+        v.col("url", ui.Box {}) { mut v =>
+            for k in 0u64..s.conv.link_lines.len() {
+                v.row_ix(k, ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => v.text("line", s.conv.link_lines[k], code) }
+            }
+        }
+        if !opens {
+            v.row("refused", ui.Box { h: .Fixed { pt: CONV_SMALL_H }, align: .Center }) { mut v => v.text("text", "Hanya alamat web dan surel yang bisa dibuka.", quiet) }
+        }
+        v.row("buttons", ui.Box { h: .Fixed { pt: tokens.ROW_H }, gap: 8.0, justify: .End }) { mut v =>
+            button(mut v, "cancel", if opens { "Batal" } else { "Tutup" }, .Plain, .Conv { act: .CloseLink })
+            // Else the card's Enter, which opens, would win over the focused "Batal".
+            v.on_key(.Enter, ui.Mods {}, .Conv { act: .CloseLink })
+            if opens { button(mut v, "open", "Buka", .Primary, .Conv { act: .OpenLink }) }
+        }
+    }
+    v.spacer("link_gap", .Fill, .Fixed { pt: 8.0 })
+    // Under a dialog or a list, Esc and Enter are that one's.
+    if overlay_open(s) { return }
+    v.key(.Escape, ui.Mods {}, .Conv { act: .CloseLink })
+    v.key(.Enter, ui.Mods {}, .Conv { act: .OpenLink })
+}
+
+// Everything under the list, which takes its height from it.
+priv fn conv_bottom_h(s: State, i: u64) -> f32 {
+    let h: f32 = 0.0
+    if conv_status(s.chats[i]).is_some() { h += CONV_STATUS_H + CONV_STATUS_GAP }
+    if !s.chats[i].error.is_empty() && !s.conv.error_lines.is_empty() {
+        h += s.conv.error_lines.len().to_f32() * CONV_SMALL_H + 8.0
+    }
+    h += conv_link_h(s.conv)
+    if s.link == .Down { return h }
+    h + composer_height(s) + CONV_FOOT
+}
+
+priv fn conv_status_row(s: State, env: ViewEnv, i: u64, width: f32, mut v: ui.View<Msg>) {
+    let .Some(said) = conv_status(s.chats[i]) else { return }
+    let p = tokens.palette()
+    let elapsed = if conv_since(s.conv, s.chats[i].id) is .Some(since) { conv_elapsed(env.now_s - since) } else { "" }
+    let font = tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR)
+    let ink = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.text2)
+    let quiet = conv_style(mut v, tokens.TEXT_SMALL, ui.FACE_REGULAR, p.text3)
+    let elapsed_w = v.measure_text(elapsed, tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR))
+    let shown = fit_text(mut v, said, font, width - tokens.ICON - 24.0 - elapsed_w)
+    v.row("status", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: CONV_STATUS_H }, align: .Center, gap: 8.0 }) { mut v =>
+        icon(mut v, "spin", .Spinner, p.text2)
+        v.text("said", shown, ink)
+        v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+        v.text("elapsed", elapsed, quiet)
+    }
+    v.describe_label(said)
+    v.spacer("status_gap", .Fill, .Fixed { pt: CONV_STATUS_GAP })
+}
+
+priv fn conv_scroll_key(s: State, i: u64, win_h: f32, card_h: f32, key: ui.KeyIn, step: ConvStep, mods: ui.Mods, mut v: ui.View<Msg>) {
+    if conv_key_scroll(s, i, win_h, card_h, step) is .Some(msg) { v.key(key, mods, move msg) }
+}
+
+/// The conversation with the write box (or the question) under it. While the engine is gone, the
+/// box is left out and `stopped_room` is kept free for the card that offers to start it again.
+fn screen_conversation(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    let .Some(i) = s.open_index() else { return }
+    let p = tokens.palette()
+    let content_w = conv_content_w(v.width(), s.sidebar.hidden)
+    let content_h = v.height() - tokens.HEADER_H
+    let width = if s.conv.width > 0.0 { s.conv.width } else { conv_column_w(content_w) }
+    // While the engine is gone the card that offers to start it again takes the write box's place.
+    let card_h = if s.link == .Down { stopped_room(s, mut v) } else { 0.0 }
+    let view_h = std.f32.max(content_h - conv_bottom_h(s, i) - card_h, 0.0)
+    let clip_style = v.style(ui.Style { clip_children: true })
+    let win_h = v.height()
+    v.col("conv", ui.Box { h: .Fill, align: .Center, style: clip_style }) { mut v =>
+        conv_list(s, i, width, view_h, mut v)
+        conv_status_row(s, env, i, width, mut v)
+        if !s.chats[i].error.is_empty() && !s.conv.error_lines.is_empty() {
+            let bad = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.bad)
+            v.col("error", ui.Box { w: .Fixed { pt: width } }) { mut v =>
+                for k in 0u64..s.conv.error_lines.len() {
+                    v.row_ix(k, ui.Box { h: .Fixed { pt: CONV_SMALL_H }, align: .Center }) { mut v => v.text("line", s.conv.error_lines[k], bad) }
+                }
+            }
+            v.spacer("error_gap", .Fill, .Fixed { pt: 8.0 })
+        }
+        if !s.conv.link.is_empty() { conv_link_card(s, width, mut v) }
+        if s.link != .Down {
+            v.col("write", ui.Box { w: .Fixed { pt: width } }) { mut v => composer_view(s, env, mut v) }
+            v.spacer("foot", .Fill, .Fixed { pt: CONV_FOOT })
+        }
+        // After the card, whose own bindings of the page keys come first.
+        if !overlay_open(s) {
+            conv_scroll_key(s, i, win_h, card_h, .PageUp, .PageUp, ui.Mods {}, mut v)
+            conv_scroll_key(s, i, win_h, card_h, .PageDown, .PageDown, ui.Mods {}, mut v)
+            conv_scroll_key(s, i, win_h, card_h, .Up, .Top, ui.Mods { cmd: true }, mut v)
+            conv_scroll_key(s, i, win_h, card_h, .Down, .Bottom, ui.Mods { cmd: true }, mut v)
+        }
+        // Esc stops the task, also while the keys are not in the write box.
+        if composer_busy(s) && s.chats[i].asks.is_empty() && s.conv.link.is_empty() && !overlay_open(s) {
+            v.key(.Escape, ui.Mods {}, .Stop)
+        }
+    }
+}

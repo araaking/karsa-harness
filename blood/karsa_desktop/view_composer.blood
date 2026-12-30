@@ -1,0 +1,439 @@
+// The write box (Task 16): the box around macOS' own text view (macos/composer.m) with its pickers
+// and its send or stop button, and the run loop's part of the conversation screen: keeping the text
+// view and the drafts in step, laying the conversation out, the clipboard and links.
+//
+// The text view shows one text at a time: a session's draft, the new session's draft, or what is
+// typed as the answer to a question. It lies above everything Blood draws, so it is hidden while
+// `overlay_open` says something is over the content.
+namespace karsa_desktop
+
+extern service Composer {
+    fn bell(fd: i32) -> () = "karsa_composer_bell"
+    fn place(host: u64, x: f32, y: f32, w: f32, h: f32) -> i32 = "karsa_composer_place"
+    fn hide(host: u64) -> () = "karsa_composer_hide"
+    fn focus() -> () = "karsa_composer_focus"
+    fn set_text(text: [u8]) -> () = "karsa_composer_set_text"
+    fn text(mut out: [u8]) -> u64 = "karsa_composer_text"
+    fn placeholder(text: [u8]) -> () = "karsa_composer_placeholder"
+    fn events() -> u32 = "karsa_composer_events"
+    fn height() -> f32 = "karsa_composer_height"
+    fn asking(on: i32) -> () = "karsa_composer_asking"
+}
+
+// The bits of `Composer.events`, as macos/composer.m has them.
+priv const BOX_SUBMIT: u32 = 1u32
+priv const BOX_ESCAPE: u32 = 2u32
+priv const BOX_SIDEBAR: u32 = 4u32
+priv const BOX_NEW: u32 = 8u32
+priv const BOX_SEARCH: u32 = 16u32
+priv const BOX_SETUP: u32 = 32u32
+priv const BOX_KEYS: u32 = 64u32
+priv const BOX_PAGE_UP: u32 = 128u32
+priv const BOX_PAGE_DOWN: u32 = 256u32
+priv const BOX_TOP: u32 = 512u32
+priv const BOX_BOTTOM: u32 = 1024u32
+
+priv const BOX_SLOT: u32 = 16u32
+priv const BOX_LINE_H: f32 = 22.0
+priv const BOX_MAX_H: f32 = 176.0
+/// The box less its text: padding, the gap and the tool row.
+priv const BOX_CHROME_H: f32 = 62.0
+/// A second Enter right after an answer is not a send.
+pub const BOX_HOLD_MS: u64 = 400
+/// For this long after a change the box counts as being typed in.
+priv const BOX_TYPED_MS: u64 = 3000
+
+/// What the write box keeps between frames.
+pub struct BoxState {
+    /// Whose words the text view holds: a session's id ("" = the new session's), or "ask:" and a
+    /// question's id. `.None` until it was first given any.
+    pub owner: Option<str> = .None
+    /// The words it holds, as last given or read.
+    pub text: str = ""
+    pub placeholder: str = ""
+    pub shown: bool = false
+    /// How tall its slot is.
+    pub text_h: f32 = 22.0
+    /// A question took the box's place at the last turn.
+    pub was_ask: bool = false
+    /// Until then the box counts as being typed in (`ask_gate`).
+    pub typed_until_ms: u64 = 0
+    /// Tab came to the box: the text view takes the keys at this turn.
+    pub take_keys: bool = false
+    pub hold_until_ms: u64 = 0
+    // The window's size at the last turn: a resize moves the box.
+    pub win_w: f32 = 0.0
+    pub win_h: f32 = 0.0
+}
+
+/// The box's place in Blood's Tab order, under the text view (`composer_words`).
+pub fn box_stop_id(s: State) -> ui.Id {
+    let content = ui.key("app").child("window").child("main").child("content")
+    if s.open_index() is .Some(i) && !s.chats[i].asks.is_empty() {
+        return content.child("conv").child("write").child("ask:${s.chats[i].asks[0u64].id}").child("input").child("write")
+    }
+    let around = if screen_of(s) == .Home {
+        content.child("home").child("page").child("column")
+    } else {
+        content.child("conv").child("write")
+    }
+    around.child("composer").child("write")
+}
+
+/// The slot's height for text `measured` points tall: one line to eight.
+pub fn composer_text_h(measured: f32) -> f32 {
+    std.f32.max(std.f32.min(measured.ceil(), BOX_MAX_H), BOX_LINE_H)
+}
+
+pub fn composer_placeholder_text(busy: bool) -> str {
+    if busy { "Tambah arahan, atau Esc untuk berhenti" } else { "Tulis tugas, atau / untuk perintah" }
+}
+
+/// Something of the open session runs or waits to run, so Stop is offered.
+pub fn composer_busy(s: State) -> bool {
+    let .Some(i) = s.open_index() else { return false }
+    s.chats[i].busy || s.chats[i].posting || !s.chats[i].queued.is_empty()
+}
+
+pub fn composer_draft(s: State) -> str {
+    if s.open_index() is .Some(i) { s.chats[i].draft.clone() } else { s.draft.clone() }
+}
+
+/// What the write box, or the question in its place, takes of the window's height.
+pub fn composer_height(s: State) -> f32 {
+    if s.open_index() is .Some(i) && !s.chats[i].asks.is_empty() { return ask_height(s, i) }
+    BOX_CHROME_H + s.conv.box.text_h
+}
+
+/// The text view's place: the slot it is laid over, or, under an overlay, its words drawn by Blood.
+fn composer_words(s: State, words: str, placeholder: str, height: f32, mut v: ui.View<Msg>) {
+    // The answer box of a held question is not the text view yet: that would take the keys.
+    let held = if s.open_index() is .Some(i) { ask_held(s, i) } else { false }
+    if !overlay_open(s) && !held {
+        // A stop for Tab: the text view lies over it, so it has no ring and no name of its own.
+        let bare = v.style(ui.Style { focus_for: ui.NO_KEY })
+        v.surface_styled("write", BOX_SLOT, .Fill, .Fixed { pt: height }, bare)
+        v.on_input_masked(ui.InputMask.of(.Focus), { move event =>
+            match event.kind {
+                .Focus => .Send(.Conv { act: .BoxFocus })
+                _ => .Pass
+            }
+        })
+        v.decorative()
+        return
+    }
+    let p = tokens.palette()
+    let empty = words.is_empty()
+    let shown = if empty { placeholder.clone() } else { words.clone() }
+    let ink = v.style(ui.Style { font: tokens.font(tokens.TEXT_LARGE, ui.FACE_REGULAR), color: .Some(if empty { p.text3 } else { p.text }) })
+    let clip = v.style(ui.Style { clip_children: true, pad: ui.Insets.xy(8.0, 0.0) })
+    v.col("still", ui.Box { h: .Fixed { pt: height }, style: clip }) { mut v =>
+        let n = 0u64
+        for raw in shown.split("\n") {
+            if n.to_f32() * BOX_LINE_H >= height { break }
+            let line = if raw.len() > 200u64 { raw[0u64..raw.floor_char_boundary(200u64)].clone() } else { raw.clone() }
+            v.row_ix(n, ui.Box { h: .Fixed { pt: BOX_LINE_H }, align: .Center }) { mut v => v.text("line", line, ink) }
+            n += 1u64
+        }
+    }
+}
+
+/// The write box of the open session, or of the new session's draft, as wide as what it is put in.
+/// While the open session asks something, the question stands here.
+fn composer_view(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    if s.open_index() is .Some(i) && !s.chats[i].asks.is_empty() {
+        ask_card(s, i, mut v)
+        return
+    }
+    let p = tokens.palette()
+    let draft = composer_draft(s)
+    let busy = composer_busy(s)
+    let height = s.conv.box.text_h
+    let style = v.style(ui.Style {
+        bg: .Some(p.raised)
+        radius: tokens.RADIUS_LARGE
+        border: .Some(tokens.over(p.raised, p.line))
+        border_w: 1.0
+        pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 8.0 }
+    })
+    v.col("composer", ui.Box { h: .Fixed { pt: BOX_CHROME_H + height }, gap: 10.0, style }) { mut v =>
+        composer_words(s, draft, composer_placeholder_text(busy), height, mut v)
+        v.row("tools", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("pickers", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => composer_pickers(s, env, mut v) }
+            if busy {
+                icon_button(mut v, "stop", IconButton { icon: .Stop, label: "Hentikan", kind: .Stop }, .Stop)
+            } else {
+                let kind = if draft.trim().is_empty() { IconButtonKind.Soft } else { IconButtonKind.Solid }
+                icon_button(mut v, "send", IconButton { icon: .SendUp, label: "Kirim", kind }, .Send)
+            }
+        }
+    }
+}
+
+// ---------- the run loop ----------
+
+// `.None` when the bytes are not text: the draft then stays as it was.
+priv fn box_read_text() -> Option<str> needs { Composer } {
+    let none: std.Vec<u8> = []
+    let n = Composer.text(mut none.slice_mut(0u64, 0u64))
+    if n == 0u64 { return .Some("") }
+    let buf = std.Vec.with_capacity<u8>(n)
+    for _ in 0u64..n { buf.push(0u8) }
+    let _ = Composer.text(mut buf.slice_mut(0u64, n))
+    match try { std.bytes.to_str(buf.view_of())? } {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+// What was typed belongs to whoever the text view was showing.
+priv fn box_store(mut s: State, owner: str, text: str) {
+    if owner.starts_with("ask:") {
+        if owner == "ask:${s.conv.ask.id}" { s.conv.ask.text = text.clone() }
+    } else if owner.is_empty() {
+        s.draft = text.clone()
+    } else if s.chat_index(owner) is .Some(i) {
+        s.chats[i].draft = text.clone()
+    }
+}
+
+// What was just read from the text view, for `owner`. The engine's replies of this turn were
+// applied before it was read, so what they did to that draft is kept.
+priv fn box_take(mut s: State, owner: str, typed: str, now_ms: u64 = 0u64) {
+    s.conv.box.typed_until_ms = now_ms + BOX_TYPED_MS
+    // Typed into a question's own box: the user has turned to it.
+    if owner == "ask:${s.conv.ask.id}" { s.conv.ask.armed = s.conv.ask.id.clone() }
+    let known = s.conv.box.text.clone()
+    let to = owner.clone()
+    // The new session was just made and took the words: what is typed goes there too.
+    if owner.is_empty() && s.draft.is_empty() && !s.open.is_empty() && !known.is_empty() && composer_draft(s) == known {
+        to = s.open.clone()
+    }
+    let now = if to.is_empty() {
+        s.draft.clone()
+    } else if s.chat_index(to) is .Some(i) {
+        s.chats[i].draft.clone()
+    } else {
+        known.clone()
+    }
+    // A prompt that failed gives its text back, above what was there.
+    let words = if to.starts_with("ask:") || now == known || now.is_empty() || !now.ends_with(known) {
+        typed.clone()
+    } else if known.is_empty() {
+        "${now}\n${typed}"
+    } else {
+        "${now[0u64..now.len() - known.len()]}${typed}"
+    }
+    box_store(mut s, to, words)
+}
+
+priv fn box_escape(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, owner: str) needs { ui.WindowHost } {
+    if !s.conv.link.is_empty() {
+        take(mut r, mut s, .Conv { act: .CloseLink })
+    } else if owner.starts_with("ask:") {
+        if ask_escape(s) is .Some(msg) { take(mut r, mut s, move msg) }
+    } else if composer_busy(s) {
+        take(mut r, mut s, .Stop)
+    }
+}
+
+// Reads what was typed and pressed in the text view. True when the window shows something else.
+priv fn box_read(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, now_ms: u64) -> bool
+needs { ui.WindowHost, Composer }
+{
+    let events = Composer.events()
+    let .Some(owner) = s.conv.box.owner.clone() else { return false }
+    let changed = false
+    // The words first: an Enter sends what was typed before it.
+    if box_read_text() is .Some(typed) && typed != s.conv.box.text {
+        box_take(mut s, owner, typed, now_ms)
+        s.conv.box.text = typed.clone()
+        changed = true
+    }
+    if (events & BOX_SUBMIT) != 0u32 {
+        if owner.starts_with("ask:") {
+            if ask_submit(s) is .Some(msg) { take(mut r, mut s, move msg) }
+        } else if owner == s.open && now_ms >= s.conv.box.hold_until_ms {
+            take(mut r, mut s, .Send)
+        }
+        changed = true
+    }
+    if (events & BOX_ESCAPE) != 0u32 {
+        box_escape(mut r, mut s, owner)
+        changed = true
+    }
+    if (events & BOX_KEYS) != 0u32 { take(mut r, mut s, .Conv { act: .BoxKeys }) }
+    if box_scroll(s, owner, events) is .Some(msg) { take(mut r, mut s, move msg) }
+    if (events & BOX_SIDEBAR) != 0u32 { take(mut r, mut s, .Sidebar { act: .Toggle }) }
+    if (events & BOX_NEW) != 0u32 { take(mut r, mut s, .NewSession) }
+    if (events & BOX_SEARCH) != 0u32 { take(mut r, mut s, .Sidebar { act: .Search }) }
+    if (events & BOX_SETUP) != 0u32 { take(mut r, mut s, .OpenSetup) }
+    changed || events != 0u32
+}
+
+/// What the page keys and Cmd+Up/Down typed in the text view (showing `owner`'s words) scroll: the
+/// conversation, or for the page keys the long card whose box it is.
+pub fn box_scroll(s: State, owner: str, events: u32) -> Option<Msg> {
+    let step: ConvStep = if (events & BOX_PAGE_UP) != 0u32 {
+        .PageUp
+    } else if (events & BOX_PAGE_DOWN) != 0u32 {
+        .PageDown
+    } else if (events & BOX_TOP) != 0u32 {
+        .Top
+    } else if (events & BOX_BOTTOM) != 0u32 {
+        .Bottom
+    } else {
+        return .None
+    }
+    if screen_of(s) != .Chat || overlay_open(s) { return .None }
+    let .Some(i) = s.open_index() else { return .None }
+    if owner.starts_with("ask:") && (step == .PageUp || step == .PageDown) && ask_page(s, step == .PageDown) is .Some(msg) {
+        return .Some(msg)
+    }
+    conv_key_scroll(s, i, s.conv.box.win_h, 0.0, step)
+}
+
+/// Whose words the text view should show, the words, and the placeholder; `.None` when it should
+/// not be seen.
+pub fn box_wants(s: State) -> Option<(str, str, str)> {
+    let screen = screen_of(s)
+    if (screen != .Home && screen != .Chat) || overlay_open(s) { return .None }
+    if s.open_index() is .Some(i) && !s.chats[i].asks.is_empty() {
+        // Under a link card the question is not on screen yet, nor known to be held or not.
+        if !s.conv.link.is_empty() || !ask_input_shown(s, i) || ask_held(s, i) { return .None }
+        return .Some(("ask:${s.chats[i].asks[0u64].id}", s.conv.ask.text.clone(), ask_placeholder(s.chats[i].asks[0u64])))
+    }
+    .Some((s.open.clone(), composer_draft(s), composer_placeholder_text(composer_busy(s))))
+}
+
+// Where the last frame left room for the text view.
+priv fn box_spot(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Rect> {
+    let spot: Option<ui.Rect> = .None
+    match r.take_slot(0u64) {
+        .Some(slot) => {
+            let lw = slot
+            if lw.session.scene.surface(BOX_SLOT) is .Some(p) {
+                if p.visible { spot = .Some(p.rect) }
+            }
+            r.restore_slot(0u64, move lw)
+        }
+        .None => ()
+    }
+    spot
+}
+
+priv fn box_hide(mut s: State, host: u64) needs { Composer } {
+    if !s.conv.box.shown { return }
+    Composer.hide(host)
+    s.conv.box.shown = false
+}
+
+// Puts the text view where the last frame left room for it, with the words that belong there.
+priv fn box_show(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) -> bool
+needs { ui.WindowHost, Composer }
+{
+    let host = r.window_handle(ui.app.MAIN)
+    let spot = box_spot(mut r)
+    let .Some(wants) = box_wants(s) else {
+        box_hide(mut s, host)
+        return false
+    }
+    let .Some(rect) = spot else {
+        box_hide(mut s, host)
+        return false
+    }
+    let (owner, text, placeholder) = wants
+    let switched = s.conv.box.owner != .Some(owner.clone())
+    if switched || text != s.conv.box.text {
+        Composer.set_text(std.bytes.of_str(text).view_of())
+        s.conv.box.owner = .Some(owner.clone())
+        s.conv.box.text = text.clone()
+    }
+    if switched || placeholder != s.conv.box.placeholder {
+        Composer.placeholder(std.bytes.of_str(placeholder).view_of())
+        s.conv.box.placeholder = placeholder.clone()
+    }
+    if Composer.place(host, rect.x, rect.y, rect.w, rect.h) == 0i32 { return false }
+    // It takes the keys when it comes into sight, and when it changes hands.
+    if switched || !s.conv.box.shown { Composer.focus() }
+    s.conv.box.shown = true
+    let height = composer_text_h(Composer.height())
+    if height == s.conv.box.text_h { return false }
+    s.conv.box.text_h = height
+    true
+}
+
+// Opens the confirmed link in the browser.
+priv fn conv_requests(mut s: State) needs { std.sys.Process } {
+    if std.mem.take(mut s.conv.open_url) is .Some(url) {
+        // No shell: the address is one argument, and only the kinds `conv_opens` allows get here.
+        let cmd = std.sys.command("/usr/bin/open")
+        std.sys.arg(mut cmd, url)
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    }
+}
+
+priv fn conv_measure(sh: ui.Window, mut s: State, win_w: f32, win_h: f32, now_ms: u64) -> bool needs { ui.WindowHost } {
+    conv_layout(mut s, win_w, win_h, now_ms, { text, size, face => sh.measure_text(text, size, face, "") })
+}
+
+/// One turn of the run loop: what was done in the text view goes through `update`, the conversation
+/// is laid out, a confirmed link is opened, and the text view is put in its place. True when
+/// the window has to be drawn again.
+fn conv_turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) -> bool
+needs { ui.WindowHost, Composer, std.sys.Clock, std.sys.Process }
+{
+    if !r.is_open(ui.app.MAIN) { return false }
+    let now_ms = std.sys.Clock.now() / 1000000u64
+    let changed = box_read(mut r, mut s, now_ms)
+    conv_requests(mut s)
+    conv_busy_track(mut s.conv, s.chats, s.now_s)
+    if ask_gate(mut s, now_ms) { changed = true }
+    if ask_focus_due(mut s) {
+        take(mut r, mut s, .Conv { act: .AskFocus })
+        changed = true
+    }
+    // "Tersalin" shows for a moment.
+    if s.conv.copied.is_some() {
+        if s.conv.copied_until_ms == 0u64 {
+            s.conv.copied_until_ms = now_ms + 1500u64
+        } else if now_ms >= s.conv.copied_until_ms {
+            s.conv.copied = .None
+            changed = true
+        }
+    }
+    // After an answer, an Enter still on its way is not a send.
+    let asking = if s.open_index() is .Some(i) { !s.chats[i].asks.is_empty() } else { false }
+    Composer.asking(if asking { 1i32 } else { 0i32 })
+    if asking {
+        s.conv.box.was_ask = true
+    } else if s.conv.box.was_ask {
+        s.conv.box.was_ask = false
+        s.conv.box.hold_until_ms = now_ms + BOX_HOLD_MS
+        changed = true
+    }
+    if r.window(ui.app.MAIN) is .Some(info) {
+        if info.w != s.conv.box.win_w || info.h != s.conv.box.win_h {
+            s.conv.box.win_w = info.w
+            s.conv.box.win_h = info.h
+            changed = true
+        }
+        let _ = r.with_window(ui.app.MAIN) { mut sh =>
+            if conv_measure(sh, mut s, info.w, info.h, now_ms) { changed = true }
+        }
+    }
+    if box_show(mut r, mut s) { changed = true }
+    if s.conv.box.take_keys {
+        s.conv.box.take_keys = false
+        Composer.focus()
+    }
+    changed
+}
+
+/// The timers the conversation needs: short while something waits for time to pass, one a second
+/// while a session works, none otherwise.
+fn conv_timers(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let waits = (s.conv.width > 0.0 && s.conv.want_w != s.conv.width) || ask_waits(s) || s.conv.copied.is_some()
+    if waits { sh.every("conv", std.time.millis(100), .Wake) }
+    if composer_busy(s) { sh.every("busy", std.time.seconds(1), .Wake) }
+}

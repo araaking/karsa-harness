@@ -1,8 +1,8 @@
 // Lazy synchronous loader and C-ABI bridge for Blood's `karsa_search.wasm`.
-// Falls back cleanly to pure TypeScript when the WebAssembly artifact is absent or unusable.
+// Falls back cleanly to pure TypeScript when the WebAssembly module is unusable.
 
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import searchWasm from "../../blood/karsa_search/karsa_search.wasm" with { type: "file" };
 
 interface SearchWasmExports {
   memory: WebAssembly.Memory;
@@ -77,10 +77,6 @@ let forceFallback = false;
 let runtime: WasmRuntime | "disabled" | undefined;
 let generation = 0;
 
-function defaultWasmPath(): string {
-  return join(import.meta.dir, "..", "..", "blood", "karsa_search", "karsa_search.wasm");
-}
-
 function allocChecked(e: SearchWasmExports, size: number, align = 16): number {
   const ptr = e.blood_alloc(size, align) >>> 0;
   if (ptr === 0) throw new Error("blood_alloc failed");
@@ -90,7 +86,7 @@ function allocChecked(e: SearchWasmExports, size: number, align = 16): number {
 function initRuntime(): WasmRuntime | undefined {
   if (forceFallback || runtime === "disabled") return undefined;
   if (runtime !== undefined) return runtime;
-  const wasmPath = wasmPathOverride ?? defaultWasmPath();
+  const wasmPath = wasmPathOverride ?? searchWasm;
   if (!existsSync(wasmPath)) {
     runtime = "disabled";
     return undefined;

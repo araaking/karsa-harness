@@ -1,0 +1,522 @@
+// The engine here is a shell script: it records how it was started, then does what a test asks.
+// Each test has its own home, TMPDIR and /bin/sh as login shell, so no rc file of the user's runs.
+namespace karsa_desktop
+
+// Before every stand-in's body. `$$T` is the test's folder; `ready N [pid]` writes a ready file with
+// `api` N, as the engine does once it listens.
+priv const STUB_HEAD: str = r#"
+echo $$ > "$T/pid"
+printf '%s\n' "$@" > "$T/argv"
+pwd -P > "$T/cwd"
+/usr/bin/env > "$T/env"
+READY=; previous=
+for word in "$@"; do [ "$previous" = --ready-file ] && READY=$word; previous=$word; done
+printf '%s' "$READY" > "$T/ready-path"
+ready() { printf '{"api":%s,"port":4321,"pid":%s,"version":"9.9.9"}' "$1" "${2:-$$}" > "$READY.part" && mv "$READY.part" "$READY"; }
+"#
+
+priv const UNTIL_CLOSED: str = r#"cat >/dev/null
+echo eof > "$T/eof""#
+
+priv fn scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let name = std.enc.hex_str(std.sys.Random.bytes(8u64)?.view_of())
+    let dir = std.path.join(base, "karsa-engine-test-${name}")
+    std.sys.Fs.make_dir_all("${dir}/home")?
+    std.sys.Fs.make_dir_all("${dir}/tmp")?
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn scrap(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+priv fn plain_env(dir: str) -> std.sys.EnvPatch fails { std.Malformed } {
+    let patch = std.sys.EnvPatch.new().set("SHELL", "/bin/sh")?.set("TMPDIR", "${dir}/tmp")?
+    patch.set("KARSA_APP_ONLY", "1")?.unset("ZDOTDIR")
+}
+
+priv fn program(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(path, text)?
+    let chmod = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod, "755")
+    std.sys.arg(mut chmod, path)
+    let _ = std.sys.Process.run(chmod)?
+}
+
+priv fn stub(dir: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let path = "${dir}/engine.sh"
+    program(path, "#!/bin/sh\nT='${dir}'\n${STUB_HEAD}\n${body}\n")?
+    path
+}
+
+priv fn contents(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+// Waits until the script wrote `path`.
+priv fn appears(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let tries: u64 = 0u64
+    while tries < 500u64 {
+        if there(path) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+        tries += 1u64
+    }
+    false
+}
+
+// The variable as the stand-in saw it, and on how many lines it was set.
+priv fn variable(env: str, name: str) -> str {
+    for line in env.lines() {
+        if line.starts_with("${name}=") { return line[name.len() + 1u64..line.len()].clone() }
+    }
+    ""
+}
+
+priv fn times(env: str, name: str) -> u64 {
+    let n: u64 = 0u64
+    for line in env.lines() {
+        if line.starts_with("${name}=") { n += 1u64 }
+    }
+    n
+}
+
+priv fn running(pid_file: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.num.parse_u64(contents(pid_file).trim()) ?? 0u64
+    if pid == 0u64 { return false }
+    try {
+        std.sys.Process.kill(pid, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn entries(dir: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)?.len() } catch { std.sys.IoError { .. } => 999u64 }
+}
+
+priv fn since(start: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start) / 1000000u64
+}
+
+priv fn described(move err: EngineError) -> str {
+    match err {
+        .NotFound => "NotFound"
+        .NotReady { log } => "NotReady\n${log}"
+        .WrongApi { found } => "WrongApi ${found}"
+    }
+}
+
+// How a start failed; "started" when it did not (and the engine is stopped again).
+priv fn refusal(bin: str, home: str, limits: EngineLimits) -> str
+needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock }
+{
+    match try { Engine.start_with(bin, home, limits)? } {
+        .Ok(engine) => {
+            Engine.stop(move engine)
+            "started"
+        }
+        .Err(err) => described(move err)
+    }
+}
+
+test "start: the engine gets the flags and a fresh token, and info is what it wrote" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, "ready 1\n${UNTIL_CLOSED}")?
+            match try { Engine.start(bin, "${dir}/home")? } {
+                .Ok(engine) => {
+                    let info = engine.info()
+                    Engine.stop(move engine)
+                    assert info.port == 4321u16
+                    assert info.version == "9.9.9"
+                    assert info.token.len() == 64u64
+                    let env = contents("${dir}/env")
+                    assert variable(env, "KARSA_WEB_TOKEN") == info.token
+                    assert times(env, "KARSA_WEB_TOKEN") == 1u64
+                    assert variable(env, "HOME") == "${dir}/home"
+                    let argv = contents("${dir}/argv")
+                    let ready = contents("${dir}/ready-path")
+                    assert argv == "serve\n--port\n0\n--allow-setup\n--exit-on-stdin-close\n--full-diffs\n--ready-file\n${ready}\n"
+                    assert !argv.contains(info.token)
+                    assert ready.starts_with("${dir}/tmp/")
+                    assert contents("${dir}/cwd") == "${dir}/home\n"
+                }
+                .Err(err) => std.test.fail_msg(described(move err))
+            }
+        }
+    }
+}
+
+test "start: two engines have their own token and ready file, and stop one by one" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        std.sys.Fs.make_dir_all("${dir}/a")?
+        std.sys.Fs.make_dir_all("${dir}/b")?
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let first = stub("${dir}/a", "ready 1\n${UNTIL_CLOSED}")?
+            let second = stub("${dir}/b", "ready 1\n${UNTIL_CLOSED}")?
+            match try { Engine.start(first, "${dir}/home")? } {
+                .Ok(a) => {
+                    match try { Engine.start(second, "${dir}/home")? } {
+                        .Ok(b) => {
+                            let one = a.info()
+                            let two = b.info()
+                            let start = std.sys.Clock.now()
+                            // The second one must not hold the first one's stdin open.
+                            Engine.stop(move a)
+                            let took = since(start)
+                            let other_alive = b.alive()
+                            Engine.stop(move b)
+                            assert one.token != two.token
+                            assert contents("${dir}/a/ready-path") != contents("${dir}/b/ready-path")
+                            assert took < 2000u64
+                            assert there("${dir}/a/eof")
+                            assert other_alive
+                        }
+                        .Err(err) => {
+                            Engine.stop(move a)
+                            std.test.fail_msg(described(move err))
+                        }
+                    }
+                }
+                .Err(err) => std.test.fail_msg(described(move err))
+            }
+        }
+    }
+}
+
+test "start: a half-written ready file is read again" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, "printf '{\"api\":1,' > \"$$READY\"\nsleep 0.3\nready 1\n${UNTIL_CLOSED}")?
+            assert refusal(bin, "${dir}/home", EngineLimits {}) == "started"
+        }
+    }
+}
+
+test "start: a ready file that names another process is not accepted" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, "ready 1 1\n${UNTIL_CLOSED}")?
+            let got = refusal(bin, "${dir}/home", EngineLimits { ready_ms: 700u64 })
+            assert got.starts_with("NotReady")
+            assert there("${dir}/pid")
+            assert !running("${dir}/pid")
+        }
+    }
+}
+
+test "start: an api other than 1 is WrongApi, and that engine is ended" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, "ready 2\n${UNTIL_CLOSED}")?
+            assert refusal(bin, "${dir}/home", EngineLimits {}) == "WrongApi 2"
+            assert there("${dir}/eof")
+            assert there("${dir}/pid")
+            assert !running("${dir}/pid")
+            assert entries("${dir}/tmp") == 0u64
+        }
+    }
+}
+
+test "start: NotReady carries the last 20 lines of stderr, without the token" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, r#"i=1
+while [ $i -le 30 ]; do echo "line $i" >&2; i=$((i+1)); done
+echo "the token is $KARSA_WEB_TOKEN, again $KARSA_WEB_TOKEN" >&2
+exit 1"#)?
+            let start = std.sys.Clock.now()
+            let got = refusal(bin, "${dir}/home", EngineLimits {})
+            // An engine that exited is not waited for.
+            assert since(start) < 5000u64
+            let lines = got.lines()
+            assert lines.len() == 21u64
+            assert lines[0u64] == "NotReady"
+            assert lines[1u64] == "line 12"
+            assert lines[19u64] == "line 30"
+            assert lines[20u64] == "the token is [token], again [token]"
+            let token = variable(contents("${dir}/env"), "KARSA_WEB_TOKEN")
+            assert token.len() == 64u64
+            assert !got.contains(token)
+            assert entries("${dir}/tmp") == 0u64
+        }
+    }
+}
+
+test "start: an engine that says nothing is NotReady after 10 seconds and ended" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, "echo waiting >&2\nexec sleep 60")?
+            let start = std.sys.Clock.now()
+            let got = refusal(bin, "${dir}/home", EngineLimits {})
+            let took = since(start)
+            assert got == "NotReady\nwaiting"
+            assert took >= 10000u64
+            assert took < 13000u64
+            assert there("${dir}/pid")
+            assert !running("${dir}/pid")
+        }
+    }
+}
+
+test "start: a missing engine is NotFound, one that cannot run is NotReady" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            assert refusal("${dir}/no-such-engine", "${dir}/home", EngineLimits {}) == "NotFound"
+            std.sys.write_text("${dir}/plain-file", "not a program")?
+            let got = refusal("${dir}/plain-file", "${dir}/home", EngineLimits {})
+            assert got.starts_with("NotReady\n")
+            assert got.len() > 9u64
+            assert entries("${dir}/tmp") == 0u64
+        }
+    }
+}
+
+test "stop: closes stdin, the engine ends by itself, and nothing is left" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, "ready 1\n${UNTIL_CLOSED}")?
+            match try { Engine.start(bin, "${dir}/home")? } {
+                .Ok(engine) => {
+                    let had = entries("${dir}/tmp")
+                    let start = std.sys.Clock.now()
+                    Engine.stop(move engine)
+                    assert since(start) < 2000u64
+                    assert had == 1u64
+                    assert there("${dir}/eof")
+                    assert there("${dir}/pid")
+                    assert !running("${dir}/pid")
+                    assert entries("${dir}/tmp") == 0u64
+                }
+                .Err(err) => std.test.fail_msg(described(move err))
+            }
+        }
+    }
+}
+
+test "stop: waits 5 seconds after closing stdin, then kills" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, "trap '' TERM INT HUP\nready 1\n${UNTIL_CLOSED}\nwhile :; do sleep 0.1; done")?
+            match try { Engine.start(bin, "${dir}/home")? } {
+                .Ok(engine) => {
+                    let start = std.sys.Clock.now()
+                    Engine.stop(move engine)
+                    let took = since(start)
+                    assert there("${dir}/eof")
+                    assert took >= 5000u64
+                    assert took < 7000u64
+                    assert there("${dir}/pid")
+                    assert !running("${dir}/pid")
+                }
+                .Err(err) => std.test.fail_msg(described(move err))
+            }
+        }
+    }
+}
+
+test "environment: what the login shell exports reaches the engine, its noise does not" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        std.sys.write_text("${dir}/home/.zprofile", "export PATH=\"/opt/karsa-from-profile:$$PATH\"\n")?
+        std.sys.write_text("${dir}/home/.zshrc", r#"echo 'KARSA_NOISE=not-a-variable'
+echo '__KARSA_ENV_BEGIN__KARSA_FAKE=1'
+export KARSA_FROM_RC=yes
+export KARSA_TWO_LINES=$'first\nsecond'
+export KARSA_WEB_TOKEN=from-the-rc-file
+"#)?
+        provide { std.sys.Env.Overlay(plain_env(dir)?.set("SHELL", "/bin/zsh")?) } {
+            let bin = stub(dir, "ready 1\n${UNTIL_CLOSED}")?
+            match try { Engine.start(bin, "${dir}/home")? } {
+                .Ok(engine) => {
+                    let info = engine.info()
+                    Engine.stop(move engine)
+                    let env = contents("${dir}/env")
+                    assert variable(env, "KARSA_FROM_RC") == "yes"
+                    assert env.contains("KARSA_TWO_LINES=first\nsecond\n")
+                    assert variable(env, "PATH").contains("/opt/karsa-from-profile:")
+                    assert variable(env, "KARSA_APP_ONLY") == "1"
+                    assert times(env, "KARSA_NOISE") == 0u64
+                    assert times(env, "KARSA_FAKE") == 0u64
+                    assert variable(env, "KARSA_WEB_TOKEN") == info.token
+                    assert times(env, "KARSA_WEB_TOKEN") == 1u64
+                }
+                .Err(err) => std.test.fail_msg(described(move err))
+            }
+        }
+    }
+}
+
+// Each would make the compiled engine something else: plain `bun`, or one running a file of theirs first.
+test "environment: BUN_BE_BUN and BUN_OPTIONS from the login shell do not reach the engine" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        std.sys.write_text("${dir}/home/.zshrc", "export BUN_BE_BUN=1\nexport BUN_OPTIONS='--preload x.js'\nexport BUN_INSTALL=/opt/bun\n")?
+        provide { std.sys.Env.Overlay(plain_env(dir)?.set("SHELL", "/bin/zsh")?) } {
+            let bin = stub(dir, "ready 1\n${UNTIL_CLOSED}")?
+            assert refusal(bin, "${dir}/home", EngineLimits {}) == "started"
+            let env = contents("${dir}/env")
+            assert times(env, "BUN_BE_BUN") == 0u64
+            assert times(env, "BUN_OPTIONS") == 0u64
+            // Only those two: the rest is the user's, for what the engine runs.
+            assert variable(env, "BUN_INSTALL") == "/opt/bun"
+        }
+    }
+}
+
+test "environment: nor do they from the app's own, when the shell gives none" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        let own = plain_env(dir)?.set("SHELL", "/usr/bin/false")?.set("BUN_BE_BUN", "1")?
+        provide { std.sys.Env.Overlay(own.set("BUN_OPTIONS", "--preload x.js")?) } {
+            let bin = stub(dir, "ready 1\n${UNTIL_CLOSED}")?
+            assert refusal(bin, "${dir}/home", EngineLimits {}) == "started"
+            let env = contents("${dir}/env")
+            assert variable(env, "KARSA_APP_ONLY") == "1"
+            assert times(env, "BUN_BE_BUN") == 0u64
+            assert times(env, "BUN_OPTIONS") == 0u64
+        }
+    }
+}
+
+test "environment: a slow shell rc does not hold up the start, and is ended" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        std.sys.write_text("${dir}/home/.zshrc", "export KARSA_FROM_RC=yes\necho $$$$ > '${dir}/shell-pid'\nsleep 30 &\necho $$! > '${dir}/sleep-pid'\nwait\n")?
+        provide { std.sys.Env.Overlay(plain_env(dir)?.set("SHELL", "/bin/zsh")?) } {
+            let bin = stub(dir, "ready 1\n${UNTIL_CLOSED}")?
+            let start = std.sys.Clock.now()
+            let got = refusal(bin, "${dir}/home", EngineLimits { shell_ms: 1000u64 })
+            let took = since(start)
+            assert got == "started"
+            assert took >= 1000u64
+            assert took < 4000u64
+            let env = contents("${dir}/env")
+            assert variable(env, "KARSA_APP_ONLY") == "1"
+            assert times(env, "KARSA_FROM_RC") == 0u64
+            assert there("${dir}/sleep-pid")
+            assert !running("${dir}/shell-pid")
+            assert !running("${dir}/sleep-pid")
+        }
+    }
+}
+
+test "environment: a shell that prints none leaves the app's own" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?.set("SHELL", "/usr/bin/false")?) } {
+            let bin = stub(dir, "ready 1\n${UNTIL_CLOSED}")?
+            assert refusal(bin, "${dir}/home", EngineLimits {}) == "started"
+            let env = contents("${dir}/env")
+            assert variable(env, "KARSA_APP_ONLY") == "1"
+            assert variable(env, "HOME") == "${dir}/home"
+            assert variable(env, "KARSA_WEB_TOKEN").len() == 64u64
+        }
+    }
+}
+
+test "alive: false once the engine died, and its last lines stay readable" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, r#"ready 1
+while [ ! -f "$T/die" ]; do sleep 0.02; done
+echo "out of memory, token $KARSA_WEB_TOKEN" >&2
+exit 3"#)?
+            match try { Engine.start(bin, "${dir}/home")? } {
+                .Ok(engine) => {
+                    let before = engine.alive()
+                    let _ = try std.sys.write_text("${dir}/die", "now")
+                    let tries: u64 = 0u64
+                    while engine.alive() && tries < 300u64 {
+                        std.sys.Clock.sleep(std.time.millis(10))
+                        tries += 1u64
+                    }
+                    let after = engine.alive()
+                    let log = engine.log_tail()
+                    let start = std.sys.Clock.now()
+                    Engine.stop(move engine)
+                    assert before
+                    assert !after
+                    assert log == "out of memory, token [token]"
+                    assert since(start) < 1000u64
+                }
+                .Err(err) => std.test.fail_msg(described(move err))
+            }
+        }
+    }
+}
+
+test "alive: a log that grew large is cut down and keeps receiving" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer scrap(dir)
+        provide { std.sys.Env.Overlay(plain_env(dir)?) } {
+            let bin = stub(dir, r#"ready 1
+i=0
+while [ $i -lt 3000 ]; do printf 'filler %s %0500d\n' $i 0 >&2; i=$((i+1)); done
+echo yes > "$T/filled"
+while [ ! -f "$T/more" ]; do sleep 0.02; done
+echo "after the cut" >&2
+echo yes > "$T/said"
+cat >/dev/null"#)?
+            match try { Engine.start(bin, "${dir}/home")? } {
+                .Ok(engine) => {
+                    let filled = appears("${dir}/filled")
+                    let log = "${std.path.parent(contents("${dir}/ready-path")) ?? ""}/engine.log"
+                    let grown = try { std.sys.Fs.lstat(log)?.len } catch { std.sys.IoError { .. } => 0u64 }
+                    let alive = engine.alive()
+                    let cut = try { std.sys.Fs.lstat(log)?.len } catch { std.sys.IoError { .. } => 0u64 }
+                    let tail = engine.log_tail()
+                    let _ = try std.sys.write_text("${dir}/more", "now")
+                    let said = appears("${dir}/said")
+                    let later = engine.log_tail()
+                    Engine.stop(move engine)
+                    assert filled
+                    assert said
+                    assert alive
+                    assert grown > 1048576u64
+                    assert cut <= 65536u64
+                    let lines = tail.lines()
+                    assert lines.len() == 20u64
+                    assert lines[0u64].starts_with("filler 2980 ")
+                    assert lines[19u64].starts_with("filler 2999 ")
+                    assert later.ends_with("\nafter the cut")
+                }
+                .Err(err) => std.test.fail_msg(described(move err))
+            }
+        }
+    }
+}

@@ -3,7 +3,8 @@
 // JS-only regex features (lookarounds, backreferences) or when WASM is unavailable so the event loop
 // stays free and an abort or used-up time budget kills the search.
 
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { GREP_REGEX_CHILD_ARG, isCompiled } from "../shared/runtime";
 import { compileWasmRegex, type WasmCompiledRegex } from "../shared/search-wasm";
 
 const CHILD = join(import.meta.dir, "grep-regex-child.ts");
@@ -56,17 +57,19 @@ export function startRegexSearch(source: string, flags: string, budgetMs: number
 
   const ensureChild = (): Bun.Subprocess<"ignore", "ignore", "ignore"> => {
     if (child) return child;
-    const spawned = Bun.spawn(
-      [process.execPath, "--no-env-file", `--config=${NO_CONFIG}`, "run", CHILD, String(process.pid)],
-      {
-        cwd: import.meta.dir,
-        env: {},
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-        ipc: (reply) => answer?.(reply as Reply),
-      },
-    );
+    // The compiled executable holds no source file to run, and its own folder is not on disk.
+    const compiled = isCompiled();
+    const command = compiled
+      ? [process.execPath, GREP_REGEX_CHILD_ARG]
+      : [process.execPath, "--no-env-file", `--config=${NO_CONFIG}`, "run", CHILD];
+    const spawned = Bun.spawn([...command, String(process.pid)], {
+      cwd: compiled ? dirname(process.execPath) : import.meta.dir,
+      env: {},
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      ipc: (reply) => answer?.(reply as Reply),
+    });
     child = spawned;
     void spawned.exited.then(() => stop("failed"));
     return spawned;

@@ -1,0 +1,925 @@
+// A model answer on screen. Blood cannot mix styles in one paragraph, so the app breaks the lines
+// itself from measured words. Everything is then a row of a known height: a message's height is
+// exact before it is drawn, and only the rows in view are drawn.
+namespace karsa_desktop
+
+/// The italic face: none of Blood's own faces is italic. `md_fonts` binds it. A name, not a font
+/// file: Blood takes the first face in a file, which in SF's italic file is a hairline.
+pub const FACE_ITALIC: u8 = 17u8
+pub const ITALIC_FONT: str = "HelveticaNeue-Italic"
+
+pub const MD_BLOCK_GAP: f32 = 12.0
+pub const MD_CHIP_PAD: f32 = 4.0
+pub const MD_CODE_PAD: f32 = 12.0
+pub const MD_CELL_PAD: f32 = 8.0
+pub const MD_CODE_HEAD_H: f32 = 28.0
+pub const MD_CODE_LINE_H: f32 = 20.0
+pub const MD_CODE_FOOT_H: f32 = 8.0
+
+priv const HEADING_GAP: f32 = 4.0
+priv const ITEM_GAP: f32 = 4.0
+priv const LIST_INDENT: f32 = 22.0
+priv const MARK_GAP: f32 = 7.0
+priv const QUOTE_INDENT: f32 = 14.0
+priv const QUOTE_BAR: f32 = 2.0
+priv const LINE_H: f32 = 22.0
+priv const CHIP_H: f32 = 19.0
+priv const CELL_PAD_Y: f32 = 4.0
+priv const RULE_H: f32 = 17.0
+priv const MIN_COLUMN: f32 = 40.0
+// A word longer than this is surely wider than the column: it is not measured as a whole.
+priv const LONG_WORD: u64 = 512
+priv const CACHED_WORD: u64 = 256
+priv const CACHE_MAX: u64 = 100000
+
+/// Gives the window the italic face. Call it once, where `FACE_CODE` is bound.
+pub fn md_fonts<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    r.font(FACE_ITALIC, ITALIC_FONT)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Widths
+
+/// A size and a face, as `Window.measure_text` takes them.
+@derive(Copy, Eq)
+pub struct MdFont {
+    pub size: f32
+    pub face: u8
+}
+
+priv struct MdFontWidths {
+    priv font: MdFont
+    priv words: Map<str, f32>
+}
+
+/// Widths of words already measured, kept for the life of the app. (The view's own cache holds
+/// 1024 and guesses the rest, which would move text about as a long transcript scrolls.)
+pub struct MdWidths {
+    priv fonts: Vec<MdFontWidths>
+    priv entries: u64
+}
+
+pub fn MdWidths.new() -> MdWidths {
+    MdWidths { fonts: [], entries: 0u64 }
+}
+
+priv fn width_of(mut w: MdWidths, text: str, font: MdFont, measure: (str, f32, u8) -> f32) -> f32 {
+    if text.is_empty() { return 0.0 }
+    if text.len() > CACHED_WORD { return measure(text, font.size, font.face) }
+    let at = 0u64
+    while at < w.fonts.len() && w.fonts[at].font != font { at += 1u64 }
+    if at == w.fonts.len() { w.fonts.push(MdFontWidths { font, words: Map.new<str, f32>() }) }
+    if w.fonts[at].words.get_view_str(text) is .Some(known) { return known }
+    let measured = measure(text, font.size, font.face)
+    if w.entries >= CACHE_MAX {
+        for f in mut w.fonts { f.words = Map.new<str, f32>() }
+        w.entries = 0u64
+    }
+    w.fonts[at].words.insert(text.clone(), measured)
+    w.entries += 1u64
+    measured
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout
+
+/// A piece of one line in one style.
+pub struct MdFrag {
+    pub text: str
+    pub w: f32
+    pub font: MdFont
+    /// Inline code, drawn as a chip: `w` includes its padding.
+    pub code: bool
+    pub link: str
+    pub strike: bool = false
+}
+
+pub struct MdCell {
+    pub w: f32
+    pub align: markdown.Align
+    pub lines: Vec<Vec<MdFrag>>
+}
+
+pub enum MdRowKind {
+    Text { frags: Vec<MdFrag> }
+    /// The top of a code block: its language and "Salin". `code` numbers the block's code blocks.
+    CodeHead { lang: str, code: u64 }
+    CodeLine { text: str }
+    CodeFoot
+    Table { cells: Vec<MdCell>, header: bool }
+    Rule
+    Gap
+}
+
+/// A list entry's bullet or number, `x` from the left and `w` wide.
+pub struct MdMark {
+    pub x: f32
+    pub w: f32
+    pub text: str
+}
+
+pub struct MdRow {
+    pub y: f32
+    pub h: f32
+    /// Where its content begins.
+    pub x: f32
+    /// The quote bars left of it.
+    pub bars: Vec<f32>
+    pub marks: Vec<MdMark>
+    pub kind: MdRowKind
+}
+
+/// One block at one width.
+pub struct MdLayout {
+    pub height: f32
+    pub rows: Vec<MdRow>
+    /// The text of each code block in it, as written.
+    pub codes: Vec<str>
+}
+
+priv struct MdLaying {
+    priv rows: Vec<MdRow> = []
+    priv codes: Vec<str> = []
+    priv y: f32 = 0.0
+    priv width: f32
+    // Waiting for the first row of their list entry.
+    priv marks: Vec<MdMark> = []
+}
+
+priv fn push_row(mut l: MdLaying, h: f32, x: f32, bars: Vec<f32>, move kind: MdRowKind) {
+    let marks: Vec<MdMark> = if kind is .Gap { [] } else { std.mem.replace(mut l.marks, []) }
+    l.rows.push(MdRow { y: l.y, h, x, bars: bars.clone(), marks: move marks, kind: move kind })
+    l.y += h
+}
+
+/// Lays `block` out at `width` points. `measure` is `Window.measure_text`.
+priv fn md_layout(block: markdown.MdBlock, width: f32, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> MdLayout {
+    let l = MdLaying { width }
+    let none: Vec<f32> = []
+    lay_block(mut l, block, 0.0, none, mut widths, measure)
+    let MdLaying { rows, codes, y, .. } = move l
+    MdLayout { height: y, rows: move rows, codes: move codes }
+}
+
+priv fn head_size(level: u64) -> f32 {
+    if level == 1u64 { 20.0 } else if level == 2u64 { 17.0 } else { 15.0 }
+}
+
+priv fn head_line(level: u64) -> f32 {
+    if level == 1u64 { 28.0 } else if level == 2u64 { 24.0 } else { LINE_H }
+}
+
+priv const CODE_FONT: MdFont = MdFont { size: tokens.TEXT_SMALL, face: tokens.FACE_CODE }
+priv const BODY_FONT: MdFont = MdFont { size: tokens.TEXT_LARGE, face: ui.FACE_REGULAR }
+
+// `level` is 0 outside headings.
+priv fn font_of(s: markdown.Span, level: u64, strong: bool) -> MdFont {
+    if s.code { return MdFont { size: if level == 0u64 { tokens.TEXT_SMALL } else { head_size(level) - 2.0 }, face: tokens.FACE_CODE } }
+    if level > 0u64 { return MdFont { size: head_size(level), face: ui.FACE_SEMIBOLD } }
+    let face = if s.bold || strong { ui.FACE_SEMIBOLD } else if s.italic { FACE_ITALIC } else { ui.FACE_REGULAR }
+    MdFont { size: tokens.TEXT_LARGE, face }
+}
+
+priv fn lay_blocks(mut l: MdLaying, blocks: Vec<markdown.MdBlock>, x: f32, bars: Vec<f32>, tight: bool, mut widths: MdWidths, measure: (str, f32, u8) -> f32) {
+    for i in 0u64..blocks.len() {
+        if i > 0u64 {
+            let gap = if tight { ITEM_GAP } else { MD_BLOCK_GAP }
+            let extra: f32 = if blocks[i] is .Heading { .. } { HEADING_GAP } else { 0.0 }
+            push_row(mut l, gap + extra, x, bars, .Gap)
+        }
+        lay_block(mut l, blocks[i], x, bars, mut widths, measure)
+    }
+}
+
+priv fn lay_block(mut l: MdLaying, block: markdown.MdBlock, x: f32, bars: Vec<f32>, mut widths: MdWidths, measure: (str, f32, u8) -> f32) {
+    let room = std.num.max<f32>(l.width - x, MIN_COLUMN)
+    match block {
+        .Paragraph { spans } => {
+            for line in move wrap(spans, 0u64, false, room, mut widths, measure) {
+                push_row(mut l, LINE_H, x, bars, .Text { frags: move line })
+            }
+        }
+        .Heading { level, spans } => {
+            let lines = wrap(spans, level, false, room, mut widths, measure)
+            if lines.is_empty() { push_row(mut l, head_line(level), x, bars, .Text { frags: [] }) }
+            for line in move lines {
+                push_row(mut l, head_line(level), x, bars, .Text { frags: move line })
+            }
+        }
+        .Code { lang, text } => {
+            let code = l.codes.len()
+            l.codes.push(text.clone())
+            push_row(mut l, MD_CODE_HEAD_H, x, bars, .CodeHead { lang: lang.clone(), code })
+            for line in move wrap_code(text, room - MD_CODE_PAD * 2.0, mut widths, measure) {
+                push_row(mut l, MD_CODE_LINE_H, x, bars, .CodeLine { text: move line })
+            }
+            push_row(mut l, MD_CODE_FOOT_H, x, bars, .CodeFoot)
+        }
+        .List { ordered, start, tight, items } => {
+            let marks: Vec<str> = []
+            let widest: f32 = 0.0
+            for i in 0u64..items.len() {
+                let mark = match items[i].task {
+                    .Todo => "☐"
+                    .Done => "☑"
+                    .None => if ordered { "${start + i}." } else { "•" }
+                }
+                let w = width_of(mut widths, mark, BODY_FONT, measure)
+                widest = std.num.max<f32>(widest, w)
+                marks.push(move mark)
+            }
+            let indent = std.num.max<f32>(LIST_INDENT, widest + MARK_GAP + 2.0)
+            for i in 0u64..items.len() {
+                if i > 0u64 { push_row(mut l, if tight { ITEM_GAP } else { MD_BLOCK_GAP }, x, bars, .Gap) }
+                let w = width_of(mut widths, marks[i], BODY_FONT, measure)
+                l.marks.push(MdMark { x: x + indent - MARK_GAP - w, w, text: marks[i].clone() })
+                let before = l.rows.len()
+                lay_blocks(mut l, items[i].blocks, x + indent, bars, tight, mut widths, measure)
+                // An entry with nothing to show still shows its mark.
+                if l.rows.len() == before { push_row(mut l, LINE_H, x + indent, bars, .Text { frags: [] }) }
+            }
+        }
+        .Quote { blocks } => {
+            let inner = bars.clone()
+            inner.push(x)
+            let before = l.rows.len()
+            lay_blocks(mut l, blocks, x + QUOTE_INDENT, inner, false, mut widths, measure)
+            if l.rows.len() == before { push_row(mut l, LINE_H, x + QUOTE_INDENT, inner, .Text { frags: [] }) }
+        }
+        .Table { aligns, header, rows } => {
+            let n = header.len()
+            let natural: Vec<f32> = []
+            for c in 0u64..n {
+                let most = cell_width(header[c], true, mut widths, measure)
+                for row in rows {
+                    if c < row.len() { most = std.num.max<f32>(most, cell_width(row[c], false, mut widths, measure)) }
+                }
+                natural.push(std.num.max<f32>(most + MD_CELL_PAD * 2.0, MIN_COLUMN))
+            }
+            let columns = fit_columns(natural, room)
+            table_row(mut l, header, columns, aligns, true, x, bars, mut widths, measure)
+            for row in rows { table_row(mut l, row, columns, aligns, false, x, bars, mut widths, measure) }
+        }
+        .Rule => push_row(mut l, RULE_H, x, bars, .Rule)
+    }
+}
+
+priv fn cell_width(spans: Vec<markdown.Span>, header: bool, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> f32 {
+    let most: f32 = 0.0
+    for line in move wrap(spans, 0u64, header, 1.0e9, mut widths, measure) {
+        let w: f32 = 0.0
+        for f in line { w += f.w }
+        most = std.num.max<f32>(most, w)
+    }
+    // A line that exactly fits must still fit after the sums are rounded.
+    most + 0.5
+}
+
+// Columns as wide as their text when they all fit; else the narrow ones keep their width and the
+// others share the rest.
+priv fn fit_columns(natural: Vec<f32>, room: f32) -> Vec<f32> {
+    let total: f32 = 0.0
+    for w in natural { total += w }
+    if total <= room { return natural.clone() }
+    let out: Vec<f32> = Vec.filled(natural.len(), 0.0f32)
+    let left = room
+    let open = natural.len()
+    while open > 0u64 {
+        let share = (left / open.to_f32()).to_u64().to_f32()
+        let settled = false
+        for i in 0u64..natural.len() {
+            if out[i] == 0.0 && natural[i] <= share {
+                out[i] = natural[i]
+                left -= natural[i]
+                open -= 1u64
+                settled = true
+            }
+        }
+        if !settled {
+            for i in 0u64..natural.len() { if out[i] == 0.0 { out[i] = share } }
+            break
+        }
+    }
+    out
+}
+
+priv fn table_row(mut l: MdLaying, texts: Vec<Vec<markdown.Span>>, columns: Vec<f32>, aligns: Vec<markdown.Align>, header: bool, x: f32, bars: Vec<f32>, mut widths: MdWidths, measure: (str, f32, u8) -> f32) {
+    let cells: Vec<MdCell> = []
+    let lines = 1u64
+    for c in 0u64..columns.len() {
+        let wrapped: Vec<Vec<MdFrag>> = if c < texts.len() {
+            wrap(texts[c], 0u64, header, columns[c] - MD_CELL_PAD * 2.0, mut widths, measure)
+        } else {
+            []
+        }
+        lines = std.num.max(lines, wrapped.len())
+        cells.push(MdCell { w: columns[c], align: aligns[c], lines: move wrapped })
+    }
+    // The last point is the rule under the row.
+    let h = lines.to_f32() * LINE_H + CELL_PAD_Y * 2.0 + 1.0
+    push_row(mut l, h, x, bars, .Table { cells: move cells, header })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Line breaking
+
+// A word and the spaces after it.
+priv struct MdToken {
+    priv text: str
+    priv w: f32
+    // Without the spaces.
+    priv tw: f32
+    priv font: MdFont
+    priv code: bool
+    priv link: str
+    priv strike: bool = false
+    priv span: u64
+    // No line may end between the token before and this one.
+    priv glued: bool
+    // A line break written in the text; the rest is empty.
+    priv br: bool
+}
+
+priv fn tokens_of(spans: Vec<markdown.Span>, level: u64, strong: bool, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> Vec<MdToken> {
+    let out: Vec<MdToken> = []
+    let glued = false
+    for s in 0u64..spans.len() {
+        let code = spans[s].code
+        let font = font_of(spans[s], level, strong)
+        let space = width_of(mut widths, " ", font, measure)
+        let bytes: [u8] = spans[s].text
+        let i = 0u64
+        while i < bytes.len {
+            if bytes[i] == '\n' {
+                out.push(MdToken { text: "", w: 0.0, tw: 0.0, font, code: false, link: "", span: s, glued: false, br: true })
+                glued = false
+                i += 1u64
+                continue
+            }
+            let from = i
+            while i < bytes.len && bytes[i] != ' ' && bytes[i] != '\n' { i += 1u64 }
+            let end = i
+            while i < bytes.len && bytes[i] == ' ' { i += 1u64 }
+            let spaces = i - end
+            // Outside code, spaces in a row are one.
+            if !code { spaces = std.num.min(spaces, 1u64) }
+            let word = std.text.from_utf8_lossy(bytes[from..end])
+            let tw: f32 = if word.len() > LONG_WORD { 1.0e9 } else { width_of(mut widths, word, font, measure) }
+            let text = std.text.from_utf8_lossy(bytes[from..end + spaces])
+            out.push(MdToken {
+                text: move text, w: tw + space * spaces.to_f32(), tw, font, code,
+                link: spans[s].link.clone(), strike: spans[s].strike, span: s, glued, br: false,
+            })
+            glued = spaces == 0u64
+        }
+    }
+    out
+}
+
+// The line being filled.
+priv struct MdLine {
+    priv frags: Vec<MdFrag> = []
+    priv used: f32 = 0.0
+    // Of the spaces at its end.
+    priv trail: f32 = 0.0
+    priv span: u64 = 0
+}
+
+// What `t` adds beyond its own text: the padding of a chip it would open.
+priv fn chip_cost(line: MdLine, t: MdToken) -> f32 {
+    if !t.code { return 0.0 }
+    if !line.frags.is_empty() {
+        let last = line.frags.len() - 1u64
+        if line.frags[last].code && line.span == t.span { return 0.0 }
+    }
+    MD_CHIP_PAD * 2.0
+}
+
+priv fn append(mut line: MdLine, t: MdToken) {
+    // No line begins with a space.
+    if line.frags.is_empty() && !t.code && t.tw == 0.0 && t.text.trim().is_empty() { return }
+    let pad = chip_cost(line, t)
+    let joined = false
+    if !line.frags.is_empty() {
+        let last = line.frags.len() - 1u64
+        let like = line.frags[last].font == t.font && line.frags[last].code == t.code
+        let same = like && line.frags[last].link == t.link && line.frags[last].strike == t.strike
+        if same && (!t.code || line.span == t.span) {
+            line.frags[last].text.push(t.text)
+            line.frags[last].w += t.w
+            joined = true
+        }
+    }
+    if !joined {
+        line.frags.push(MdFrag { text: t.text.clone(), w: t.w + pad, font: t.font, code: t.code, link: t.link.clone(), strike: t.strike })
+    }
+    line.used += t.w + pad
+    line.trail = if t.tw == 0.0 { line.trail + t.w } else { t.w - t.tw }
+    line.span = t.span
+}
+
+// The finished line, without the spaces at its end.
+priv fn close_line(mut line: MdLine) -> Vec<MdFrag> {
+    let frags = std.mem.replace(mut line.frags, [])
+    let trail = line.trail
+    while !frags.is_empty() {
+        let last = frags.len() - 1u64
+        let bytes: [u8] = frags[last].text
+        let n = bytes.len
+        while n > 0u64 && bytes[n - 1u64] == ' ' { n -= 1u64 }
+        if n == bytes.len { break }
+        if n == 0u64 {
+            trail -= frags[last].w
+            frags.truncate(last)
+            continue
+        }
+        frags[last].text = std.text.from_utf8_lossy(bytes[0u64..n])
+        frags[last].w -= std.num.max<f32>(trail, 0.0)
+        break
+    }
+    line.used = 0.0
+    line.trail = 0.0
+    frags
+}
+
+// Breaks `spans` into lines no wider than `room`.
+priv fn wrap(spans: Vec<markdown.Span>, level: u64, strong: bool, room: f32, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> Vec<Vec<MdFrag>> {
+    let tokens = tokens_of(spans, level, strong, mut widths, measure)
+    let lines: Vec<Vec<MdFrag>> = []
+    let line = MdLine {}
+    let i = 0u64
+    while i < tokens.len() {
+        if tokens[i].br {
+            lines.push(close_line(mut line))
+            i += 1u64
+            continue
+        }
+        // Tokens up to the next place a line may end.
+        let j = i + 1u64
+        while j < tokens.len() && tokens[j].glued && !tokens[j].br { j += 1u64 }
+        let group: f32 = 0.0
+        for k in i..j {
+            group += if k + 1u64 == j { tokens[k].tw } else { tokens[k].w }
+            if tokens[k].code && (k == i || tokens[k - 1u64].span != tokens[k].span) { group += MD_CHIP_PAD * 2.0 }
+        }
+        if !line.frags.is_empty() && line.used + group > room { lines.push(close_line(mut line)) }
+        if line.used + group <= room {
+            for k in i..j { append(mut line, tokens[k]) }
+        } else {
+            // Longer than a line: fill lines with it, cutting words where they must be.
+            for k in i..j { place_long(mut lines, mut line, tokens[k], room, mut widths, measure) }
+        }
+        i = j
+    }
+    if !line.frags.is_empty() { lines.push(close_line(mut line)) }
+    lines
+}
+
+priv fn place_long(mut lines: Vec<Vec<MdFrag>>, mut line: MdLine, t: MdToken, room: f32, mut widths: MdWidths, measure: (str, f32, u8) -> f32) {
+    if line.used + chip_cost(line, t) + t.tw <= room {
+        append(mut line, t)
+        return
+    }
+    let bytes: [u8] = t.text
+    let end = bytes.len
+    while end > 0u64 && bytes[end - 1u64] == ' ' { end -= 1u64 }
+    let spaces = t.w - t.tw
+    let at = 0u64
+    while at < end {
+        let left = room - line.used - chip_cost(line, t)
+        let (cut, w) = fit_prefix(bytes[at..end], t.font, left, line.frags.is_empty(), !t.code, mut widths, measure)
+        if cut == 0u64 {
+            lines.push(close_line(mut line))
+            continue
+        }
+        let last = at + cut == end
+        let to = if last { bytes.len } else { at + cut }
+        append(mut line, MdToken {
+            text: std.text.from_utf8_lossy(bytes[at..to]), w: if last { w + spaces } else { w }, tw: w,
+            font: t.font, code: t.code, link: t.link.clone(), strike: t.strike, span: t.span, glued: false, br: false,
+        })
+        at += cut
+        if !last { lines.push(close_line(mut line)) }
+    }
+}
+
+// Where a long address or path reads best when cut after.
+priv fn breaks_after(b: u8) -> bool {
+    b == '/' || b == '-' || b == '_' || b == '.' || b == '?' || b == '&' || b == '=' || b == '#' || b == ','
+}
+
+// How many bytes of `bytes`, whole characters, go in `room`, and how wide they are. With `force`
+// at least one character is taken; else 0 when not even one fits.
+priv fn fit_prefix(bytes: [u8], font: MdFont, room: f32, force: bool, at_marks: bool, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> (u64, f32) {
+    let sum: f32 = 0.0
+    let end = 0u64
+    while end < bytes.len {
+        let next = ui.next_utf8_cluster(bytes, end, bytes.len)
+        let one = width_of(mut widths, std.text.from_utf8_lossy(bytes[end..next]), font, measure)
+        if sum + one > room && (end > 0u64 || !force) { break }
+        sum += one
+        end = next
+        if sum > room { break }
+    }
+    if end == 0u64 { return (0u64, 0.0) }
+    if at_marks && end < bytes.len {
+        let back = end - end / 3u64
+        let k = end
+        while k > back && !breaks_after(bytes[k - 1u64]) { k -= 1u64 }
+        if k > back { end = k }
+    }
+    // The piece as a whole can be a little wider than its characters one by one.
+    loop {
+        let w = width_of(mut widths, std.text.from_utf8_lossy(bytes[0u64..end]), font, measure)
+        if w <= room { return (end, w) }
+        let shorter = ui.prev_utf8_cluster(bytes, 0u64, end)
+        if shorter == 0u64 { return if force { (end, w) } else { (0u64, 0.0) } }
+        end = shorter
+    }
+}
+
+// A tab goes to the next fourth column.
+priv fn without_tabs(line: str) -> str {
+    if !line.contains("\t") { return line.clone() }
+    let out = std.bytes.Bytes.new()
+    let column = 0u64
+    let bytes: [u8] = line
+    for b in bytes {
+        if b == '\t' {
+            let spaces = 4u64 - column % 4u64
+            for _ in 0u64..spaces { out.push_byte(' ') }
+            column += spaces
+        } else {
+            out.push_byte(b)
+            if b < 0x80u8 || b >= 0xC0u8 { column += 1u64 }
+        }
+    }
+    out.to_str() catch { _ => line.clone() }
+}
+
+// Code keeps its own line breaks; a line too long for the box goes on in the next, broken between
+// words when that does not leave it half empty.
+priv fn wrap_code(code: str, room: f32, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> Vec<str> {
+    // In the code face every printable ASCII character is as wide as "0".
+    let advance = width_of(mut widths, "0", CODE_FONT, measure)
+    let columns = if advance > 0.0 { std.num.max((room / advance).to_u64(), 1u64) } else { 80u64 }
+    let out: Vec<str> = []
+    for written in code.split("\n") {
+        let line = without_tabs(written)
+        let bytes: [u8] = line
+        if bytes.len == 0u64 {
+            out.push("")
+            continue
+        }
+        let plain = true
+        for b in bytes { if b < 32u8 || b > 126u8 { plain = false } }
+        let at = 0u64
+        while at < bytes.len {
+            let take = if plain {
+                std.num.min(columns, bytes.len - at)
+            } else {
+                // A line is at most a few times `columns` characters: no need to look further.
+                let far = std.num.min(at + columns * 16u64 + 64u64, bytes.len)
+                let end = ui.snap_utf8_cluster(bytes, at, bytes.len, far)
+                if end <= at {
+                    // One cluster longer than that, a pile of accents: cut it between characters.
+                    end = far
+                    while end < bytes.len && (bytes[end] & 0xC0u8) == 0x80u8 { end -= 1u64 }
+                }
+                let (n, _) = fit_prefix(bytes[at..end], CODE_FONT, room, true, false, mut widths, measure)
+                n
+            }
+            let spaced = at + take < bytes.len && bytes[at + take] == ' '
+            if at + take < bytes.len && !spaced {
+                let k = take
+                while k > take / 2u64 && bytes[at + k - 1u64] != ' ' { k -= 1u64 }
+                if k > take / 2u64 { take = k }
+            }
+            out.push(std.text.from_utf8_lossy(bytes[at..at + take]))
+            at += take
+            if spaced { at += 1u64 }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// One answer
+
+/// What a click in an answer asks for.
+pub enum MdAction {
+    /// Open an http, https or mailto address.
+    Open { url: str }
+    /// Copy a code block: `MdAnswer.code(block, code)` is its text.
+    Copy { block: u64, code: u64 }
+}
+
+/// One answer: its text as it arrives, and where every line of it goes at one width.
+pub struct MdAnswer {
+    priv stream: markdown.Stream
+    /// One per block of `stream`, as of the last `relayout`.
+    pub layouts: Vec<MdLayout>
+    /// The height of the whole answer, as of the last `relayout`.
+    pub height: f32
+    priv tops: Vec<f32>
+    priv width: f32
+    // The first `kept` layouts still hold.
+    priv kept: u64
+    priv revision: u64
+}
+
+pub fn MdAnswer.new() -> MdAnswer {
+    MdAnswer { stream: markdown.Stream.new(), layouts: [], height: 0.0, tops: [], width: 0.0, kept: 0u64, revision: 0u64 }
+}
+
+/// Keeps the text of a piece; the next `relayout` reads all that has come since the last one.
+pub fn MdAnswer.push(mut a: MdAnswer, chunk: str) {
+    a.stream.push(chunk)
+}
+
+pub fn MdAnswer.finish(mut a: MdAnswer) {
+    a.kept = std.num.min(a.kept, a.stream.stable)
+    a.stream.finish()
+    if a.stream.revision != a.revision {
+        a.revision = a.stream.revision
+        a.kept = 0u64
+    }
+}
+
+/// How many blocks are laid out, as of the last `relayout`.
+pub fn MdAnswer.blocks(a: MdAnswer) -> u64 {
+    a.layouts.len()
+}
+
+/// The height of block `i` with the space above it; these add up to `height`.
+pub fn MdAnswer.block_height(a: MdAnswer, i: u64) -> f32 {
+    if i >= a.layouts.len() { return 0.0 }
+    let above: f32 = if i == 0u64 { 0.0 } else { a.tops[i - 1u64] + a.layouts[i - 1u64].height }
+    a.tops[i] + a.layouts[i].height - above
+}
+
+/// The markdown as it arrived.
+pub fn MdAnswer.source(a: MdAnswer) -> str {
+    a.stream.source()
+}
+
+pub fn MdAnswer.code(a: MdAnswer, block: u64, code: u64) -> str {
+    if block >= a.layouts.len() || code >= a.layouts[block].codes.len() { return "" }
+    a.layouts[block].codes[code].clone()
+}
+
+/// Reads what `push` kept and lays out what changed since the last call, or everything at a new width. `None` when nothing
+/// did, so there is nothing to redraw; else the blocks before the one returned are as they were,
+/// and from it on they changed, came or went. Call it outside `draw`, with `Window.measure_text`
+/// as `measure`.
+pub fn MdAnswer.relayout(mut a: MdAnswer, width: f32, mut widths: MdWidths, measure: (str, f32, u8) -> f32) -> Option<u64> {
+    let finished = a.stream.stable
+    if a.stream.update() { a.kept = std.num.min(a.kept, finished) }
+    if width != a.width {
+        a.width = width
+        a.kept = 0u64
+    }
+    let n = a.stream.blocks.len()
+    let kept = std.num.min(a.kept, n)
+    if kept == n && a.layouts.len() == n { return .None }
+    a.layouts.truncate(kept)
+    for i in kept..n {
+        a.layouts.push(md_layout(a.stream.blocks[i], width, mut widths, measure))
+    }
+    a.kept = n
+    a.tops.clear()
+    let y: f32 = 0.0
+    for i in 0u64..n {
+        if i > 0u64 {
+            y += MD_BLOCK_GAP
+            if a.stream.blocks[i] is .Heading { .. } { y += HEADING_GAP }
+        }
+        a.tops.push(y)
+        y += a.layouts[i].height
+    }
+    a.height = y
+    .Some(kept)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+
+priv fn ink_style<Msg>(mut v: ui.View<Msg>, font: MdFont, ink: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: tokens.font(font.size, font.face), color: .Some(ink) })
+}
+
+priv fn fill_style<Msg>(mut v: ui.View<Msg>, color: ui.Color, radius: f32 = 0.0) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color), radius })
+}
+
+priv fn space<Msg>(mut v: ui.View<Msg>, key: u64, h: f32) {
+    v.row_ix(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: h } }) { mut _v => }
+}
+
+// The same across a row.
+priv fn space_x<Msg>(mut v: ui.View<Msg>, key: u64, w: f32) {
+    v.row_ix(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 1.0 } }) { mut _v => }
+}
+
+/// Draws the answer as laid out, `height` tall. Only rows between `top` and `bottom` (points from
+/// its own top) are built, with space for the others, so the cost is that of what is in view.
+/// A click on a link or on "Salin" sends what `act` makes of it.
+pub fn draw_markdown<Msg>(mut v: ui.View<Msg>, key: str, a: MdAnswer, top: f32, bottom: f32, act: (move MdAction) -> Msg) {
+    v.col(key, ui.Box { w: .Fixed { pt: a.width }, h: .Fixed { pt: a.height } }) { mut v =>
+        // Drawn or left blank down to `at`; `before` rows come before this block.
+        let at: f32 = 0.0
+        let before = 0u64
+        for i in 0u64..a.layouts.len() {
+            let start = a.tops[i]
+            if start + a.layouts[i].height > top && start < bottom {
+                at = draw_rows(mut v, a, i, before, start, at, top, bottom, act)
+            }
+            before += a.layouts[i].rows.len()
+        }
+        if a.height > at { space(mut v, before * 2u64, a.height - at) }
+    }
+}
+
+/// Draws block `i` as a row of its own, `block_height(i)` tall, its space above included: for a
+/// list that has one row per block. `top` and `bottom` are from the row's top.
+pub fn draw_md_block<Msg>(mut v: ui.View<Msg>, key: str, a: MdAnswer, i: u64, top: f32, bottom: f32, act: (move MdAction) -> Msg) {
+    if i >= a.layouts.len() { return }
+    let height = a.block_height(i)
+    v.col(key, ui.Box { w: .Fixed { pt: a.width }, h: .Fixed { pt: height } }) { mut v =>
+        let at = draw_rows(mut v, a, i, 0u64, height - a.layouts[i].height, 0.0, top, bottom, act)
+        if height > at { space(mut v, a.layouts[i].rows.len() * 2u64, height - at) }
+    }
+}
+
+// Draws the rows of block `i` that show between `top` and `bottom`. The block begins at `start`
+// and the column is filled down to `from`; returns how far it is filled after. `before` rows come
+// before the block's first one, for their keys.
+priv fn draw_rows<Msg>(mut v: ui.View<Msg>, a: MdAnswer, i: u64, before: u64, start: f32, from: f32, top: f32, bottom: f32, act: (move MdAction) -> Msg) -> f32 {
+    let count = a.layouts[i].rows.len()
+    // The first row that ends below `top`.
+    let low = 0u64
+    let high = count
+    while low < high {
+        let mid = (low + high) / 2u64
+        if start + a.layouts[i].rows[mid].y + a.layouts[i].rows[mid].h > top { high = mid } else { low = mid + 1u64 }
+    }
+    let at = from
+    let j = low
+    while j < count && start + a.layouts[i].rows[j].y < bottom {
+        let y = start + a.layouts[i].rows[j].y
+        let ix = before + j
+        if y > at { space(mut v, ix * 2u64, y - at) }
+        draw_row(mut v, ix * 2u64 + 1u64, a.layouts[i].rows[j], i, a.width, top - y, bottom - y, act)
+        at = y + a.layouts[i].rows[j].h
+        j += 1u64
+    }
+    at
+}
+
+// `top` and `bottom` are what is in view, from the row's own top: a table row can be very tall.
+priv fn draw_row<Msg>(mut v: ui.View<Msg>, key: u64, row: MdRow, block: u64, width: f32, top: f32, bottom: f32, act: (move MdAction) -> Msg) {
+    let p = tokens.palette()
+    let line = tokens.over(p.panel, p.line)
+    let quoted = !row.bars.is_empty()
+    v.row_ix(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: row.h }, align: .Center }) { mut v =>
+        if row.x > 0.0 { draw_lead(mut v, row) }
+        match row.kind {
+            .Text { frags } => {
+                for k in 0u64..frags.len() { draw_frag(mut v, k, frags[k], quoted, act) }
+            }
+            .CodeHead { lang, code } => {
+                let bg = v.style(ui.Style { bg: .Some(p.strip), radii: .Some(ui.CornerRadii.new(tokens.RADIUS, tokens.RADIUS, 0.0, 0.0)) })
+                let name = ink_style(mut v, MdFont { size: tokens.TEXT_SMALL, face: ui.FACE_REGULAR }, p.text3)
+                v.row("body", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: MD_CODE_PAD, top: 0.0, right: 0.0, bottom: 0.0 }, style: bg }) { mut v =>
+                    v.row("name", ui.Box {}) { mut v => v.text("lang", lang, name) }
+                    button(mut v, "copy", "Salin", .Plain, act(.Copy { block, code }))
+                }
+            }
+            .CodeLine { text } => {
+                let bg = fill_style(mut v, p.strip)
+                let ink = ink_style(mut v, CODE_FONT, p.text)
+                v.row("body", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(MD_CODE_PAD, 0.0), style: bg }) { mut v =>
+                    if !text.is_empty() { v.text("code", text, ink) }
+                }
+            }
+            .CodeFoot => {
+                let bg = v.style(ui.Style { bg: .Some(p.strip), radii: .Some(ui.CornerRadii.new(0.0, 0.0, tokens.RADIUS, tokens.RADIUS)) })
+                v.rect("body", ui.Box { h: .Fill, style: bg })
+            }
+            .Table { cells, header } => draw_table_row(mut v, cells, header, quoted, line, top, bottom, act)
+            .Rule => {
+                let ink = fill_style(mut v, line)
+                v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: ink })
+            }
+            .Gap => ()
+        }
+    }
+}
+
+// Quote bars and list marks, left of the content.
+priv fn draw_lead<Msg>(mut v: ui.View<Msg>, row: MdRow) {
+    let p = tokens.palette()
+    let bar = fill_style(mut v, tokens.over(p.panel, p.line))
+    let mark = ink_style(mut v, BODY_FONT, p.text2)
+    v.row("lead", ui.Box { w: .Fixed { pt: row.x }, h: .Fill, align: .Center }) { mut v =>
+        let at: f32 = 0.0
+        let b = 0u64
+        let m = 0u64
+        let n = 0u64
+        // Both lists run left to right; draw them in one pass.
+        while b < row.bars.len() || m < row.marks.len() {
+            let is_bar = m >= row.marks.len() || (b < row.bars.len() && row.bars[b] < row.marks[m].x)
+            let x = if is_bar { row.bars[b] } else { row.marks[m].x }
+            if x > at { space_x(mut v, n, x - at) }
+            n += 1u64
+            if is_bar {
+                v.row_ix(n, ui.Box { w: .Fixed { pt: QUOTE_BAR }, h: .Fill, style: bar }) { mut _v => }
+                at = x + QUOTE_BAR
+                b += 1u64
+            } else {
+                v.row_ix(n, ui.Box { w: .Fixed { pt: row.marks[m].w }, h: .Hug }) { mut v => v.text("mark", row.marks[m].text, mark) }
+                at = x + row.marks[m].w
+                m += 1u64
+            }
+            n += 1u64
+        }
+    }
+}
+
+priv fn draw_frag<Msg>(mut v: ui.View<Msg>, k: u64, f: MdFrag, quoted: bool, act: (move MdAction) -> Msg) {
+    let p = tokens.palette()
+    let ink = ink_style(mut v, f.font, if quoted { p.text2 } else { p.text })
+    let key = "f${k}"
+    if f.link.is_empty() {
+        draw_struck(mut v, key, f, ink)
+        return
+    }
+    // Blood text cannot be underlined, so a rule under it says it is a link.
+    let under = fill_style(mut v, p.text3)
+    v.col(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        draw_struck(mut v, "text", f, ink)
+        v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: under })
+    }
+    v.on_click(act(.Open { url: f.link.clone() }))
+    v.describe_label("${f.text}, tautan")
+}
+
+// Struck-out text has a rule through its middle.
+priv fn draw_struck<Msg>(mut v: ui.View<Msg>, key: str, f: MdFrag, ink: ui.StyleId) {
+    if !f.strike {
+        draw_text(mut v, key, f, ink)
+        return
+    }
+    let rule = fill_style(mut v, tokens.palette().text2)
+    v.stack(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        draw_text(mut v, "text", f, ink)
+        v.col("strike", ui.Box { h: .Fill, justify: .Center }) { mut v => v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: rule }) }
+    }
+}
+
+priv fn draw_text<Msg>(mut v: ui.View<Msg>, key: str, f: MdFrag, ink: ui.StyleId) {
+    if !f.code {
+        v.text(key, f.text, ink)
+        return
+    }
+    let chip = fill_style(mut v, tokens.palette().raised, 4.0)
+    // In a heading the code is larger than the body's chip holds.
+    let h = std.num.max<f32>(CHIP_H, f.font.size + 6.0)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, align: .Center, pad: ui.Insets.xy(MD_CHIP_PAD, 0.0), style: chip }) { mut v =>
+        v.text("code", f.text, ink)
+    }
+}
+
+priv fn draw_table_row<Msg>(mut v: ui.View<Msg>, cells: Vec<MdCell>, header: bool, quoted: bool, line: ui.Color, top: f32, bottom: f32, act: (move MdAction) -> Msg) {
+    // The cells' lines that show.
+    let first = (std.num.max<f32>(top - CELL_PAD_Y, 0.0) / LINE_H).to_u64()
+    let end = (std.num.max<f32>(bottom - CELL_PAD_Y, 0.0) / LINE_H).to_u64() + 1u64
+    let width: f32 = 0.0
+    for c in cells { width += c.w }
+    let under = fill_style(mut v, line)
+    v.col("table", ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+        v.row("cells", ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+            for c in 0u64..cells.len() {
+                let justify: ui.Justify = match cells[c].align {
+                    .Left => .Start
+                    .Center => .Center
+                    .Right => .End
+                }
+                v.col_ix(c, ui.Box { w: .Fixed { pt: cells[c].w }, h: .Fill, pad: ui.Insets { left: 0.0, top: CELL_PAD_Y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    let from = std.num.min(first, cells[c].lines.len())
+                    if from > 0u64 {
+                        v.row("above", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: from.to_f32() * LINE_H } }) { mut _v => }
+                    }
+                    for r in from..std.num.min(end, cells[c].lines.len()) {
+                        v.row_ix(r, ui.Box { w: .Fixed { pt: cells[c].w }, h: .Fixed { pt: LINE_H }, align: .Center, justify, pad: ui.Insets.xy(MD_CELL_PAD, 0.0) }) { mut v =>
+                            for k in 0u64..cells[c].lines[r].len() {
+                                draw_frag(mut v, k, cells[c].lines[r][k], quoted && !header, act)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.rect("under", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 1.0 }, style: under })
+    }
+}

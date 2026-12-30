@@ -1,0 +1,384 @@
+// Quitting while tasks run (design 8), the engine gone and started again (designs 10 and 11).
+namespace karsa_desktop
+
+// ---------- helpers ----------
+
+priv struct QdApp {
+    pub s: State
+    pub env: ViewEnv
+}
+
+priv fn qd_draw(app: QdApp, mut v: ui.View<Msg>) { view(app.s, app.env, mut v) }
+
+priv fn qd_on(mut app: QdApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    update(mut app.s, move msg, mut out)
+    out
+}
+
+// What `update` asks the window to do for `msg`.
+priv fn qd_cmds(mut s: State, move msg: Msg) -> str {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move msg, mut cmds)
+    let out = std.Vec.new<str>()
+    cmds.drain { move effect =>
+        out.push(match effect {
+            .Quit => "quit"
+            .Focus { .. } => "focus"
+            _ => "other"
+        })
+    }
+    std.text.join(out, " ")
+}
+
+// Lays out as the run loop does before a frame, then draws.
+priv fn qd_step(mut w: ui.Scene<Msg>, mut app: QdApp, mut sh: ui.FakeShell, width: f32, height: f32) {
+    for turn in 0u64..2u64 {
+        // A letter about half its size wide: close enough to wrap as the window would.
+        let _ = conv_layout(mut app.s, width, height, 1000u64 + turn * 1000u64, { text, size, _face =>
+            text.len().to_f32() * size * 0.5
+        })
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, qd_draw)
+        w.invalidate()
+    }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, qd_draw)
+}
+
+priv fn qd_open(mut app: QdApp, mut sh: ui.FakeShell, width: f32 = 1200.0, height: f32 = 780.0) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(8192, width, height)
+    w.prefer(.Instant)
+    qd_step(mut w, mut app, mut sh, width, height)
+    w
+}
+
+priv fn qd_key(mut w: ui.Scene<Msg>, mut app: QdApp, mut sh: ui.FakeShell, key: ui.KeyIn, cmd: bool = false) {
+    w.input_with(mut app, .Key { key, mods: ui.Mods { cmd } }, qd_draw, qd_on)
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+}
+
+priv fn qd_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    r
+}
+
+priv fn qd_main() -> ui.Id { ui.key("app").child("window").child("main").child("content") }
+priv fn qd_band() -> ui.Id { qd_main().child("stopped").child("under").child("band").child("card") }
+priv fn qd_list() -> ui.Id { qd_main().child("stopped").child("talk").child("conv").child("list") }
+priv fn qd_alone() -> ui.Id { qd_main().child("alone").child("card") }
+priv fn qd_confirm() -> ui.Id { ui.key("app").child("quit").child("frame").child("panel").child("actions").child("confirm") }
+
+// `s1` open and live in /w/toko, with a turn that has answered in part.
+priv fn qd_answering() -> State {
+    let s = up_live()
+    s.now_s = 1000
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .Delta { text: "Saya cek dulu." })
+    server_waits(mut s, "s1", .Working)
+    s.out.clear()
+    s
+}
+
+priv fn server_waits(mut s: State, id: str, state: SessionState) {
+    up_event(mut s, "", .Session { id: id.clone(), cwd: "/w/toko", state })
+}
+
+priv fn qd_app(move s: State) -> QdApp { QdApp { s, env: ViewEnv { now_s: 1000, zone_s: 0, home: "/Users/budi" } } }
+
+priv fn qd_asking() -> State {
+    let s = qd_answering()
+    let ask = Ask { id: "a1", kind: .Permission, text: "Jalankan: rm -rf build", tool: "bash", detail: "rm -rf build",
+        choices: [Choice { id: "o1", label: "Allow once", kind: "allow_once" }, Choice { id: "o2", label: "Deny", kind: "reject_once" }] }
+    up_event(mut s, "s1", .Asked { ask })
+    server_waits(mut s, "s1", .Waiting)
+    s.out.clear()
+    s
+}
+
+// ---------- quit ----------
+
+test "quit: with nothing running Cmd+Q quits at once" {
+    let s = up_start()
+    assert qd_cmds(mut s, .Quit) == "quit"
+    assert !s.quit_asked
+}
+
+test "quit: a running task asks first and names its folder, two are counted" {
+    let s = up_start()
+    s.sessions[0u64].state = .Working
+    assert qd_cmds(mut s, .Quit) == "focus"
+    assert s.quit_asked
+    let q = quit_question(s)
+    assert q.title == "Hentikan tugas dan keluar?"
+    assert q.body == "Karsa masih mengerjakan satu tugas di toko. Percakapannya tetap tersimpan."
+    assert q.confirm == "Hentikan dan keluar"
+    s.sessions[1u64].state = .Waiting
+    assert quit_question(s).body == "Karsa masih mengerjakan 2 tugas. Percakapannya tetap tersimpan."
+    assert qd_cmds(mut s, .ConfirmQuit) == "quit"
+}
+
+test "quit: a prompt that is still on its way counts as a task" {
+    let s = up_start()
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [])
+    apply(mut s, .SetDraft { text: "halo" })
+    apply(mut s, .Send)
+    // The engine has not said the session works yet.
+    assert s.running() == 0u64
+    assert qd_cmds(mut s, .Quit) == "focus"
+    assert s.quit_asked
+    assert quit_tasks(s).len() == 1u64
+}
+
+test "quit: a new session that is being made for a prompt counts as a task" {
+    let s = up_start()
+    apply(mut s, .SetDraft { text: "buat laporan" })
+    apply(mut s, .Send)
+    assert s.creating
+    assert qd_cmds(mut s, .Quit) == "focus"
+    assert quit_question(s).body.contains("satu tugas di toko")
+}
+
+test "quit: tasks that end under the dialog leave a plain question" {
+    let s = up_start()
+    s.sessions[0u64].state = .Working
+    let _ = qd_cmds(mut s, .Quit)
+    s.sessions[0u64].state = .Idle
+    let q = quit_question(s)
+    assert q.title == "Keluar dari Karsa?" && q.confirm == "Keluar"
+}
+
+test "quit: the dialog keeps the keyboard, over a question that waits" {
+    let app = qd_app(qd_asking())
+    let sh = ui.FakeShell {}
+    let w = qd_open(mut app, mut sh)
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut app.s, .Quit, mut cmds)
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+    w.input_with(mut app, .Focus { id: quit_cancel_id() }, qd_draw, qd_on)
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+    app.s.out.clear()
+
+    // The window's shortcuts and the question's keys are dead under it.
+    qd_key(mut w, mut app, mut sh, .Char { ch: 110u32 }, true)
+    qd_key(mut w, mut app, mut sh, .Char { ch: 98u32 }, true)
+    qd_key(mut w, mut app, mut sh, .Char { ch: 107u32 }, true)
+    qd_key(mut w, mut app, mut sh, .Char { ch: 49u32 })
+    assert app.s.quit_asked && app.s.open == "s1" && !app.s.sidebar.hidden && !app.s.sidebar.searching
+    assert app.s.out.is_empty()
+
+    // Tab and Shift+Tab go round the two buttons.
+    for k in 0u64..6u64 {
+        qd_key(mut w, mut app, mut sh, .Tab)
+        assert w.focused() == if k % 2u64 == 0u64 { qd_confirm() } else { quit_cancel_id() }
+    }
+    for k in 0u64..6u64 {
+        w.input_with(mut app, .Key { key: .Tab, mods: ui.Mods { shift: true } }, qd_draw, qd_on)
+        qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+        assert w.focused() == if k % 2u64 == 0u64 { qd_confirm() } else { quit_cancel_id() }
+    }
+    w.input_with(mut app, .Focus { id: quit_cancel_id() }, qd_draw, qd_on)
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+
+    // Esc shuts the dialog and answers nothing.
+    qd_key(mut w, mut app, mut sh, .Escape)
+    assert !app.s.quit_asked
+    assert app.s.out.is_empty()
+
+    // Enter on "Batal" shuts it and answers nothing.
+    let again = ui.Cmds.new<Msg>()
+    update(mut app.s, .Quit, mut again)
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+    w.input_with(mut app, .Focus { id: quit_cancel_id() }, qd_draw, qd_on)
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+    qd_key(mut w, mut app, mut sh, .Enter)
+    assert !app.s.quit_asked
+    assert app.s.out.is_empty()
+}
+
+test "quit: Esc shuts the dialog, not the link card under it" {
+    let app = qd_app(qd_answering())
+    let sh = ui.FakeShell {}
+    let w = qd_open(mut app, mut sh)
+    // A link of the reply was clicked: the card asks before opening it.
+    app.s.conv.link = "https://example.com"
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut app.s, .Quit, mut cmds)
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+    qd_key(mut w, mut app, mut sh, .Escape)
+    assert !app.s.quit_asked
+    assert app.s.conv.link == "https://example.com"
+}
+
+// ---------- the engine is gone ----------
+
+test "stopped: the engine dies mid-answer and the same session comes back with its draft" {
+    let s = qd_answering()
+    apply(mut s, .SetDraft { text: "lanjut besok" })
+    let app = qd_app(move s)
+    let sh = ui.FakeShell {}
+    let w = qd_open(mut app, mut sh)
+    apply(mut app.s, .EngineDown { why: "boom" })
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+    assert screen_of(app.s) == .Stopped
+    assert stopped_headline(app.s) == "Mesin Karsa berhenti. Percakapan sampai sini sudah tersimpan."
+    assert !stopped_shows_log(app.s)
+    let restart = qd_band().child("actions").child("restart")
+    assert w.a11y.speak(restart) == "Nyalakan lagi, button"
+    assert w.rect_of(qd_band().child("actions").child("copy")) is .None
+    // Nothing is running any more: quitting asks nothing.
+    assert quit_tasks(app.s).is_empty()
+
+    let r = qd_rect(w, restart)
+    w.input_with(mut app, .Down { x: r.x + 4.0, y: r.y + 4.0 }, qd_draw, qd_on)
+    w.input_with(mut app, .Up { x: r.x + 4.0, y: r.y + 4.0 }, qd_draw, qd_on)
+    assert app.s.link == .Starting
+    assert up_log(mut app.s) == "restart"
+    apply(mut app.s, .EngineUp)
+    assert app.s.open == "s1" && screen_of(app.s) == .Chat
+    let .Some(i) = app.s.open_index() else { assert false; return }
+    assert app.s.chats[i].draft == "lanjut besok"
+    assert up_log(mut app.s).contains("history s1")
+}
+
+test "stopped: a half-written reply stays on screen after the restart, said to be not saved" {
+    let s = up_live()
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .Delta { text: "Sudah saya " })
+    up_event(mut s, "s1", .Delta { text: "ubah dua" })
+    apply(mut s, .EngineDown { why: "boom" })
+    // The stopped screen is as designed: the note comes with the history, after the restart.
+    assert up_items(s) == "user:halo / text:Sudah saya ubah dua"
+    apply(mut s, .EngineUp)
+    // The engine only ever logged the prompt.
+    up_history(mut s, "s1", [up_user("halo")])
+    assert up_items(s) == "user:halo / text:Sudah saya ubah dua / notice:${CUT_TEXT}"
+
+    // The next turn is not glued to it, and after another death it is still once, in its turn.
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .UserMessage { text: "lagi" })
+    up_event(mut s, "s1", .Delta { text: "Baik." })
+    up_said(mut s, "s1", "Baik.")
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    for _ in 0u64..2u64 {
+        apply(mut s, .EngineDown { why: "boom" })
+        apply(mut s, .EngineUp)
+        up_history(mut s, "s1", [up_user("halo"), up_user("lagi"), up_text("Baik.")])
+        assert up_items(s) == "user:halo / text:Sudah saya ubah dua / notice:${CUT_TEXT} / user:lagi / text:Baik."
+    }
+}
+
+// The engine wrote the whole message to its log just before it died.
+test "stopped: a reply the history does have is not shown twice" {
+    let s = up_live()
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .Delta { text: "Sudah saya " })
+    apply(mut s, .EngineDown { why: "boom" })
+    apply(mut s, .EngineUp)
+    up_history(mut s, "s1", [up_user("halo"), up_text("Sudah saya ubah.")])
+    assert up_items(s) == "user:halo / text:Sudah saya ubah."
+}
+
+test "stopped: three deaths within a minute show the log, older ones are forgotten" {
+    let s = qd_answering()
+    for k in 0i64..3i64 {
+        s.now_s = 1000 + k * 10
+        apply(mut s, .EngineDown { why: "error: listen EADDRINUSE" })
+        if k < 2 {
+            assert !stopped_shows_log(s)
+            apply(mut s, .RestartEngine)
+            apply(mut s, .EngineUp)
+        }
+    }
+    assert stopped_shows_log(s)
+    assert stopped_headline(s) == "Mesin Karsa berhenti 3 kali dalam satu menit. Percakapan sampai sini sudah tersimpan."
+    s.out.clear()
+    let app = qd_app(move s)
+    let sh = ui.FakeShell {}
+    let w = qd_open(mut app, mut sh)
+    assert w.a11y.speak(qd_band().child("actions").child("copy")) == "Salin log, button"
+    assert w.a11y.speak(qd_band().child("actions").child("restart")) == "Coba lagi, button"
+    // It does not start again by itself.
+    assert app.s.out.is_empty()
+    app.s.now_s = 2000
+    apply(mut app.s, .RestartEngine)
+    apply(mut app.s, .EngineUp)
+    apply(mut app.s, .EngineDown { why: "again" })
+    assert !stopped_shows_log(app.s)
+}
+
+// Copying nothing would still wipe what is on the clipboard.
+test "stopped: with no log there is nothing to copy, so no button offers it" {
+    let s = qd_answering()
+    for k in 0i64..3i64 {
+        s.now_s = 1000 + k * 10
+        apply(mut s, .EngineDown { why: "" })
+        if k < 2 {
+            apply(mut s, .RestartEngine)
+            apply(mut s, .EngineUp)
+        }
+    }
+    assert stopped_shows_log(s)
+    let app = qd_app(move s)
+    let sh = ui.FakeShell {}
+    let w = qd_open(mut app, mut sh)
+    assert w.rect_of(qd_band().child("actions").child("copy")) is .None
+    assert w.a11y.speak(qd_band().child("actions").child("restart")) == "Coba lagi, button"
+}
+
+test "stopped: the conversation ends above the card, whatever it holds" {
+    for deaths in [1u64, 3u64] {
+        for size in [(1200.0f32, 780.0f32), (800.0f32, 560.0f32)] {
+            let (width, height) = size
+            let s = qd_answering()
+            apply(mut s, .EngineDown { why: "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl" })
+            for _ in 1u64..deaths { note_death(mut s) }
+            let app = qd_app(move s)
+            let sh = ui.FakeShell {}
+            let w = qd_open(mut app, mut sh, width, height)
+            let list = qd_rect(w, qd_list())
+            let card = qd_rect(w, qd_band())
+            assert list.h > 40.0
+            assert list.y + list.h <= card.y - 8.0
+            assert card.y + card.h <= height - 15.0
+        }
+    }
+}
+
+test "stopped: the log is a named stop that the arrows and the wheel scroll" {
+    let s = up_start()
+    s.server = Server {}
+    apply(mut s, .EngineDown { why: "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12" })
+    let app = qd_app(move s)
+    let sh = ui.FakeShell {}
+    let w = qd_open(mut app, mut sh)
+    assert stopped_headline(app.s) == "Mesin Karsa tidak bisa dinyalakan."
+    let log = qd_alone().child("log")
+    assert w.a11y.speak(log).starts_with("Log mesin")
+    w.input_with(mut app, .Focus { id: log }, qd_draw, qd_on)
+    qd_step(mut w, mut app, mut sh, 1200.0, 780.0)
+    qd_key(mut w, mut app, mut sh, .Up)
+    assert app.s.log_up == 20.0
+    qd_key(mut w, mut app, mut sh, .Down)
+    assert app.s.log_up == 0.0
+    let r = qd_rect(w, log)
+    w.input_with(mut app, .Wheel { x: r.x + 20.0, y: r.y + 20.0, dy: -40.0 }, qd_draw, qd_on)
+    assert app.s.log_up == 40.0
+    // "Salin log" hands all of it to the clipboard.
+    apply(mut app.s, .CopyLog)
+    assert app.s.jobs.any { j => if j is .Copy { text } { text.starts_with("l1\n") && text.ends_with("l12") } else { false } }
+}
+
+test "stopped: Settings stays shut while there is no engine to ask" {
+    let s = qd_answering()
+    apply(mut s, .EngineDown { why: "boom" })
+    apply(mut s, .OpenSetup)
+    assert !s.setup.shown && s.out.is_empty()
+    apply(mut s, .RestartEngine)
+    s.out.clear()
+    apply(mut s, .OpenSetup)
+    assert !s.setup.shown && s.out.is_empty()
+}

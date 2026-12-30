@@ -1,0 +1,12 @@
+// The run loop's way into the window (main.blood), with a runner that has no window on screen.
+namespace karsa_desktop
+
+test "main: a message that comes before the window's first turn is not lost" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let s = State {}
+        take(mut r, mut s, .EngineDown { why: "x" })
+        assert s.link == .Down
+    }
+}

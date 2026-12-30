@@ -43,6 +43,18 @@ export interface ModelCompletion {
   hint: string;
 }
 
+/** One row of what `/model` lists, for a front end that draws its own picker. */
+export interface ModelEntry {
+  /** The configured provider's id (see `providerId`). */
+  provider: string;
+  providerName: string;
+  model: string;
+  /** "★ Favorites", "Recently used" or the provider's heading: a model may come under more than one. */
+  section: string;
+  favorite: boolean;
+  current: boolean;
+}
+
 function failureLabel(failure: ModelFetchFailure | undefined): string | undefined {
   if (!failure) return undefined;
   switch (failure.reason) {
@@ -90,6 +102,8 @@ export interface ModelCommand {
   run(args: string, signal?: AbortSignal): Promise<string>;
   /** What the composer offers after `/model `. */
   completions(partial: string): ModelCompletion[];
+  /** Every row of the list, uncapped. May ask the providers; one that fails does not fail it. */
+  modelEntries(): Promise<ModelEntry[]>;
 }
 
 export function createModelCommand(i: {
@@ -331,6 +345,16 @@ export function createModelCommand(i: {
         if (session.knowsModel(head)) return known(head);
       }
       return byText(rest.join(" "));
+    },
+    async modelEntries() {
+      return rowsOf(await catalog.list()).map((row) => ({
+        provider: row.provider.id,
+        providerName: row.provider.name,
+        model: row.model,
+        section: row.section,
+        favorite: row.favorite,
+        current: isCurrent(row),
+      }));
     },
     completions(partial) {
       if (partial.startsWith("-") || partial.startsWith("@") || /^\d+$/.test(partial) || SUBCOMMANDS.has(partial)) return [];

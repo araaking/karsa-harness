@@ -1,0 +1,621 @@
+// The window frame and the session list, rendered headless: what is shown, and what clicks and keys
+// send. Times are read against a fixed clock.
+namespace karsa_desktop
+
+// ---------- helpers ----------
+
+priv struct SbApp {
+    pub s: State
+    pub env: ViewEnv
+}
+
+priv const SB_SHOP: str = "/Users/budi/Code/toko-online"
+priv const SB_STORE: str = "/Users/budi/Code/gudang"
+
+// 2026-12-30T12:00:00Z, in seconds.
+priv const SB_NOW: i64 = 1798632000
+
+priv fn sb_env() -> ViewEnv { ViewEnv { now_s: SB_NOW, zone_s: 0, home: "/Users/budi" } }
+
+priv fn sb_row(id: str, cwd: str, title: str, updated_at: str, state: SessionState = .Idle) -> SessionRow {
+    SessionRow { id: id.clone(), cwd: cwd.clone(), title: title.clone(), updated_at: updated_at.clone(), state }
+}
+
+// Newest first, the two folders interleaved, as the engine lists them.
+priv fn sb_state() -> State {
+    let s = State {}
+    s.link = .Up
+    s.server.known = true
+    s.server.configured = true
+    s.folder = SB_SHOP.clone()
+    s.sessions = [
+        sb_row("s1", SB_SHOP, "Gratis ongkir", "2026-12-30T11:59:30.000Z"),
+        sb_row("s2", SB_STORE, "Rapikan laporan stok", "2026-12-30T11:00:00.000Z"),
+        sb_row("s3", SB_SHOP, "Perbaiki login Google", "2026-12-29T10:00:00.000Z"),
+        sb_row("s4", SB_SHOP, "Halaman retur barang", "2026-12-24T10:00:00.000Z"),
+    ]
+    s.open = "s1"
+    s.chats = [Chat { id: "s1", cwd: SB_SHOP.clone(), title: "Gratis ongkir" }]
+    s
+}
+
+priv fn sb_app(move s: State) -> SbApp { SbApp { s, env: sb_env() } }
+
+priv fn sb_draw(app: SbApp, mut v: ui.View<Msg>) { view(app.s, app.env, mut v) }
+
+priv fn sb_on(mut app: SbApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    update(mut app.s, move msg, mut out)
+    out
+}
+
+priv fn sb_step(mut w: ui.Scene<Msg>, app: SbApp, mut sh: ui.FakeShell) {
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, sb_draw)
+}
+
+priv fn sb_open(app: SbApp, mut sh: ui.FakeShell, width: f32 = 1200.0, height: f32 = 780.0) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(4096, width, height)
+    w.prefer(.Instant)
+    sb_step(mut w, app, mut sh)
+    w
+}
+
+priv fn sb_side() -> ui.Id { ui.key("app").child("window").child("sidebar") }
+priv fn sb_toggle(s: State) -> ui.Id {
+    if s.sidebar.hidden {
+        ui.key("app").child("window").child("main").child("header").child("toggle")
+    } else {
+        sb_side().child("head").child("toggle")
+    }
+}
+priv fn sb_list() -> ui.Id { sb_side().child("folders").child("rows") }
+
+// One line per row of the folder list.
+priv fn sb_outline(s: State) -> str {
+    let lines = std.Vec.new<str>()
+    for row in sidebar_rows(s) {
+        lines.push(match row {
+            .Gap => "-"
+            .Folder { cwd, open } => if open { "[${cwd}]" } else { "[${cwd} shut]" }
+            .Draft => "new"
+            .Session { at } => s.sessions[at].title.clone()
+            .More => "more"
+        })
+    }
+    std.text.join(lines, " | ")
+}
+
+// Where row `id` of the sessions is in the folder list.
+priv fn sb_at(s: State, id: str) -> u64 {
+    let rows = sidebar_rows(s)
+    for i in 0u64..rows.len() {
+        if rows[i] is .Session { at } {
+            if s.sessions[at].id == id { return i }
+        }
+    }
+    assert false
+    0u64
+}
+
+priv fn sb_session(s: State, id: str) -> ui.Id {
+    let _ = sb_at(s, id)
+    sb_list().child("session:${id}").child("session")
+}
+
+priv fn sb_folder_at(s: State, cwd: str) -> u64 {
+    let rows = sidebar_rows(s)
+    for i in 0u64..rows.len() {
+        if rows[i] is .Folder { cwd: here, .. } {
+            if here == cwd { return i }
+        }
+    }
+    assert false
+    0u64
+}
+
+priv fn sb_folder(s: State, cwd: str) -> ui.Id {
+    let _ = sb_folder_at(s, cwd)
+    sb_list().child("folder:${cwd}").child("folder")
+}
+
+priv fn sb_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    r
+}
+
+priv fn sb_click(mut w: ui.Scene<Msg>, mut app: SbApp, mut sh: ui.FakeShell, id: ui.Id) {
+    let r = sb_rect(w, id)
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut app, .Down { x, y }, sb_draw, sb_on)
+    w.input_with(mut app, .Up { x, y }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+}
+
+priv fn sb_cmd(mut w: ui.Scene<Msg>, mut app: SbApp, mut sh: ui.FakeShell, ch: u32) {
+    w.input_with(mut app, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+}
+
+// Whether the button `id` is named starting with `name`. `speak` shows only ASCII as it is.
+priv fn sb_says(w: ui.Scene<Msg>, id: ui.Id, name: str) -> bool {
+    let said = w.a11y.speak(id)
+    said.starts_with(name) && said.ends_with(", button")
+}
+
+// ---------- times ----------
+
+priv fn sb_age(updated_at: str, zone_s: i64 = 0) -> str {
+    age_text(updated_at, ViewEnv { now_s: SB_NOW, zone_s, home: "" })
+}
+
+test "sidebar: a time reads as how long ago it was" {
+    assert sb_age("2026-12-30T11:59:30.000Z") == "baru saja"
+    assert sb_age("2026-12-30T11:30:00.000Z") == "30 menit"
+    assert sb_age("2026-12-30T10:00:00.000Z") == "2 jam"
+    assert sb_age("2026-12-29T10:00:00.000Z") == "kemarin"
+    assert sb_age("2026-12-24T10:00:00.000Z") == "6 hari"
+    assert sb_age("2026-11-01T10:00:00.000Z") == "1 bulan"
+    assert sb_age("2025-10-01T10:00:00.000Z") == "1 tahun"
+}
+
+test "sidebar: a session that just began, or a clock ahead of ours, reads baru saja" {
+    assert sb_age("") == "baru saja"
+    assert sb_age("2026-12-30T12:05:00.000Z") == "baru saja"
+    // Something that is not a time says nothing.
+    assert sb_age("yesterday") == ""
+}
+
+test "sidebar: days are counted by the local calendar" {
+    // 2026-12-28 20:00 UTC is 29 December 03:00 at UTC+7; "now" is 30 December 19:00 there.
+    assert sb_age("2026-12-28T20:00:00.000Z", 25200) == "kemarin"
+    // In UTC the same instant is two days back.
+    assert sb_age("2026-12-28T20:00:00.000Z") == "2 hari"
+}
+
+// ---------- grouping ----------
+
+test "sidebar: sessions are grouped by folder, the newest folder and session first" {
+    let s = sb_state()
+    s.open = "s1"
+    assert sb_outline(s) == "[${SB_SHOP}] | Gratis ongkir | Perbaiki login Google | Halaman retur barang | - | [${SB_STORE}] | Rapikan laporan stok"
+}
+
+test "sidebar: a shut folder keeps its sessions to itself" {
+    let s = sb_state()
+    s.sidebar.shut = [SB_SHOP.clone()]
+    assert sb_outline(s) == "[${SB_SHOP} shut] | - | [${SB_STORE}] | Rapikan laporan stok"
+}
+
+test "sidebar: the new-session screen shows its draft in the chosen folder" {
+    let s = sb_state()
+    s.open = ""
+    s.folder = SB_STORE.clone()
+    assert sb_outline(s) == "[${SB_SHOP}] | Gratis ongkir | Perbaiki login Google | Halaman retur barang | - | [${SB_STORE}] | new | Rapikan laporan stok"
+    // A folder without a session yet comes first.
+    s.folder = "/Users/budi/Code/profil-usaha"
+    assert sb_outline(s).starts_with("[/Users/budi/Code/profil-usaha] | new | - | [${SB_SHOP}]")
+    s.folder = ""
+    assert !sb_outline(s).contains("new")
+}
+
+test "sidebar: a list with more to load ends with a row for it" {
+    let s = sb_state()
+    s.more_sessions = true
+    assert sb_outline(s).ends_with("| more")
+}
+
+test "sidebar: the rows are drawn under their folder, newest on top" {
+    let app = sb_app(sb_state())
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    let shop = sb_rect(w, sb_folder(app.s, SB_SHOP))
+    let first = sb_rect(w, sb_session(app.s, "s1"))
+    let second = sb_rect(w, sb_session(app.s, "s3"))
+    let store = sb_rect(w, sb_folder(app.s, SB_STORE))
+    let other = sb_rect(w, sb_session(app.s, "s2"))
+    assert shop.y < first.y && first.y < second.y && second.y < store.y && store.y < other.y
+    // 28 pt rows with 8 pt between folders.
+    assert first.y - shop.y == 28.0 && second.y - first.y == 28.0 && store.y - (second.y + 28.0) == 36.0
+    assert first.w == tokens.SIDEBAR_ROW_W && first.x == 8.0
+    assert w.a11y.speak(sb_folder(app.s, SB_SHOP)) == "Folder toko-online, button, expanded"
+}
+
+test "sidebar: clicking a folder shuts it and opens it again" {
+    let app = sb_app(sb_state())
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    sb_click(mut w, mut app, mut sh, sb_folder(app.s, SB_SHOP))
+    assert app.s.sidebar.shut.contains(SB_SHOP)
+    assert w.a11y.speak(sb_folder(app.s, SB_SHOP)) == "Folder toko-online, tertutup, button"
+    sb_click(mut w, mut app, mut sh, sb_folder(app.s, SB_SHOP))
+    assert app.s.sidebar.shut.is_empty()
+}
+
+// ---------- hiding ----------
+
+test "sidebar: ⌘B hides it and shows it again" {
+    let app = sb_app(sb_state())
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    assert w.rect_of(sb_side()) is .Some(_)
+    assert w.a11y.speak(sb_toggle(app.s)) == "Sembunyikan sidebar, button"
+    sb_cmd(mut w, mut app, mut sh, 98u32)
+    assert app.s.sidebar.hidden
+    assert w.rect_of(sb_side()) is .None
+    assert w.a11y.speak(sb_toggle(app.s)) == "Tampilkan sidebar, button"
+    sb_cmd(mut w, mut app, mut sh, 98u32)
+    assert !app.s.sidebar.hidden
+    assert w.rect_of(sb_side()) is .Some(_)
+}
+
+test "sidebar: the toggle sits right of the traffic lights, hidden or not" {
+    let app = sb_app(sb_state())
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    let shown = sb_rect(w, sb_toggle(app.s))
+    assert shown.x == 82.0 && shown.y + shown.h / 2.0 == 26.0
+    sb_click(mut w, mut app, mut sh, sb_toggle(app.s))
+    assert app.s.sidebar.hidden
+    let hidden = sb_rect(w, sb_toggle(app.s))
+    assert hidden.x == shown.x && hidden.y == shown.y
+    // The title makes room for it.
+    let title = sb_rect(w, ui.key("app").child("window").child("main").child("header").child("title"))
+    assert title.x == 116.0
+}
+
+test "sidebar: the amber dot says another session waits, only while the list is hidden" {
+    let app = sb_app(sb_state())
+    app.s.sessions[1u64].state = .Waiting
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    // Shown: the row itself has the dot.
+    assert !waiting_elsewhere(app.s)
+    assert w.a11y.speak(sb_toggle(app.s)) == "Sembunyikan sidebar, button"
+    sb_cmd(mut w, mut app, mut sh, 98u32)
+    assert waiting_elsewhere(app.s)
+    assert w.a11y.speak(sb_toggle(app.s)) == "Tampilkan sidebar, ada sesi menunggu jawaban, button"
+    // The one that waits is the one on screen.
+    app.s.open = "s2"
+    assert !waiting_elsewhere(app.s)
+    app.s.open = "s1"
+    app.s.sessions[1u64].state = .Working
+    assert !waiting_elsewhere(app.s)
+}
+
+// ---------- commands ----------
+
+test "sidebar: rows and keys send their messages" {
+    let app = sb_app(sb_state())
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    assert sb_says(w, sb_side().child("commands").child("new"), "Sesi baru, ")
+    assert sb_says(w, sb_side().child("commands").child("find"), "Cari sesi, ")
+    assert sb_says(w, sb_side().child("bottom").child("settings"), "Pengaturan, ")
+    assert w.a11y.speak(sb_side().child("folder_head").child("add")) == "Tambah folder, button"
+
+    sb_click(mut w, mut app, mut sh, sb_session(app.s, "s3"))
+    assert app.s.open == "s3"
+    sb_click(mut w, mut app, mut sh, sb_side().child("commands").child("new"))
+    assert app.s.open == ""
+    sb_click(mut w, mut app, mut sh, sb_session(app.s, "s1"))
+    assert app.s.open == "s1"
+    sb_cmd(mut w, mut app, mut sh, 110u32)
+    assert app.s.open == ""
+
+    sb_click(mut w, mut app, mut sh, sb_side().child("commands").child("find"))
+    assert app.s.sidebar.searching
+    w.input_with(mut app, .Key { key: .Escape, mods: ui.Mods {} }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+    assert !app.s.sidebar.searching
+    sb_cmd(mut w, mut app, mut sh, 107u32)
+    assert app.s.sidebar.searching
+    // It is a modal: nothing behind it is clicked until it is closed.
+    w.input_with(mut app, .Key { key: .Escape, mods: ui.Mods {} }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+
+    sb_click(mut w, mut app, mut sh, sb_side().child("bottom").child("settings"))
+    assert app.s.setup.shown
+    // Setup takes the whole window.
+    assert w.rect_of(sb_side()) is .None
+}
+
+test "sidebar: ⌘, opens the settings, and does not wipe them when pressed on them" {
+    let app = sb_app(sb_state())
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    sb_cmd(mut w, mut app, mut sh, 44u32)
+    assert app.s.setup.shown
+    app.s.setup.key = "typed"
+    sb_cmd(mut w, mut app, mut sh, 44u32)
+    assert app.s.setup.key == "typed"
+}
+
+test "sidebar: more sessions are asked for" {
+    let app = sb_app(sb_state())
+    app.s.more_sessions = true
+    app.s.listed = 4u64
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    let at = sidebar_rows(app.s).len() - 1u64
+    sb_click(mut w, mut app, mut sh, sb_list().child("more_row").child("more"))
+    assert app.s.loading_sessions
+    assert sb_says(w, sb_list().child("more_row").child("more"), "Memuat")
+}
+
+// ---------- long and many ----------
+
+test "sidebar: a long title stays on one line, left of the time, in a column of fixed width" {
+    let app = sb_app(sb_state())
+    app.s.sessions[0u64].title = "Tambahkan laporan penjualan mingguan untuk semua cabang toko, lengkap dengan grafik dan ringkasan 🎉"
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    let long = sb_session(app.s, "s1")
+    let short = sb_session(app.s, "s3")
+    let title = sb_rect(w, long.child("name").child("title"))
+    let name = sb_rect(w, long.child("name"))
+    let time = sb_rect(w, long.child("time"))
+    assert title.h <= 24.0
+    assert title.x + title.w <= name.x + name.w
+    // The row less its padding, the mark, the time and the two gaps.
+    assert name.w == tokens.SIDEBAR_ROW_W - 16.0 - tokens.ICON - 16.0 - time.w
+    // The time ends at the row's padding, and the name column stops a gap before it.
+    assert time.x + time.w == tokens.SIDEBAR_ROW_W
+    assert name.x + name.w + 8.0 <= time.x
+    assert sb_rect(w, long).h == 28.0
+    // The column is as wide as the row leaves, whatever stands in it.
+    let other = sb_rect(w, short.child("name"))
+    let other_time = sb_rect(w, short.child("time"))
+    assert other.x + other.w <= other_time.x
+    assert name.x == other.x
+}
+
+priv fn sb_many(n: u64) -> State {
+    let s = sb_state()
+    s.sessions = std.Vec.new<SessionRow>()
+    for i in 0u64..n {
+        s.sessions.push(sb_row("m${i}", SB_SHOP, "Sesi ${i}", "2026-12-30T10:00:00.000Z"))
+    }
+    s.open = "m0"
+    s
+}
+
+test "sidebar: of 500 sessions only the visible ones are declared, and the wheel scrolls" {
+    let app = sb_app(sb_many(500u64))
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    // 600 pt of list shows about 21 rows.
+    assert w.rect_of(sb_session(app.s, "m0")) is .Some(_)
+    assert w.rect_of(sb_session(app.s, "m19")) is .Some(_)
+    assert w.rect_of(sb_session(app.s, "m40")) is .None
+    assert w.rect_of(sb_session(app.s, "m499")) is .None
+    assert w.node_count() < 400u64
+
+    let list = sb_rect(w, sb_side().child("folders"))
+    w.input_with(mut app, .Wheel { x: list.x + 100.0, y: list.y + 100.0, dy: 2800.0 }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+    assert app.s.sidebar.scroll == 2800.0
+    assert w.rect_of(sb_session(app.s, "m0")) is .None
+    assert w.rect_of(sb_session(app.s, "m100")) is .Some(_)
+
+    // Past the end it stops at the end, and comes straight back.
+    w.input_with(mut app, .Wheel { x: list.x + 100.0, y: list.y + 100.0, dy: 100000.0 }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+    // The last row ends at the bottom, above the room for its focus ring.
+    let last = sb_rect(w, sb_session(app.s, "m499"))
+    assert last.y + last.h <= list.y + list.h - 3.5
+    assert last.y + last.h >= list.y + list.h - 4.5
+    let end = app.s.sidebar.scroll
+    w.input_with(mut app, .Wheel { x: list.x + 100.0, y: list.y + 100.0, dy: -28.0 }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+    assert app.s.sidebar.scroll == end - 28.0
+}
+
+// ---------- the keyboard ----------
+
+priv fn sb_key(mut w: ui.Scene<Msg>, mut app: SbApp, mut sh: ui.FakeShell, key: ui.KeyIn, shift: bool = false) {
+    w.input_with(mut app, .Key { key, mods: ui.Mods { shift } }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+}
+
+// The session of `app` whose row has the focus, or "".
+priv fn sb_focused(w: ui.Scene<Msg>, app: SbApp) -> str {
+    for row in app.s.sessions {
+        if w.focused() == sb_list().child("session:${row.id}").child("session") { return row.id.clone() }
+    }
+    ""
+}
+
+// All of row `id` shows, with room for its ring (3.5 pt outside it) inside the list.
+priv fn sb_in_sight(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let list = sb_rect(w, sb_side().child("folders"))
+    let row = sb_rect(w, id)
+    row.y - 3.5 >= list.y && row.y + row.h + 3.5 <= list.y + list.h && row.x - 3.5 >= list.x && row.x + row.w + 3.5 <= list.x + list.w
+}
+
+test "sidebar: Tab reaches every row of a long list, each in sight with its ring, and Shift+Tab goes back" {
+    let app = sb_app(sb_many(60u64))
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh, 800.0, 560.0)
+    let reached = std.Vec.new<str>()
+    for _ in 0u64..80u64 {
+        sb_key(mut w, mut app, mut sh, .Tab)
+        let at = sb_focused(w, app)
+        if !at.is_empty() {
+            assert sb_in_sight(w, sb_session(app.s, at))
+            assert w.focus_visible()
+            reached.push(at)
+        }
+        if w.focused() == sb_side().child("bottom").child("settings") { break }
+    }
+    assert reached.len() == 60u64
+    assert reached[0u64] == "m0"
+    assert reached[59u64] == "m59"
+    assert w.focused() == sb_side().child("bottom").child("settings")
+    for i in 0u64..60u64 {
+        sb_key(mut w, mut app, mut sh, .Tab, true)
+        assert sb_focused(w, app) == "m${59u64 - i}"
+        assert sb_in_sight(w, sb_session(app.s, "m${59u64 - i}"))
+    }
+}
+
+test "sidebar: a click on a row cut off at the bottom opens it and does not scroll first" {
+    let app = sb_app(sb_many(60u64))
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh, 800.0, 560.0)
+    let list = sb_rect(w, sb_side().child("folders"))
+    // The row that runs past the bottom edge.
+    let cut: str = ""
+    for i in 0u64..60u64 {
+        if w.rect_of(sb_session(app.s, "m${i}")) is .Some(r) && r.y < list.y + list.h && r.y + r.h > list.y + list.h { cut = "m${i}" }
+    }
+    assert !cut.is_empty()
+    let r = sb_rect(w, sb_session(app.s, cut))
+    let x = r.x + 40.0
+    let y = (r.y + list.y + list.h) / 2.0
+    w.input_with(mut app, .Move { x, y }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+    w.input_with(mut app, .Down { x, y }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+    w.input_with(mut app, .Up { x, y }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+    assert app.s.sidebar.scroll == 0.0
+    assert app.s.open == cut
+}
+
+test "sidebar: the list is a named stop that the arrows scroll" {
+    let app = sb_app(sb_many(60u64))
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh, 800.0, 560.0)
+    let id = sb_side().child("folders")
+    assert w.a11y.speak(id).starts_with("Daftar sesi")
+    w.input_with(mut app, .Focus { id }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+    assert w.focused() == id
+    sb_key(mut w, mut app, mut sh, .Down)
+    assert app.s.sidebar.scroll == 28.0
+    sb_key(mut w, mut app, mut sh, .PageDown)
+    assert app.s.sidebar.scroll > 300.0
+    sb_key(mut w, mut app, mut sh, .Up)
+    sb_key(mut w, mut app, mut sh, .PageUp)
+    assert app.s.sidebar.scroll == 0.0
+}
+
+test "sidebar: a row stays the same session's when the list is reordered under the pointer" {
+    let app = sb_app(sb_many(5u64))
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    let r = sb_rect(w, sb_session(app.s, "m2"))
+    let x = r.x + 40.0
+    let y = r.y + 14.0
+    w.input_with(mut app, .Down { x, y }, sb_draw, sb_on)
+    // The list comes back with another session first: what was under the pointer moved down.
+    let fresh = sb_row("new", SB_SHOP, "Baru", "2026-12-30T11:59:00.000Z")
+    let rows: std.Vec<SessionRow> = [move fresh]
+    for row in app.s.sessions { rows.push(row.clone()) }
+    app.s.sessions = rows
+    w.invalidate()
+    sb_step(mut w, app, mut sh)
+    w.input_with(mut app, .Up { x, y }, sb_draw, sb_on)
+    sb_step(mut w, app, mut sh)
+    // Nothing opened by mistake.
+    assert app.s.open == "m0"
+}
+
+// ---------- the frame ----------
+
+test "shell: one screen at a time" {
+    let s = State {}
+    assert screen_of(s) == .Starting
+    s.link = .Up
+    assert screen_of(s) == .Starting
+    // The engine answered that it could not say: nothing more will come.
+    s.error = "Mesin Karsa tidak menjawab."
+    assert screen_of(s) == .Home
+    s.error = ""
+    s.server.known = true
+    assert screen_of(s) == .Home
+    s.setup.shown = true
+    assert screen_of(s) == .Setup
+    s.setup.shown = false
+    s.open = "s1"
+    s.chats = [Chat { id: "s1" }]
+    assert screen_of(s) == .Chat
+    // A restart keeps the conversation on screen.
+    s.link = .Starting
+    assert screen_of(s) == .Chat
+    s.link = .Down
+    assert screen_of(s) == .Stopped
+}
+
+test "shell: a starting engine is said in Indonesian" {
+    let app = sb_app(State {})
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    let said = w.a11y.speak(ui.key("app").child("window").child("main").child("content").child("starting").child("text"))
+    assert said.contains("Menyalakan Karsa")
+}
+
+test "shell: the conversation is headed by its title and folder" {
+    let app = sb_app(sb_state())
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    let head = ui.key("app").child("window").child("main").child("header")
+    let title = sb_rect(w, head.child("title"))
+    let path = sb_rect(w, head.child("path"))
+    assert title.x == tokens.SIDEBAR_W + 16.0
+    assert path.x >= title.x + title.w + 8.0
+    assert title.y + title.h / 2.0 == 26.0
+    assert w.a11y.speak(head.child("title")).contains("Gratis ongkir")
+    assert w.a11y.speak(head.child("path")).contains("~/Code/toko-online")
+    // Very long ones stay inside the window.
+    app.s.chats[0u64].title = "Tambahkan laporan penjualan mingguan untuk semua cabang toko, lengkap dengan grafik dan ringkasan bulanan untuk pemilik"
+    app.s.chats[0u64].cwd = "/Users/budi/Documents/Pekerjaan/Arsip/2026/Desember/Laporan/Cabang/Jakarta/toko-online-utama"
+    sb_step(mut w, app, mut sh)
+    let long = sb_rect(w, head.child("path"))
+    assert long.x + long.w <= 1200.0 - 16.0
+}
+
+test "shell: a new session has no header" {
+    let app = sb_app(sb_state())
+    app.s.open = ""
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    assert w.rect_of(ui.key("app").child("window").child("main").child("header").child("title")) is .None
+}
+
+test "shell: a path under the home folder starts with ~" {
+    assert home_relative("/Users/budi/Code/toko-online", "/Users/budi") == "~/Code/toko-online"
+    assert home_relative("/Users/budi", "/Users/budi") == "~"
+    assert home_relative("/Users/budiman/x", "/Users/budi") == "/Users/budiman/x"
+    assert home_relative("/tmp/x", "/Users/budi") == "/tmp/x"
+    assert home_relative("/tmp/x", "") == "/tmp/x"
+    assert home_relative("/tmp/x", "/") == "/tmp/x"
+}
+
+// ---------- readable ----------
+
+priv fn sb_low_contrast(w: ui.Scene<Msg>) -> u64 {
+    let out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(w, ui.ContrastConfig {}, mut out)
+    for f in out { let _ = dbg(f.measured) }
+    out.len()
+}
+
+test "shell: the frame and the list draw their text at 4.5:1 or better" {
+    let app = sb_app(sb_state())
+    app.s.sessions[1u64].state = .Waiting
+    app.s.sessions[2u64].state = .Working
+    app.s.more_sessions = true
+    let sh = ui.FakeShell {}
+    let w = sb_open(app, mut sh)
+    assert sb_low_contrast(w) == 0u64
+    app.s.link = .Starting
+    app.s.open = ""
+    app.s.server.known = false
+    sb_step(mut w, app, mut sh)
+    assert sb_low_contrast(w) == 0u64
+}

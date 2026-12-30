@@ -1,0 +1,1189 @@
+// `apply` without a network: messages in, state and `out` to look at.
+namespace karsa_desktop
+
+// ---------- helpers ----------
+
+priv fn up_call(c: Call) -> str {
+    match c {
+        .GetState => "state"
+        .GetSessions { offset } => "sessions ${offset}"
+        .OpenSession { cwd, resume } => if resume.is_empty() { "new ${cwd}" } else { "resume ${resume}" }
+        .GetSession { id } => "session ${id}"
+        .Patch { id, model, provider, effort, mode } => "patch ${id} ${model}|${provider}|${effort}|${mode}"
+        .GetModels { id } => "models ${id}"
+        .GetHistory { id } => "history ${id}"
+        .Prompt { id, text } => "prompt ${id} ${text}"
+        .Cancel { id } => "cancel ${id}"
+        .Permit { id, ask, option, feedback } => "permit ${id} ${ask} ${option} ${feedback}"
+        .Answer { id, ask, option, text, cancelled } => "answer ${id} ${ask} ${option}|${text}|${cancelled}"
+        .SetupProviders => "providers"
+        .SetupModels { preset, key, .. } => "list ${preset} ${key}"
+        .SetupSave { preset, model, key, .. } => "save ${preset} ${model} ${key}"
+    }
+}
+
+// What the last messages asked the run loop to do, oldest first; empties the list.
+priv fn up_log(mut s: State) -> str {
+    let parts = std.Vec.new<str>()
+    for cmd in s.out {
+        parts.push(match cmd {
+            .Call { call } => up_call(call)
+            .Watch { session, delay_ms } => if delay_ms == 0u64 { "watch ${session}" } else { "watch ${session} later" }
+            .Unwatch { session } => "unwatch ${session}"
+            .Restart => "restart"
+        })
+    }
+    s.out.clear()
+    std.text.join(parts, "; ")
+}
+
+priv fn up_reply(mut s: State, move call: Call, move reply: Reply) {
+    apply(mut s, .Replied { call, reply })
+}
+
+priv fn up_event(mut s: State, session: str, move event: Event) {
+    apply(mut s, .Streamed { session: session.clone(), event })
+}
+
+// An event as the engine writes it.
+priv fn up_wire(mut s: State, session: str, name: str, data: str) {
+    match move parse_event(name, data) {
+        .Some(e) => up_event(mut s, session, move e)
+        .None => assert false
+    }
+}
+
+priv fn up_view(mode: str) -> SessionView {
+    SessionView { model: "m1", provider: "p1", effort: "medium", permission_mode: mode.clone(), mode: "default" }
+}
+
+priv fn up_history(mut s: State, id: str, move items: std.Vec<Item>) {
+    up_reply(mut s, .GetHistory { id: id.clone() }, .History { items, omitted: 0u64, cwd: "/w/toko", title: "Judul" })
+}
+
+priv fn up_row(id: str) -> SessionRow {
+    SessionRow { id: id.clone(), cwd: "/w/toko", title: "Judul ${id}" }
+}
+
+// A configured engine with two stored sessions, both idle.
+priv fn up_start() -> State {
+    let s = State {}
+    apply(mut s, .EngineUp)
+    let server = Server { known: true, configured: true, permission_mode: "ask" }
+    up_reply(mut s, .GetState, .State { server })
+    let rows = std.Vec.new<SessionRow>()
+    rows.push(up_row("s1"))
+    rows.push(up_row("s2"))
+    up_reply(mut s, .GetSessions { offset: 0u64 }, .Sessions { rows, more: false })
+    apply(mut s, .StreamOpened { session: "" })
+    s.out.clear()
+    s
+}
+
+// `s1` open and live, its history empty and its stream connected.
+priv fn up_live() -> State {
+    let s = up_start()
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [])
+    apply(mut s, .SetDraft { text: "halo" })
+    apply(mut s, .Send)
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_reply(mut s, .Prompt { id: "s1", text: "halo" }, .Started { steer: false })
+    up_event(mut s, "s1", .UserMessage { text: "halo" })
+    s.out.clear()
+    s
+}
+
+priv fn up_chat(s: State, id: str) -> u64 {
+    let .Some(i) = s.chat_index(id) else { assert false; return 0u64 }
+    i
+}
+
+// The open chat's items as "kind:text" lines.
+priv fn up_items(s: State) -> str {
+    let .Some(i) = s.open_index() else { return "no chat" }
+    let parts = std.Vec.new<str>()
+    for item in s.chats[i].items {
+        parts.push(match item.kind {
+            .User => "user:${item.text}"
+            .Text => "text:${item.text}"
+            .Tool => "tool:${item.tool.action} ${item.tool.target} ${item.tool.result}"
+            .Notice => "notice:${item.text}"
+            .Failed => "failed:${item.text}"
+        })
+    }
+    std.text.join(parts, " / ")
+}
+
+priv const UP_EDIT_START: str = r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"edit","args":{"path":"/w/toko/src/ongkir.ts","oldText":"export function f() {\n  return 1;\n}","newText":"const BATAS = 2;\nexport function f() {\n  if (x) return 0;\n  return 1;\n}"}}"#
+priv const UP_EDIT_END: str = r#"{"type":"tool_execution_end","toolCallId":"t1","toolName":"edit","result":{"content":[{"type":"text","text":"Edited"}],"details":{"startLine":3}},"isError":false}"#
+
+// ---------- the brief's cases ----------
+
+test "update: text deltas in a row make one Text item" {
+    let s = up_live()
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .Delta { text: "Saya " })
+    up_event(mut s, "s1", .Delta { text: "cek " })
+    up_event(mut s, "s1", .Delta { text: "dulu." })
+    assert up_items(s) == "user:halo / text:Saya cek dulu."
+    let i = up_chat(s, "s1")
+    assert s.chats[i].items[1u64].streaming
+    up_wire(mut s, "s1", "agent", r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","text":"hm"},{"type":"text","text":"Saya cek dulu."}]}}"#)
+    assert up_items(s) == "user:halo / text:Saya cek dulu."
+    assert !s.chats[i].items[1u64].streaming
+}
+
+test "update: a tool's start and end make one Tool item, an edit says how many lines it added" {
+    let s = up_live()
+    up_event(mut s, "s1", .AgentStart)
+    up_wire(mut s, "s1", "agent", UP_EDIT_START)
+    assert up_items(s) == "user:halo / tool:Ubah src/ongkir.ts "
+    up_wire(mut s, "s1", "agent", UP_EDIT_END)
+    assert up_items(s) == "user:halo / tool:Ubah src/ongkir.ts 2 baris ditambah"
+    let i = up_chat(s, "s1")
+    assert s.chats[i].items[1u64].tool.state == .Done
+    // Numbered from `details.startLine`.
+    assert s.chats[i].items[1u64].tool.diff[0u64].number == 3u64
+    assert s.chats[i].items[1u64].tool.diff[0u64].kind == .Added
+}
+
+test "update: a turn that does not end with end_turn leaves a Failed item with the explanation" {
+    let s = up_live()
+    up_event(mut s, "s1", .AgentStart)
+    up_wire(mut s, "s1", "turn_result", r#"{"stopReason":"end_turn"}"#)
+    assert up_items(s) == "user:halo"
+    let i = up_chat(s, "s1")
+    assert !s.chats[i].busy
+    up_wire(mut s, "s1", "turn_result", r#"{"stopReason":"error","explanation":"The model is overloaded."}"#)
+    assert up_items(s) == "user:halo / failed:The model is overloaded."
+    assert s.chats[i].items[1u64].stop == "error"
+}
+
+test "update: another session's events only change its line in the sidebar" {
+    let s = up_live()
+    up_event(mut s, "s1", .Delta { text: "A" })
+    let before = up_items(s)
+    up_event(mut s, "", .Session { id: "s2", cwd: "/w/toko", state: .Working })
+    assert up_log(mut s) == "watch s2"
+    apply(mut s, .StreamOpened { session: "s2" })
+    up_event(mut s, "s2", .AgentStart)
+    up_event(mut s, "s2", .Delta { text: "milik s2" })
+    up_wire(mut s, "s2", "agent", UP_EDIT_START)
+    up_event(mut s, "", .Session { id: "s2", cwd: "/w/toko", state: .Waiting })
+    assert up_items(s) == before
+    assert s.open == "s1"
+    let .Some(r) = s.row_index("s2") else { assert false; return }
+    assert s.sessions[r].state == .Waiting
+    assert s.chats[up_chat(s, "s2")].items.is_empty()
+    // What streams there shows when it is opened.
+    apply(mut s, .OpenSession { id: "s2" })
+    assert up_items(s) == "text:milik s2"
+}
+
+priv fn up_stored() -> std.Vec<Item> {
+    let items = std.Vec.new<Item>()
+    items.push(Item { kind: .User, text: "halo" })
+    let tool = tool_use("t1", "read", .None)
+    tool.target = "a.ts"
+    tool_finish(mut tool, "x\ny", false, 0u64)
+    items.push(Item { kind: .Tool, tool })
+    items.push(Item { kind: .Text, text: "Sudah." })
+    items
+}
+
+test "update: history followed by the live stream does not double items" {
+    let s = up_start()
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    apply(mut s, .OpenSession { id: "s1" })
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_history(mut s, "s1", up_stored())
+    let want = "user:halo / tool:Baca a.ts 2 baris / text:Sudah."
+    assert up_items(s) == want
+    // Events that were on their way while the history was read.
+    up_event(mut s, "s1", .UserMessage { text: "halo" })
+    up_wire(mut s, "s1", "agent", r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"read","args":{"path":"a.ts"}}"#)
+    up_wire(mut s, "s1", "agent", r#"{"type":"tool_execution_end","toolCallId":"t1","toolName":"read","result":{"content":[{"type":"text","text":"x\ny"}]},"isError":false}"#)
+    up_event(mut s, "s1", .Delta { text: "dah." })
+    up_wire(mut s, "s1", "agent", r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Sudah."}]}}"#)
+    assert up_items(s) == want
+    // The next message is new, even with the same words.
+    up_wire(mut s, "s1", "agent", r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Sudah."}]}}"#)
+    assert up_items(s) == "${want} / text:Sudah."
+}
+
+test "update: a message that was logged before the history was read is not added again with its tool" {
+    let s = up_start()
+    apply(mut s, .OpenSession { id: "s1" })
+    // One log entry holds a whole reply: the history that has its call has its words.
+    let stored = up_stored()
+    let _ = try std.Vec.insert(mut stored, 1u64, up_text("Saya baca."))
+    up_history(mut s, "s1", move stored)
+    up_wire(mut s, "s1", "agent", r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Saya baca."},{"type":"tool_call","id":"t1","name":"read","args":{"path":"a.ts"}}]}}"#)
+    assert up_items(s) == "user:halo / text:Saya baca. / tool:Baca a.ts 2 baris / text:Sudah."
+}
+
+test "update: a lost stream is followed again, history is reloaded and what shows stays meanwhile" {
+    let s = up_live()
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    s.out.clear()
+    up_wire(mut s, "s1", "notice", r#""catatan mesin""#)
+    up_event(mut s, "s1", .Delta { text: "Sedang meng" })
+    let shown = "user:halo / notice:catatan mesin / text:Sedang meng"
+    assert up_items(s) == shown
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    assert up_log(mut s) == "watch s1 later"
+    assert up_items(s) == shown
+    // `turn_result` is not replayed, so nothing may wait for it.
+    assert !s.chats[up_chat(s, "s1")].busy
+    apply(mut s, .StreamOpened { session: "s1" })
+    assert up_log(mut s) == "history s1; session s1"
+    assert up_items(s) == shown
+    let stored = std.Vec.new<Item>()
+    stored.push(Item { kind: .User, text: "halo" })
+    stored.push(Item { kind: .Text, text: "Sedang mengerjakan." })
+    up_history(mut s, "s1", move stored)
+    // The app's own line goes after what the history has of the same turn.
+    assert up_items(s) == "user:halo / text:Sedang mengerjakan. / notice:catatan mesin"
+    assert s.chats[up_chat(s, "s1")].busy
+}
+
+test "update: the app's own lines keep their place among the history's" {
+    let s = up_live()
+    up_event(mut s, "s1", .Notice { text: "sesudah halo" })
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "lagi" })
+    apply(mut s, .Send)
+    up_event(mut s, "s1", .UserMessage { text: "lagi" })
+    up_event(mut s, "s1", .TurnResult { stop: "cancelled", explanation: "Dibatalkan." })
+    s.out.clear()
+    let stored = std.Vec.new<Item>()
+    stored.push(Item { kind: .User, text: "halo" })
+    stored.push(Item { kind: .Text, text: "Hai." })
+    stored.push(Item { kind: .User, text: "lagi" })
+    up_history(mut s, "s1", move stored)
+    assert up_items(s) == "user:halo / text:Hai. / notice:sesudah halo / user:lagi / failed:Dibatalkan."
+}
+
+test "update: a prompt the reloaded history already has is not shown twice" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "lagi" })
+    apply(mut s, .Send)
+    up_reply(mut s, .Prompt { id: "s1", text: "lagi" }, .Started { steer: false })
+    // The stream drops before the engine says it has the message.
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    apply(mut s, .StreamOpened { session: "s1" })
+    let stored = std.Vec.new<Item>()
+    stored.push(Item { kind: .User, text: "halo" })
+    stored.push(Item { kind: .User, text: "lagi" })
+    up_history(mut s, "s1", move stored)
+    assert up_items(s) == "user:halo / user:lagi"
+}
+
+test "update: a reply that still streams stays after a reloaded history that lacks it" {
+    let s = up_live()
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    up_event(mut s, "s1", .Delta { text: "Sedang meng" })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    apply(mut s, .StreamOpened { session: "s1" })
+    let stored = std.Vec.new<Item>()
+    stored.push(Item { kind: .User, text: "halo" })
+    up_history(mut s, "s1", move stored)
+    assert up_items(s) == "user:halo / text:Sedang meng"
+}
+
+// ---------- sending ----------
+
+test "update: a stored session is started again and followed before the prompt is posted" {
+    let s = up_start()
+    apply(mut s, .OpenSession { id: "s1" })
+    assert up_log(mut s) == "history s1"
+    apply(mut s, .SetDraft { text: "halo" })
+    apply(mut s, .Send)
+    assert up_log(mut s) == "resume s1"
+    assert up_items(s) == "user:halo"
+    let i = up_chat(s, "s1")
+    assert s.chats[i].draft == ""
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
+    assert up_log(mut s) == "session s1; watch s1"
+    apply(mut s, .StreamOpened { session: "s1" })
+    assert up_log(mut s) == "prompt s1 halo"
+    assert s.chats[i].busy
+    // History read while the prompt was on its way does not lose it.
+    up_history(mut s, "s1", [])
+    assert up_items(s) == "user:halo"
+}
+
+test "update: a new session is made only when the first message is sent" {
+    let s = up_start()
+    apply(mut s, .NewSession)
+    apply(mut s, .SetDraft { text: "buat laporan\nrapi" })
+    assert s.folder == "/w/toko"
+    s.folder = ""
+    apply(mut s, .Send)
+    assert !s.error.is_empty()
+    assert up_log(mut s) == ""
+    apply(mut s, .SetFolder { path: "/w/gudang" })
+    apply(mut s, .Send)
+    assert up_log(mut s) == "new /w/gudang"
+    apply(mut s, .Send)
+    assert up_log(mut s) == ""
+    up_reply(mut s, .OpenSession { cwd: "/w/gudang", resume: "" }, .Opened { id: "n1", model: "m1" })
+    assert s.open == "n1"
+    assert s.draft == ""
+    assert s.sessions[0u64].id == "n1"
+    assert s.sessions[0u64].title == "buat laporan"
+    assert up_log(mut s) == "session n1; watch n1"
+    apply(mut s, .StreamOpened { session: "n1" })
+    assert up_log(mut s) == "prompt n1 buat laporan\nrapi"
+    assert up_items(s) == "user:buat laporan\nrapi"
+}
+
+test "update: a session that cannot be opened gives the text back" {
+    let s = up_start()
+    apply(mut s, .NewSession)
+    apply(mut s, .SetDraft { text: "halo" })
+    apply(mut s, .Send)
+    up_reply(mut s, .OpenSession { cwd: "/w/toko", resume: "" }, .Failed { status: 429u16, error: "too many", code: "" })
+    assert s.draft == "halo"
+    assert s.open == ""
+    assert s.error.contains("Terlalu banyak sesi")
+    apply(mut s, .OpenSession { id: "s1" })
+    apply(mut s, .SetDraft { text: "lanjut" })
+    apply(mut s, .Send)
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Failed { status: 400u16, error: "OPENAI_API_KEY is not set.", code: "" })
+    let i = up_chat(s, "s1")
+    assert s.chats[i].draft == "lanjut"
+    assert s.chats[i].error == "OPENAI_API_KEY is not set."
+    assert s.chats[i].items.is_empty()
+    assert s.chats[i].queued == ""
+}
+
+test "update: what was chosen is applied again after a resume, before the prompt" {
+    let s = up_live()
+    apply(mut s, .SetPermissionMode { mode: "strict" })
+    assert up_log(mut s) == "patch s1 |||strict"
+    up_reply(mut s, .Patch { id: "s1", model: "", provider: "", effort: "", mode: "strict" }, .Session { view: up_view("strict"), cwd: "/w/toko", state: .Idle })
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    up_event(mut s, "s1", .Closed)
+    assert up_log(mut s) == "unwatch s1"
+    apply(mut s, .SetDraft { text: "lagi" })
+    apply(mut s, .Send)
+    assert up_log(mut s) == "resume s1"
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
+    assert up_log(mut s) == "patch s1 |||strict; watch s1"
+    apply(mut s, .StreamOpened { session: "s1" })
+    assert up_log(mut s) == ""
+    up_reply(mut s, .Patch { id: "s1", model: "", provider: "", effort: "", mode: "strict" }, .Session { view: up_view("strict"), cwd: "/w/toko", state: .Idle })
+    assert up_log(mut s) == "prompt s1 lagi"
+}
+
+test "update: a model is sent with its provider and clears the chosen effort" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetEffort { effort: "high" })
+    up_reply(mut s, .Patch { id: "s1", model: "", provider: "", effort: "high", mode: "" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
+    s.out.clear()
+    apply(mut s, .PickModel { provider: "p2", model: "m2" })
+    assert up_log(mut s) == "patch s1 m2|p2||"
+    let i = up_chat(s, "s1")
+    assert s.chats[i].want_effort == ""
+    up_reply(mut s, .Patch { id: "s1", model: "m2", provider: "p2", effort: "", mode: "" }, .Failed { status: 409u16, error: "busy", code: "" })
+    assert s.chats[i].error == "Tunggu tugas ini selesai untuk mengganti model."
+}
+
+test "update: text sent after agent_end waits for turn_result" {
+    let s = up_live()
+    up_event(mut s, "s1", .AgentStart)
+    apply(mut s, .SetDraft { text: "arahan" })
+    apply(mut s, .Send)
+    assert up_log(mut s) == "prompt s1 arahan"
+    up_reply(mut s, .Prompt { id: "s1", text: "arahan" }, .Started { steer: true })
+    up_event(mut s, "s1", .AgentEnd)
+    apply(mut s, .SetDraft { text: "berikutnya" })
+    apply(mut s, .Send)
+    assert up_log(mut s) == ""
+    // A second one is not taken while the first waits.
+    apply(mut s, .SetDraft { text: "ketiga" })
+    apply(mut s, .Send)
+    let i = up_chat(s, "s1")
+    assert s.chats[i].draft == "ketiga"
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    assert up_log(mut s) == "prompt s1 berikutnya"
+    assert s.chats[i].busy
+}
+
+test "update: a turn_result that comes before the 202 leaves the session idle" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "cepat" })
+    apply(mut s, .Send)
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    up_reply(mut s, .Prompt { id: "s1", text: "cepat" }, .Started { steer: false })
+    let i = up_chat(s, "s1")
+    assert !s.chats[i].busy
+    assert !s.chats[i].posting
+}
+
+test "update: the user message takes the sent line, moved to where the engine has it" {
+    let s = up_live()
+    up_event(mut s, "s1", .AgentStart)
+    let i = up_chat(s, "s1")
+    assert s.chats[i].items[0u64].sent == .Confirmed
+    up_event(mut s, "s1", .Delta { text: "Be" })
+    apply(mut s, .SetDraft { text: "arahan" })
+    apply(mut s, .Send)
+    assert s.chats[i].items[2u64].sent == .Pending
+    // The reply that streams stays one item.
+    up_event(mut s, "s1", .Delta { text: "kerja." })
+    up_event(mut s, "s1", .UserMessage { text: "arahan" })
+    assert up_items(s) == "user:halo / text:Bekerja. / user:arahan"
+    assert s.chats[i].items[2u64].sent == .Confirmed
+}
+
+test "update: a command that expands keeps what was typed, one that answers itself shows a notice" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "/tinjau" })
+    apply(mut s, .Send)
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .UserMessage { text: "Tinjau perubahan terakhir." })
+    assert up_items(s) == "user:halo / user:/tinjau"
+    up_reply(mut s, .Prompt { id: "s1", text: "/tinjau" }, .Started { steer: false })
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "/compact" })
+    apply(mut s, .Send)
+    up_reply(mut s, .Prompt { id: "s1", text: "/compact" }, .Handled { output: "Sudah diringkas." })
+    assert up_items(s) == "user:halo / user:/tinjau / user:/compact / notice:Sudah diringkas."
+    let i = up_chat(s, "s1")
+    assert s.chats[i].items[2u64].sent == .Local
+    assert !s.chats[i].busy
+}
+
+test "update: a prompt the engine refuses goes back to the draft" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "halo lagi" })
+    apply(mut s, .Send)
+    up_reply(mut s, .Prompt { id: "s1", text: "halo lagi" }, .Failed { status: 409u16, error: "busy with a command", code: "" })
+    let i = up_chat(s, "s1")
+    assert s.chats[i].draft == "halo lagi"
+    assert !s.chats[i].busy
+    assert up_items(s) == "user:halo"
+}
+
+test "update: stop cancels the turn" {
+    let s = up_live()
+    apply(mut s, .Stop)
+    assert up_log(mut s) == "cancel s1"
+    let i = up_chat(s, "s1")
+    assert s.chats[i].stopping
+    up_event(mut s, "s1", .TurnResult { stop: "cancelled", explanation: "Dibatalkan." })
+    assert !s.chats[i].stopping
+    apply(mut s, .Stop)
+    assert up_log(mut s) == ""
+}
+
+// ---------- questions ----------
+
+priv const UP_ASK: str = r#"{"id":"q1","toolCallId":"t1","tool":"bash","summary":"rm -rf build","detail":"rm -rf build\necho ok","options":[{"id":"allow_once","name":"Allow","kind":"allow_once"},{"id":"allow_always","name":"Always","kind":"allow_always","scope":{"kind":"bash_prefix","value":"rm"}},{"id":"reject_once","name":"Reject","kind":"reject_once"}]}"#
+
+test "update: a question is answered once, a second Enter does not answer the next one" {
+    let s = up_live()
+    up_wire(mut s, "s1", "permission", UP_ASK)
+    up_wire(mut s, "s1", "permission", UP_ASK)
+    up_wire(mut s, "s1", "ask_user", r#"{"id":"q2","question":"Yang mana?","options":[{"id":"a","label":"A"}]}"#)
+    let i = up_chat(s, "s1")
+    assert s.chats[i].asks.len() == 2u64
+    assert s.chats[i].asks[0u64].choices[1u64].scope_value == "rm"
+    apply(mut s, .Answer { ask: "q1", option: "reject_once", text: "jangan", cancel: false })
+    apply(mut s, .Answer { ask: "q1", option: "allow_once", text: "", cancel: false })
+    assert up_log(mut s) == "permit s1 q1 reject_once jangan"
+    up_wire(mut s, "s1", "resolved", r#"{"id":"q1"}"#)
+    apply(mut s, .Answer { ask: "q1", option: "allow_once", text: "", cancel: false })
+    assert up_log(mut s) == ""
+    apply(mut s, .Answer { ask: "q2", option: "a", text: "", cancel: false })
+    assert up_log(mut s) == "answer s1 q2 a||false"
+    up_reply(mut s, .Answer { id: "s1", ask: "q2", option: "a", text: "", cancelled: false }, .Failed { status: 404u16, error: "gone", code: "" })
+    assert s.chats[i].asks.is_empty()
+    assert s.chats[i].answering == ""
+}
+
+// ---------- the engine and the server stream ----------
+
+test "update: each /api/events connection resets the states, then the snapshot fills them" {
+    let s = up_start()
+    up_event(mut s, "", .Session { id: "s2", cwd: "/w/toko", state: .Working })
+    up_event(mut s, "", .Session { id: "s9", cwd: "/w/lain", state: .Idle })
+    assert s.sessions[0u64].id == "s9"
+    assert s.running() == 1u64
+    apply(mut s, .StreamEnded { session: "", status: 0u16 })
+    assert up_log(mut s) == "watch s2; watch  later"
+    apply(mut s, .StreamOpened { session: "" })
+    assert s.running() == 0u64
+}
+
+test "update: an engine that stops keeps the drafts and the next start loads again" {
+    let s = up_live()
+    up_event(mut s, "s1", .Delta { text: "setengah" })
+    apply(mut s, .SetDraft { text: "draf" })
+    apply(mut s, .EngineDown { why: "boom" })
+    let i = up_chat(s, "s1")
+    assert s.link == .Down
+    assert s.link_error == "boom"
+    assert !s.chats[i].busy
+    assert !s.chats[i].live
+    assert s.chats[i].feed == .Off
+    assert s.chats[i].draft == "draf"
+    assert up_items(s) == "user:halo / text:setengah"
+    s.out.clear()
+    apply(mut s, .RestartEngine)
+    assert s.link == .Starting
+    assert up_log(mut s) == "restart"
+    apply(mut s, .EngineUp)
+    assert up_log(mut s) == "state; watch ; history s1"
+    assert s.open == "s1"
+}
+
+test "update: without a config the setup screen opens, and a saved key leaves the state" {
+    let s = State {}
+    apply(mut s, .EngineUp)
+    s.out.clear()
+    up_reply(mut s, .GetState, .State { server: Server { known: true, setup_allowed: true } })
+    assert s.setup.shown
+    assert up_log(mut s) == "providers"
+    let providers = std.Vec.new<ProviderRow>()
+    providers.push(ProviderRow { id: "anthropic", needs_key: true })
+    providers.push(ProviderRow { id: "openai", needs_key: true, current: true })
+    up_reply(mut s, .SetupProviders, .Providers { providers })
+    assert s.setup.provider == "openai"
+    apply(mut s, .SetupProvider { id: "anthropic" })
+    apply(mut s, .SetupKey { key: "sk-test" })
+    apply(mut s, .SetupList)
+    assert up_log(mut s) == "list anthropic sk-test"
+    up_reply(mut s, .SetupModels { preset: "anthropic", key: "sk-test", base_url: "" }, .Failed { status: 422u16, error: "refused", code: "auth" })
+    assert s.setup.code == "auth"
+    apply(mut s, .SetupList)
+    let models = std.Vec.new<str>()
+    models.push("claude-x")
+    up_reply(mut s, .SetupModels { preset: "anthropic", key: "sk-test", base_url: "" }, .ModelIds { models })
+    assert s.setup.code == ""
+    s.out.clear()
+    apply(mut s, .SetupSave)
+    assert up_log(mut s) == ""
+    apply(mut s, .SetupModel { model: "claude-x" })
+    apply(mut s, .SetupSave)
+    assert up_log(mut s) == "save anthropic claude-x sk-test"
+    up_reply(mut s, .SetupSave { preset: "anthropic", model: "claude-x", key: "sk-test", base_url: "" }, .Done)
+    assert s.setup.key == ""
+    assert !s.setup.shown
+    assert up_log(mut s) == "state"
+}
+
+test "update: the model picker makes or starts the session, then asks for its models" {
+    let s = up_start()
+    apply(mut s, .NewSession)
+    apply(mut s, .LoadModels)
+    assert up_log(mut s) == "new /w/toko"
+    up_reply(mut s, .OpenSession { cwd: "/w/toko", resume: "" }, .Opened { id: "n1", model: "m1" })
+    assert up_log(mut s) == "session n1; watch n1; models n1"
+    assert up_items(s) == ""
+    apply(mut s, .OpenSession { id: "s1" })
+    s.out.clear()
+    apply(mut s, .LoadModels)
+    assert up_log(mut s) == "resume s1"
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
+    assert up_log(mut s) == "session s1; watch s1; models s1"
+    let rows = std.Vec.new<ModelRow>()
+    rows.push(ModelRow { provider: "p1", model: "m1", current: true })
+    up_reply(mut s, .GetModels { id: "s1" }, .Models { models: rows })
+    let i = up_chat(s, "s1")
+    assert s.chats[i].models.len() == 1u64
+    assert !s.chats[i].loading_models
+}
+
+test "update: a background session is let go after its turn, its failure shows when opened" {
+    let s = up_live()
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    apply(mut s, .OpenSession { id: "s2" })
+    // Still working: it stays followed.
+    assert up_log(mut s) == "history s2"
+    up_wire(mut s, "s1", "permission", UP_ASK)
+    up_event(mut s, "s1", .TurnResult { stop: "error", explanation: "rusak" })
+    assert up_log(mut s) == "unwatch s1"
+    assert s.chats[up_chat(s, "s1")].asks.is_empty()
+    apply(mut s, .OpenSession { id: "s1" })
+    assert up_items(s) == "user:halo / failed:rusak"
+}
+
+// ---------- review fixes ----------
+
+// A turn of `s1` is running, here and on the server's list.
+priv fn up_working() -> State {
+    let s = up_live()
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    up_event(mut s, "s1", .AgentStart)
+    s.out.clear()
+    s
+}
+
+priv fn up_said(mut s: State, session: str, text: str) {
+    up_wire(mut s, session, "agent", "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"${text}\"}]}}")
+}
+
+// A reply that calls `read` on `path` under the id `id`.
+priv fn up_calls(mut s: State, session: str, id: str, path: str) {
+    up_wire(mut s, session, "agent", "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_call\",\"id\":\"${id}\",\"name\":\"read\",\"args\":{\"path\":\"${path}\"}}]}}")
+}
+
+priv fn up_tool_start(mut s: State, session: str, id: str, path: str) {
+    up_wire(mut s, session, "agent", "{\"type\":\"tool_execution_start\",\"toolCallId\":\"${id}\",\"toolName\":\"read\",\"args\":{\"path\":\"${path}\"}}")
+}
+
+// `lines` is the JSON text of the answer.
+priv fn up_tool_end(mut s: State, session: str, id: str, lines: str) {
+    up_wire(mut s, session, "agent", "{\"type\":\"tool_execution_end\",\"toolCallId\":\"${id}\",\"toolName\":\"read\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${lines}\"}]},\"isError\":false}")
+}
+
+priv fn up_user(text: str) -> Item { Item { kind: .User, text: text.clone() } }
+priv fn up_text(text: str) -> Item { Item { kind: .Text, text: text.clone() } }
+
+// A `read` as the history has it: with its answer, or (`answer` = "") without one.
+priv fn up_read(id: str, path: str, answer: str) -> Item {
+    let tool = tool_use(id, "read", .None)
+    tool.target = path.clone()
+    if !answer.is_empty() { tool_finish(mut tool, answer, false, 0u64) }
+    Item { kind: .Tool, tool }
+}
+
+test "update: a reply is not glued to what streamed before the chat was left" {
+    let s = up_working()
+    up_event(mut s, "s1", .Delta { text: "Hel" })
+    apply(mut s, .OpenSession { id: "s2" })
+    up_event(mut s, "s1", .Delta { text: "lo" })
+    up_said(mut s, "s1", "Hello")
+    up_event(mut s, "s1", .Delta { text: "Second " })
+    apply(mut s, .OpenSession { id: "s1" })
+    assert up_items(s) == "user:halo / text:Second "
+    up_history(mut s, "s1", [up_user("halo"), up_text("Hello")])
+    assert up_items(s) == "user:halo / text:Hello / text:Second "
+}
+
+test "update: a half reply of a chat that was left does not outlive the engine" {
+    let s = up_working()
+    up_event(mut s, "s1", .Delta { text: "seten" })
+    apply(mut s, .OpenSession { id: "s2" })
+    up_event(mut s, "s1", .Delta { text: "gah" })
+    apply(mut s, .EngineDown { why: "boom" })
+    apply(mut s, .EngineUp)
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [up_user("halo")])
+    assert up_items(s) == "user:halo"
+}
+
+test "update: a tool that ends while its chat is away is not called stopped" {
+    let s = up_working()
+    up_calls(mut s, "s1", "t1", "a.ts")
+    up_tool_start(mut s, "s1", "t1", "a.ts")
+    apply(mut s, .OpenSession { id: "s2" })
+    up_tool_end(mut s, "s1", "t1", r"x\ny")
+    up_event(mut s, "s1", .TurnResult { stop: "cancelled", explanation: "Dibatalkan." })
+    apply(mut s, .OpenSession { id: "s1" })
+    assert up_items(s) == "user:halo / tool:Baca a.ts 2 baris / failed:Dibatalkan."
+}
+
+test "update: the history's answer wins over a call marked stopped" {
+    let s = up_working()
+    up_calls(mut s, "s1", "t1", "a.ts")
+    up_event(mut s, "s1", .TurnResult { stop: "cancelled", explanation: "Dibatalkan." })
+    assert up_items(s) == "user:halo / tool:Baca a.ts dihentikan / failed:Dibatalkan."
+    apply(mut s, .OpenSession { id: "s2" })
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [up_user("halo"), up_read("t1", "a.ts", "x\ny")])
+    assert up_items(s) == "user:halo / tool:Baca a.ts 2 baris / failed:Dibatalkan."
+}
+
+// A working session is opened; while its history is read, the engine goes on.
+priv fn up_reading() -> State {
+    let s = up_start()
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    apply(mut s, .OpenSession { id: "s1" })
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_said(mut s, "s1", "Baik.")
+    up_calls(mut s, "s1", "t1", "a.ts")
+    up_tool_start(mut s, "s1", "t1", "a.ts")
+    up_tool_end(mut s, "s1", "t1", r"x\ny")
+    up_event(mut s, "s1", .UserMessage { text: "tambah" })
+    s
+}
+
+test "update: what arrives while the history is read is not lost with it, nor doubled" {
+    let want = "user:halo / text:Baik. / tool:Baca a.ts 2 baris / user:tambah"
+    // Read before any of it.
+    let s = up_reading()
+    up_history(mut s, "s1", [up_user("halo")])
+    assert up_items(s) == want
+    // Read after the first reply.
+    let a = up_reading()
+    up_history(mut a, "s1", [up_user("halo"), up_text("Baik.")])
+    assert up_items(a) == want
+    // Read after the call, before its answer.
+    let b = up_reading()
+    up_history(mut b, "s1", [up_user("halo"), up_text("Baik."), up_read("t1", "a.ts", "")])
+    assert up_items(b) == want
+    // Read after all of it.
+    let c = up_reading()
+    up_history(mut c, "s1", [up_user("halo"), up_text("Baik."), up_read("t1", "a.ts", "x\ny"), up_user("tambah")])
+    assert up_items(c) == want
+}
+
+test "update: a prompt reported while the history is read stays where it was said" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .OpenSession { id: "s2" })
+    apply(mut s, .OpenSession { id: "s1" })
+    apply(mut s, .SetDraft { text: "lagi" })
+    apply(mut s, .Send)
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .UserMessage { text: "lagi" })
+    up_said(mut s, "s1", "Siap.")
+    up_history(mut s, "s1", [up_user("halo")])
+    assert up_items(s) == "user:halo / user:lagi / text:Siap."
+    // The stream is past that history: the same words again are a new reply.
+    up_said(mut s, "s1", "Siap.")
+    assert up_items(s) == "user:halo / user:lagi / text:Siap. / text:Siap."
+}
+
+test "update: a tool call id that comes again is another call" {
+    let s = up_working()
+    up_calls(mut s, "s1", "call_0", "a.ts")
+    up_tool_start(mut s, "s1", "call_0", "a.ts")
+    up_tool_end(mut s, "s1", "call_0", "x")
+    up_calls(mut s, "s1", "call_0", "b.ts")
+    up_tool_start(mut s, "s1", "call_0", "b.ts")
+    up_tool_end(mut s, "s1", "call_0", r"x\ny")
+    let want = "user:halo / tool:Baca a.ts 1 baris / tool:Baca b.ts 2 baris"
+    assert up_items(s) == want
+    // Reloaded, each keeps its own answer.
+    apply(mut s, .OpenSession { id: "s2" })
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [up_user("halo"), up_read("call_0", "a.ts", "x"), up_read("call_0", "b.ts", "x\ny")])
+    assert up_items(s) == want
+}
+
+test "update: the first reply after a reload may use an id the history has" {
+    let s = up_start()
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    apply(mut s, .OpenSession { id: "s1" })
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_history(mut s, "s1", [up_user("halo"), up_read("call_0", "a.ts", "x")])
+    up_calls(mut s, "s1", "call_0", "b.ts")
+    up_tool_start(mut s, "s1", "call_0", "b.ts")
+    assert up_items(s) == "user:halo / tool:Baca a.ts 1 baris / tool:Baca b.ts "
+}
+
+test "update: an answer for a chat that is away changes no earlier call with its id" {
+    let s = up_working()
+    up_calls(mut s, "s1", "call_0", "a.ts")
+    up_tool_start(mut s, "s1", "call_0", "a.ts")
+    up_tool_end(mut s, "s1", "call_0", "x")
+    apply(mut s, .OpenSession { id: "s2" })
+    up_calls(mut s, "s1", "call_0", "b.ts")
+    up_tool_start(mut s, "s1", "call_0", "b.ts")
+    up_tool_end(mut s, "s1", "call_0", r"x\ny")
+    apply(mut s, .OpenSession { id: "s1" })
+    assert up_items(s) == "user:halo / tool:Baca a.ts 1 baris"
+}
+
+test "update: a lost stream asks whether a turn still runs, and believes the answer" {
+    let s = up_working()
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    apply(mut s, .StreamEnded { session: "", status: 0u16 })
+    s.out.clear()
+    // The session's stream is back first: the server's line is still the old one.
+    apply(mut s, .StreamOpened { session: "s1" })
+    assert up_log(mut s).contains("session s1")
+    apply(mut s, .StreamOpened { session: "" })
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Idle })
+    apply(mut s, .Stop)
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
+    let i = up_chat(s, "s1")
+    assert !s.chats[i].busy
+    assert !s.chats[i].stopping
+    // The other way: the line says idle, the session works.
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Idle })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Working })
+    assert s.chats[i].busy
+}
+
+test "update: a state read before the turn ended does not make it run again" {
+    let s = up_working()
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Working })
+    assert !s.chats[up_chat(s, "s1")].busy
+}
+
+test "update: a command that expanded while its chat was away leaves no second line" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "/tinjau" })
+    apply(mut s, .Send)
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    apply(mut s, .OpenSession { id: "s2" })
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .UserMessage { text: "Tinjau perubahan terakhir." })
+    up_reply(mut s, .Prompt { id: "s1", text: "/tinjau" }, .Started { steer: false })
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [up_user("halo"), up_user("Tinjau perubahan terakhir."), up_text("Beres.")])
+    assert up_items(s) == "user:halo / user:Tinjau perubahan terakhir. / text:Beres."
+}
+
+test "update: a line that still waits to be posted is not taken for another message" {
+    let s = up_working()
+    up_event(mut s, "s1", .AgentEnd)
+    apply(mut s, .SetDraft { text: "nanti" })
+    apply(mut s, .Send)
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .UserMessage { text: "dari tempat lain" })
+    let i = up_chat(s, "s1")
+    assert up_items(s) == "user:halo / user:nanti / user:dari tempat lain"
+    assert s.chats[i].items[1u64].sent == .Pending
+}
+
+test "update: a Stop that came before the turn began is sent again" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "lama" })
+    apply(mut s, .Send)
+    s.out.clear()
+    apply(mut s, .Stop)
+    assert up_log(mut s) == "cancel s1"
+    up_event(mut s, "s1", .AgentStart)
+    up_reply(mut s, .Prompt { id: "s1", text: "lama" }, .Started { steer: false })
+    assert up_log(mut s) == "cancel s1"
+    let i = up_chat(s, "s1")
+    assert s.chats[i].stopping
+    up_event(mut s, "s1", .TurnResult { stop: "cancelled", explanation: "Dibatalkan." })
+    assert !s.chats[i].stopping
+    // Only once, and not for the next prompt.
+    apply(mut s, .SetDraft { text: "lagi" })
+    apply(mut s, .Send)
+    s.out.clear()
+    up_reply(mut s, .Prompt { id: "s1", text: "lagi" }, .Started { steer: false })
+    assert up_log(mut s) == ""
+}
+
+test "update: effort and permission mode chosen on the new screen go with the first prompt" {
+    let s = up_start()
+    apply(mut s, .NewSession)
+    apply(mut s, .SetDraft { text: "tulis" })
+    apply(mut s, .SetEffort { effort: "high" })
+    apply(mut s, .SetPermissionMode { mode: "strict" })
+    // No session yet: the folder can still be changed.
+    assert up_log(mut s) == ""
+    assert s.open == "" && !s.creating
+    apply(mut s, .Send)
+    assert up_log(mut s) == "new /w/toko"
+    up_reply(mut s, .OpenSession { cwd: "/w/toko", resume: "" }, .Opened { id: "n1", model: "m1" })
+    assert up_log(mut s) == "patch n1 ||high|strict; watch n1"
+    assert s.open == "n1"
+    apply(mut s, .StreamOpened { session: "n1" })
+    assert up_log(mut s) == ""
+    up_reply(mut s, .Patch { id: "n1", model: "", provider: "", effort: "high", mode: "strict" }, .Session { view: up_view("strict"), cwd: "/w/toko", state: .Idle })
+    assert up_log(mut s) == "prompt n1 tulis"
+}
+
+test "update: a model picked for a dropped session is applied after it starts again" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    up_event(mut s, "s1", .Closed)
+    s.out.clear()
+    apply(mut s, .PickModel { provider: "p2", model: "m2" })
+    assert up_log(mut s) == "resume s1"
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
+    assert up_log(mut s) == "patch s1 m2|p2||; watch s1"
+    // Once: the engine keeps the model with the session.
+    up_reply(mut s, .Patch { id: "s1", model: "m2", provider: "p2", effort: "", mode: "" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
+    up_event(mut s, "s1", .Closed)
+    apply(mut s, .LoadModels)
+    s.out.clear()
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m2" })
+    assert up_log(mut s).starts_with("session s1")
+    // The engine dropped it without the app knowing: the choice waits for the next start.
+    apply(mut s, .PickModel { provider: "p3", model: "m3" })
+    up_reply(mut s, .Patch { id: "s1", model: "m3", provider: "p3", effort: "", mode: "" }, .Failed { status: 404u16, error: "gone", code: "" })
+    apply(mut s, .LoadModels)
+    s.out.clear()
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m2" })
+    assert up_log(mut s).starts_with("patch s1 m3|p3||")
+}
+
+test "update: a command confirmed while the history is read is not taken for an older prompt" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .OpenSession { id: "s2" })
+    apply(mut s, .OpenSession { id: "s1" })
+    apply(mut s, .SetDraft { text: "/tinjau" })
+    apply(mut s, .Send)
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .UserMessage { text: "Tinjau perubahan terakhir." })
+    // Read before the command was logged; the last prompt there never got an answer.
+    up_history(mut s, "s1", [up_user("halo"), up_user("lama")])
+    assert up_items(s) == "user:halo / user:lama / user:/tinjau"
+    // Read after it was.
+    apply(mut s, .OpenSession { id: "s2" })
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [up_user("halo"), up_user("lama"), up_user("Tinjau perubahan terakhir.")])
+    assert up_items(s) == "user:halo / user:lama / user:Tinjau perubahan terakhir."
+}
+
+test "update: a command confirmed while the history is read is not doubled by it" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .OpenSession { id: "s2" })
+    apply(mut s, .OpenSession { id: "s1" })
+    apply(mut s, .SetDraft { text: "/tinjau" })
+    apply(mut s, .Send)
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .UserMessage { text: "Tinjau perubahan terakhir." })
+    up_history(mut s, "s1", [up_user("halo"), up_user("Tinjau perubahan terakhir.")])
+    assert up_items(s) == "user:halo / user:Tinjau perubahan terakhir."
+}
+
+test "update: line numbers seen live stay when the history is loaded again" {
+    let s = up_working()
+    up_wire(mut s, "s1", "agent", UP_EDIT_START)
+    up_wire(mut s, "s1", "agent", UP_EDIT_END)
+    apply(mut s, .OpenSession { id: "s2" })
+    apply(mut s, .OpenSession { id: "s1" })
+    // The history has the call and its answer, but no `startLine`.
+    let body = r#"{"cwd":"/w/toko","items":[{"kind":"user","text":"halo"},{"kind":"tool_call","id":"t1","name":"edit","args":{"path":"/w/toko/src/ongkir.ts","oldText":"export function f() {\n  return 1;\n}","newText":"const BATAS = 2;\nexport function f() {\n  if (x) return 0;\n  return 1;\n}"}},{"kind":"tool_result","id":"t1","isError":false,"text":"Edited"}]}"#
+    let call: Call = .GetHistory { id: "s1" }
+    let reply = decode_reply(call, 200u16, body)
+    up_reply(mut s, .GetHistory { id: "s1" }, move reply)
+    assert up_items(s) == "user:halo / tool:Ubah src/ongkir.ts 2 baris ditambah"
+    assert s.chats[up_chat(s, "s1")].items[1u64].tool.diff[0u64].number == 3u64
+}
+
+test "update: a state asked while a prompt is on its way is asked again after it" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "lagi" })
+    apply(mut s, .Send)
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    apply(mut s, .StreamOpened { session: "s1" })
+    // It may have been read before the turn began: nothing is decided on it.
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
+    let i = up_chat(s, "s1")
+    assert s.chats[i].busy
+    s.out.clear()
+    up_reply(mut s, .Prompt { id: "s1", text: "lagi" }, .Started { steer: false })
+    assert up_log(mut s) == "session s1"
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
+    assert !s.chats[i].busy
+}
+
+test "update: a call a reload took as stopped still gets its answer" {
+    let s = up_working()
+    up_calls(mut s, "s1", "t1", "a.ts")
+    up_tool_start(mut s, "s1", "t1", "a.ts")
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Idle })
+    apply(mut s, .StreamOpened { session: "s1" })
+    up_history(mut s, "s1", [up_user("halo"), up_read("t1", "a.ts", "")])
+    assert up_items(s) == "user:halo / tool:Baca a.ts dihentikan"
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Working })
+    // It runs after all: loaded again, the mark is gone.
+    apply(mut s, .OpenSession { id: "s2" })
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [up_user("halo"), up_read("t1", "a.ts", "")])
+    assert up_items(s) == "user:halo / tool:Baca a.ts "
+    up_tool_end(mut s, "s1", "t1", r"x\ny")
+    assert up_items(s) == "user:halo / tool:Baca a.ts 2 baris"
+}
+
+test "update: a message to an older session moves its line to the top, with the time of now" {
+    let s = up_start()
+    s.now_s = 1798624800
+    apply(mut s, .OpenSession { id: "s2" })
+    up_history(mut s, "s2", [])
+    apply(mut s, .SetDraft { text: "halo" })
+    apply(mut s, .Send)
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s2" }, .Opened { id: "s2", model: "m1" })
+    apply(mut s, .StreamOpened { session: "s2" })
+    // Not before the engine has the message.
+    assert s.sessions[0u64].id == "s1"
+    up_reply(mut s, .Prompt { id: "s2", text: "halo" }, .Started { steer: false })
+    assert s.sessions.len() == 2u64
+    assert s.sessions[0u64].id == "s2"
+    assert s.sessions[0u64].title == "Judul s2"
+    assert s.sessions[1u64].id == "s1"
+    // As the sidebar reads it, two hours on.
+    let later = ViewEnv { now_s: s.now_s + 7200, zone_s: 0, home: "" }
+    assert age_text(s.sessions[0u64].updated_at, later) == "2 jam"
+    // A prompt the engine refuses moves nothing.
+    apply(mut s, .OpenSession { id: "s1" })
+    apply(mut s, .SetDraft { text: "lagi" })
+    apply(mut s, .Send)
+    up_reply(mut s, .Prompt { id: "s1", text: "lagi" }, .Failed { status: 409u16, error: "busy", code: "" })
+    assert s.sessions[0u64].id == "s2"
+}
+
+test "update: the line of a compaction is not doubled by reading the history again" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    up_event(mut s, "s1", .Compacted)
+    let logged = up_items(s)
+    assert logged.contains("notice:Percakapan lama diringkas.")
+    for _ in 0..3 {
+        apply(mut s, .OpenSession { id: "s2" })
+        apply(mut s, .OpenSession { id: "s1" })
+        up_history(mut s, "s1", [up_user("halo"), Item { kind: .Notice, text: "Percakapan lama diringkas." }])
+        assert up_items(s) == "user:halo / notice:Percakapan lama diringkas."
+    }
+}
+
+test "update: a command the engine took is not left pending when its event was lost" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [up_user("halo")])
+    apply(mut s, .SetDraft { text: "/tinjau" })
+    apply(mut s, .Send)
+    up_reply(mut s, .Prompt { id: "s1", text: "/tinjau" }, .Started { steer: false })
+    // Read before the engine logged it: the line stays.
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [up_user("halo")])
+    assert up_items(s) == "user:halo / user:/tinjau"
+    // Read after: the history has it in the engine's words.
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [up_user("halo"), up_user("Tinjau perubahan terakhir.")])
+    assert up_items(s) == "user:halo / user:Tinjau perubahan terakhir."
+}
+
+test "update: conversations of sessions not opened lately are let go and read again" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    for k in 1u64..10u64 {
+        let id = "n${k}"
+        s.sessions.push(SessionRow { id: id.clone(), cwd: "/w/toko" })
+        apply(mut s, .OpenSession { id: id.clone() })
+        up_history(mut s, id, [up_user("halo")])
+        apply(mut s, .SetDraft { text: "draf ${k}" })
+    }
+    apply(mut s, .OpenSession { id: "n9" })
+    let held: u64 = 0u64
+    for chat in s.chats {
+        if !chat.items.is_empty() { held += 1u64 }
+    }
+    // The six opened last, and the one on screen.
+    assert held <= 7u64
+    let first = up_chat(s, "n1")
+    assert s.chats[first].items.is_empty() && s.chats[first].history == .Nothing
+    assert s.chats[first].draft == "draf 1"
+    s.out.clear()
+    apply(mut s, .OpenSession { id: "n1" })
+    assert up_log(mut s).contains("history n1")
+}
+
+test "update: a prompt refused because the settings changed goes back to the write box" {
+    let s = up_live()
+    apply(mut s, .SetDraft { text: "lanjutkan" })
+    apply(mut s, .Send)
+    up_reply(mut s, .Prompt { id: "s1", text: "lanjutkan" }, .Failed { status: 409u16, error: "the settings changed", code: "config_changed" })
+    let i = up_chat(s, "s1")
+    assert s.chats[i].draft == "lanjutkan"
+    assert s.chats[i].error == "Pengaturan sudah diganti. Tunggu tugas di sesi ini selesai atau hentikan, lalu kirim lagi."
+    assert !up_items(s).contains("lanjutkan")
+    // The task ends: there is nothing to wait for any more.
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    assert s.chats[i].error.is_empty()
+}
+
+test "update: a session made anew for a prompt is followed again and its history read" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    apply(mut s, .SetDraft { text: "lagi" })
+    apply(mut s, .Send)
+    // The engine closes the old session, then answers for the new one.
+    up_event(mut s, "s1", .Closed)
+    s.out.clear()
+    up_reply(mut s, .Prompt { id: "s1", text: "lagi" }, .Started { steer: false })
+    assert up_log(mut s) == "watch s1"
+    let i = up_chat(s, "s1")
+    assert s.chats[i].live && s.chats[i].busy
+    apply(mut s, .StreamOpened { session: "s1" })
+    assert up_log(mut s).contains("history s1")
+}
+
+// While the engine starts again the conversation stays on screen; what its controls would send has
+// nobody to go to.
+test "update: the pickers send nothing to an engine that is not up" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    s.out.clear()
+    s.link = .Starting
+    let i = up_chat(s, "s1")
+    apply(mut s, .SetDraft { text: "nanti" })
+    apply(mut s, .Send)
+    apply(mut s, .PickModel { provider: "p2", model: "m2" })
+    apply(mut s, .SetEffort { effort: "high" })
+    apply(mut s, .SetPermissionMode { mode: "strict" })
+    apply(mut s, .LoadModels)
+    for kind in [PickKind.Model, PickKind.Effort, PickKind.Mode] {
+        apply(mut s, .Pick { act: .Open { kind, focus: ui.Id.none() } })
+        assert s.pick.open == .None
+    }
+    assert up_log(mut s) == ""
+    assert s.chats[i].want_effort == "" && s.chats[i].want_mode == "" && s.chats[i].want_model == "" && !s.chats[i].want_models
+    s.setup.shown = true
+    s.setup.provider = "anthropic"
+    s.setup.model = "model-a"
+    s.setup.key = "sk-1"
+    apply(mut s, .SetupList)
+    apply(mut s, .SetupSave)
+    assert up_log(mut s) == "" && !s.setup.listing && !s.setup.saving
+    // Up again, they go.
+    s.setup = Setup {}
+    s.link = .Up
+    apply(mut s, .SetEffort { effort: "high" })
+    assert up_log(mut s) == "patch s1 ||high|"
+}
+
+// An effort belongs to the model it was chosen on; a save can bring a session back on another one.
+test "update: a chosen effort is not sent to a session that came back on another model" {
+    for (model, sent) in [("m1", "patch s1 ||high|"), ("m2", "session s1")] {
+        let s = up_live()
+        up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+        apply(mut s, .SetEffort { effort: "high" })
+        up_reply(mut s, .Patch { id: "s1", model: "", provider: "", effort: "high", mode: "" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
+        up_event(mut s, "s1", .Closed)
+        apply(mut s, .LoadModels)
+        s.out.clear()
+        up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: model.clone() })
+        assert up_log(mut s).starts_with(sent)
+        assert s.chats[up_chat(s, "s1")].want_effort == if model == "m1" { "high" } else { "" }
+    }
+}
+
+test "update: an effort chosen with a model still to be applied goes with it" {
+    let s = up_live()
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    up_event(mut s, "s1", .Closed)
+    apply(mut s, .PickModel { provider: "p2", model: "m2" })
+    apply(mut s, .SetEffort { effort: "high" })
+    s.out.clear()
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
+    assert up_log(mut s).starts_with("patch s1 m2|p2|high|")
+}

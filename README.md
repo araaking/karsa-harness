@@ -37,9 +37,9 @@ Karsa adalah harness agen AI kecil untuk tujuan umum, ditulis dengan TypeScript 
 <summary><strong>Daftar isi / Table of contents</strong> — klik untuk membuka / click to expand</summary>
 
 - 🇮🇩 [Bahasa Indonesia](#indonesia)
-  - [Gambaran umum](#id-gambaran-umum) · [Fitur](#id-fitur) · [Arsitektur](#id-arsitektur) · [Teknologi](#id-teknologi) · [Persyaratan](#id-persyaratan) · [Instalasi](#id-instalasi) · [Konfigurasi](#id-konfigurasi) · [Env var](#id-env-var) · [Mulai cepat](#id-mulai-cepat) · [Pemakaian](#id-pemakaian) · [Pengembangan & pengujian](#id-pengembangan) · [Roadmap](#id-roadmap) · [FAQ](#id-faq) · [Kontribusi](#id-kontribusi) · [Lisensi](#id-lisensi)
+  - [Gambaran umum](#id-gambaran-umum) · [Fitur](#id-fitur) · [Arsitektur](#id-arsitektur) · [Teknologi](#id-teknologi) · [Persyaratan](#id-persyaratan) · [Instalasi](#id-instalasi) · [Karsa Desktop](#id-desktop) · [Konfigurasi](#id-konfigurasi) · [Env var](#id-env-var) · [Mulai cepat](#id-mulai-cepat) · [Pemakaian](#id-pemakaian) · [Pengembangan & pengujian](#id-pengembangan) · [Roadmap](#id-roadmap) · [FAQ](#id-faq) · [Kontribusi](#id-kontribusi) · [Lisensi](#id-lisensi)
 - 🇬🇧 [English](#english)
-  - [Overview](#en-overview) · [Features](#en-features) · [Architecture](#en-architecture) · [Tech stack](#en-tech-stack) · [Requirements](#en-requirements) · [Installation](#en-installation) · [Configuration](#en-configuration) · [Environment variables](#en-env-vars) · [Quick start](#en-quick-start) · [Usage](#en-usage) · [Development & testing](#en-development) · [Roadmap](#en-roadmap) · [FAQ](#en-faq) · [Contributing](#en-contributing) · [License](#en-license)
+  - [Overview](#en-overview) · [Features](#en-features) · [Architecture](#en-architecture) · [Tech stack](#en-tech-stack) · [Requirements](#en-requirements) · [Installation](#en-installation) · [Karsa Desktop](#en-desktop) · [Configuration](#en-configuration) · [Environment variables](#en-env-vars) · [Quick start](#en-quick-start) · [Usage](#en-usage) · [Development & testing](#en-development) · [Roadmap](#en-roadmap) · [FAQ](#en-faq) · [Contributing](#en-contributing) · [License](#en-license)
 
 </details>
 
@@ -53,7 +53,7 @@ Karsa adalah harness agen AI kecil untuk tujuan umum, ditulis dengan TypeScript 
 
 ### Gambaran umum
 
-Karsa memberi model tangan (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`), rem (izin `allow` / `ask` / `deny` dengan deny keras dan pemindai shell), dan buku catatan (memori lintas sesi lewat provider yang bisa diganti — bawaannya `ingatan`). Setiap sesi disimpan sebagai log JSONL event-sourced yang bisa di-replay, di-resume, di-branch, dan diekspor sebagai trajectory. Di atas itu ada skills, review latar belakang yang menyimpan hal yang layak disimpan, mode sesi, sub-agent satu tingkat, dan empat permukaan: CLI terminal, ACP untuk editor/UI, Web UI, dan bot Telegram.
+Karsa memberi model tangan (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`), rem (izin `allow` / `ask` / `deny` dengan deny keras dan pemindai shell), dan buku catatan (memori lintas sesi lewat provider yang bisa diganti — bawaannya `ingatan`). Setiap sesi disimpan sebagai log JSONL event-sourced yang bisa di-replay, di-resume, di-branch, dan diekspor sebagai trajectory. Di atas itu ada skills, review latar belakang yang menyimpan hal yang layak disimpan, mode sesi, sub-agent satu tingkat, dan empat permukaan: CLI terminal, ACP untuk editor/UI, Web UI, dan bot Telegram. Untuk orang yang tidak memakai terminal ada juga [Karsa Desktop](#id-desktop), aplikasi Mac di atas API Web UI.
 
 Status: **v0.5-dev, eksperimental.** Belum ada paket npm yang diterbitkan; versi mengikuti milestone di [`docs/PLAN.md`](docs/PLAN.md) dan [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -128,9 +128,11 @@ src/
     session/    SessionHost dan perakitan sesi, config, sub-agent, review, notifikasi
     store/      sesi, checkpoint, buku biaya, cache model, .env
     ui/         composer, picker, render, markdown, clipboard
+blood/          kernel WASM (karsa_search, karsa_compute, karsa_perms) dan aplikasi Mac (karsa_desktop)
 test/           unit + integrasi + e2e (CLI asli sebagai subproses)
 docs/PLAN.md    sumber kebenaran rencana & status
 scripts/smoke-llm.ts   smoke test manual ke provider sungguhan
+scripts/build-engine.sh, build-desktop.sh   mesin sebagai satu executable; Karsa.app dan DMG
 ```
 
 <a id="id-teknologi"></a>
@@ -207,6 +209,59 @@ Memperbarui instalasi hasil clone: `karsa update` (`--check` hanya memeriksa). P
 Bila muncul `warning: karsa was started without --no-env-file and --config`, launcher-mu dari versi lama. Jalankan perintah yang tercetak di peringatan itu (`sh scripts/install.sh --shim-only`, di Windows `scripts\install.ps1 -ShimOnly`), atau `karsa update` sekali lagi. Keduanya hanya menyentuh launcher milik clone ini.
 
 Contoh di dokumen ini memakai `karsa`.
+
+<a id="id-desktop"></a>
+
+### Karsa Desktop (aplikasi Mac)
+
+Karsa tanpa terminal: hubungkan model, pilih folder, beri tugas, jawab pertanyaan izin. Antarmukanya ditulis dengan Blood ([`blood/karsa_desktop`](blood/karsa_desktop)). Mesinnya Karsa yang sama dengan CLI, dikompilasi menjadi satu executable di dalam `Karsa.app` (`karsa serve` di `127.0.0.1` dengan token acak per peluncuran), jadi config, key, dan sesi di `~/.karsa` dipakai bersama. Teks aplikasi berbahasa Indonesia; pesan mesin dan model tampil apa adanya. **Belum ada unduhan rilis** — DMG dibangun sendiri. Rencana: [`docs/desktop/PRD.md`](docs/desktop/PRD.md) dan [`docs/desktop/PLAN.md`](docs/desktop/PLAN.md).
+
+- Layar setup saat pertama dibuka: Anthropic, OpenRouter, OpenAI, DeepSeek, Vercel AI Gateway, Ollama, LM Studio, atau server lain. Config baru dari aplikasi memakai memori `none`; pada config yang sudah ada, memorinya tetap.
+- Sesi dikelompokkan per folder dan menunjukkan mana yang bekerja atau menunggu jawaban. ⌘N sesi baru, ⌘K cari, ⌘B sidebar, ⌘, Pengaturan.
+- Jawaban ber-markdown yang muncul bertahap, satu baris per tool, diff untuk perubahan berkas, tombol "Salin".
+- Pertanyaan izin dan `ask_user` menggantikan kotak tulis (angka, Enter, Esc). Model, tingkat usaha, dan mode izin diganti dari kotak tulis.
+- Pesan yang dikirim selagi Karsa bekerja menjadi arahan tambahan; Esc atau tombol berhenti menghentikan tugas. Keluar saat ada tugas meminta konfirmasi, dan bila mesin mati aplikasi menawarkan menyalakannya lagi.
+- Saat menyalakan mesin, aplikasi menjalankan shell login-mu sekali supaya `PATH` dan env var-mu ikut terbawa.
+
+#### Persyaratan
+
+- Memakai: macOS 15 atau lebih baru, Apple Silicon, dan satu API key atau server lokal (Ollama, LM Studio). Bun tidak perlu.
+- Membangun: Bun 1.4.5 atau lebih baru, Xcode Command Line Tools (`xcode-select --install`), dan Blood **0.0.27** (versi dikunci). Untuk Blood, unduh [`tools/install/install.sh` dari tag `v0.0.27`](https://github.com/anomalyco/blood/blob/v0.0.27/tools/install/install.sh), baca isinya, lalu jalankan dengan `--version 0.0.27`.
+
+#### Membangun DMG
+
+```bash
+bun install
+sh scripts/build-desktop.sh    # BLOOD=<path> bila blood tidak ada di ~/.blood/bin atau PATH
+```
+
+Hasilnya `dist/Karsa.app` dan `dist/Karsa-0.1.0.dmg`, ditandatangani ad hoc dan **tidak dinotarisasi**.
+
+#### Memasang
+
+1. Buka DMG, seret Karsa ke Applications, lalu buka Karsa.
+2. DMG yang datang dari unduhan, chat, atau AirDrop akan ditahan macOS. Tutup dialognya, buka **System Settings → Privacy & Security**, gulir ke bagian Security, klik **Open Anyway**, lalu konfirmasi.
+
+Lakukan ini hanya untuk DMG yang kamu bangun sendiri atau dari orang yang kamu percaya.
+
+#### Batasan yang diketahui
+
+- Folder yang dipilih di aplikasi **tidak** otomatis dipercaya: `AGENTS.md`, rules, skills, perintah, dan MCP milik proyek diabaikan sampai kamu menjalankan `karsa trust <folder>` di terminal.
+- Mode izin, plan mode, dan tingkat usaha yang kamu pilih untuk sebuah sesi tidak disimpan: sesudah aplikasi ditutup, sesi kembali ke bawaan config, yang bisa **lebih longgar** dari pilihanmu.
+- Token API lokal dikirim ke mesin lewat environment, sehingga proses lain milik pengguna yang sama (termasuk perintah model yang kamu izinkan) bisa membacanya, misalnya dengan `ps eww`.
+- Berpindah antar penyedia kompatibel OpenAI (termasuk ke Ollama) mempertahankan `[[llm.fallback]]`, jadi fallback cloud tetap bisa menerima percakapan; layar simpan memberi tahu. Semua server "Lainnya" berbagi satu variabel key (`KARSA_CUSTOM_API_KEY`). Menyimpan Pengaturan menulis ulang `config.toml` (komentar hilang).
+- Diff yang sangat besar (lebih dari 20.000 baris, atau teksnya terlalu panjang) dipotong, dengan tanda di kartunya.
+- Teks jawaban tidak bisa diseleksi dengan mouse; pakai "Salin".
+- Paling banyak 8 sesi hidup sekaligus. Sesi yang sedang dibuka `karsa chat` bisa dibaca, tetapi tidak dilanjutkan sebelum ditutup di sana.
+- Satu jendela, tema gelap, bahasa Indonesia. Belum ada: lampiran gambar, layar untuk MCP, skills, undo/checkpoint, dan jadwal, layar Pengaturan penuh (hanya kembali ke setup), update otomatis, Mac Intel, Windows, Linux.
+
+#### Belum diverifikasi
+
+- Baru dicoba di satu Mac Apple Silicon (macOS 27). Belum: macOS 15, Mac atau akun lain tanpa Bun dan Blood, Mac tanpa Command Line Tools, memasang dari DMG unduhan (termasuk "Open Anyway"), dan membuka dari Finder.
+- Belum diuji menyeluruh dengan keyboard, mouse, dan input method sungguhan. VoiceOver, ubah ukuran jendela, dialog folder macOS, dan permintaan izin macOS untuk Documents, Desktop, atau Downloads belum dicoba.
+- Belum dengan provider atau model sungguhan; semua uji memakai model tiruan.
+- Belum ada uji kegunaan dengan orang yang baru memakai Karsa.
+- Angka penerimaan PRD §4 (RAM, CPU, waktu buka, ukuran) tidak ditulis di sini; lihat [status Karsa Desktop di `docs/PLAN.md`](docs/PLAN.md#karsa-desktop).
 
 <a id="id-konfigurasi"></a>
 
@@ -798,7 +853,7 @@ KARSA_WEB_TOKEN=... karsa serve --port 9000 --host 0.0.0.0   # non-loopback waji
 karsa telegram                   # long polling, tanpa webhook
 ```
 
-Web UI: daftar sesi, chat SSE streaming, izin dan `ask_user` sebagai tombol. API selalu butuh token (tanpa `--token` atau `KARSA_WEB_TOKEN`, token acak dibuat saat start); bind loopback menolak `Host`/`Origin` non-loopback, token dibandingkan timing-safe; pertanyaan tanpa browser yang terhubung dibatalkan setelah 5 menit; sesi yang diam 15 menit ditutup dan paling banyak 8 sesi hidup sekaligus; resume hanya menerima id sesi, bukan path. Telegram: satu sesi per chat yang diizinkan (atau dipasangkan, lihat [Telegram: pairing dan media](#id-telegram)), izin dijawab dari chat (angka atau `y`/`a`/`s`/`n`, satu pertanyaan pada satu waktu), perintah `/new` `/sessions` `/resume` `/compact` `/plan` `/queue` `/cancel` `/help`; foto dan dokumen hanya bila `accept_media = true`; grup wajib pengirimnya ada di `allowed_user_ids`.
+Web UI: daftar sesi, chat SSE streaming, izin dan `ask_user` sebagai tombol. API selalu butuh token (tanpa `--token` atau `KARSA_WEB_TOKEN`, token acak dibuat saat start); bind loopback menolak `Host`/`Origin` non-loopback, token dibandingkan timing-safe; pertanyaan tanpa browser yang terhubung dibatalkan setelah 5 menit; sesi yang diam 15 menit ditutup dan paling banyak 8 sesi hidup sekaligus; resume hanya menerima id sesi, bukan path. Program yang menyalakan `karsa serve` sendiri (seperti [Karsa Desktop](#id-desktop)) memakai `--allow-setup` (menyala juga tanpa config dan menyediakan `/api/setup`; hanya loopback), `--ready-file`, `--exit-on-stdin-close`, dan `--full-diffs`; lihat `karsa serve --help`. Telegram: satu sesi per chat yang diizinkan (atau dipasangkan, lihat [Telegram: pairing dan media](#id-telegram)), izin dijawab dari chat (angka atau `y`/`a`/`s`/`n`, satu pertanyaan pada satu waktu), perintah `/new` `/sessions` `/resume` `/compact` `/plan` `/queue` `/cancel` `/help`; foto dan dokumen hanya bila `accept_media = true`; grup wajib pengirimnya ada di `allowed_user_ids`.
 
 #### Claude engines
 
@@ -866,6 +921,7 @@ Aturan di atas berlaku sama (folder tepercaya, pemakaian bersama, stop darurat, 
 | Path | Isi |
 |---|---|
 | `config.toml` | Konfigurasi |
+| `config.toml.before-app` | Config dari sebelum Karsa Desktop pertama kali menggantinya |
 | `.env` | API key yang di-paste saat setup (hanya pemilik yang bisa membaca, POSIX) |
 | `trust.json` | Folder terpercaya (instruksi, rules, skills, perintah, MCP proyek, & `[verify]`) |
 | `mcp-cwd/` | Folder kosong tempat server MCP dijalankan bila folder kerja tidak dipercaya |
@@ -969,7 +1025,7 @@ Apache-2.0 — lihat [LICENSE](LICENSE) dan [NOTICE](NOTICE). Keputusan desain d
 
 ### Overview
 
-Karsa gives the model hands (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`), brakes (allow / ask / deny permissions with a hard deny list and a static shell scan), and a notebook (cross-session memory through a replaceable provider — `ingatan` by default). Every session is an event-sourced JSONL log that can be replayed, resumed, branched, and exported as a trajectory. On top of that sit skills, a background review that saves what is worth keeping, session modes, a one-level sub-agent, and four front ends: the terminal CLI, ACP for editors/UIs, a web UI, and a Telegram bot.
+Karsa gives the model hands (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `ls`, `todo`), brakes (allow / ask / deny permissions with a hard deny list and a static shell scan), and a notebook (cross-session memory through a replaceable provider — `ingatan` by default). Every session is an event-sourced JSONL log that can be replayed, resumed, branched, and exported as a trajectory. On top of that sit skills, a background review that saves what is worth keeping, session modes, a one-level sub-agent, and four front ends: the terminal CLI, ACP for editors/UIs, a web UI, and a Telegram bot. For people who do not use a terminal there is also [Karsa Desktop](#en-desktop), a Mac app on top of the Web UI's API.
 
 Status: **v0.5-dev, experimental.** No npm package has been published; versions follow the milestones in [`docs/PLAN.md`](docs/PLAN.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -1044,9 +1100,11 @@ src/
     session/    SessionHost and session wiring, config, sub-agents, review, notifications
     store/      sessions, checkpoints, spend ledger, model cache, .env
     ui/         composer, pickers, render, markdown, clipboard
+blood/          WASM kernels (karsa_search, karsa_compute, karsa_perms) and the Mac app (karsa_desktop)
 test/           unit + integration + e2e (real CLI as a subprocess)
 docs/PLAN.md    source of truth for the plan & status
 scripts/smoke-llm.ts   manual smoke test against a real provider
+scripts/build-engine.sh, build-desktop.sh   the engine as one executable; Karsa.app and the DMG
 ```
 
 <a id="en-tech-stack"></a>
@@ -1123,6 +1181,59 @@ To update a cloned install: `karsa update` (`--check` only looks). It refuses wh
 If you see `warning: karsa was started without --no-env-file and --config`, your launcher is from an older version. Run the command the warning prints (`sh scripts/install.sh --shim-only`, on Windows `scripts\install.ps1 -ShimOnly`), or `karsa update` once more. Both only touch a launcher of this clone.
 
 Examples below use `karsa`.
+
+<a id="en-desktop"></a>
+
+### Karsa Desktop (Mac app)
+
+Karsa without a terminal: connect a model, pick a folder, give a task, answer permission questions. The interface is written in Blood ([`blood/karsa_desktop`](blood/karsa_desktop)). The engine is the same Karsa as the CLI, compiled into one executable inside `Karsa.app` (`karsa serve` on `127.0.0.1` with a random token per launch), so the config, keys and sessions in `~/.karsa` are shared. The app's own text is Indonesian; engine and model text is shown as it is. **There is no release download yet** — you build the DMG yourself. Plans (in Indonesian): [`docs/desktop/PRD.md`](docs/desktop/PRD.md) and [`docs/desktop/PLAN.md`](docs/desktop/PLAN.md).
+
+- A setup screen on first launch: Anthropic, OpenRouter, OpenAI, DeepSeek, Vercel AI Gateway, Ollama, LM Studio, or another server. A new config written by the app uses memory `none`; an existing config keeps its memory.
+- Sessions are grouped by folder and show which are working or waiting for an answer. ⌘N new session, ⌘K search, ⌘B sidebar, ⌘, settings.
+- Streaming markdown answers, one line per tool call, diffs for file changes, "Salin" (copy) buttons.
+- Permission and `ask_user` questions take the place of the write box (numbers, Enter, Esc). Model, effort and permission mode are changed from the write box.
+- A message sent while Karsa works steers the task; Esc or the stop button ends it. Quitting with a task running asks first, and when the engine dies the app offers to start it again.
+- To start the engine the app runs your login shell once, so that your `PATH` and environment variables come along.
+
+#### Requirements
+
+- To use it: macOS 15 or later, Apple Silicon, and one API key or a local server (Ollama, LM Studio). Bun is not needed.
+- To build it: Bun 1.4.5 or later, Xcode Command Line Tools (`xcode-select --install`), and Blood **0.0.27** (pinned). For Blood, download [`tools/install/install.sh` from tag `v0.0.27`](https://github.com/anomalyco/blood/blob/v0.0.27/tools/install/install.sh), read it, and run it with `--version 0.0.27`.
+
+#### Building the DMG
+
+```bash
+bun install
+sh scripts/build-desktop.sh    # BLOOD=<path> if blood is not in ~/.blood/bin or on PATH
+```
+
+It produces `dist/Karsa.app` and `dist/Karsa-0.1.0.dmg`, signed ad hoc and **not notarized**.
+
+#### Installing
+
+1. Open the DMG, drag Karsa to Applications, and open Karsa.
+2. macOS blocks a DMG that arrived by download, chat or AirDrop. Close the dialog, open **System Settings → Privacy & Security**, scroll to Security, click **Open Anyway**, and confirm.
+
+Do this only for a DMG you built yourself or got from someone you trust.
+
+#### Known limits
+
+- A folder chosen in the app is **not** trusted by that: the project's `AGENTS.md`, rules, skills, commands and MCP servers are ignored until you run `karsa trust <folder>` in a terminal.
+- The permission mode, plan mode and effort you chose for a session are not saved: after the app is closed the session is back on the config's defaults, which can be **looser** than your choice.
+- The local API token reaches the engine through the environment, so another process of the same user (including a model command you allowed) can read it, for example with `ps eww`.
+- Switching between OpenAI-compatible providers (Ollama included) keeps `[[llm.fallback]]`, so a cloud fallback can still receive the conversation; the save screen says so. All "Lainnya" (other) servers share one key variable (`KARSA_CUSTOM_API_KEY`). Saving the settings rewrites `config.toml` (comments are lost).
+- A very large diff (over 20,000 lines, or too much text) is cut, and the card shows that it was.
+- Answer text cannot be selected with the mouse; use "Salin".
+- At most 8 sessions are live at once. A session open in `karsa chat` can be read, but not continued until it is closed there.
+- One window, dark theme, Indonesian. Not there: image attachments, screens for MCP, skills, undo/checkpoints and schedules, a full settings screen (only the way back to setup), auto-update, Intel Macs, Windows, Linux.
+
+#### Not verified
+
+- Tried on one Apple Silicon Mac only (macOS 27). Not yet: macOS 15, another Mac or account without Bun and Blood, a Mac without Command Line Tools, installing from a downloaded DMG ("Open Anyway" included), and opening from Finder.
+- Not yet used thoroughly with a real keyboard, mouse or input method; VoiceOver, window resizing, the macOS folder dialog and the macOS permission prompts for Documents, Desktop or Downloads are untried.
+- Not run against a real provider or model; every test uses a stand-in model.
+- No usability test with people new to Karsa.
+- The PRD §4 acceptance numbers (memory, CPU, start time, size) are not given here; see the [Karsa Desktop status in `docs/PLAN.md`](docs/PLAN.md#karsa-desktop).
 
 <a id="en-configuration"></a>
 
@@ -1714,7 +1825,7 @@ KARSA_WEB_TOKEN=... karsa serve --port 9000 --host 0.0.0.0   # non-loopback need
 karsa telegram                   # long polling, no webhook
 ```
 
-Web UI: session list, SSE-streamed chat, permission and `ask_user` buttons. The API always needs a token (without `--token` or `KARSA_WEB_TOKEN` a random one is made at start); loopback binds reject non-loopback `Host`/`Origin`, tokens are compared in constant time; a question with no browser connected is cancelled after 5 minutes; a session idle for 15 minutes is closed and at most 8 are live at once; resume accepts session ids only, never paths. Telegram: one session per allowed (or paired, see [Telegram pairing and media](#en-telegram)) chat, permissions answered from chat (a number or `y`/`a`/`s`/`n`, one question at a time), commands `/new` `/sessions` `/resume` `/compact` `/plan` `/queue` `/cancel` `/help`; photos and documents only with `accept_media = true`; groups additionally require the sender in `allowed_user_ids`.
+Web UI: session list, SSE-streamed chat, permission and `ask_user` buttons. The API always needs a token (without `--token` or `KARSA_WEB_TOKEN` a random one is made at start); loopback binds reject non-loopback `Host`/`Origin`, tokens are compared in constant time; a question with no browser connected is cancelled after 5 minutes; a session idle for 15 minutes is closed and at most 8 are live at once; resume accepts session ids only, never paths. A program that starts `karsa serve` itself (like [Karsa Desktop](#en-desktop)) uses `--allow-setup` (starts without a config too and serves `/api/setup`; loopback only), `--ready-file`, `--exit-on-stdin-close` and `--full-diffs`; see `karsa serve --help`. Telegram: one session per allowed (or paired, see [Telegram pairing and media](#en-telegram)) chat, permissions answered from chat (a number or `y`/`a`/`s`/`n`, one question at a time), commands `/new` `/sessions` `/resume` `/compact` `/plan` `/queue` `/cancel` `/help`; photos and documents only with `accept_media = true`; groups additionally require the sender in `allowed_user_ids`.
 
 #### Claude engines
 
@@ -1782,6 +1893,7 @@ The rules above apply alike (trusted folders, shared use, emergency stop, what i
 | Path | Contents |
 |---|---|
 | `config.toml` | Configuration |
+| `config.toml.before-app` | The config as it was before Karsa Desktop first replaced it |
 | `.env` | API keys pasted during setup (owner-only on POSIX) |
 | `trust.json` | Trusted folders (project instructions, rules, skills, commands, MCP servers, & `[verify]`) |
 | `mcp-cwd/` | Empty folder where MCP servers start when the working folder is not trusted |

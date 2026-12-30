@@ -1,0 +1,27 @@
+namespace karsa_desktop
+
+test "state: clipping counts characters and never cuts one in two" {
+    let (text, kept) = clip("abc", 3u64)
+    assert !kept && text == "abc"
+    let (cut, lost) = clip("abcd", 3u64)
+    assert lost && cut == "abc"
+    let (wide, more) = clip("é€😀x", 3u64)
+    assert more && wide == "é€😀"
+    let (whole, none) = clip("é€😀", 3u64)
+    assert !none && whole == "é€😀"
+}
+
+test "state: finding sessions and counting those that run" {
+    let s = State {}
+    assert s.open_index() is .None
+    s.sessions.push(SessionRow { id: "a" })
+    s.sessions.push(SessionRow { id: "b", state: .Working })
+    s.sessions.push(SessionRow { id: "c", state: .Waiting })
+    s.chats.push(Chat { id: "b" })
+    assert s.row_index("c") == .Some(2u64)
+    assert s.row_index("z") is .None
+    assert s.running() == 2u64
+    assert s.open_index() is .None
+    s.open = "b"
+    assert s.open_index() == .Some(0u64)
+}

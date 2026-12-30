@@ -61,6 +61,7 @@ export interface SessionHost {
   reviewer: Reviewer | undefined;
   commands: CommandRegistry;
   modelCompletions: HostCommands["modelCompletions"];
+  modelEntries: HostCommands["modelEntries"];
   prompt(text: string): Promise<PromptResult>;
   /** Queues text that enters the history after the current turn's tool results (Agent.steer). */
   steer(text: string): void;
@@ -181,7 +182,7 @@ export async function createSessionHost(opts: SessionHostOptions): Promise<Sessi
     : undefined;
 
   const commands = createCommandRegistry();
-  const { modelCompletions } = registerHostCommands({
+  const { modelCompletions, modelEntries } = registerHostCommands({
     registry: commands,
     session,
     loaded,
@@ -204,6 +205,7 @@ export async function createSessionHost(opts: SessionHostOptions): Promise<Sessi
     reviewer,
     commands,
     modelCompletions,
+    modelEntries,
     prompt: (text) => agent.prompt(text),
     steer(text) {
       if (!features.steering) throw new Error("steering is not enabled for this session");

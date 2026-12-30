@@ -1,0 +1,202 @@
+// The design's icons and wordmark as canvas strokes, traced from docs/desktop/design/icons/*.svg.
+namespace karsa_desktop.icons
+
+@derive(Copy, Eq)
+pub enum Icon { ChevronDown, Folder, FolderOpen, Pen, Plus, Search, SendUp, Settings, Sidebar, Spinner, Stop }
+
+/// Draws with one pen. Coordinates are those of the SVG path, offset by its `translate`.
+@derive(Copy)
+priv struct Pen {
+    x: f32
+    y: f32
+    style: ui.canvas.StrokeStyle
+}
+
+priv fn Pen.at(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(p.x + x, p.y + y) }
+
+priv fn Pen.line(p: Pen, x0: f32, y0: f32, x1: f32, y1: f32, mut c: ui.canvas.Ctx) {
+    c.line(p.at(x0, y0), p.at(x1, y1), p.style)
+}
+
+priv fn Pen.curve(p: Pen, x0: f32, y0: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x1: f32, y1: f32, mut c: ui.canvas.Ctx) {
+    c.cubic_bezier(p.at(x0, y0), p.at(c1x, c1y), p.at(c2x, c2y), p.at(x1, y1), p.style)
+}
+
+priv const PI: f32 = 3.14159274
+
+priv fn chevron(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(0.0, 0.0, 3.0, 3.0, mut c)
+    p.line(3.0, 3.0, 6.0, 0.0, mut c)
+}
+
+priv fn folder(p: Pen, mut c: ui.canvas.Ctx) {
+    p.curve(0.0, 1.5, 0.0, 0.7, 0.7, 0.0, 1.5, 0.0, mut c)
+    p.line(1.5, 0.0, 4.1, 0.0, mut c)
+    p.line(4.1, 0.0, 5.7, 1.8, mut c)
+    p.line(5.7, 1.8, 10.5, 1.8, mut c)
+    p.curve(10.5, 1.8, 11.3, 1.8, 12.0, 2.5, 12.0, 3.3, mut c)
+    p.line(12.0, 3.3, 12.0, 8.5, mut c)
+    p.curve(12.0, 8.5, 12.0, 9.3, 11.3, 10.0, 10.5, 10.0, mut c)
+    p.line(10.5, 10.0, 1.5, 10.0, mut c)
+    p.curve(1.5, 10.0, 0.7, 10.0, 0.0, 9.3, 0.0, 8.5, mut c)
+    p.line(0.0, 8.5, 0.0, 1.5, mut c)
+}
+
+priv fn folder_open(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(0.0, 9.0, 0.0, 1.5, mut c)
+    p.curve(0.0, 1.5, 0.0, 0.7, 0.7, 0.0, 1.5, 0.0, mut c)
+    p.line(1.5, 0.0, 4.0, 0.0, mut c)
+    p.line(4.0, 0.0, 5.5, 1.5, mut c)
+    p.line(5.5, 1.5, 9.5, 1.5, mut c)
+    p.curve(9.5, 1.5, 10.3, 1.5, 11.0, 2.2, 11.0, 3.0, mut c)
+    p.line(11.0, 3.0, 11.0, 3.5, mut c)
+    p.line(0.0, 9.0, 1.6, 4.3, mut c)
+    p.curve(1.6, 4.3, 1.8, 3.8, 2.2, 3.5, 2.7, 3.5, mut c)
+    p.line(2.7, 3.5, 11.8, 3.5, mut c)
+    p.curve(11.8, 3.5, 12.3, 3.5, 12.6, 4.0, 12.4, 4.4, mut c)
+    p.line(12.4, 4.4, 10.9, 9.2, mut c)
+    p.curve(10.9, 9.2, 10.7, 9.7, 10.3, 10.0, 9.8, 10.0, mut c)
+    p.line(9.8, 10.0, 1.0, 10.0, mut c)
+    p.curve(1.0, 10.0, 0.4, 10.0, 0.0, 9.6, 0.0, 9.0, mut c)
+}
+
+priv fn pen(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(7.8, 0.0, 10.3, 2.5, mut c)
+    p.line(10.3, 2.5, 2.5, 10.3, mut c)
+    p.line(2.5, 10.3, 0.0, 10.3, mut c)
+    p.line(0.0, 10.3, 0.0, 7.8, mut c)
+    p.line(0.0, 7.8, 7.8, 0.0, mut c)
+}
+
+priv fn plus(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(4.5, 0.0, 4.5, 9.0, mut c)
+    p.line(0.0, 4.5, 9.0, 4.5, mut c)
+}
+
+priv fn search(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(7.0, 7.0, 10.0, 10.0, mut c)
+    c.arc(p.at(4.0, 4.0), 4.0, 0.0, 2.0 * PI, p.style)
+}
+
+priv fn send_up(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(4.0, 9.0, 4.0, 0.0, mut c)
+    p.line(0.0, 4.0, 4.0, 0.0, mut c)
+    p.line(4.0, 0.0, 8.0, 4.0, mut c)
+}
+
+priv fn settings(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(0.0, 2.0, 5.0, 2.0, mut c)
+    p.line(10.0, 2.0, 12.0, 2.0, mut c)
+    p.line(0.0, 8.0, 2.0, 8.0, mut c)
+    p.line(7.0, 8.0, 12.0, 8.0, mut c)
+    p.line(7.5, 0.0, 7.5, 4.0, mut c)
+    p.line(4.5, 6.0, 4.5, 10.0, mut c)
+}
+
+priv fn sidebar(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(4.0, 0.0, 4.0, 10.0, mut c)
+    p.curve(0.0, 1.0, 0.0, 0.4, 0.4, 0.0, 1.0, 0.0, mut c)
+    p.line(1.0, 0.0, 10.0, 0.0, mut c)
+    p.curve(10.0, 0.0, 10.6, 0.0, 11.0, 0.4, 11.0, 1.0, mut c)
+    p.line(11.0, 1.0, 11.0, 9.0, mut c)
+    p.curve(11.0, 9.0, 11.0, 9.6, 10.6, 10.0, 10.0, 10.0, mut c)
+    p.line(10.0, 10.0, 1.0, 10.0, mut c)
+    p.curve(1.0, 10.0, 0.4, 10.0, 0.0, 9.6, 0.0, 9.0, mut c)
+    p.line(0.0, 9.0, 0.0, 1.0, mut c)
+}
+
+/// Three quarters of a circle that turns once a second.
+priv fn spinner(p: Pen, mut c: ui.canvas.Ctx) {
+    let turning = ui.canvas.StrokeStyle { drift: ui.canvas.Drift.Spin { rad_per_s: 2.0 * PI }, ..p.style }
+    c.arc(p.at(5.5, 5.5), 5.5, -0.5 * PI, PI, turning)
+}
+
+/// A 10 pt square with 2 pt corners. The canvas has no fill, so a 4 pt round pen sweeps it in
+/// strokes close enough together that the sides stay straight.
+priv fn stop(p: Pen, mut c: ui.canvas.Ctx) {
+    let thick = Pen { style: ui.canvas.StrokeStyle { width: 4.0, ..p.style }, ..p }
+    for row in 0u8..5u8 {
+        let y = 2.0 + 1.5 * row.to_f32()
+        thick.line(2.0, y, 8.0, y, mut c)
+    }
+}
+
+/// Strokes `icon` into the 16 pt box whose top left corner is `origin`.
+pub fn paint(icon: Icon, origin: ui.canvas.Pt, ink: ui.Color, mut c: ui.canvas.Ctx) {
+    let width: f32 = if icon is .SendUp { 1.75 } else { 1.5 }
+    let style = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let (dx, dy) = offset(icon)
+    let p = Pen { x: origin.x + dx, y: origin.y + dy, style }
+    match icon {
+        .ChevronDown => chevron(p, mut c)
+        .Folder => folder(p, mut c)
+        .FolderOpen => folder_open(p, mut c)
+        .Pen => pen(p, mut c)
+        .Plus => plus(p, mut c)
+        .Search => search(p, mut c)
+        .SendUp => send_up(p, mut c)
+        .Settings => settings(p, mut c)
+        .Sidebar => sidebar(p, mut c)
+        .Spinner => spinner(p, mut c)
+        .Stop => stop(p, mut c)
+    }
+}
+
+// The `translate` of each SVG path inside its 16 pt box.
+priv fn offset(icon: Icon) -> (f32, f32) {
+    match icon {
+        .ChevronDown => (5.0, 6.75)
+        .Folder => (2.0, 3.0)
+        .FolderOpen => (2.0, 3.0)
+        .Pen => (3.0, 2.7)
+        .Plus => (3.5, 3.5)
+        .Search => (3.0, 3.0)
+        .SendUp => (4.0, 3.5)
+        .Settings => (2.0, 3.0)
+        .Sidebar => (2.5, 3.0)
+        .Spinner => (2.5, 2.5)
+        .Stop => (3.0, 3.0)
+    }
+}
+
+/// The "karsa" wordmark, 364 x 112 pt (icons/wordmark-karsa.svg). The strokes have butt ends.
+pub fn paint_wordmark(ink: ui.Color, mut c: ui.canvas.Ctx) {
+    let style = ui.canvas.StrokeStyle { width: 18.0, ink }
+    letter_k(Pen { x: 9.0, y: 0.0, style }, mut c)
+    letter_a(Pen { x: 85.0, y: 32.0, style }, mut c)
+    letter_r(Pen { x: 173.0, y: 41.0, style }, mut c)
+    letter_s(Pen { x: 230.0, y: 41.0, style }, mut c)
+    letter_a(Pen { x: 303.0, y: 32.0, style }, mut c)
+}
+
+priv fn letter_k(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(0.0, 0.0, 0.0, 112.0, mut c)
+    p.line(0.0, 76.0, 5.0, 76.0, mut c)
+    p.curve(5.0, 76.0, 27.091, 76.0, 45.0, 58.091, 45.0, 36.0, mut c)
+    p.curve(9.0, 76.0, 29.987, 76.0, 47.0, 92.118, 47.0, 112.0, mut c)
+}
+
+priv fn letter_a(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(52.0, 0.0, 52.0, 80.0, mut c)
+    p.curve(52.0, 35.0, 52.0, 20.641, 40.359, 9.0, 26.0, 9.0, mut c)
+    p.curve(26.0, 9.0, 11.641, 9.0, 0.0, 20.641, 0.0, 35.0, mut c)
+    p.line(0.0, 35.0, 0.0, 45.0, mut c)
+    p.curve(0.0, 45.0, 0.0, 59.359, 11.641, 71.0, 26.0, 71.0, mut c)
+    p.curve(26.0, 71.0, 40.359, 71.0, 52.0, 59.359, 52.0, 45.0, mut c)
+}
+
+priv fn letter_r(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(0.0, 71.0, 0.0, 26.0, mut c)
+    p.curve(0.0, 26.0, 0.0, 11.641, 11.641, 0.0, 26.0, 0.0, mut c)
+    p.line(26.0, 0.0, 37.0, 0.0, mut c)
+}
+
+priv fn letter_s(p: Pen, mut c: ui.canvas.Ctx) {
+    p.line(44.0, 0.0, 20.0, 0.0, mut c)
+    p.curve(20.0, 0.0, 11.44, 0.0, 4.5, 6.94, 4.5, 15.5, mut c)
+    p.curve(4.5, 15.5, 4.5, 24.06, 11.44, 31.0, 20.0, 31.0, mut c)
+    p.line(20.0, 31.0, 29.0, 31.0, mut c)
+    p.curve(29.0, 31.0, 37.56, 31.0, 44.5, 37.94, 44.5, 46.5, mut c)
+    p.curve(44.5, 46.5, 44.5, 55.06, 37.56, 62.0, 29.0, 62.0, mut c)
+    p.line(29.0, 62.0, 0.0, 62.0, mut c)
+}

@@ -1,0 +1,44 @@
+// Where the engine that ships inside the app is. scripts/build-desktop.sh lays the bundle out as
+// `Karsa.app/Contents/{MacOS/Karsa,Resources/karsa-engine}`, so it is found from the running
+// executable's own path, wherever the user put the app.
+//
+// A program that is not in a bundle (`blood run`, `blood test`) has no engine of its own: name one
+// with KARSA_ENGINE, as an absolute path (`Engine.start` wants one). For example:
+//
+//     sh scripts/build-engine.sh /tmp/karsa-engine
+//     KARSA_ENGINE=/tmp/karsa-engine blood run
+//
+// Inside a bundle the variable is ignored: the app runs the engine it was built and signed with.
+namespace karsa_desktop
+
+pub const ENGINE_VAR: str = "KARSA_ENGINE"
+
+priv const BUNDLE_BIN: str = ".app/Contents/MacOS/"
+
+/// The engine to start, or `None` when this program is not in a bundle and KARSA_ENGINE names none,
+/// or cannot learn its own path.
+pub fn engine_path() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    engine_for(std.sys.Process.self_path() ?? "", std.sys.Env.var_non_empty(ENGINE_VAR))
+}
+
+/// `engine_path` for an executable at `self_path`, with `named` as the value of KARSA_ENGINE.
+pub fn engine_for(self_path: str, named: Option<str>) -> Option<str> {
+    // It may well be in a bundle, where KARSA_ENGINE must not take the shipped engine's place.
+    if self_path.is_empty() { return .None }
+    if bundled_engine(self_path) is .Some(bin) { return .Some(bin.clone()) }
+    let path = named ?? ""
+    if path.starts_with("/") { .Some(path.clone()) } else { .None }
+}
+
+/// `…/Karsa.app/Contents/MacOS/Karsa` gives `…/Karsa.app/Contents/Resources/karsa-engine`; a path
+/// that is not a program in an app bundle gives `None`. Letter case does not count, as on the Mac's
+/// file system.
+pub fn bundled_engine(self_path: str) -> Option<str> {
+    // Where the program's own name starts: after the last `/`, which a path to a program has.
+    let name = (self_path.rfind("/") ?? self_path.len()) + 1u64
+    if name >= self_path.len() || name < BUNDLE_BIN.len() { return .None }
+    // Compared as bytes: the window may start inside a letter of a longer folder name.
+    let at = name - BUNDLE_BIN.len()
+    if !std.bytes.eq_ignore_ascii_case(std.bytes.of_str(self_path), at, name, BUNDLE_BIN) { return .None }
+    .Some("${self_path[0u64..at + 4u64]}/Contents/Resources/karsa-engine")
+}

@@ -1,0 +1,380 @@
+// The setup screen (Task 17), rendered headless: what is shown, and what clicks and keys send.
+namespace karsa_desktop
+
+priv struct VstApp {
+    pub s: State
+    pub env: ViewEnv
+}
+
+priv fn vst_draw(app: VstApp, mut v: ui.View<Msg>) { view(app.s, app.env, mut v) }
+
+priv fn vst_on(mut app: VstApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    update(mut app.s, move msg, mut out)
+    out
+}
+
+priv fn vst_step(mut w: ui.Scene<Msg>, app: VstApp, mut sh: ui.FakeShell) {
+    // A test also changes the state directly, which the scene cannot see.
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, vst_draw)
+}
+
+priv fn vst_open(app: VstApp, mut sh: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(8192, 1200.0, 780.0)
+    w.prefer(.Instant)
+    vst_step(mut w, app, mut sh)
+    w
+}
+
+priv fn vst_click(mut w: ui.Scene<Msg>, mut app: VstApp, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut app, .Down { x, y }, vst_draw, vst_on)
+    w.input_with(mut app, .Up { x, y }, vst_draw, vst_on)
+    vst_step(mut w, app, mut sh)
+    vst_step(mut w, app, mut sh)
+}
+
+priv fn vst_key(mut w: ui.Scene<Msg>, mut app: VstApp, mut sh: ui.FakeShell, key: ui.KeyIn) {
+    w.input_with(mut app, .Key { key, mods: ui.Mods {} }, vst_draw, vst_on)
+    vst_step(mut w, app, mut sh)
+}
+
+priv fn vst_type(mut w: ui.Scene<Msg>, mut app: VstApp, mut sh: ui.FakeShell, text: str) {
+    w.input_with(mut app, .Commit { text: text.clone() }, vst_draw, vst_on)
+    vst_step(mut w, app, mut sh)
+}
+
+priv fn vst_column() -> ui.Id {
+    ui.key("app").child("window").child("main").child("content").child("setup").child("sheet").child("scroll").child("middle").child("column")
+}
+
+// The card of the chosen provider, which is the `at`-th of the list.
+priv fn vst_card(at: u64 = 0u64) -> ui.Id { vst_column().index(at).child("card") }
+
+priv fn vst_providers() -> std.Vec<ProviderRow> {
+    [
+        ProviderRow { id: "anthropic", needs_key: true },
+        ProviderRow { id: "ollama" },
+        ProviderRow { id: "custom" },
+    ]
+}
+
+priv fn vst_state(provider: str) -> State {
+    let s = State {}
+    s.link = .Up
+    s.server.known = true
+    s.server.setup_allowed = true
+    s.setup.shown = true
+    s.setup.providers = vst_providers()
+    s.setup.provider = provider.clone()
+    s
+}
+
+priv fn vst_app(move s: State) -> VstApp { VstApp { s, env: ViewEnv {} } }
+
+// The calls queued since the last look: "list preset key url" and "save preset model key url".
+priv fn vst_calls(mut s: State) -> str {
+    let lines = std.Vec.new<str>()
+    for cmd in std.mem.take(mut s.out) {
+        if cmd is .Call { call } {
+            if call is .SetupModels { preset, key, base_url } { lines.push("list ${preset} ${key} ${base_url}") }
+            if call is .SetupSave { preset, model, key, base_url } { lines.push("save ${preset} ${model} ${key} ${base_url}") }
+            if call is .SetupProviders { lines.push("providers") }
+        }
+    }
+    std.text.join(lines, "; ")
+}
+
+priv fn vst_listed(mut s: State, move models: std.Vec<str>) {
+    let preset = s.setup.provider.clone()
+    let key = s.setup.key.clone()
+    let base_url = s.setup.base_url.clone()
+    apply(mut s, .Replied { call: .SetupModels { preset, key, base_url }, reply: .ModelIds { models } })
+}
+
+priv fn vst_refused(mut s: State, status: u16, code: str) {
+    let preset = s.setup.provider.clone()
+    let key = s.setup.key.clone()
+    let base_url = s.setup.base_url.clone()
+    apply(mut s, .Replied { call: .SetupModels { preset, key, base_url }, reply: .Failed { status, error: "x", code: code.clone() } })
+}
+
+test "setup: with no config the screen is the setup, without sidebar or header" {
+    let s = State {}
+    s.link = .Up
+    apply(mut s, .Replied { call: .GetState, reply: .State { server: Server { known: true, configured: false, setup_allowed: true } } })
+    assert vst_calls(mut s) == "providers"
+    apply(mut s, .Replied { call: .SetupProviders, reply: .Providers { providers: vst_providers() } })
+    assert screen_of(s) == .Setup
+    let sh = ui.FakeShell {}
+    let app = vst_app(s)
+    let w = vst_open(app, mut sh)
+    assert w.rect_of(vst_column()) is .Some(_)
+    assert w.rect_of(ui.key("app").child("window").child("sidebar")) is .None
+    // Nothing to go back to: no Batal, and Esc does not leave.
+    assert w.rect_of(vst_column().child("foot").child("cancel")) is .None
+    vst_key(mut w, mut app, mut sh, .Escape)
+    assert screen_of(app.s) == .Setup
+}
+
+test "setup: Ollama has no key field and lists its models at once; Anthropic waits for a key" {
+    let s = vst_state("anthropic")
+    let sh = ui.FakeShell {}
+    let app = vst_app(s)
+    let w = vst_open(app, mut sh)
+    assert w.rect_of(vst_card().child("key")) is .Some(_)
+    assert vst_calls(mut app.s) == ""
+    apply(mut app.s, .SetupProvider { id: "ollama" })
+    assert vst_calls(mut app.s) == "list ollama  "
+    vst_step(mut w, app, mut sh)
+    // "Lainnya" comes last whatever the engine says: Ollama is the second of the three.
+    assert w.rect_of(vst_card(1u64)) is .Some(_)
+    assert w.rect_of(vst_card(1u64).child("key")) is .None
+}
+
+test "setup: what went wrong is said in the design's words" {
+    assert setup_error_text("anthropic", "auth", "x") == "Anthropic menolak kunci ini. Salin ulang, lalu tempel lagi."
+    assert setup_error_text("openrouter", "network", "x") == "OpenRouter tidak bisa dihubungi. Periksa internet, lalu coba lagi."
+    assert setup_error_text("deepseek", "timeout", "x") == "DeepSeek tidak bisa dihubungi. Periksa internet, lalu coba lagi."
+    assert setup_error_text("ollama", "network", "x") == "Ollama tidak jalan. Buka aplikasinya, lalu coba lagi."
+    assert setup_error_text("ollama", "empty", "") == "Ollama belum punya model. Unduh satu model di Ollama, lalu coba lagi."
+    assert setup_error_text("custom", "unsupported", "x") == "Server ini tidak punya daftar model di alamat itu. Tulis nama modelnya."
+    assert setup_error_text("openai", "", "") == ""
+}
+
+test "setup: Mulai works only with a model chosen, and the key is gone once saved" {
+    let s = vst_state("anthropic")
+    let sh = ui.FakeShell {}
+    let app = vst_app(s)
+    let w = vst_open(app, mut sh)
+    let field = vst_card().child("key").child("value").child("field")
+    let start = vst_column().child("foot").child("start")
+    vst_click(mut w, mut app, mut sh, field)
+    vst_type(mut w, mut app, mut sh, "sk-test-0123456789")
+    vst_key(mut w, mut app, mut sh, .Enter)
+    assert vst_calls(mut app.s) == "list anthropic sk-test-0123456789 "
+    vst_listed(mut app.s, ["model-a", "model-b"])
+    vst_step(mut w, app, mut sh)
+    vst_click(mut w, mut app, mut sh, start)
+    assert vst_calls(mut app.s) == "" && !app.s.setup.saving
+    vst_click(mut w, mut app, mut sh, vst_card().child("model"))
+    assert app.s.pick.open == .Setup
+    vst_key(mut w, mut app, mut sh, .Down)
+    vst_key(mut w, mut app, mut sh, .Enter)
+    assert app.s.setup.model == "model-b"
+    vst_click(mut w, mut app, mut sh, start)
+    assert vst_calls(mut app.s) == "save anthropic model-b sk-test-0123456789 "
+    apply(mut app.s, .Replied { call: .SetupSave { preset: "anthropic", model: "model-b", key: "sk-test-0123456789", base_url: "" }, reply: .Done })
+    assert app.s.setup.key.is_empty() && !app.s.setup.shown
+}
+
+test "setup: nothing is changed while it is being saved" {
+    let s = vst_state("anthropic")
+    s.setup.key = "k-1"
+    s.setup.model = "model-a"
+    apply(mut s, .SetupSave)
+    assert s.setup.saving
+    apply(mut s, .SetupProvider { id: "ollama" })
+    apply(mut s, .SetupKey { key: "other" })
+    apply(mut s, .SetupModel { model: "other" })
+    apply(mut s, .Pick { act: .Open { kind: .Setup, focus: pick_search_id() } })
+    assert s.setup.provider == "anthropic" && s.setup.key == "k-1" && s.setup.model == "model-a"
+    assert s.pick.open == .None
+    // The refusal is then about what was sent.
+    apply(mut s, .Replied { call: .SetupSave { preset: "anthropic", model: "model-a", key: "k-1", base_url: "" }, reply: .Failed { status: 422u16, error: "x", code: "auth" } })
+    assert !s.setup.saving && s.setup.code == "auth"
+}
+
+// Pengaturan of a config that uses Anthropic with a stored key and `model-now`.
+priv fn vst_settings() -> State {
+    let s = State {}
+    s.link = .Up
+    s.server = Server { known: true, configured: true, setup_allowed: true, provider: "anthropic", model: "model-now" }
+    apply(mut s, .OpenSetup)
+    apply(mut s, .Replied {
+        call: .SetupProviders
+        reply: .Providers { providers: [ProviderRow { id: "anthropic", needs_key: true, has_key: true, current: true }, ProviderRow { id: "ollama" }] }
+    })
+    s
+}
+
+test "setup: Pengaturan shows what is used now, and keeps it though the list leaves it out" {
+    let s = vst_settings()
+    assert s.setup.provider == "anthropic" && s.setup.model == "model-now"
+    assert vst_calls(mut s) == "providers; list anthropic  "
+    vst_listed(mut s, ["model-a"])
+    assert s.setup.model == "model-now"
+    assert setup_can_save(s.setup)
+}
+
+test "setup: a refused key leaves no model chosen" {
+    let s = vst_settings()
+    vst_refused(mut s, 422u16, "auth")
+    assert s.setup.model.is_empty() && !setup_can_save(s.setup)
+}
+
+test "setup: a failure that may pass offers Coba lagi, which asks again" {
+    let s = vst_state("ollama")
+    apply(mut s, .SetupList)
+    let _ = vst_calls(mut s)
+    vst_refused(mut s, 502u16, "network")
+    let sh = ui.FakeShell {}
+    let app = vst_app(s)
+    let w = vst_open(app, mut sh)
+    let again = vst_card(1u64).child("retry").child("again")
+    vst_click(mut w, mut app, mut sh, again)
+    assert vst_calls(mut app.s) == "list ollama  "
+}
+
+test "setup: an empty list says what to do, and does not leave an empty list open" {
+    let s = vst_state("ollama")
+    apply(mut s, .Pick { act: .Open { kind: .Setup, focus: pick_search_id() } })
+    assert s.pick.open == .Setup
+    vst_listed(mut s, [])
+    assert s.pick.open == .None
+    assert s.setup.code == "empty" && !s.setup.typed
+    assert setup_can_retry(s.setup)
+}
+
+test "setup: a server with no model list takes a typed name" {
+    let s = vst_state("custom")
+    s.setup.base_url = "http://127.0.0.1:9/v1"
+    apply(mut s, .SetupList)
+    vst_refused(mut s, 422u16, "unsupported")
+    assert s.setup.typed
+    let _ = vst_calls(mut s)
+    let sh = ui.FakeShell {}
+    let app = vst_app(s)
+    let w = vst_open(app, mut sh)
+    let card = vst_card(2u64)
+    // Not a list to open: a field.
+    assert w.rect_of(card.child("retry")) is .None
+    vst_click(mut w, mut app, mut sh, card.child("model").child("field"))
+    assert app.s.pick.open == .None
+    vst_type(mut w, mut app, mut sh, "my-model")
+    assert app.s.setup.model == "my-model"
+    // A key typed afterwards does not take the name away; another address does.
+    apply(mut app.s, .SetupKey { key: "k-2" })
+    assert app.s.setup.typed && app.s.setup.model == "my-model"
+    vst_step(mut w, app, mut sh)
+    vst_click(mut w, mut app, mut sh, card.child("model").child("field"))
+    vst_key(mut w, mut app, mut sh, .Enter)
+    assert vst_calls(mut app.s) == "save custom my-model k-2 http://127.0.0.1:9/v1"
+    apply(mut app.s, .Replied { call: .SetupSave { preset: "custom", model: "my-model", key: "k-2", base_url: "http://127.0.0.1:9/v1" }, reply: .Failed { status: 422u16, error: "x", code: "auth" } })
+    apply(mut app.s, .SetupBaseUrl { url: "http://127.0.0.1:10/v1" })
+    assert !app.s.setup.typed && app.s.setup.model.is_empty()
+}
+
+test "setup: a list that comes after all takes the typed field's place" {
+    let s = vst_state("custom")
+    s.setup.base_url = "http://127.0.0.1:9/v1"
+    apply(mut s, .SetupList)
+    vst_refused(mut s, 422u16, "invalid_response")
+    assert s.setup.typed
+    apply(mut s, .SetupList)
+    vst_listed(mut s, ["a", "b"])
+    assert !s.setup.typed && s.setup.models.len() == 2u64
+    // Only "Lainnya" may type: a preset's list is the whole truth.
+    let other = vst_state("anthropic")
+    apply(mut other, .SetupList)
+    vst_refused(mut other, 422u16, "invalid_response")
+    assert !other.setup.typed
+}
+
+test "setup: what the engine says about a save stays until it is read" {
+    let s = vst_state("anthropic")
+    s.server.configured = true
+    s.setup.model = "model-a"
+    apply(mut s, .SetupSave)
+    let _ = vst_calls(mut s)
+    let notes: std.Vec<str> = [
+        "[review] has its own key variable (REVIEW_KEY), so it stays on api.openai.com: the old base_url is written into it.",
+        "The conversation can still be sent to spare.example.com when the main provider fails ([[llm.fallback]]). Nothing was removed; to stop this, edit /Users/budi/.karsa/config.toml.",
+    ]
+    apply(mut s, .Replied { call: .SetupSave { preset: "anthropic", model: "model-a", key: "", base_url: "" }, reply: .Saved { notices: notes } })
+    assert screen_of(s) == .Setup && s.setup.notices.len() == 2u64 && s.setup.key.is_empty()
+    let sh = ui.FakeShell {}
+    let app = vst_app(s)
+    let w = vst_open(app, mut sh)
+    assert w.rect_of(vst_column().child("notices").index(1u64)) is .Some(_)
+    assert w.rect_of(vst_column().index(0u64)) is .None
+    // Neither Esc, nor Pengaturan, nor the engine going away loses them.
+    vst_key(mut w, mut app, mut sh, .Escape)
+    apply(mut app.s, .OpenSetup)
+    apply(mut app.s, .CloseSetup)
+    apply(mut app.s, .EngineDown { why: "x" })
+    apply(mut app.s, .EngineUp)
+    assert app.s.setup.notices.len() == 2u64 && screen_of(app.s) == .Setup
+    vst_step(mut w, app, mut sh)
+    vst_click(mut w, mut app, mut sh, vst_column().child("foot").child("read"))
+    assert app.s.setup.notices.is_empty() && screen_of(app.s) != .Setup
+}
+
+test "setup: a save with nothing to say closes the screen; a key that cannot be written changes nothing" {
+    let s = vst_state("anthropic")
+    s.setup.key = "k-1"
+    s.setup.model = "model-a"
+    apply(mut s, .SetupSave)
+    apply(mut s, .Replied { call: .SetupSave { preset: "anthropic", model: "model-a", key: "k-1", base_url: "" }, reply: .Failed { status: 500u16, error: "x", code: "save_failed" } })
+    assert screen_of(s) == .Setup && !s.setup.saving
+    assert setup_error_text("anthropic", s.setup.code, s.setup.error) == "Pengaturan tidak bisa disimpan di Mac ini, jadi tidak ada yang berubah. Periksa ruang disk dan izin folder ~/.karsa, lalu coba lagi."
+    // What was typed and chosen is still there to try again.
+    assert s.setup.key == "k-1" && s.setup.model == "model-a" && setup_can_save(s.setup)
+    apply(mut s, .SetupSave)
+    apply(mut s, .Replied { call: .SetupSave { preset: "anthropic", model: "model-a", key: "k-1", base_url: "" }, reply: .Done })
+    assert !s.setup.shown
+}
+
+// ---------- a config that cannot be used ----------
+
+test "setup: what is wrong with config.toml is said above the providers, in the engine's words" {
+    for problem in ["", "config.toml: line 3: expected a value\nat the key \"provider\""] {
+        let app = VstApp { s: State {}, env: ViewEnv { now_s: 0, zone_s: 0, home: "" } }
+        app.s.link = .Up
+        app.s.server.known = true
+        app.s.server.setup_allowed = true
+        app.s.server.problem = problem.clone()
+        app.s.setup.shown = true
+        app.s.setup.providers = vst_providers()
+        let sh = ui.FakeShell {}
+        let w = vst_open(app, mut sh)
+        let box = vst_column().child("problem")
+        if problem.is_empty() {
+            assert w.rect_of(box) is .None
+        } else {
+            let .Some(said) = w.rect_of(box.child("said")) else { assert false; return }
+            let .Some(engine) = w.rect_of(box.child("engine")) else { assert false; return }
+            assert engine.y >= said.y + said.h && said.h > 0.0 && engine.h > 0.0
+        }
+    }
+}
+
+// Blood takes what is described to a screen reader for the field's text when it places the caret,
+// and "tersembunyi" is 11 characters: a longer key was edited at the 11th.
+test "setup: a long key is edited where the caret is" {
+    provide { std.sys.Host } {
+        let app = vst_app(vst_state("custom"))
+        let sh = ui.FakeShell {}
+        let w = vst_open(app, mut sh)
+        vst_click(mut w, mut app, mut sh, vst_card(2u64).child("key").child("value").child("field"))
+        vst_type(mut w, mut app, mut sh, "abcdefgh12345678")
+        vst_key(mut w, mut app, mut sh, .Backspace)
+        assert app.s.setup.key == "abcdefgh1234567"
+        // Two keystrokes before the next frame.
+        w.input_with(mut app, .Commit { text: "8" }, vst_draw, vst_on)
+        w.input_with(mut app, .Commit { text: "9" }, vst_draw, vst_on)
+        vst_step(mut w, app, mut sh)
+        assert app.s.setup.key == "abcdefgh123456789"
+        // All of it selected, then pasted over.
+        w.input_with(mut app, .Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }, vst_draw, vst_on)
+        vst_step(mut w, app, mut sh)
+        vst_type(mut w, mut app, mut sh, "sk-baru")
+        assert app.s.setup.key == "sk-baru"
+    }
+}

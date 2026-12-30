@@ -104,7 +104,17 @@ export interface PermissionRequest {
    */
   detail?: string;
   /** `name` is the label shown to the user (mirrors ACP's permission option name). */
-  options: { id: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" }[];
+  options: { id: string; name: string; kind: "allow_once" | "allow_always" | "reject_once"; scope?: PermissionScope }[];
+}
+
+/**
+ * What the rule stored by an "always allow" answer covers, for a front end that words the option itself.
+ * Only the option that stores a rule has one.
+ */
+export interface PermissionScope {
+  kind: "bash_prefix" | "tool_in_cwd" | "tool" | "tool_resource";
+  /** `bash_prefix`: the command prefix. `tool_resource`: the resource (of the request's `tool`). Else the tool. */
+  value: string;
 }
 
 export type PermissionOutcome =

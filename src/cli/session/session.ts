@@ -109,6 +109,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const tools = buildBaseTools({
       config, cwd, outputsDir, env: deps.env, hiddenEnv, shellBash: shell.bash,
       resumeMessages: resume?.replay.messages, model, toolOverrides: opts.toolOverrides, onWarning,
+      fullDiffPreview: opts.fullDiffPreview,
     });
     // Secret redactor (F1-11): values registered from configured secret env vars.
     const redactor = createSessionRedactor(config, deps.env, hiddenEnv);
@@ -136,10 +137,12 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       agent: () => agentRef.agent, onWarning,
     });
 
+    let repoConfigTouched = opts.repoConfigTouched === true;
     const { userHooks, gate, unattendedGate, worktreeHooks } = buildGateSet({
       opts, config, home, cwd, deps, hiddenEnv, trust, tools: toolset.all, memoryTools: memorySession.tools,
       skillsEnabled: toolset.skills !== undefined, checkpoints, shell, customMode: modes.customMode,
       isPlanMode: modes.planMode, getPermissionMode: modes.permissionMode, onWarning,
+      onRepoConfigTouched: () => { repoConfigTouched = true; },
     });
     const providersFor = createContextProviderSet({
       cwd, additionalCwds: opts.additionalCwds, shellPath: config.bash.shell, env: deps.env, now: deps.now,
@@ -264,6 +267,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       historyRewritten,
       setPlanMode: modes.setPlanMode,
       get permissionMode() { return modes.permissionMode(); },
+      get repoConfigTouched() { return repoConfigTouched; },
       setPermissionMode: modes.setPermissionMode,
       setMode(next: SessionModeName) {
         modes.checkMode(next);

@@ -1,0 +1,466 @@
+// Model answers as blocks ready to draw: markdown read with the event stream of Blood's `md`.
+//
+// What a model writes is untrusted. Raw HTML stays text, only http, https and mailto addresses
+// become links, and an image is its description: nothing here loads anything.
+namespace karsa_desktop.markdown
+
+/// Containers (lists and quotes) go this deep and no deeper: more is put in the deepest one.
+pub const MAX_DEPTH: u64 = 6
+/// A table with more columns than this cannot be read in the column, so its source is shown.
+pub const MAX_COLUMNS: u64 = 12
+
+priv const MAX_URL: u64 = 2048
+priv const MAX_LANG: u64 = 32
+
+/// Text with one style. `link` is "" or an http, https or mailto address, safe to open when the
+/// user clicks it. A "\n" in `text` is a line break.
+@derive(Eq)
+pub struct Span {
+    pub text: str
+    pub bold: bool = false
+    pub italic: bool = false
+    pub code: bool = false
+    pub link: str = ""
+    /// Struck out, as in "~~old~~".
+    pub strike: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Align { Left, Center, Right }
+
+/// The checkbox of a list entry.
+@derive(Copy, Eq)
+pub enum Task { None, Todo, Done }
+
+@derive(Eq)
+pub struct ListItem {
+    pub task: Task = .None
+    pub blocks: Vec<MdBlock>
+}
+
+@derive(Eq)
+pub enum MdBlock {
+    Paragraph { spans: Vec<Span> }
+    /// `level` is 1 to 6.
+    Heading { level: u64, spans: Vec<Span> }
+    /// `text` is the code as written, tabs included, without the last line break.
+    Code { lang: str, text: str }
+    /// `start` is the first number of a numbered list, 0 for bullets. A tight list has no space
+    /// between its entries.
+    List { ordered: bool, start: u64, tight: bool, items: Vec<ListItem> }
+    Quote { blocks: Vec<MdBlock> }
+    /// A row may have fewer cells than the header, never more.
+    Table { aligns: Vec<Align>, header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> }
+    Rule
+}
+
+/// The blocks of a whole message.
+pub fn parse(src: str) -> Vec<MdBlock> {
+    let b = Builder {}
+    md.parse_events(src, .Gfm, { batch, inlines => take_batch(mut b, batch, mut inlines) })
+    std.mem.replace(mut b.out, [])
+}
+
+/// A message that is still arriving.
+///
+/// `push` only keeps the text; `update` reads it, so a burst of small pieces costs one reading of
+/// the unfinished end and not one for each. Call `update` once a frame.
+///
+/// `blocks` is what to show, as of the last `update` or `finish`. The first `stable` of them are finished: they are never parsed
+/// again, so what was worked out for them still holds. The rest is the unfinished end of the
+/// message, parsed again each time it grows. `revision` goes up in the one case a finished block
+/// changes: at `finish`, when a link was defined after its use.
+pub struct Stream {
+    pub blocks: Vec<MdBlock>
+    pub stable: u64
+    pub revision: u64
+    priv parser: md.EventStream
+    priv text: Vec<u8>
+    // The parser has seen this much: whole lines only.
+    priv fed: u64
+    // Where the first block that may still change begins.
+    priv tail: u64
+    // How long the text was at the last `update`: nothing from `fed` to here ends a line.
+    priv seen: u64
+    priv ended: bool
+}
+
+pub fn Stream.new() -> Stream {
+    let parser = md.EventStream.new(.Gfm)
+    // One "[" would otherwise hold back every later block until the end, in case a definition
+    // turns it into a link. Telling the parser the definitions are already collected turns that
+    // wait off, and `finish` reads the whole message again when it holds a definition.
+    let point = parser.begin_index()
+    parser.rewind(move point)
+    Stream { blocks: [], stable: 0u64, revision: 0u64, parser: move parser, text: [], fed: 0u64, tail: 0u64, seen: 0u64, ended: false }
+}
+
+pub fn Stream.push(mut s: Stream, chunk: str) {
+    s.push_bytes(chunk)
+}
+
+/// `push` for a piece that may end inside a character.
+pub fn Stream.push_bytes(mut s: Stream, chunk: [u8]) {
+    if s.ended { return }
+    s.text.push_bytes(chunk)
+}
+
+/// Brings `blocks` up to what has arrived. False when there was nothing new.
+pub fn Stream.update(mut s: Stream) -> bool {
+    if s.ended || s.text.len() == s.seen { return false }
+    s.blocks.truncate(s.stable)
+    let b = Builder { end: s.tail }
+    let from = std.num.max(s.fed, s.seen)
+    loop {
+        let all: [u8] = s.text.view_of()
+        let nl = std.bytes.find_byte(all, from, all.len, '\n')
+        if nl == all.len { break }
+        s.parser.feed(all[s.fed..nl + 1u64], { batch, inlines => take_batch(mut b, batch, mut inlines) })
+        s.fed = nl + 1u64
+        from = s.fed
+    }
+    s.seen = s.text.len()
+    s.tail = b.end
+    for block in move std.mem.replace(mut b.out, []) { s.blocks.push(block) }
+    s.stable = s.blocks.len()
+    let all: [u8] = s.text.view_of()
+    let rest = std.text.from_utf8_lossy(all[s.tail..whole_scalars(all)])
+    if !rest.trim().is_empty() {
+        for block in move parse(rest) { s.blocks.push(block) }
+    }
+    true
+}
+
+/// The message has ended. Later pushes are ignored.
+pub fn Stream.finish(mut s: Stream) {
+    if s.ended { return }
+    s.ended = true
+    s.blocks.truncate(s.stable)
+    let b = Builder {}
+    let all: [u8] = s.text.view_of()
+    let end = whole_scalars(all)
+    if s.fed < end {
+        s.parser.feed(all[s.fed..end], { batch, inlines => take_batch(mut b, batch, mut inlines) })
+    }
+    s.parser.finish({ batch, inlines => take_batch(mut b, batch, mut inlines) })
+    for block in move std.mem.replace(mut b.out, []) { s.blocks.push(block) }
+    let source = std.text.from_utf8_lossy(all)
+    if source.contains("]:") {
+        let whole = parse(source)
+        if whole != s.blocks {
+            s.blocks = move whole
+            s.revision += 1u64
+        }
+    }
+    s.stable = s.blocks.len()
+}
+
+/// The markdown as it arrived, which is what "Salin" copies.
+pub fn Stream.source(s: Stream) -> str {
+    std.text.from_utf8_lossy(s.text.view_of())
+}
+
+// The length of `bytes` without a character cut off at its end.
+priv fn whole_scalars(bytes: [u8]) -> u64 {
+    let n = bytes.len
+    let i = n
+    while i > 0u64 && n - i < 3u64 && bytes[i - 1u64] >= 0x80u8 && bytes[i - 1u64] < 0xC0u8 { i -= 1u64 }
+    if i == 0u64 { return n }
+    let lead = bytes[i - 1u64]
+    let need: u64 = if lead >= 0xF0u8 { 4u64 } else if lead >= 0xE0u8 { 3u64 } else if lead >= 0xC0u8 { 2u64 } else { 1u64 }
+    if n - (i - 1u64) < need { i - 1u64 } else { n }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Block events to a tree
+
+// An open list or quote.
+priv struct Frame {
+    priv list: bool = false
+    priv ordered: bool = false
+    priv start: u64 = 0
+    priv tight: bool = true
+    priv task: Task = .None
+    priv items: Vec<ListItem> = []
+    // Of the quote, or of the list's current entry.
+    priv blocks: Vec<MdBlock> = []
+}
+
+priv struct Builder {
+    priv out: Vec<MdBlock> = []
+    priv frames: Vec<Frame> = []
+    // One per open container; false for one nested too deep to have a frame.
+    priv open: Vec<bool> = []
+    // The furthest source byte of any block seen.
+    priv end: u64 = 0
+}
+
+priv fn add(mut b: Builder, move block: MdBlock) {
+    if b.frames.is_empty() {
+        b.out.push(move block)
+    } else {
+        let last = b.frames.len() - 1u64
+        b.frames[last].blocks.push(move block)
+    }
+}
+
+priv fn enter(mut b: Builder, move frame: Frame) {
+    let fits = b.frames.len() < MAX_DEPTH
+    b.open.push(fits)
+    if fits { b.frames.push(move frame) }
+}
+
+priv fn end_item(mut f: Frame) {
+    let blocks = std.mem.replace(mut f.blocks, [])
+    f.items.push(ListItem { task: f.task, blocks: move blocks })
+}
+
+priv fn leave(mut b: Builder) {
+    if b.open.is_empty() { return }
+    let framed = b.open[b.open.len() - 1u64]
+    b.open.truncate(b.open.len() - 1u64)
+    if !framed { return }
+    let frame = b.frames.pop() catch { _ => return }
+    if frame.list { end_item(mut frame) }
+    let Frame { list, ordered, start, tight, items, blocks, .. } = move frame
+    if list {
+        add(mut b, .List { ordered, start, tight, items: move items })
+    } else {
+        add(mut b, .Quote { blocks: move blocks })
+    }
+}
+
+priv fn take_batch(mut b: Builder, batch: md.Batch, mut inlines: md.Inlines) {
+    for i in 0u64..batch.events.len {
+        b.end = std.num.max(b.end, batch.sources[i].end)
+        match batch.events[i] {
+            .Quote { count } => for _ in 0u64..count { enter(mut b, Frame {}) }
+            .EndQuote { count } => for _ in 0u64..count { leave(mut b) }
+            .EndList { count, .. } => for _ in 0u64..count { leave(mut b) }
+            .EndItem => ()
+            .Item { kind, position, task } => {
+                let box: Task = match task {
+                    .None => .None
+                    .Unchecked => .Todo
+                    .Checked => .Done
+                }
+                match position {
+                    .First { fit } => {
+                        let (ordered, start) = match kind {
+                            .Bullet => (false, 0u64)
+                            .Ordered { start } => (true, start)
+                        }
+                        enter(mut b, Frame { list: true, ordered, start, tight: fit == .Tight, task: box })
+                    }
+                    .Next => if !b.open.is_empty() && b.open[b.open.len() - 1u64] {
+                        let last = b.frames.len() - 1u64
+                        end_item(mut b.frames[last])
+                        b.frames[last].task = box
+                    }
+                }
+            }
+            .Para { text, .. } => {
+                let spans = spans_of(text.slice(batch.text), mut inlines, false)
+                if !spans.is_empty() { add(mut b, .Paragraph { spans: move spans }) }
+            }
+            .Heading { level, text } => {
+                add(mut b, .Heading { level, spans: spans_of(text.slice(batch.text), mut inlines, false) })
+            }
+            .Rule => add(mut b, .Rule)
+            .Code { info, text } => {
+                add(mut b, .Code { lang: language(info.slice(batch.text)), text: code_text(text.slice(batch.text)) })
+            }
+            .Raw { text } => {
+                let raw = no_nul(without_last_breaks(text.slice(batch.text))).replace("\t", " ")
+                add(mut b, .Paragraph { spans: [Span { text: move raw }] })
+            }
+            .Table { text, layout } => {
+                let table = text.slice(batch.text)
+                if layout.end - layout.start > MAX_COLUMNS {
+                    add(mut b, .Code { lang: "", text: code_text(table) })
+                    continue
+                }
+                let aligns: Vec<Align> = []
+                let header: Vec<Vec<Span>> = []
+                for c in layout.start..layout.end {
+                    aligns.push(match batch.columns[c].align {
+                        .Right => Align.Right
+                        .Center => Align.Center
+                        .None | .Left => Align.Left
+                    })
+                    header.push(spans_of(batch.columns[c].cell.slice(table), mut inlines, true))
+                }
+                let rows: Vec<Vec<Vec<Span>>> = []
+                let cells: Vec<md.Span> = []
+                let at = layout.body
+                while at < table.len {
+                    let end = std.bytes.find_byte(table, at, table.len, '\n')
+                    let line = table[at..end]
+                    at = end + 1u64
+                    if line.len == 0u64 { continue }
+                    md.split_table_row(line, mut cells)
+                    let row: Vec<Vec<Span>> = []
+                    for c in 0u64..std.num.min(cells.len(), header.len()) {
+                        row.push(spans_of(cells[c].slice(line), mut inlines, true))
+                    }
+                    rows.push(move row)
+                }
+                add(mut b, .Table { aligns: move aligns, header: move header, rows: move rows })
+            }
+        }
+    }
+}
+
+// NUL has no glyph.
+priv fn no_nul(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    if text.contains("\x00") { text.replace("\x00", "\u{FFFD}") } else { text }
+}
+
+priv fn without_last_breaks(bytes: [u8]) -> [u8] {
+    let n = bytes.len
+    while n > 0u64 && (bytes[n - 1u64] == '\n' || bytes[n - 1u64] == '\r') { n -= 1u64 }
+    bytes[0u64..n]
+}
+
+priv fn code_text(bytes: [u8]) -> str {
+    let n = bytes.len
+    if n > 0u64 && bytes[n - 1u64] == '\n' { n -= 1u64 }
+    no_nul(bytes[0u64..n])
+}
+
+// The first word of a fence's info string.
+priv fn language(info: [u8]) -> str {
+    let from = 0u64
+    while from < info.len && info[from] <= 32u8 { from += 1u64 }
+    let to = from
+    while to < info.len && info[to] > 32u8 && to - from < MAX_LANG { to += 1u64 }
+    no_nul(info[from..from + whole_scalars(info[from..to])])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inline events to spans
+
+priv struct Inliner {
+    priv out: Vec<Span> = []
+    priv bold: u64 = 0
+    priv italic: u64 = 0
+    priv strike: u64 = 0
+    priv link: str = ""
+    // Open images, the address of the outermost one, and whether it has a description.
+    priv images: u64 = 0
+    priv image: str = ""
+    priv described: bool = false
+}
+
+priv fn put(mut s: Inliner, bytes: [u8], code: bool, link: str) {
+    if bytes.len == 0u64 { return }
+    s.described = true
+    let text = no_nul(bytes)
+    if text.contains("\t") { text = text.replace("\t", " ") }
+    let bold = s.bold > 0u64
+    let italic = s.italic > 0u64
+    let strike = s.strike > 0u64
+    if !code && !s.out.is_empty() {
+        let last = s.out.len() - 1u64
+        let same = s.out[last].bold == bold && s.out[last].italic == italic && s.out[last].strike == strike
+        if !s.out[last].code && same && s.out[last].link == link {
+            s.out[last].text.push(text)
+            return
+        }
+    }
+    s.out.push(Span { text: move text, bold, italic, code, link: link.clone(), strike })
+}
+
+priv fn take_inline(mut s: Inliner, ev: md.Inline) {
+    match ev {
+        .Text { text } => { let link = s.link.clone(); put(mut s, text, false, link) }
+        .Code { text } => { let link = s.link.clone(); put(mut s, text, true, link) }
+        .Html { text } => { let link = s.link.clone(); put(mut s, text, false, link) }
+        .Open { tag } => match tag {
+            .Strong => s.bold += 1u64
+            .Em => s.italic += 1u64
+            .Del => s.strike += 1u64
+        }
+        .Close { tag } => match tag {
+            .Strong => s.bold -= std.num.min(s.bold, 1u64)
+            .Em => s.italic -= std.num.min(s.italic, 1u64)
+            .Del => s.strike -= std.num.min(s.strike, 1u64)
+        }
+        .Link { dest, .. } => if s.images == 0u64 { s.link = openable(dest) }
+        .EndLink => if s.images == 0u64 { s.link = "" }
+        .Autolink { kind, text, .. } => {
+            let shown = no_nul(text)
+            let address = match kind {
+                .Uri | .Address => shown.clone()
+                .Email => "mailto:${shown}"
+                .Www => "http://${shown}"
+            }
+            let link = if s.images == 0u64 && s.link.is_empty() { openable(address) } else { s.link.clone() }
+            put(mut s, text, false, link)
+        }
+        .Image { dest, .. } => {
+            if s.images == 0u64 {
+                s.image = no_nul(dest)
+                s.described = false
+            }
+            s.images += 1u64
+        }
+        .EndImage => {
+            s.images -= std.num.min(s.images, 1u64)
+            if s.images == 0u64 && !s.described {
+                let shown = s.image.clone()
+                let link = s.link.clone()
+                put(mut s, shown, false, link)
+            }
+        }
+        .Break { kind } => {
+            let link = s.link.clone()
+            put(mut s, if kind == .Hard { b"\n" } else { b" " }, false, link)
+        }
+    }
+}
+
+priv fn spans_of(text: [u8], mut inlines: md.Inlines, cell: bool) -> Vec<Span> {
+    let s = Inliner {}
+    if cell {
+        inlines.parse_cell(text, { ev => take_inline(mut s, ev) })
+    } else {
+        inlines.parse(text, { ev => take_inline(mut s, ev) })
+    }
+    std.mem.replace(mut s.out, [])
+}
+
+// The first and last of each run of characters no address may hold: controls, spaces, and ones
+// that draw nothing or reorder what is around them, so that it would not be what it reads as.
+priv const HIDDEN: [u32; 56] = [
+    0x0, 0x20, 0x7F, 0xA0, 0xAD, 0xAD, 0x34F, 0x34F, 0x600, 0x605, 0x61C, 0x61C, 0x6DD, 0x6DD,
+    0x70F, 0x70F, 0x890, 0x891, 0x8E2, 0x8E2, 0x115F, 0x1160, 0x1680, 0x1680, 0x17B4, 0x17B5,
+    0x180B, 0x180F, 0x2000, 0x200F, 0x2028, 0x202F, 0x205F, 0x206F, 0x3000, 0x3000, 0x3164, 0x3164,
+    0xFEFF, 0xFEFF, 0xFFA0, 0xFFA0, 0xFFF0, 0xFFFB, 0x110BD, 0x110BD, 0x110CD, 0x110CD,
+    0x13430, 0x1343F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0000, 0xE0FFF,
+]
+
+priv fn hidden(c: u32) -> bool {
+    let i = 0u64
+    while i < 56u64 {
+        if c >= HIDDEN[i] && c <= HIDDEN[i + 1u64] { return true }
+        i += 2u64
+    }
+    false
+}
+
+// `dest` if it is an address that may be opened, else "". The scheme must be the first thing in
+// it, and it may hold nothing `hidden`.
+priv fn openable(dest: [u8]) -> str {
+    if dest.len > MAX_URL { return "" }
+    let url = std.text.from_utf8_lossy(dest)
+    for c in url.chars() {
+        if hidden(c) { return "" }
+    }
+    let lower = std.text.ascii_lower_str(url)
+    for scheme in ["http://", "https://", "mailto:"] {
+        if lower.starts_with(scheme) && lower.len() > scheme.len() { return url }
+    }
+    ""
+}

@@ -1,0 +1,264 @@
+// The engine's event streams: bytes to Server-Sent Events, and events to `Event`. Runs on the
+// stream's own task, so building a change from a large edit does not stall the window.
+//
+// Not `http.SseParser`: it ends the stream at a line over 1 MiB, and a live tool result has no limit.
+namespace karsa_desktop
+
+/// A longer line is dropped with its event.
+pub const SSE_LINE_CAP: u64 = 33554432
+
+pub struct Sse {
+    pub name: str
+    pub data: str
+}
+
+pub struct SseReader {
+    priv cap: u64
+    priv line: std.bytes.Bytes
+    priv name: str = ""
+    priv data: str = ""
+    priv has_data: bool = false
+    /// The current line is too long: skip to its end.
+    priv skipping: bool = false
+    /// The current event lost a line: do not report it.
+    priv broken: bool = false
+}
+
+pub fn SseReader.new(cap: u64) -> SseReader {
+    SseReader { cap, line: std.bytes.Bytes.new() }
+}
+
+priv fn SseReader.end_line(mut r: SseReader, mut out: std.Vec<Sse>) {
+    let bytes = r.line.view_of()
+    let n = bytes.len()
+    if n > 0u64 && bytes[n - 1u64] == '\r' { n -= 1u64 }
+    if n == 0u64 {
+        if r.has_data && !r.broken {
+            out.push(Sse { name: std.mem.take(mut r.name), data: std.mem.take(mut r.data) })
+        }
+        r.name = ""
+        r.data = ""
+        r.has_data = false
+        r.broken = false
+    } else {
+        let colon = std.bytes.find_byte(bytes, 0u64, n, ':')
+        let from = if colon < n { colon + 1u64 } else { n }
+        if from < n && bytes[from] == ' ' { from += 1u64 }
+        // A line that starts with ":" is a comment (the pings).
+        if colon > 0u64 {
+            let field = std.text.from_utf8_lossy(bytes[0u64..colon])
+            if field == "event" {
+                r.name = std.text.from_utf8_lossy(bytes[from..n])
+            } else if field == "data" {
+                if r.has_data { r.data.push("\n") }
+                r.data.push(std.text.from_utf8_lossy(bytes[from..n]))
+                r.has_data = true
+            }
+        }
+    }
+    r.line.clear()
+}
+
+/// Takes the next piece of the stream and adds the events it completes to `out`.
+pub fn SseReader.feed(mut r: SseReader, chunk: [u8], mut out: std.Vec<Sse>) {
+    let at: u64 = 0u64
+    let n = chunk.len()
+    while at < n {
+        let end = std.bytes.find_byte(chunk, at, n, '\n')
+        if !r.skipping {
+            if r.line.len() + (end - at) > r.cap {
+                r.skipping = true
+                r.broken = true
+                r.line = std.bytes.Bytes.new()
+            } else {
+                r.line.push_bytes(chunk[at..end])
+            }
+        }
+        if end == n { break }
+        if r.skipping {
+            r.skipping = false
+        } else {
+            r.end_line(mut out)
+        }
+        at = end + 1u64
+    }
+}
+
+/// One event of `/api/events` (`Session`, `Removed`) or of a session's stream (the rest).
+pub enum Event {
+    Session { id: str, cwd: str, state: SessionState },
+    Removed { id: str },
+    AgentStart,
+    AgentEnd,
+    Delta { text: str },
+    /// The reply, whole: `Text` and `Tool` items in its order.
+    Answered { items: std.Vec<Item> },
+    UserMessage { text: str },
+    ToolStart { tool: ToolUse },
+    ToolEnd { id: str, name: str, output: str, failed: bool, start_line: u64 },
+    Compacted,
+    Notice { text: str },
+    Asked { ask: Ask },
+    Resolved { id: str },
+    Closed,
+    TurnResult { stop: str, explanation: str },
+}
+
+pub fn session_state(name: str) -> SessionState {
+    match name {
+        "working" => .Working
+        "waiting" => .Waiting
+        _ => .Idle
+    }
+}
+
+// The reply of `message_end`, without thinking and provider blocks.
+priv fn event_reply(content: std.json.Cursor) -> std.Vec<Item> fails { std.json.Bad } {
+    let items = std.Vec.new<Item>()
+    let blocks = content.clone()
+    while blocks.next_elem()? is .Some(block) {
+        let kind = block.str_or("type", "")?
+        if kind == "text" {
+            let (text, clipped) = clip(block.str_or("text", "")?, CLIP_MESSAGE)
+            if !text.is_empty() { items.push(Item { kind: .Text, text, clipped }) }
+        } else if kind == "tool_call" {
+            let tool = tool_use(block.str_or("id", "")?, block.str_or("name", "")?, block.get_field("args")?)
+            items.push(Item { kind: .Tool, tool })
+        }
+    }
+    items
+}
+
+// The text of a `content` list: the last text part, or all of them joined.
+priv fn event_text(content: std.json.Cursor, last_only: bool) -> str fails { std.json.Bad } {
+    let text = ""
+    let blocks = content.clone()
+    while blocks.next_elem()? is .Some(block) {
+        if block.str_or("type", "")? != "text" { continue }
+        let piece = block.str_or("text", "")?
+        if last_only { text = piece } else { text.push(piece) }
+    }
+    text
+}
+
+priv fn agent_event(data: str) -> Option<Event> fails { std.json.Bad } {
+    // These carry whole messages or growing output that nothing here reads.
+    for skipped in ["{\"type\":\"turn_end\"", "{\"type\":\"message_start\"", "{\"type\":\"tool_execution_update\""] {
+        if data.starts_with(skipped) { return .None }
+    }
+    let c = std.json.Cursor.new(data)
+    let kind = c.str_or("type", "")?
+    match kind {
+        "agent_start" => .Some(.AgentStart)
+        "agent_end" => .Some(.AgentEnd)
+        "message_update" => {
+            let delta = c.field("delta")?
+            if delta.str_or("type", "")? != "text_delta" { return .None }
+            .Some(.Delta { text: delta.str_or("text", "")? })
+        }
+        "message_end" => {
+            let message = c.field("message")?
+            let role = message.str_or("role", "")?
+            if role == "assistant" {
+                .Some(.Answered { items: event_reply(message.field("content")?)? })
+            } else if role == "user" {
+                // What comes before the last text is context the engine added.
+                let (text, _) = clip(event_text(message.field("content")?, true)?, CLIP_MESSAGE)
+                .Some(.UserMessage { text })
+            } else {
+                .None
+            }
+        }
+        "tool_execution_start" => .Some(.ToolStart {
+            tool: tool_use(c.str_or("toolCallId", "")?, c.str_or("toolName", "")?, c.get_field("args")?),
+        })
+        "tool_execution_end" => {
+            let result = c.field("result")?
+            let start_line: u64 = 0u64
+            if result.get_field("details")? is .Some(details) {
+                start_line = try { details.u64_or("startLine", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            }
+            // One past the limit, so that `tool_finish` sees there was more.
+            let (output, _) = clip(event_text(result.field("content")?, false)?, CLIP_CHARS + 1u64)
+            .Some(.ToolEnd {
+                id: c.str_or("toolCallId", "")?,
+                name: c.str_or("toolName", "")?,
+                output,
+                failed: c.bool_or("isError", false)?,
+                start_line,
+            })
+        }
+        "compaction" => .Some(.Compacted)
+        _ => .None
+    }
+}
+
+priv fn permission_ask(c: std.json.Cursor) -> Ask fails { std.json.Bad } {
+    let choices = std.Vec.new<Choice>()
+    let options = c.field("options")?
+    while options.next_elem()? is .Some(option) {
+        let choice = Choice {
+            id: option.str_or("id", "")?,
+            label: option.str_or("name", "")?,
+            kind: option.str_or("kind", "")?,
+        }
+        if option.get_field("scope")? is .Some(scope) {
+            choice.scope_kind = scope.str_or("kind", "")?
+            choice.scope_value = scope.str_or("value", "")?
+        }
+        choices.push(choice)
+    }
+    // The detail is what must be read before approving: cut only when it is enormous.
+    let (detail, clipped) = clip(c.str_or("detail", "")?, CLIP_DETAIL)
+    Ask {
+        id: c.str_or("id", "")?,
+        kind: .Permission,
+        text: c.str_or("summary", "")?,
+        tool: c.str_or("tool", "")?,
+        tool_call: c.str_or("toolCallId", "")?,
+        detail,
+        cut: clipped || c.bool_or("detailCut", false)?,
+        choices,
+    }
+}
+
+priv fn question_ask(c: std.json.Cursor) -> Ask fails { std.json.Bad } {
+    let choices = std.Vec.new<Choice>()
+    if c.get_field("options")? is .Some(found) {
+        let options = found
+        while options.next_elem()? is .Some(option) {
+            choices.push(Choice { id: option.str_or("id", "")?, label: option.str_or("label", "")? })
+        }
+    }
+    let free_text = choices.is_empty() || c.bool_or("allowFreeText", true)?
+    let (text, _) = clip(c.str_or("question", "")?, CLIP_MESSAGE)
+    Ask { id: c.str_or("id", "")?, kind: .Question, text, choices, free_text }
+}
+
+priv fn named_event(name: str, data: str) -> Option<Event> fails { std.json.Bad } {
+    if name == "agent" { return agent_event(data)? }
+    let c = std.json.Cursor.new(data)
+    match name {
+        "session" => .Some(.Session {
+            id: c.str_or("sessionId", "")?,
+            cwd: c.str_or("cwd", "")?,
+            state: session_state(c.str_or("state", "")?),
+        })
+        "removed" => .Some(.Removed { id: c.str_or("sessionId", "")? })
+        "notice" => .Some(.Notice { text: c.as_str()? })
+        "permission" => .Some(.Asked { ask: permission_ask(c)? })
+        "ask_user" => .Some(.Asked { ask: question_ask(c)? })
+        "resolved" => .Some(.Resolved { id: c.str_or("id", "")? })
+        "closed" => .Some(.Closed)
+        "turn_result" => .Some(.TurnResult {
+            stop: c.str_or("stopReason", "")?,
+            explanation: c.str_or("explanation", "")?,
+        })
+        _ => .None
+    }
+}
+
+/// What the event means; `.None` for one the app has no use for or cannot read.
+pub fn parse_event(name: str, data: str) -> Option<Event> {
+    try { named_event(name, data)? } catch { std.json.Bad { .. } => .None }
+}

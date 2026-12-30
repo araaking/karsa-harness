@@ -72,3 +72,26 @@ export async function listModelIds(
   const data = parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>).data : undefined;
   return idsFrom(data);
 }
+
+/**
+ * The status a key-check address answers this key with. The body is never read: it can quote the
+ * request. Throws when there is no answer (network, time limit, redirect).
+ */
+export async function keyCheckStatus(
+  url: string,
+  apiKey: string,
+  fetchFn: FetchFn = defaultFetch,
+  timeoutMs: number = LIST_MODELS_TIMEOUT_MS,
+): Promise<number> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = { accept: "application/json", authorization: `Bearer ${apiKey}` };
+    // Never follow a redirect: it could carry the key to another host.
+    const res = await fetchFn(url, { method: "GET", headers, signal: controller.signal, redirect: "error" });
+    await res.body?.cancel().catch(() => {});
+    return res.status;
+  } finally {
+    clearTimeout(timer);
+  }
+}

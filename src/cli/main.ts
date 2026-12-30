@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { runCli } from "./cli";
 import { realDeps } from "./deps";
 import { errorMessage } from "../shared/errors";
+import { GREP_REGEX_CHILD_ARG, isCompiled } from "../shared/runtime";
 import { shimRefresh, startedWithLauncherFlags } from "./launcher";
 import { restoreTerminal } from "./ui/terminal-state";
 
@@ -20,7 +21,8 @@ if (process.argv[2] === "acp") {
 }
 
 // An old shim, or `bun run` by hand. Too late to stop what Bun already loaded, but not too late to say.
-if (!startedWithLauncherFlags(process.execArgv)) {
+// The compiled executable has no launcher: it is built not to load either file (scripts/build-engine.sh).
+if (!isCompiled() && !startedWithLauncherFlags(process.execArgv)) {
   process.stderr.write(
     "warning: karsa was started without --no-env-file and --config, so Bun loads the .env and bunfig.toml " +
       "of the current folder. Rewrite the launcher with:\n" +
@@ -42,8 +44,14 @@ function crash(error: unknown): void {
 process.on("uncaughtException", crash);
 process.on("unhandledRejection", crash);
 
-const code = await runCli(process.argv.slice(2), realDeps());
-// Let buffered output drain before exiting, so piped output is not cut off.
-await new Promise<void>((resolve) => process.stdout.write("", () => resolve()));
-await new Promise<void>((resolve) => process.stderr.write("", () => resolve()));
-process.exit(code);
+// The executable has no source file to start as a child, so `grep` starts the executable again with
+// this argument (src/tools/grep-regex.ts). Not a command: it answers over IPC until it is killed.
+if (isCompiled() && process.argv[2] === GREP_REGEX_CHILD_ARG) {
+  await import("../tools/grep-regex-child");
+} else {
+  const code = await runCli(process.argv.slice(2), realDeps());
+  // Let buffered output drain before exiting, so piped output is not cut off.
+  await new Promise<void>((resolve) => process.stdout.write("", () => resolve()));
+  await new Promise<void>((resolve) => process.stderr.write("", () => resolve()));
+  process.exit(code);
+}

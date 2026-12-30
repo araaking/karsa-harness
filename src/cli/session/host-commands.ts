@@ -12,7 +12,7 @@ import { registerMcpPromptCommands } from "./mcp-prompt-command";
 import type { LoadedConfig, Session } from "./session";
 import type { UndoOptions, UndoResult } from "./session-checkpoints";
 import { createModelCatalog } from "./model-catalog";
-import { createModelCommand, type ModelCommand, type ModelCompletion, type ModelPicker } from "./model-command";
+import { createModelCommand, type ModelCommand, type ModelCompletion, type ModelEntry, type ModelPicker } from "./model-command";
 import { noArgs, registerUnavailable, type CommandRegistry } from "./session-commands";
 import { workspaceDiffText } from "./workspace-diff";
 
@@ -420,6 +420,8 @@ function registerKarsaCommands(i: HostCommandInputs, agent: Agent, models: Model
 export interface HostCommands {
   /** What the composer offers after `/model `; nothing for an external engine. */
   modelCompletions: (partial: string) => ModelCompletion[];
+  /** The models to choose from; none for an external engine. */
+  modelEntries: () => Promise<ModelEntry[]>;
 }
 
 export function registerHostCommands(i: HostCommandInputs): HostCommands {
@@ -441,7 +443,10 @@ export function registerHostCommands(i: HostCommandInputs): HostCommands {
   // /compact, /context and /model are the engine's own: not registered, so they go to it as typed.
   else registerUnavailable(registry, session.engine.label, ["plan", "mode", "effort", "btw", "agent"]);
   if (session.setEngineModel) registerEngineModel(registry, session, session.setEngineModel);
-  const host: HostCommands = { modelCompletions: (partial) => models?.completions(partial) ?? [] };
+  const host: HostCommands = {
+    modelCompletions: (partial) => models?.completions(partial) ?? [],
+    modelEntries: async () => (await models?.modelEntries()) ?? [],
+  };
   registry.register(
     "memory",
     async (args) => {

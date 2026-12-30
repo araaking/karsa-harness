@@ -1,0 +1,51 @@
+// What `update` cannot do and `net.blood` has no window for: macOS's folder dialog, the clipboard,
+// and looking whether a folder is still there. `update` leaves a job in `State.jobs`; the run loop
+// does it after the messages, and answers with a `Msg`.
+namespace karsa_desktop
+
+pub enum WindowJob {
+    /// Answered by `Msg.FolderPicked`.
+    PickFolder,
+    /// Answered by `Msg.FolderMissing` when it is not there.
+    CheckFolder { path: str },
+    Copy { text: str },
+}
+
+// The chosen folder, or "" when the dialog was cancelled or could not be shown.
+priv fn jobs_choose_folder() -> str needs { ui.desktop.Host } {
+    let options = ui.desktop.OpenFileOptions {
+        title: .Some("Pilih folder kerja"),
+        prompt: .Some("Pilih"),
+        can_choose_files: false,
+        can_choose_directories: true,
+    }
+    let picked = try { ui.desktop.open_files(options)? } catch { e => .None }
+    match picked {
+        .Some(paths) => if paths.is_empty() { "" } else { paths[0u64].clone() }
+        .None => ""
+    }
+}
+
+/// Does what waits in `State.jobs`. The dialog blocks until the user has answered it.
+fn run_window_jobs(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State)
+needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs }
+{
+    while !s.jobs.is_empty() {
+        let jobs = std.mem.take(mut s.jobs)
+        for job in move jobs {
+            match move job {
+                .PickFolder => take(mut r, mut s, .FolderPicked { path: jobs_choose_folder() })
+                .CheckFolder { path } => {
+                    // Gone only when the system says so: a folder it may not look at is still there.
+                    let there = std.sys.Fs.exists(path) ?? true
+                    if !there { take(mut r, mut s, .FolderMissing { path: path.clone() }) }
+                }
+                .Copy { text } => {
+                    let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
+                }
+            }
+        }
+        // What the answers changed is drawn.
+        r.invalidate(ui.app.MAIN)
+    }
+}

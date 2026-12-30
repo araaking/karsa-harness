@@ -101,6 +101,7 @@ export class Agent implements AgentLike {
   private currentContextWindow: number | undefined;
   private currentMaxTokens: number | undefined;
   private currentEffort: "low" | "medium" | "high" | "xhigh" | "max" | "off" | undefined;
+  private pickedEffort: AgentOptions["effort"];
   private parallelTools: boolean;
   private readonly loopGuard: LoopGuard;
   private readonly compactionSettings: CompactionSettings;
@@ -224,6 +225,7 @@ export class Agent implements AgentLike {
     this.setModel(model, limits.contextWindow);
     this.currentMaxTokens = limits.maxTokens;
     this.currentEffort = limits.effort;
+    this.pickedEffort = undefined;
   }
 
   /** Copy of the tools the next prompt will offer the model (see `setTools`). */
@@ -244,8 +246,14 @@ export class Agent implements AgentLike {
     return this.currentEffort;
   }
 
+  /** What `setEffort` chose for the model in use: none for a configured one, or after `switchModel`. */
+  get chosenEffort(): AgentOptions["effort"] {
+    return this.pickedEffort;
+  }
+
   setEffort(effort: "low" | "medium" | "high" | "xhigh" | "max" | "off" | undefined): void {
     this.currentEffort = effort;
+    this.pickedEffort = effort;
   }
 
   get systemPrompt(): string {

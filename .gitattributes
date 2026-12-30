@@ -1,0 +1,2 @@
+# `sh` cannot run a script with CRLF line ends, which is what a Windows checkout would write otherwise.
+*.sh text eol=lf

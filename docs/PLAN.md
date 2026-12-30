@@ -1,6 +1,6 @@
 # Karsa Harness: Rencana v0.1 sampai v0.5
 
-Status: v0.1 sudah dibangun (M0-M7), v0.2 juga (M8-M11), v0.3 juga (M12-M15, adapter ACP), 2026-12-09; dan **v0.4 juga (2026-12-11)**: semua sisa scope lama dikerjakan dalam satu batch atas perintah owner (termasuk keputusan yang tadinya dikunci tidak diambil — lihat "v0.4: rincian"). Rincian v0.2 ada di bagian "v0.2: rincian", rincian v0.3 di "v0.3: rincian", rincian v0.4 di "v0.4: rincian". Bagian "Status pelaksanaan" di bawah memuat apa yang selesai dan apa yang BELUM terbukti.
+Status: v0.1 sudah dibangun (M0-M7), v0.2 juga (M8-M11), v0.3 juga (M12-M15, adapter ACP), 2026-12-09; dan **v0.4 juga (2026-12-11)**: semua sisa scope lama dikerjakan dalam satu batch atas perintah owner (termasuk keputusan yang tadinya dikunci tidak diambil — lihat "v0.4: rincian"). Rincian v0.2 ada di bagian "v0.2: rincian", rincian v0.3 di "v0.3: rincian", rincian v0.4 di "v0.4: rincian". Bagian "Status pelaksanaan" di bawah memuat apa yang selesai dan apa yang BELUM terbukti. Aplikasi Mac (Karsa Desktop) dibangun 2026-12-30; statusnya di [bagian terakhir](#karsa-desktop).
 
 ## Status pelaksanaan
 
@@ -939,3 +939,31 @@ Keputusan (supaya reviewer bisa membantahnya):
 ## Keyboard mati di `karsa chat` sesudah pertanyaan izin (laporan owner di Windows, 2026-12-23)
 
 **Diperbaiki, diuji di Linux saja (konsol palsu yang tuli sesudah `pause()`, dan pseudo-terminal asli); belum diverifikasi di Windows.** Terminal diambil sekali per `karsa chat` (`cli/ui/tty-input.ts`): raw mode dan satu listener dari awal sampai keluar; pembaca lain memakai stream pengganti stdin, jadi `pause`/`setRawMode` mereka tidak sampai ke terminal. `karsa setup` tidak diubah (masih mengambil dan melepas terminal per pertanyaan). Bila masih macet di Windows: minta owner menjalankan dengan `KARSA_DEBUG_INPUT=1` dan mengirim `<home>/logs/input-debug.log`.
+
+<a id="karsa-desktop"></a>
+
+## Karsa Desktop, aplikasi Mac (permintaan owner, 2026-12-30)
+
+Spesifikasi [`desktop/PRD.md`](desktop/PRD.md), rencana [`desktop/PLAN.md`](desktop/PLAN.md), desain `desktop/design/`.
+
+**Selesai ditulis: mesin (M1, M2), UI (M3, M4), paket DMG, dan dokumentasi. Belum diterima:** pengukuran dan uji dengan orang (Task 22) terpisah.
+
+> **ANGKA PENERIMAAN (PRD §4):** diukur terpisah; hasilnya di [`desktop/ACCEPTANCE.md`](desktop/ACCEPTANCE.md). Bagian ini sengaja tidak memuat angkanya.
+
+Gerbang G1: percobaan awal tidak meloloskan semuanya. Owner memutuskan tetap memakai Blood (2026-12-30): kotak tulis memakai `NSTextView` asli (`macos/composer.m`), G1.1 (RAM/CPU) dan G1.5 (frame saat menggulir) diukur ulang di Task 22.
+
+Keputusan (supaya reviewer bisa membantahnya):
+
+- Token web dikirim lewat environment sesuai rencana, walaupun proses pengguna yang sama bisa membacanya (`ps eww`). Alternatifnya pipe stdin.
+- Kartu izin tidak menerima Enter dan angka selama kotak tulis berisi teks atau baru diketik (kurang dari 3 detik), sampai Tab atau klik.
+- `--full-diffs` hanya dipakai aplikasi; batas diff CLI, `serve` biasa, Telegram, dan ACP tidak berubah.
+- Menyimpan setup menutup sesi yang dibuat dengan config lama dan membukanya lagi di config baru dengan mode kerja, mode izin, plan mode, dan tingkat usaha yang sama. `[[llm.fallback]]` tidak dihapus, hanya diberitahukan.
+- Jawaban yang terpotong karena mesin mati tetap tampil dengan keterangan bahwa ia tidak tersimpan.
+
+Menunggu konfirmasi owner: folder yang dipilih di aplikasi tidak dipercaya sebelum `karsa trust` (biarkan, atau tanya di aplikasi); tingkat usaha pilihan tidak ikut ke model lain; PageUp/Down di kotak tulis menggulir percakapan; teks "Jawaban di atas terpotong karena mesin berhenti, dan tidak tersimpan."; dan apakah wordmark di dalam aplikasi ikut memakai logotype baru.
+
+Diuji pada 2026-12-30 dengan model tiruan: `blood check` bersih, `blood test` 301/301, `bun run typecheck` bersih, `bun test` 4571 lulus, 20 dilewati, 1 gagal (`bash output backpressure`, batas waktu; saat diulang sendiri sempat gagal tiga kali lalu lulus, dan `src/tools/bash.ts` tidak berubah, jadi dibaca sebagai beban mesin). Satu alur ujung ke ujung dengan mesin asli (setup, izin, mesin dimatikan lalu menyala lagi, ganti penyedia, keluar) dijalankan sebelum perbaikan review terakhir.
+
+Yang BELUM diverifikasi: lihat "Belum diverifikasi" di [README](../README.md#id-desktop). Perbaikan review terakhir belum dicoba di jendela sungguhan, dan CI tidak membangun atau menguji `blood/karsa_desktop`.
+
+Belum dikerjakan: mode izin, plan mode, dan tingkat usaha tidak tersimpan di log sesi (hilang setelah aplikasi ditutup, juga pada jalur buka ulang lain di web); umur sesi memakai zona waktu hari ini, sehingga bisa meleset sehari di sekitar pergantian DST.

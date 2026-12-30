@@ -1,0 +1,327 @@
+// The new-session screen (designs 3 and 12) and Cari sesi.
+namespace karsa_desktop
+
+// ---------- helpers ----------
+
+priv struct NhApp {
+    pub s: State
+    pub env: ViewEnv
+}
+
+priv fn nh_draw(app: NhApp, mut v: ui.View<Msg>) { view(app.s, app.env, mut v) }
+
+priv fn nh_on(mut app: NhApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    update(mut app.s, move msg, mut out)
+    out
+}
+
+priv fn nh_env() -> ViewEnv { ViewEnv { now_s: 1798632000, zone_s: 0, home: "/Users/budi" } }
+
+priv fn nh_step(mut w: ui.Scene<Msg>, app: NhApp, mut sh: ui.FakeShell) {
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, nh_draw)
+}
+
+priv fn nh_open(app: NhApp, mut sh: ui.FakeShell, width: f32 = 1200.0, height: f32 = 780.0) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(8192, width, height)
+    w.prefer(.Instant)
+    nh_step(mut w, app, mut sh)
+    w
+}
+
+priv fn nh_key(mut w: ui.Scene<Msg>, mut app: NhApp, mut sh: ui.FakeShell, key: ui.KeyIn, cmd: bool = false, shift: bool = false) {
+    w.input_with(mut app, .Key { key, mods: ui.Mods { cmd, shift } }, nh_draw, nh_on)
+    nh_step(mut w, app, mut sh)
+}
+
+priv fn nh_cmd(mut w: ui.Scene<Msg>, mut app: NhApp, mut sh: ui.FakeShell, ch: u32) {
+    nh_key(mut w, mut app, mut sh, .Char { ch }, true)
+}
+
+priv fn nh_row(id: str, cwd: str, title: str, updated_at: str = "2026-12-30T10:00:00.000Z") -> SessionRow {
+    SessionRow { id: id.clone(), cwd: cwd.clone(), title: title.clone(), updated_at: updated_at.clone() }
+}
+
+priv fn nh_state() -> State {
+    let s = up_start()
+    s.sessions = [
+        nh_row("a", "/Users/budi/Code/Toko-Online", "Gratis ongkir"),
+        nh_row("b", "/Users/budi/Code/gudang", "Rapikan laporan STOK"),
+        nh_row("c", "/Users/budi/Code/gudang", ""),
+    ]
+    s.folder = "/Users/budi/Code/Toko-Online"
+    s
+}
+
+priv fn nh_found(mut s: State, query: str) -> str {
+    let out = std.Vec.new<str>()
+    s.search.query = query.clone()
+    for i in search_hits(s, "/Users/budi") { out.push(s.sessions[i].id.clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn nh_main() -> ui.Id { ui.key("app").child("window").child("main").child("content") }
+priv fn nh_search() -> ui.Id { ui.key("app").child("search").child("frame").child("panel") }
+
+priv fn nh_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    r
+}
+
+// ---------- the new-session screen ----------
+
+test "home: the folder used last is the chosen one" {
+    let s = up_start()
+    assert s.folder == "/w/toko"
+    // Only the first list chooses: a later one does not move the choice.
+    s.folder = "/w/lain"
+    up_reply(mut s, .GetSessions { offset: 0u64 }, .Sessions { rows: [up_row("s9")], more: false })
+    assert s.folder == "/w/lain"
+}
+
+test "home: a cancelled folder dialog changes nothing" {
+    let s = nh_state()
+    s.jobs.clear()
+    apply(mut s, .SetDraft { text: "halo" })
+    apply(mut s, .PickFolder)
+    assert s.jobs.len() == 1u64 && (s.jobs[0u64] is .PickFolder)
+    // Asked twice while it is up: one dialog.
+    apply(mut s, .PickFolder)
+    assert s.jobs.len() == 1u64
+    s.jobs.clear()
+    apply(mut s, .FolderPicked { path: "" })
+    assert s.folder == "/Users/budi/Code/Toko-Online" && s.draft == "halo" && s.error == "" && s.open == ""
+    assert s.out.is_empty()
+    apply(mut s, .FolderPicked { path: "/Users/budi/Code/baru" })
+    assert s.folder == "/Users/budi/Code/baru" && s.draft == "halo"
+}
+
+test "home: a folder that is gone says so, and one macOS keeps shut says how to allow it" {
+    let s = nh_state()
+    apply(mut s, .NewSession)
+    assert s.jobs.any { j => if j is .CheckFolder { path } { path == "/Users/budi/Code/Toko-Online" } else { false } }
+    apply(mut s, .FolderMissing { path: "/Users/budi/Code/Toko-Online" })
+    assert s.error == "Folder ini sudah tidak ada."
+    // The answer about a folder that is no longer chosen is dropped.
+    apply(mut s, .SetFolder { path: "/Users/budi/Code/gudang" })
+    apply(mut s, .FolderMissing { path: "/Users/budi/Code/Toko-Online" })
+    assert s.error == ""
+
+    // The engine says the same when the session is made.
+    apply(mut s, .SetDraft { text: "halo" })
+    apply(mut s, .Send)
+    up_reply(mut s, .OpenSession { cwd: "/Users/budi/Code/gudang", resume: "" },
+        .Failed { status: 400u16, error: "cwd is not an existing folder: /Users/budi/Code/gudang", code: "" })
+    assert s.error == "Folder ini sudah tidak ada." && s.draft == "halo" && !s.creating
+
+    apply(mut s, .Send)
+    up_reply(mut s, .OpenSession { cwd: "/Users/budi/Code/gudang", resume: "" },
+        .Failed { status: 403u16, error: "forbidden", code: "folder_forbidden" })
+    assert s.error == FOLDER_DENIED_TEXT && s.draft == "halo"
+}
+
+test "home: no session is made before a message is sent or the model list is opened" {
+    let s = nh_state()
+    apply(mut s, .NewSession)
+    apply(mut s, .SetFolder { path: "/Users/budi/Code/gudang" })
+    apply(mut s, .Home { act: .Menu })
+    apply(mut s, .Home { act: .CloseMenu })
+    apply(mut s, .SetDraft { text: "halo" })
+    apply(mut s, .Sidebar { act: .Search })
+    apply(mut s, .Sidebar { act: .CloseSearch })
+    assert up_log(mut s) == ""
+    assert !s.creating
+
+    apply(mut s, .Send)
+    assert up_log(mut s) == "new /Users/budi/Code/gudang"
+
+    // The engine lists models per session, so that list needs one.
+    let t = nh_state()
+    apply(mut t, .Pick { act: .Open { kind: .Model, focus: ui.Id.none() } })
+    assert up_log(mut t) == "new /Users/budi/Code/Toko-Online"
+
+    // The permission list does not: what is chosen there waits for the session.
+    let u = nh_state()
+    apply(mut u, .Pick { act: .Open { kind: .Mode, focus: ui.Id.none() } })
+    assert up_log(mut u) == "" && !u.creating && u.pick.open == .Mode
+}
+
+test "home: the permission level chosen for a new session outlives a refused folder and a dead engine" {
+    let s = nh_state()
+    apply(mut s, .NewSession)
+    apply(mut s, .SetPermissionMode { mode: "strict" })
+    apply(mut s, .SetEffort { effort: "high" })
+    apply(mut s, .SetDraft { text: "halo" })
+    apply(mut s, .Send)
+    let folder = s.folder.clone()
+    up_reply(mut s, .OpenSession { cwd: folder.clone(), resume: "" },
+        .Failed { status: 403u16, error: "forbidden", code: "folder_forbidden" })
+    assert s.new_mode == "strict" && s.new_effort == "high"
+
+    apply(mut s, .Send)
+    apply(mut s, .EngineDown { why: "gone" })
+    assert s.new_mode == "strict" && s.new_effort == "high" && s.draft == "halo"
+
+    apply(mut s, .EngineUp)
+    apply(mut s, .SetFolder { path: "/Users/budi/Code/gudang" })
+    apply(mut s, .Send)
+    let _ = up_log(mut s)
+    up_reply(mut s, .OpenSession { cwd: "/Users/budi/Code/gudang", resume: "" }, .Opened { id: "n1", model: "m1" })
+    let after = up_log(mut s)
+    assert after.starts_with("patch n1 ||high|strict")
+}
+
+test "home: a missing key offers Settings once, under the write box's row" {
+    let s = nh_state()
+    s.error = "environment variable ANTHROPIC_API_KEY is not set"
+    let app = NhApp { s, env: nh_env() }
+    let sh = ui.FakeShell {}
+    let w = nh_open(app, mut sh)
+    assert w.rect_of(nh_main().child("home").child("page").child("column").child("problem").child("way_out").child("setup")) is .None
+
+    app.s.error = "Karsa is not set up yet."
+    w.invalidate()
+    nh_step(mut w, app, mut sh)
+    let way = nh_main().child("home").child("page").child("column").child("problem").child("way_out").child("setup")
+    assert w.a11y.speak(way) == "Buka Pengaturan, button"
+}
+
+test "home: the folder list is worked by keys, and they stay with it" {
+    let app = NhApp { s: nh_state(), env: nh_env() }
+    let sh = ui.FakeShell {}
+    let w = nh_open(app, mut sh)
+    update(mut app.s, .Home { act: .Menu }, mut ui.Cmds.new<Msg>())
+    w.invalidate()
+    nh_step(mut w, app, mut sh)
+    assert app.s.home.menu && app.s.home.at == 0u64
+    let before = w.focused()
+    // Two used folders and "Pilih folder lain…", round both ways.
+    for k in 1u64..5u64 {
+        nh_key(mut w, mut app, mut sh, .Tab)
+        assert app.s.home.at == k % 3u64 && w.focused() == before
+    }
+    nh_key(mut w, mut app, mut sh, .Tab, false, true)
+    assert app.s.home.at == 0u64
+    nh_key(mut w, mut app, mut sh, .Down)
+    nh_key(mut w, mut app, mut sh, .Enter)
+    assert !app.s.home.menu && app.s.folder == "/Users/budi/Code/gudang"
+    assert app.s.out.is_empty()
+}
+
+// ---------- Cari sesi ----------
+
+test "search: every word, in the title or the folder, whatever the case" {
+    let s = nh_state()
+    assert nh_found(mut s, "") == "a b c"
+    assert nh_found(mut s, "ONGKIR") == "a"
+    assert nh_found(mut s, "toko-online") == "a"
+    assert nh_found(mut s, "stok gudang") == "b"
+    assert nh_found(mut s, "stok toko") == ""
+    // A session without a title is found by what it is called.
+    assert nh_found(mut s, "sesi baru") == "c"
+    // The home folder is not searched by its own name.
+    assert nh_found(mut s, "budi") == ""
+}
+
+test "search: Cmd+K, a word, an arrow and Enter open a session in a shut folder" {
+    let s = nh_state()
+    s.sidebar.shut = ["/Users/budi/Code/gudang"]
+    let app = NhApp { s, env: nh_env() }
+    let sh = ui.FakeShell {}
+    let w = nh_open(app, mut sh)
+    nh_cmd(mut w, mut app, mut sh, 107u32)
+    assert app.s.sidebar.searching
+    assert w.focused() == search_field_id()
+    update(mut app.s, .Search { act: .Query { text: "gudang" } }, mut ui.Cmds.new<Msg>())
+    w.invalidate()
+    nh_step(mut w, app, mut sh)
+    nh_key(mut w, mut app, mut sh, .Down)
+    nh_key(mut w, mut app, mut sh, .Enter)
+    assert app.s.open == "c" && !app.s.sidebar.searching
+    assert app.s.sidebar.shut.is_empty()
+    assert app.s.sidebar.show == "c"
+}
+
+test "search: a session picked far down the list comes into sight" {
+    let s = up_start()
+    s.sessions = std.Vec.new<SessionRow>()
+    for i in 0u64..80u64 { s.sessions.push(nh_row("m${i}", "/w/toko", "Sesi ${i}")) }
+    apply(mut s, .OpenSession { id: "m60" })
+    assert sidebar_settle(mut s, 560.0)
+    let app = NhApp { s, env: nh_env() }
+    let sh = ui.FakeShell {}
+    let w = nh_open(app, mut sh, 800.0, 560.0)
+    let folders = ui.key("app").child("window").child("sidebar").child("folders")
+    let list = nh_rect(w, folders)
+    let row = nh_rect(w, folders.child("rows").child("session:m60").child("session"))
+    assert row.y >= list.y && row.y + row.h <= list.y + list.h
+    // Once: scrolling away stays away.
+    assert !sidebar_settle(mut app.s, 560.0)
+}
+
+test "search: the dialog keeps the keyboard" {
+    let app = NhApp { s: nh_state(), env: nh_env() }
+    let sh = ui.FakeShell {}
+    let w = nh_open(app, mut sh)
+    nh_cmd(mut w, mut app, mut sh, 107u32)
+    // The window's shortcuts are dead under it.
+    nh_cmd(mut w, mut app, mut sh, 98u32)
+    nh_cmd(mut w, mut app, mut sh, 110u32)
+    nh_cmd(mut w, mut app, mut sh, 44u32)
+    assert app.s.sidebar.searching && !app.s.sidebar.hidden && !app.s.setup.shown
+    // Tab goes round the field, the results' box and the three results.
+    let panel = nh_search()
+    let inside = [search_field_id(), panel.child("hits"), panel.child("hits").index(0u64).child("hit"),
+        panel.child("hits").index(1u64).child("hit"), panel.child("hits").index(2u64).child("hit")]
+    for k in 1u64..11u64 {
+        nh_key(mut w, mut app, mut sh, .Tab)
+        assert w.focused() == inside[k % 5u64]
+    }
+    for _ in 0u64..11u64 {
+        nh_key(mut w, mut app, mut sh, .Tab, false, true)
+        assert inside.any { id => id == w.focused() }
+    }
+    // Cmd+K shuts it again, Esc too.
+    nh_cmd(mut w, mut app, mut sh, 107u32)
+    assert !app.s.sidebar.searching
+    nh_cmd(mut w, mut app, mut sh, 107u32)
+    nh_key(mut w, mut app, mut sh, .Escape)
+    assert !app.s.sidebar.searching
+}
+
+// ---------- the frame around them ----------
+
+test "shell: a list that cannot be read is said where the user is" {
+    let s = up_live()
+    up_reply(mut s, .GetSessions { offset: 0u64 }, .Failed { status: 500u16, error: "database is locked", code: "" })
+    let .Some(i) = s.open_index() else { assert false; return }
+    assert s.chats[i].error == "database is locked"
+    apply(mut s, .NewSession)
+    up_reply(mut s, .GetSessions { offset: 0u64 }, .Failed { status: 0u16, error: "", code: "" })
+    assert s.error == "Mesin Karsa tidak menjawab."
+}
+
+test "shell: the header has the row's title when the conversation has none, and keeps the folder's name" {
+    let s = up_live()
+    s.sessions[0u64].title = "Judul dari daftar"
+    let .Some(i) = s.open_index() else { assert false; return }
+    s.chats[i].title = ""
+    s.chats[i].cwd = "/Users/budi/Documents/Klien/2026/proyek-yang-sangat-panjang-namanya/sumber/toko-online-utama"
+    let app = NhApp { s, env: nh_env() }
+    let sh = ui.FakeShell {}
+    let w = nh_open(app, mut sh, 800.0, 560.0)
+    let header = ui.key("app").child("window").child("main").child("header")
+    assert w.a11y.speak(header.child("title")) == "Judul dari daftar, text"
+    let path = w.a11y.speak(header.child("path"))
+    assert path.contains("toko-online-utama, text") && !path.contains("Users")
+}
+
+test "sidebar: a year short of a few days is not twelve months" {
+    let env = ViewEnv { now_s: 1798632000, zone_s: 0, home: "" }
+    // 362 and 359 days before 2026-12-30.
+    assert age_text("2026-01-02T12:00:00.000Z", env) == "1 tahun"
+    assert age_text("2026-01-05T12:00:00.000Z", env) == "11 bulan"
+}

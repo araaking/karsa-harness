@@ -1,0 +1,536 @@
+// The setup screen, also "Pengaturan": pick a provider, give its key or address, pick a model.
+// What it keeps is `State.setup`; its model list is view_picker.blood's popover.
+namespace karsa_desktop
+
+/// What the key row shows.
+@derive(Copy, Eq)
+pub enum SetupKeyRow { Nothing, Entry, Saved }
+
+priv const SETUP_W: f32 = 480.0
+priv const SETUP_INSET: f32 = 4.0
+/// From a field row's text to where its value starts.
+priv const SETUP_LABEL_W: f32 = 84.0
+/// The title, the line under it and the space below.
+priv const SETUP_HEAD_H: f32 = 60.0
+/// The space and the button under the list.
+priv const SETUP_FOOT_H: f32 = 44.0
+priv const SETUP_ERROR_H: f32 = 28.0
+/// A key shorter than this is not shown in part.
+priv const SETUP_TAIL_MIN: u64 = 12
+
+// ---------- words ----------
+
+pub fn setup_name(id: str) -> str {
+    if id == "anthropic" { return "Anthropic" }
+    if id == "openrouter" { return "OpenRouter" }
+    if id == "openai" { return "OpenAI" }
+    if id == "deepseek" { return "DeepSeek" }
+    if id == "vercel" { return "Vercel AI Gateway" }
+    if id == "ollama" { return "Ollama" }
+    if id == "lmstudio" { return "LM Studio" }
+    if id == "custom" { return "Lainnya" }
+    id.clone()
+}
+
+pub fn setup_note(id: str) -> str {
+    if id == "anthropic" { return "Claude" }
+    if id == "openrouter" || id == "vercel" { return "Banyak model, satu kunci" }
+    if id == "openai" { return "GPT" }
+    if id == "deepseek" { return "DeepSeek" }
+    if id == "ollama" || id == "lmstudio" { return "Di Mac ini, tanpa kunci" }
+    if id == "custom" { return "Isi alamat server" }
+    ""
+}
+
+// The engine's refusal of a key the shell has already set: "VAR is set in the environment …".
+priv fn setup_env_text(error: str) -> str {
+    let words = error.split(" ")
+    let name = if words.is_empty() { "Variabel kunci" } else { words[0u64].clone() }
+    let next = if error.contains("send no key") {
+        "Kosongkan isian kunci untuk memakainya, atau hapus variabel itu."
+    } else {
+        "Hapus variabel itu untuk memakai kunci lain di sini."
+    }
+    "${name} sudah diatur di lingkungan tempat Karsa dijalankan dan mengalahkan kunci yang disimpan. ${next}"
+}
+
+/// What to tell about the engine's refusal; "" when there is none.
+pub fn setup_error_text(preset: str, code: str, error: str) -> str {
+    if code.is_empty() { return "" }
+    let name = if preset == "custom" { "Server ini" } else { setup_name(preset) }
+    if code == "auth" { return "${name} menolak kunci ini. Salin ulang, lalu tempel lagi." }
+    if code == "network" || code == "timeout" {
+        if preset == "ollama" { return "Ollama tidak jalan. Buka aplikasinya, lalu coba lagi." }
+        return "${name} tidak bisa dihubungi. Periksa internet, lalu coba lagi."
+    }
+    if code == "env_key" { return setup_env_text(error) }
+    if code == "save_failed" {
+        return "Pengaturan tidak bisa disimpan di Mac ini, jadi tidak ada yang berubah. Periksa ruang disk dan izin folder ~/.karsa, lalu coba lagi."
+    }
+    if code == "invalid_config" {
+        return "Berkas ~/.karsa/config.toml tidak bisa dibaca, jadi tidak ditimpa. Perbaiki atau pindahkan berkas itu, lalu coba lagi."
+    }
+    if code == "key_required" { return "${name} butuh kunci API." }
+    if code == "bad_key" { return "Kunci ini berisi spasi atau karakter lain yang tidak ada di kunci API. Salin ulang, lalu tempel lagi." }
+    if code == "bad_base_url" { return "Alamat server harus diawali http:// atau https://, tanpa nama pengguna atau sandi." }
+    if code == "bad_model" { return "Pilih model dulu." }
+    if code == "unsupported" {
+        let ask = if preset == "custom" { " Tulis nama modelnya." } else { "" }
+        return "Server ini tidak punya daftar model di alamat itu.${ask}"
+    }
+    if code == "empty" {
+        if preset == "ollama" { return "Ollama belum punya model. Unduh satu model di Ollama, lalu coba lagi." }
+        if preset == "lmstudio" { return "LM Studio belum punya model. Muat satu model di LM Studio, lalu coba lagi." }
+        if preset == "custom" { return "Server ini tidak memberi daftar model. Tulis nama modelnya." }
+        return "${name} tidak memberi satu model pun. Coba lagi sebentar lagi."
+    }
+    if code == "rate_limit" { return "${name} sedang membatasi permintaan. Tunggu sebentar, lalu coba lagi." }
+    if code == "http" { return "${name} menjawab dengan galat. Coba lagi sebentar lagi." }
+    if code == "invalid_response" { return "Jawaban ${name} tidak bisa dibaca. Periksa alamatnya, lalu coba lagi." }
+    error.clone()
+}
+
+/// The places of the providers in the design's order; one the app does not know comes before
+/// "Lainnya".
+pub fn setup_order(rows: std.Vec<ProviderRow>) -> std.Vec<u64> {
+    let known: std.Vec<str> = ["anthropic", "openrouter", "openai", "deepseek", "vercel", "ollama", "lmstudio"]
+    let out = std.Vec.new<u64>()
+    for id in known {
+        for i in 0u64..rows.len() {
+            if rows[i].id == id { out.push(i) }
+        }
+    }
+    for i in 0u64..rows.len() {
+        if rows[i].id != "custom" && !known.contains(rows[i].id) { out.push(i) }
+    }
+    for i in 0u64..rows.len() {
+        if rows[i].id == "custom" { out.push(i) }
+    }
+    out
+}
+
+// "Lainnya" may be a server that wants a key, or one that does not.
+priv fn setup_takes_key(id: str, needs_key: bool) -> bool {
+    needs_key || id == "custom"
+}
+
+/// A typed key is shown as dots once it has been sent; a stored one from the start.
+pub fn setup_key_mode(setup: Setup, takes_key: bool, has_key: bool) -> SetupKeyRow {
+    if !takes_key { return .Nothing }
+    if !setup.key.is_empty() {
+        let sent = setup.listing || !setup.models.is_empty() || !setup.code.is_empty()
+        return if sent { .Saved } else { .Entry }
+    }
+    if has_key && !setup.replacing_key { .Saved } else { .Entry }
+}
+
+/// Dots, then the last four characters of `key`.
+pub fn setup_masked(key: str) -> str {
+    if key.len() < SETUP_TAIL_MIN { return "••••••••••••••••" }
+    let from = key.floor_char_boundary(key.len() - 4u64)
+    "••••••••••••••••${key[from..key.len()]}"
+}
+
+/// What the model row says.
+pub fn setup_model_text(setup: Setup, needs_key: bool, has_key: bool) -> str {
+    if !setup.model.is_empty() { return setup.model.clone() }
+    if setup.listing { return "Memuat daftar model…" }
+    if setup.models.is_empty() {
+        if needs_key && (!has_key || !setup.code.is_empty()) { return "Pilih setelah kunci diterima" }
+        if !setup.code.is_empty() { return "Pilih setelah terhubung" }
+    }
+    "Pilih model"
+}
+
+/// "Mulai" works only with a model chosen.
+pub fn setup_can_save(setup: Setup) -> bool {
+    !setup.provider.is_empty() && !setup.model.trim().is_empty() && !setup.saving
+}
+
+/// The list failed in a way that may pass, and there is nothing to choose from meanwhile.
+pub fn setup_can_retry(setup: Setup) -> bool {
+    let code = setup.code
+    setup.models.is_empty() && !setup.listing && (code == "network" || code == "timeout" || code == "rate_limit"
+        || code == "http" || code == "invalid_response" || code == "empty" || code == "failed")
+}
+
+// ---------- changes ----------
+
+/// A provider was just chosen: its configured model, and its list when that needs nothing typed.
+pub fn setup_prepare(mut s: State) {
+    for i in 0u64..s.setup.providers.len() {
+        if s.setup.providers[i].id != s.setup.provider { continue }
+        if s.setup.providers[i].current { s.setup.model = s.server.model.clone() }
+        let list = if s.setup.providers[i].id == "custom" {
+            !s.setup.base_url.is_empty()
+        } else {
+            !s.setup.providers[i].needs_key || s.setup.providers[i].has_key
+        }
+        if list { apply(mut s, .SetupList) }
+        return
+    }
+}
+
+/// "Ganti": the key is typed again.
+pub fn setup_replace_key(mut setup: Setup) {
+    setup.key = ""
+    setup.models.clear()
+    setup.model = ""
+    setup.listing = false
+    setup.code = ""
+    setup.error = ""
+    setup.replacing_key = true
+}
+
+// ---------- the screen ----------
+
+/// The height of the column, to centre it in the window.
+priv fn setup_height(s: State) -> f32 {
+    let n = s.setup.providers.len()
+    if n == 0u64 { return SETUP_HEAD_H + 2.0 * tokens.LIST_ROW_H + SETUP_FOOT_H }
+    let field = tokens.LIST_ROW_H + SETUP_INSET
+    let card = tokens.LIST_ROW_H + field + SETUP_INSET
+    let total = SETUP_HEAD_H + card + SETUP_FOOT_H
+    for row in s.setup.providers {
+        if row.id != s.setup.provider {
+            total += tokens.LIST_ROW_H
+            continue
+        }
+        if row.id == "custom" { total += field }
+        if setup_takes_key(row.id, row.needs_key) { total += field }
+    }
+    if !s.setup.code.is_empty() { total += SETUP_ERROR_H + SETUP_INSET }
+    if setup_can_retry(s.setup) { total += tokens.ROW_H + SETUP_INSET }
+    // About how tall the word on a broken config is: some sixty characters to a line.
+    if !s.server.problem.is_empty() {
+        for line in s.server.problem.split("\n") { total += (line.len() / 60u64 + 1u64).to_f32() * 20.0 }
+        total += 2.0 * 20.0 + 24.0
+    }
+    total
+}
+
+/// The whole window, without sidebar or header.
+fn screen_setup(s: State, _env: ViewEnv, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let back = v.style(ui.Style { bg: .Some(p.strip) })
+    let sheet = v.style(ui.Style {
+        bg: .Some(p.panel)
+        radius: tokens.RADIUS_LARGE
+        border_w: 1.0
+        border: .Some(tokens.over(p.strip, p.line))
+    })
+    v.col("setup", ui.Box { h: .Fill, style: back }) { mut v =>
+        // The strip with the traffic lights.
+        v.spacer("bar", .Fill, .Fixed { pt: tokens.HEADER_H })
+        v.col("sheet", ui.Box { h: .Fill, style: sheet }) { mut v =>
+            let read = !s.setup.notices.is_empty()
+            let tall = if read { setup_notices_height(s) } else { setup_height(s) }
+            let top = std.f32.max((v.vp().h - tokens.HEADER_H - tall) / 2.0, 16.0)
+            // A small window scrolls.
+            v.scroll("scroll", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("top", .Fill, .Fixed { pt: top })
+                v.row("middle", ui.Box { justify: .Center }) { mut v =>
+                    v.col("column", ui.Box { w: .Fixed { pt: SETUP_W } }) { mut v =>
+                        if read { setup_notices(s, mut v) } else { setup_column(s, mut v) }
+                    }
+                }
+                v.spacer("under", .Fill, .Fixed { pt: 16.0 })
+            }
+        }
+    }
+    // Without a config there is nothing to go back to. An open list takes Esc first.
+    if s.server.configured && s.pick.open == .None && !s.quit_asked { v.key(.Escape, ui.Mods {}, .CloseSetup) }
+}
+
+// About how tall the notes are, to centre them: some sixty characters to a line.
+priv fn setup_notices_height(s: State) -> f32 {
+    let total = SETUP_HEAD_H + SETUP_FOOT_H
+    for note in s.setup.notices { total += (note.len() / 60u64 + 1u64).to_f32() * 20.0 + 24.0 }
+    total
+}
+
+// What the engine says about a save, in its own words, until it is read. No key dismisses it by
+// itself: only the button does.
+priv fn setup_notices(s: State, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let title = v.style(ui.Style { font: tokens.font(tokens.TEXT_LARGE, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let body = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.text2) })
+    let said = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.text) })
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    let card = v.style(ui.Style { bg: .Some(p.raised), radius: tokens.RADIUS_LARGE, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col("head", ui.Box { h: .Fixed { pt: SETUP_HEAD_H }, gap: 4.0, style: inset }) { mut v =>
+        v.text("title", "Pengaturan disimpan", title)
+        v.text("sub", "Perlu kamu tahu:", body)
+    }
+    v.col("notices", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0u64..s.setup.notices.len() {
+            v.col_ix(i, ui.Box { style: card }) { mut v => v.text_box("text", s.setup.notices[i], .Fill, .Hug, said) }
+        }
+    }
+    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
+    let end = ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 }
+    v.row("foot", ui.Box { h: .Fixed { pt: tokens.ROW_H }, align: .Center, justify: .End, pad: end }) { mut v =>
+        button(mut v, "read", "Mengerti", .Primary, .DismissNotices)
+    }
+}
+
+priv fn setup_column(s: State, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let title = v.style(ui.Style { font: tokens.font(tokens.TEXT_LARGE, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let body = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.text2) })
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.col("head", ui.Box { h: .Fixed { pt: SETUP_HEAD_H }, gap: 4.0, style: inset }) { mut v =>
+        v.text("title", "Pilih penyedia model", title)
+        v.text("sub", "Karsa butuh satu penyedia untuk mulai. Kunci API disimpan di Mac ini.", body)
+    }
+    setup_problem(s, mut v)
+    if s.setup.providers.is_empty() {
+        setup_waiting(s, mut v)
+    } else {
+        for i in setup_order(s.setup.providers) {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                if s.setup.providers[i].id == s.setup.provider {
+                    setup_card(s, i, mut v)
+                } else {
+                    let id = s.setup.providers[i].id.clone()
+                    list_row(mut v, "row", ListRow { label: setup_name(id), info: setup_note(id) }, .SetupProvider { id: id.clone() })
+                }
+            }
+        }
+    }
+    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
+    let end = ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 }
+    v.row("foot", ui.Box { h: .Fixed { pt: tokens.ROW_H }, align: .Center, justify: .End, gap: 8.0, pad: end }) { mut v =>
+        if s.server.configured { button(mut v, "cancel", "Batal", .Plain, .CloseSetup) }
+        if setup_can_save(s.setup) {
+            button(mut v, "start", "Mulai", .Primary, .SetupSave)
+        } else {
+            setup_waiting_button(if s.setup.saving { "Menyimpan…" } else { "Mulai" }, mut v)
+        }
+    }
+}
+
+// A config that is there and cannot be used: which file, and what the engine found wrong with it.
+priv fn setup_problem(s: State, mut v: ui.View<Msg>) {
+    if s.server.problem.is_empty() { return }
+    let p = tokens.palette()
+    let said = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.bad) })
+    let engine = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, tokens.FACE_CODE), color: .Some(p.text2) })
+    let inset = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 16.0 } })
+    v.col("problem", ui.Box { gap: 4.0, style: inset }) { mut v =>
+        v.text_box("said", "Berkas ~/.karsa/config.toml tidak bisa dipakai. Penjelasan mesin Karsa:", .Fill, .Hug, said)
+        v.text_box("engine", s.server.problem, .Fill, .Hug, engine)
+    }
+}
+
+// The list of providers is not there: on its way, or refused.
+priv fn setup_waiting(s: State, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let failed = !s.setup.code.is_empty()
+    let style = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(if failed { p.bad } else { p.text2 }) })
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0) })
+    v.col("waiting", ui.Box { gap: 8.0, style: inset }) { mut v =>
+        let text = if failed { setup_error_text(s.setup.provider, s.setup.code, s.setup.error) } else { "Memuat daftar penyedia…" }
+        v.text_box("text", text, .Fill, .Hug, style)
+        if failed { button(mut v, "again", "Coba lagi", .Secondary, .OpenSetup) }
+    }
+}
+
+// "Mulai" before it can be pressed.
+priv fn setup_waiting_button(label: str, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let fill = v.style(ui.Style {
+        bg: .Some(tokens.over(p.panel, ui.Color.from_rgb(0xEDEDEDu32, 0.4)))
+        radius: tokens.RADIUS
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let ink = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_MEDIUM), color: .Some(p.solid_ink) })
+    v.row("start", ui.Box { w: .Hug, h: .Fixed { pt: tokens.ROW_H }, align: .Center, style: fill }) { mut v => v.text("label", label, ink) }
+    v.describe_label(label)
+    v.describe(ui.DISABLED, "")
+}
+
+// The chosen provider: its name, and what it needs.
+priv fn setup_card(s: State, at: u64, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let id = s.setup.providers[at].id.clone()
+    let needs_key = s.setup.providers[at].needs_key
+    let has_key = s.setup.providers[at].has_key
+    let fill = v.style(ui.Style {
+        bg: .Some(p.raised)
+        radius: tokens.RADIUS_LARGE
+        pad: ui.Insets { left: SETUP_INSET, top: 0.0, right: SETUP_INSET, bottom: SETUP_INSET }
+    })
+    v.col("card", ui.Box { gap: SETUP_INSET, style: fill }) { mut v =>
+        let name = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_MEDIUM), color: .Some(p.text) })
+        let note = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(p.text2) })
+        let pad = ui.Insets.xy(8.0, 0.0)
+        v.row("name", ui.Box { h: .Fixed { pt: tokens.LIST_ROW_H }, align: .Center, pad }) { mut v =>
+            v.row("label", ui.Box {}) { mut v => v.text("text", setup_name(id), name) }
+            v.text("note", setup_note(id), note)
+        }
+        v.describe_label("${setup_name(id)}, ${setup_note(id)}")
+        v.describe(ui.SELECTED, "")
+        if id == "custom" { setup_address(s, mut v) }
+        let shows = setup_key_mode(s.setup, setup_takes_key(id, needs_key), has_key)
+        if shows == .Entry { setup_key_entry(s, id == "custom", mut v) }
+        if shows == .Saved { setup_key_saved(s, mut v) }
+        let error = setup_error_text(id, s.setup.code, s.setup.error)
+        if !error.is_empty() {
+            let bad = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.bad) })
+            let room = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) })
+            v.col("error", ui.Box { style: room }) { mut v => v.text_box("text", error, .Fill, .Hug, bad) }
+        }
+        if setup_can_retry(s.setup) {
+            v.row("retry", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                button(mut v, "again", "Coba lagi", .Secondary, .SetupList)
+            }
+        }
+        if s.setup.typed { setup_model_name(s, mut v) } else { setup_model_row(s, needs_key, has_key, mut v) }
+    }
+}
+
+priv fn setup_row_box(hover: bool, mut v: ui.View<Msg>) -> ui.Box {
+    let p = tokens.palette()
+    let fill = v.style(ui.Style {
+        bg: .Some(p.hover)
+        hover_bg: .Some(if hover { tokens.over(p.hover, p.line) } else { p.hover })
+        radius: tokens.RADIUS
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    ui.Box { h: .Fixed { pt: tokens.LIST_ROW_H }, align: .Center, style: fill }
+}
+
+priv fn setup_label(text: str, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let style = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.text2) })
+    v.row("label", ui.Box { w: .Fixed { pt: SETUP_LABEL_W } }) { mut v => v.text("text", text, style) }
+}
+
+// A field with no box of its own: the row is the box.
+priv fn setup_field_style(font: ui.Font, ink: ui.Color, mut v: ui.View<Msg>) -> ui.StyleId {
+    let p = tokens.palette()
+    v.style(ui.Style {
+        font
+        color: .Some(ink)
+        caret_ink: .Some(p.text)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.clear())
+        pad: ui.Insets.zero()
+    })
+}
+
+priv fn setup_address(s: State, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let box = setup_row_box(false, mut v)
+    v.row("address", box) { mut v =>
+        setup_label("Alamat", mut v)
+        let ink = if s.setup.base_url.is_empty() { p.text3 } else { p.text }
+        let style = setup_field_style(tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), ink, mut v)
+        v.field("field", "Alamat server, mis. https://contoh.com/v1", s.setup.base_url, ui.FieldSpec { h: .Fixed { pt: tokens.ROW_H }, style }, { move url =>
+            .SetupBaseUrl { url: url.clone() }
+        })
+        v.on_key(.Enter, ui.Mods {}, .SetupList)
+    }
+}
+
+// What a screen reader gets instead of the key. Blood also takes this for the field's text when it
+// places the caret, so it has to be longer than what is in the field, or an edit lands in the middle
+// of the key. The spaces after the word are not read out; 32 of them are room for what is typed
+// before the next frame.
+priv fn setup_hidden_value(len: u64) -> str {
+    let out = "tersembunyi"
+    while out.len() < len + 32u64 { out = "${out} " }
+    out
+}
+
+// Blood has no password field, so the text of this one is drawn in no colour and dots over it. The
+// font is the monospaced one, so that the caret stands where the dots are.
+priv fn setup_key_entry(s: State, custom: bool, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let box = setup_row_box(false, mut v)
+    v.row("key", box) { mut v =>
+        setup_label("Kunci API", mut v)
+        let font = tokens.font(tokens.TEXT_BODY, tokens.FACE_CODE)
+        let empty = s.setup.key.is_empty()
+        let style = setup_field_style(font, if empty { p.text3 } else { ui.Color.clear() }, mut v)
+        v.stack("value", ui.Box { h: .Fixed { pt: tokens.ROW_H } }) { mut v =>
+            let hint = if custom { "Kosongkan jika tidak perlu" } else { "Tempel kunci API" }
+            v.field("field", hint, s.setup.key, ui.FieldSpec { h: .Fixed { pt: tokens.ROW_H }, style }, { move key =>
+                .SetupKey { key: key.clone() }
+            })
+            v.on_key(.Enter, ui.Mods {}, .SetupList)
+            // Nor is it copied out.
+            v.on_key(.Char { ch: 99u32 }, ui.Mods { cmd: true }, .Wake)
+            v.on_key(.Char { ch: 120u32 }, ui.Mods { cmd: true }, .Wake)
+            if empty { return }
+            // A screen reader is not told the key either.
+            v.describe(0u8, setup_hidden_value(s.setup.key.len()))
+            // As many dots as characters, up to the width of the field.
+            let advance = v.measure_text("•", font)
+            let room = SETUP_W - 2.0 * SETUP_INSET - 16.0 - SETUP_LABEL_W
+            let dots = ""
+            let width: f32 = 0.0
+            for i in 0u64..s.setup.key.len() {
+                if (s.setup.key.byte(i) & 0xC0u8) == 0x80u8 { continue }
+                if width + advance > room { break }
+                dots = "${dots}•"
+                width += advance
+            }
+            let ink = v.style(ui.Style { font, color: .Some(p.text) })
+            v.row("mask", ui.Box { h: .Fixed { pt: tokens.ROW_H }, align: .Center }) { mut v =>
+                v.text("dots", dots, ink)
+                v.decorative()
+            }
+        }
+    }
+}
+
+priv fn setup_key_saved(s: State, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let box = setup_row_box(false, mut v)
+    v.row("key", box) { mut v =>
+        setup_label("Kunci API", mut v)
+        // Where the field will be once "Ganti" is pressed.
+        let field = v.scope_id().child("value").child("field")
+        let ink = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.text) })
+        v.row("shown", ui.Box {}) { mut v => v.text("text", setup_masked(s.setup.key), ink) }
+        v.describe_label(if s.setup.key.is_empty() { "Kunci API tersimpan" } else { "Kunci API terisi" })
+        button(mut v, "change", "Ganti", .Plain, .SetupReplaceKey { focus: field })
+    }
+}
+
+// The server lists none: the name is written.
+priv fn setup_model_name(s: State, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let box = setup_row_box(false, mut v)
+    v.row("model", box) { mut v =>
+        setup_label("Model", mut v)
+        let ink = if s.setup.model.is_empty() { p.text3 } else { p.text }
+        let style = setup_field_style(tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), ink, mut v)
+        v.field("field", "Tulis nama model", s.setup.model, ui.FieldSpec { h: .Fixed { pt: tokens.ROW_H }, style }, { move model =>
+            .SetupModel { model: model.clone() }
+        })
+        v.on_key(.Enter, ui.Mods {}, .SetupSave)
+    }
+}
+
+priv fn setup_model_row(s: State, needs_key: bool, has_key: bool, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let box = setup_row_box(true, mut v)
+    let said = setup_model_text(s.setup, needs_key, has_key)
+    v.row("model", box) { mut v =>
+        setup_label("Model", mut v)
+        let font = tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR)
+        let ink = v.style(ui.Style { font, color: .Some(if s.setup.model.is_empty() { p.text2 } else { p.text }) })
+        // What is left of the row after its padding, the label and the chevron.
+        let room = SETUP_W - 2.0 * SETUP_INSET - 16.0 - SETUP_LABEL_W - tokens.ICON
+        let shown = fit_text(mut v, said, font, room - 8.0)
+        v.row("value", ui.Box {}) { mut v => v.text("text", shown, ink) }
+        icon(mut v, "chevron", .ChevronDown, p.text3)
+    }
+    v.on_click(.Pick { act: .Open { kind: .Setup, focus: pick_search_id() } })
+    v.describe_label("Model: ${said}")
+    pick_watch(.Setup, s.pick.setup_at, .Setup, mut v)
+}
+

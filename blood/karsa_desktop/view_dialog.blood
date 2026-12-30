@@ -1,0 +1,274 @@
+// Quitting while tasks run (design 8), and the engine gone (designs 10 and 11).
+namespace karsa_desktop
+
+/// The black over the window behind a dialog: Blood blends in linear light, so this much gives what
+/// the design's 65% shows.
+pub const DIALOG_SCRIM: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.85 }
+
+/// A layer over its container: a click beside the panel that `body` draws sends `close`, and
+/// nothing under the layer is clicked. `first` and `last` are the panel's ends in Tab's order.
+fn dialog_layer(mut v: ui.View<Msg>, key: str, scrim: ui.Color, move close: Msg, first: ui.Id, last: ui.Id, body: |mut ui.View<Msg>| -> ()) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim) })
+    v.stack(key, ui.Box { style: layer, h: .Fill }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, h: .Fill })
+        v.on_click(move close)
+        v.decorative()
+        // What can be clicked is a stop for Tab too, and this one cannot be seen: the focus goes
+        // on into the panel, from the side it came.
+        v.on_input_masked(ui.InputMask.of(.Focus), { move event =>
+            match event.kind {
+                .Focus => .Send(.FocusOn { id: if event.mods.shift { last } else { first } })
+                _ => .Pass
+            }
+        })
+        body(mut v)
+    }
+}
+
+// ---------- quit ----------
+
+pub struct QuitQuestion {
+    pub title: str
+    pub body: str
+    /// The button that quits.
+    pub confirm: str
+}
+
+// The last part of a path: what a folder is called.
+priv fn dialog_folder(cwd: str) -> str {
+    let end = cwd.len()
+    while end > 1u64 && cwd.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let start = end
+    while start > 0u64 && cwd.byte(start - 1u64) != 47u8 { start -= 1u64 }
+    if start == end { return cwd.clone() }
+    cwd[start..end].clone()
+}
+
+/// What the quit dialog asks, by how many tasks run or wait now.
+pub fn quit_question(s: State) -> QuitQuestion {
+    let folders = quit_tasks(s)
+    let n = folders.len()
+    // They ended while the dialog was up, or the engine did.
+    if n == 0u64 {
+        let ended = if s.link == .Down { "Mesin Karsa sudah berhenti." } else { "Tugas sudah selesai." }
+        return QuitQuestion { title: "Keluar dari Karsa?", body: "${ended} Percakapannya tetap tersimpan.", confirm: "Keluar" }
+    }
+    let tasks = if n == 1u64 {
+        let folder = dialog_folder(folders[0u64])
+        if folder.is_empty() { "satu tugas" } else { "satu tugas di ${folder}" }
+    } else {
+        "${n} tugas"
+    }
+    QuitQuestion {
+        title: "Hentikan tugas dan keluar?",
+        body: "Karsa masih mengerjakan ${tasks}. Percakapannya tetap tersimpan.",
+        confirm: "Hentikan dan keluar",
+    }
+}
+
+/// "Batal", which has the focus when the dialog opens, so that Enter does not stop anything.
+pub fn quit_cancel_id() -> ui.Id {
+    ui.key("app").child("quit").child("frame").child("panel").child("actions").child("cancel")
+}
+
+fn overlay_dialog(s: State, _env: ViewEnv, mut v: ui.View<Msg>) {
+    if !s.quit_asked { return }
+    let p = tokens.palette()
+    let q = quit_question(s)
+    let panel = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.raised)
+        border_w: 1.0
+        border: .Some(tokens.over(p.raised, p.line))
+        radius: tokens.RADIUS_LARGE
+        pad: ui.Insets.all(20.0)
+    })
+    let title = v.style(ui.Style { font: tokens.font(tokens.TEXT_LARGE, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let body = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.text2) })
+    let actions = v.scope_id().child("quit").child("frame").child("panel").child("actions")
+    dialog_layer(mut v, "quit", DIALOG_SCRIM, .CancelQuit, actions.child("cancel"), actions.child("confirm")) { mut v =>
+        v.col("frame", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .CancelQuit)
+            v.col("panel", ui.Box { w: .Fixed { pt: 360.0 }, style: panel }) { mut v =>
+                v.describe_dialog()
+                v.text("title", q.title, title)
+                v.spacer("under_title", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
+                v.text("body", q.body, body)
+                v.spacer("under_body", .Fixed { pt: 1.0 }, .Fixed { pt: 20.0 })
+                v.row("actions", ui.Box { h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+                    button(mut v, "cancel", "Batal", .Plain, .CancelQuit)
+                    button(mut v, "confirm", q.confirm, .Danger, .ConfirmQuit)
+                }
+            }
+        }
+    }
+}
+
+// ---------- the engine is gone ----------
+
+// This many deaths within this many seconds: the card shows the log.
+priv const DEATH_LIMIT: u64 = 3
+priv const DEATH_WINDOW_S: i64 = 60
+
+/// Remembers that the engine just died, and forgets the deaths of more than a minute ago.
+pub fn note_death(mut s: State) {
+    let now = s.now_s
+    s.deaths.retain { t => now - t < DEATH_WINDOW_S }
+    s.deaths.push(now)
+    s.log_up = 0.0
+}
+
+/// Whether the card shows the engine's last log lines: it keeps dying, or it never came up (then
+/// they, or the sentence in their place, say why).
+pub fn stopped_shows_log(s: State) -> bool {
+    s.deaths.len() >= DEATH_LIMIT || !s.server.known
+}
+
+pub fn stopped_headline(s: State) -> str {
+    if s.deaths.len() >= DEATH_LIMIT {
+        return "Mesin Karsa berhenti ${s.deaths.len()} kali dalam satu menit. Percakapan sampai sini sudah tersimpan."
+    }
+    if !s.server.known { return "Mesin Karsa tidak bisa dinyalakan." }
+    "Mesin Karsa berhenti. Percakapan sampai sini sudah tersimpan."
+}
+
+priv const LOG_LINE_H: f32 = 20.0
+priv const LOG_MOST: u64 = 8
+// The card's padding, the space between its parts and the height of a line of what it says.
+priv const CARD_PAD: f32 = 16.0
+priv const CARD_GAP: f32 = 12.0
+priv const CARD_LINE_H: f32 = 20.0
+// Under the card, and between it and the end of the conversation (designs 10 and 11).
+priv const BAND_UNDER: f32 = 16.0
+priv const BAND_OVER: f32 = 13.0
+
+priv fn stopped_log_lines(s: State) -> std.Vec<str> {
+    let text = s.link_error.trim()
+    if text.is_empty() { return ["Mesin tidak menulis log apa pun."] }
+    let lines = std.Vec.new<str>()
+    for line in text.lines() { lines.push(line.clone()) }
+    lines
+}
+
+fn screen_stopped(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let content_w = vp.w - (if s.sidebar.hidden { 0.0 } else { tokens.SIDEBAR_W })
+    let col_w = home_column_w(content_w)
+    let content_h = vp.h - tokens.HEADER_H
+    if s.open_index() is .None {
+        v.col("alone", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            stopped_card(s, col_w, content_h, mut v)
+        }
+        return
+    }
+    // The conversation ends above the card: it keeps `stopped_room` free for it.
+    let p = tokens.palette()
+    let band = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.panel) })
+    v.stack("stopped", ui.Box { h: .Fill }) { mut v =>
+        v.col("talk", ui.Box { h: .Fill }) { mut v => screen_conversation(s, env, mut v) }
+        v.col("under", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            let pad = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: BAND_UNDER }
+            v.col("band", ui.Box { align: .Center, style: band, pad }) { mut v =>
+                stopped_card(s, col_w, content_h, mut v)
+            }
+        }
+    }
+}
+
+// What the card says, in the lines it takes in a card `width` wide.
+priv fn stopped_said(s: State, width: f32, mut v: ui.View<Msg>) -> std.Vec<str> {
+    let room = width - CARD_PAD * 2.0
+    conv_wrap(stopped_headline(s), room, tokens.TEXT_BODY, ui.FACE_REGULAR, { text, size, face =>
+        v.measure_text(text, tokens.font(size, face))
+    })
+}
+
+// How many of `count` log lines show at once: what a short window has room for.
+priv fn stopped_log_seen(count: u64, content_h: f32) -> u64 {
+    let fit = (std.f32.max(content_h - 260.0, 0.0) / LOG_LINE_H).to_i64().to_u64()
+    std.num.min(count, std.num.max(std.num.min(fit, LOG_MOST), 3u64))
+}
+
+// The log box: its heading, `seen` lines and its padding.
+priv fn stopped_log_h(seen: u64) -> f32 { (seen + 1u64).to_f32() * LOG_LINE_H + 24.0 }
+
+/// What the conversation leaves free under it for the card, while the engine is gone.
+fn stopped_room(s: State, mut v: ui.View<Msg>) -> f32 {
+    let content_w = v.width() - (if s.sidebar.hidden { 0.0 } else { tokens.SIDEBAR_W })
+    let content_h = v.height() - tokens.HEADER_H
+    let said = stopped_said(s, home_column_w(content_w), mut v)
+    let card = CARD_PAD * 2.0 + said.len().to_f32() * CARD_LINE_H + CARD_GAP + tokens.ROW_H
+    let log = if stopped_shows_log(s) {
+        stopped_log_h(stopped_log_seen(stopped_log_lines(s).len(), content_h)) + CARD_GAP
+    } else {
+        0.0
+    }
+    BAND_OVER + card + log + BAND_UNDER
+}
+
+priv fn stopped_card(s: State, width: f32, content_h: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let card = v.style(ui.Style {
+        bg: .Some(p.raised)
+        border_w: 1.0
+        border: .Some(tokens.over(p.raised, p.line))
+        radius: tokens.RADIUS_LARGE
+        pad: ui.Insets.all(CARD_PAD)
+    })
+    let text = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.text) })
+    let detailed = stopped_shows_log(s)
+    let said = stopped_said(s, width, mut v)
+    v.col("card", ui.Box { w: .Fixed { pt: width }, style: card, gap: CARD_GAP }) { mut v =>
+        v.col("said", ui.Box {}) { mut v =>
+            for k in 0u64..said.len() {
+                v.row_ix(k, ui.Box { h: .Fixed { pt: CARD_LINE_H }, align: .Center }) { mut v => v.text("line", said[k], text) }
+            }
+        }
+        if detailed { stopped_log(s, width - CARD_PAD * 2.0, content_h, mut v) }
+        v.row("actions", ui.Box { h: .Fixed { pt: tokens.ROW_H }, justify: .End, gap: 8.0 }) { mut v =>
+            if detailed {
+                // Copying an empty log would only wipe the clipboard.
+                if !s.link_error.trim().is_empty() {
+                    button(mut v, "copy", "Salin log", .Secondary, .CopyLog)
+                }
+                button(mut v, "restart", "Coba lagi", .Primary, .RestartEngine)
+            } else {
+                button(mut v, "restart", "Nyalakan lagi", .Primary, .RestartEngine)
+            }
+        }
+    }
+}
+
+// The last lines of the engine's log, from the newest end; the wheel and the arrows go back.
+priv fn stopped_log(s: State, width: f32, content_h: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let lines = stopped_log_lines(s)
+    let count = lines.len()
+    let seen = stopped_log_seen(count, content_h)
+    let most = (count - seen).to_f32() * LOG_LINE_H
+    let up = std.f32.min(s.log_up, most)
+    let first = ((most - up) / LOG_LINE_H).to_i64().to_u64()
+    let box = v.style(ui.Style { bg: .Some(p.strip), radius: tokens.RADIUS, pad: ui.Insets.all(12.0), clip_children: true, focus_for: v.scope_id().child("log") })
+    let font = tokens.font(tokens.TEXT_SMALL, tokens.FACE_CODE)
+    let code = v.style(ui.Style { font, color: .Some(p.text2) })
+    let head = v.style(ui.Style { font, color: .Some(p.text3) })
+    v.col("log", ui.Box { h: .Fixed { pt: stopped_log_h(seen) }, style: box }) { mut v =>
+        v.text_box("head", "20 baris log terakhir", .Hug, .Fixed { pt: LOG_LINE_H }, head)
+        for i in first..first + seen {
+            let shown = fit_text(mut v, lines[i], font, width - 24.0)
+            v.row_ix(i, ui.Box { h: .Fixed { pt: LOG_LINE_H } }) { mut v => v.text_box("line", shown, .Hug, .Fixed { pt: LOG_LINE_H }, code) }
+        }
+    }
+    // The wheel makes it a stop for Tab too.
+    v.describe_label("Log mesin")
+    v.on_key(.Up, ui.Mods {}, .ScrollLog { by: 0.0 - LOG_LINE_H, max: most })
+    v.on_key(.Down, ui.Mods {}, .ScrollLog { by: LOG_LINE_H, max: most })
+    v.on_input_masked(ui.InputMask.of(.Wheel), { move event =>
+        match event.kind {
+            .Wheel { dy, .. } => .Send(.ScrollLog { by: dy, max: most })
+            _ => .Pass
+        }
+    })
+}

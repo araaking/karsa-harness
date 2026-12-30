@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PermissionMode } from "../config";
-import type { AskPermission, GateDecision, Hooks, PermissionRequest, ToolCallInfo } from "../core/hooks";
+import type { AskPermission, GateDecision, Hooks, PermissionRequest, PermissionScope, ToolCallInfo } from "../core/hooks";
 import { revealInvisible, stripTerminalControls } from "../shared/terminal-text";
 import { MAX_CHECKED_COMMAND, mayPrintGitContent, redirectsGit, runsGit } from "./bash-analysis";
 import { visitedFolders, type LinkedWord } from "./bash-links";
@@ -54,6 +54,10 @@ export interface GateOptions {
    * prompt if the repository's own config and hooks name no program.
    */
   folderTrusted?: boolean;
+  /** An earlier gate of this conversation already saw `.git` written: start with the git allows off. */
+  repoConfigTouched?: boolean;
+  /** Told when this gate turns the git allows off, so that a later gate can start that way. */
+  onRepoConfigTouched?: () => void;
   /** Attach unified diff previews from `call.preview()` when asking (F1-01). Default true. */
   diffPreview?: boolean;
   /** Optional emergency-stop check (F2-09). Returns a denial reason when stopped. */
@@ -78,6 +82,12 @@ function alwaysName(rule: SavedRule): string {
     case "tool_resource":
       return `Always allow ${rule.tool} for ${rule.resource} in this project`;
   }
+}
+
+/** The same rule as data, spelled out like the name. */
+function alwaysScope(rule: SavedRule): PermissionScope {
+  const covered = rule.kind === "bash_prefix" ? rule.prefix : rule.kind === "tool_resource" ? rule.resource : rule.tool;
+  return { kind: rule.kind, value: revealInvisible(covered) };
 }
 
 function sessionName(call: ToolCallInfo): string {
@@ -173,7 +183,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
   // Session grants live and die with this gate (one Karsa session); never persisted.
   const sessionGrants = new Set<string>();
   // Set once an allowed call may have changed a `.git` config; switches the git allows off (see PolicyContext).
-  let repoConfigTouched = false;
+  let repoConfigTouched = options.repoConfigTouched === true;
   /** The emergency stop for this call, or for the tool it really runs (`mcp_call` names another one). */
   const estopFor = (call: ToolCallInfo): string | undefined => {
     const target = judge(call, options).call;
@@ -183,7 +193,10 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     // Asked again: a stop may have been engaged while the question was open (F2-09).
     const stopped = estopFor(call);
     if (stopped !== undefined) return { decision: "deny", source: "rule", reason: stopped };
-    if (!repoConfigTouched && touchesRepoConfig(call, options.cwd, platform)) repoConfigTouched = true;
+    if (!repoConfigTouched && touchesRepoConfig(call, options.cwd, platform)) {
+      repoConfigTouched = true;
+      options.onRepoConfigTouched?.();
+    }
     return { decision: "allow", source };
   };
 
@@ -280,7 +293,9 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     const fullText = links.length > 0 ? [detail ?? resource, ...links].join("\n") : detail;
     const offered: PermissionRequest["options"] = [
       { id: "allow_once", name: "Allow once", kind: "allow_once" },
-      ...(toSave ? [{ id: "allow_always", name: alwaysName(toSave), kind: "allow_always" as const }] : []),
+      ...(toSave
+        ? [{ id: "allow_always", name: alwaysName(toSave), kind: "allow_always" as const, scope: alwaysScope(toSave) }]
+        : []),
       ...(grantable ? [{ id: "allow_session", name: sessionName(judged.call), kind: "allow_always" as const }] : []),
       { id: "reject_once", name: "Reject", kind: "reject_once" },
     ];

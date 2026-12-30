@@ -29,7 +29,7 @@ export type ModelFetchFailure =
   | { reason: "invalid_response" }
   | { reason: "network" };
 
-function classifyModelFetchError(err: unknown): ModelFetchFailure {
+export function classifyModelFetchError(err: unknown): ModelFetchFailure {
   const msg = errorMessage(err);
   const statusMatch = /^HTTP\s+(\d{3})\b/.exec(msg);
   if (statusMatch) {
@@ -69,7 +69,7 @@ export async function fetchProviderModels(
 }
 
 /** An id that can be typed and shown: a provider's answer is not trusted to be that. */
-const offerable = (id: string): boolean => id !== "" && id.length <= 200 && !/[\s\p{Cc}\p{Cf}]/u.test(id);
+export const offerable = (id: string): boolean => id !== "" && id.length <= 200 && !/[\s\p{Cc}\p{Cf}]/u.test(id);
 
 /** What models.dev says a provider offers. */
 function catalogModels(endpoint: string, providers: RegistryProviders): string[] {

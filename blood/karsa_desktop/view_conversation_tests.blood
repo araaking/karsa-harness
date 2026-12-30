@@ -1,0 +1,363 @@
+// The conversation screen, rendered headless (Task 15): what is drawn of a long conversation,
+// following new text, "Salin", the cut marker and a very long line.
+namespace karsa_desktop
+
+// ---------- helpers ----------
+
+priv struct CvApp {
+    pub s: State
+    pub env: ViewEnv
+}
+
+priv fn cv_env() -> ViewEnv { ViewEnv { now_s: 1798632000, zone_s: 0, home: "/Users/budi" } }
+
+// Every character is half as wide as the size: enough to lay rows out without a window.
+priv fn cv_measure(text: str, size: f32, face: u8) -> f32 {
+    let n: f32 = 0.0
+    for _ in text.chars() { n += 1.0 }
+    n * size / 2.0
+}
+
+priv fn cv_state(move items: std.Vec<Item>) -> State {
+    let s = State {}
+    s.link = .Up
+    s.server.known = true
+    s.server.configured = true
+    s.sessions = [SessionRow { id: "s1", cwd: "/w/toko", title: "Judul" }]
+    s.open = "s1"
+    s.chats = [Chat { id: "s1", cwd: "/w/toko", title: "Judul", history: .Ready, live: true, items }]
+    s
+}
+
+priv fn cv_draw(app: CvApp, mut v: ui.View<Msg>) { view(app.s, app.env, mut v) }
+
+priv fn cv_on(mut app: CvApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    update(mut app.s, move msg, mut out)
+    out
+}
+
+// What the run loop does before a frame.
+priv fn cv_layout(mut app: CvApp, now_ms: u64 = 1000u64) -> bool {
+    conv_layout(mut app.s, 1200.0, 780.0, now_ms, { text, size, face => cv_measure(text, size, face) })
+}
+
+priv fn cv_step(mut w: ui.Scene<Msg>, app: CvApp, mut sh: ui.FakeShell) {
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, cv_draw)
+}
+
+priv fn cv_open(mut app: CvApp, mut sh: ui.FakeShell) -> ui.Scene<Msg> {
+    let _ = cv_layout(mut app)
+    let w = ui.Scene.open<Msg>(16384, 1200.0, 780.0)
+    w.prefer(.Instant)
+    cv_step(mut w, app, mut sh)
+    w
+}
+
+// The window laid out and drawn again after the state changed.
+priv fn cv_again(mut w: ui.Scene<Msg>, mut app: CvApp, mut sh: ui.FakeShell) {
+    let _ = cv_layout(mut app)
+    w.invalidate()
+    cv_step(mut w, app, mut sh)
+}
+
+priv fn cv_conv() -> ui.Id { ui.key("app").child("window").child("main").child("content").child("conv") }
+// Row `ix` of the list; row 0 is the space that keeps a short conversation at the bottom.
+priv fn cv_row(ix: u64) -> ui.Id { cv_conv().child("list").child("rows").index(ix) }
+
+priv fn cv_drawn(w: ui.Scene<Msg>, rows: u64) -> std.Vec<u64> {
+    let out = std.Vec.new<u64>()
+    for ix in 0u64..rows + 1u64 {
+        if w.rect_of(cv_row(ix)) is .Some(_) { out.push(ix) }
+    }
+    out
+}
+
+priv fn cv_wheel(mut w: ui.Scene<Msg>, mut app: CvApp, mut sh: ui.FakeShell, dy: f32) {
+    // Over the conversation column.
+    w.input_with(mut app, .Wheel { x: 700.0, y: 200.0, dy }, cv_draw, cv_on)
+    cv_again(mut w, mut app, mut sh)
+}
+
+priv fn cv_click(mut w: ui.Scene<Msg>, mut app: CvApp, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    w.input_with(mut app, .Down { x, y }, cv_draw, cv_on)
+    w.input_with(mut app, .Up { x, y }, cv_draw, cv_on)
+    cv_again(mut w, mut app, mut sh)
+}
+
+priv fn cv_history(n: u64) -> std.Vec<Item> {
+    let items = std.Vec.new<Item>()
+    for i in 0u64..n {
+        let kind = i % 3u64
+        if kind == 0u64 {
+            items.push(Item { kind: .User, text: "pertanyaan ${i}" })
+        } else if kind == 1u64 {
+            items.push(Item { kind: .Text, text: "jawaban **${i}** dengan `kode`" })
+        } else {
+            items.push(Item { kind: .Tool, tool: ToolUse { id: "t${i}", name: "read", action: "Baca", target: "src/f${i}.ts", result: "4 baris", state: .Done } })
+        }
+    }
+    items
+}
+
+// The row index (as the list has it) of the last row of `kind` of item `item`.
+priv fn cv_row_of(c: ConvState, kind: RowKind, item: u64) -> u64 {
+    let found = 0u64
+    for k in 0u64..c.rows.len() {
+        if c.rows[k].kind == kind && c.rows[k].item == item { found = k + 1u64 }
+    }
+    assert found > 0u64
+    found
+}
+
+priv fn cv_job(s: State) -> str {
+    if s.jobs.len() != 1u64 { return "${s.jobs.len()} jobs" }
+    match s.jobs[0u64] {
+        .Copy { text } => text.clone()
+        _ => "other"
+    }
+}
+
+// ---------- only what is in view ----------
+
+test "percakapan: of 500 items only the rows in view and a little around them are built" {
+    let app = CvApp { s: cv_state(cv_history(500u64)), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    let rows = app.s.conv.rows.len()
+    assert rows > 500u64
+    let drawn = cv_drawn(w, rows)
+    // 780 points of window and 200 above and below, rows of at least 16: nowhere near all of them.
+    assert drawn.len() < 80u64
+    assert drawn.len() > 10u64
+    // It opens at the end.
+    assert w.rect_of(cv_row(rows)) is .Some(_)
+    assert w.rect_of(cv_row(10u64)) is .None
+    // Scrolled far up, other rows are built and the last ones are not.
+    cv_wheel(mut w, mut app, mut sh, -100000.0)
+    assert !app.s.conv.follow && app.s.conv.top == 0.0
+    assert w.rect_of(cv_row(1u64)) is .Some(_)
+    assert w.rect_of(cv_row(rows)) is .None
+    assert cv_drawn(w, rows).len() < 80u64
+}
+
+// ---------- following ----------
+
+test "percakapan: new text is followed only while the user is at the end" {
+    let app = CvApp { s: cv_state(cv_history(90u64)), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    let list_bottom = 780.0 - 62.0 - 22.0 - 16.0
+    // At the end: a reply that grows stays in view.
+    app.s.chats[0u64].busy = true
+    app.s.chats[0u64].items.push(Item { kind: .Text, text: "mulai", streaming: true })
+    cv_again(mut w, mut app, mut sh)
+    let n = app.s.chats[0u64].items.len() - 1u64
+    app.s.chats[0u64].items[n].text = "mulai\n\n${"baris\n\n".repeat(30u64)}akhir"
+    cv_again(mut w, mut app, mut sh)
+    let .Some(last) = w.rect_of(cv_row(app.s.conv.rows.len())) else { assert false; return }
+    assert last.y + last.h <= list_bottom
+    assert app.s.conv.follow
+
+    // The user scrolls up: what they read stays where it is while more arrives.
+    cv_wheel(mut w, mut app, mut sh, -300.0)
+    assert !app.s.conv.follow
+    let top = app.s.conv.top
+    let rows = app.s.conv.rows.len()
+    let seen = cv_drawn(w, rows)
+    let probe = seen[seen.len() / 2u64]
+    let .Some(before) = w.rect_of(cv_row(probe)) else { assert false; return }
+    app.s.chats[0u64].items[n].text.push("\n\n${"tambah\n\n".repeat(30u64)}lagi")
+    cv_again(mut w, mut app, mut sh)
+    assert !app.s.conv.follow && app.s.conv.top == top
+    let .Some(after) = w.rect_of(cv_row(probe)) else { assert false; return }
+    assert after.y == before.y
+
+    // Back at the end, it is followed again.
+    cv_wheel(mut w, mut app, mut sh, 100000.0)
+    assert app.s.conv.follow
+    app.s.chats[0u64].items[n].text.push("\n\npenutup")
+    cv_again(mut w, mut app, mut sh)
+    let .Some(end) = w.rect_of(cv_row(app.s.conv.rows.len())) else { assert false; return }
+    assert end.y + end.h <= list_bottom
+}
+
+test "percakapan: a message just sent brings the view back to the end" {
+    let app = CvApp { s: cv_state(cv_history(90u64)), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    cv_wheel(mut w, mut app, mut sh, -500.0)
+    assert !app.s.conv.follow
+    app.s.chats[0u64].items.push(Item { kind: .User, text: "lanjut", sent: .Pending })
+    cv_again(mut w, mut app, mut sh)
+    assert app.s.conv.follow
+}
+
+// ---------- Salin ----------
+
+priv const CV_MD: str = "## Judul\n\nIsi **tebal** dan `kode`:\n\n```ts\nconst a = 1;\n```"
+
+test "percakapan: Salin of a reply copies its markdown, not what is shown" {
+    let app = CvApp { s: cv_state([Item { kind: .User, text: "tulis" }, Item { kind: .Text, text: CV_MD.clone() }]), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    let bar = cv_row(cv_row_of(app.s.conv, .CopyBar, 1u64)).child("copybar").child("copy")
+    assert w.a11y.speak(bar).starts_with("Salin jawaban")
+    cv_click(mut w, mut app, mut sh, bar)
+    assert cv_job(app.s) == CV_MD
+    assert app.s.conv.copied == .Some(1u64)
+}
+
+test "percakapan: a turn has one Salin, of all it said, once it is over" {
+    let items: std.Vec<Item> = [
+        Item { kind: .User, text: "satu" },
+        Item { kind: .Text, text: "Saya cek dulu." },
+        Item { kind: .Tool, tool: ToolUse { id: "t1", name: "read", action: "Baca", target: "a.ts", state: .Done } },
+        Item { kind: .Text, text: "Sudah **beres**." },
+        Item { kind: .User, text: "dua" },
+        Item { kind: .Text, text: "Sedang saya kerjakan." },
+    ]
+    let s = cv_state(move items)
+    s.chats[0u64].busy = true
+    let app = CvApp { s, env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    let bars = 0u64
+    for row in app.s.conv.rows {
+        if row.kind == .CopyBar {
+            assert row.item == 3u64
+            bars += 1u64
+        }
+    }
+    // The running turn has none yet.
+    assert bars == 1u64
+    cv_click(mut w, mut app, mut sh, cv_row(cv_row_of(app.s.conv, .CopyBar, 3u64)).child("copybar").child("copy"))
+    assert cv_job(app.s) == "Saya cek dulu.\n\nSudah **beres**."
+    // The turn ends: its Salin appears.
+    app.s.chats[0u64].busy = false
+    cv_again(mut w, mut app, mut sh)
+    assert w.rect_of(cv_row(cv_row_of(app.s.conv, .CopyBar, 5u64)).child("copybar").child("copy")) is .Some(_)
+}
+
+test "percakapan: Salin of a command copies the command, of a code block its text" {
+    let tool = ToolUse { id: "t1", name: "bash", action: "Jalankan", target: "npm test -- --watch=false", result: "selesai", state: .Done }
+    let app = CvApp { s: cv_state([Item { kind: .Tool, tool }, Item { kind: .Text, text: "```sh\nls -la\n\tpwd\n```" }]), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    cv_click(mut w, mut app, mut sh, cv_row(cv_row_of(app.s.conv, .Tool, 0u64)).child("tool").child("copy"))
+    assert cv_job(app.s) == "npm test -- --watch=false"
+    app.s.jobs.clear()
+    // The code block's head is its first row.
+    cv_click(mut w, mut app, mut sh, cv_row(cv_row_of(app.s.conv, .Answer, 1u64)).child("block").index(1u64).child("body").child("copy"))
+    assert cv_job(app.s) == "ls -la\n\tpwd"
+}
+
+// ---------- cut and long ----------
+
+test "percakapan: a cut item says so" {
+    let tool = ToolUse { id: "t1", name: "bash", action: "Jalankan", target: "cat besar", result: "selesai", state: .Done, clipped: true }
+    let app = CvApp { s: cv_state([Item { kind: .Text, text: "panjang", clipped: true }, Item { kind: .Tool, tool }]), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    for item in [0u64, 1u64] {
+        let line = cv_row(cv_row_of(app.s.conv, .Clipped, item)).child("clipped").child("text")
+        assert w.a11y.speak(line).contains("Dipotong, terlalu panjang untuk ditampilkan")
+    }
+}
+
+// The slowest of the three kinds of turn a long line causes: laying it out, then drawing.
+priv fn cv_turn_ms(mut w: ui.Scene<Msg>, mut app: CvApp, mut sh: ui.FakeShell) -> u64 {
+    let from = std.perf.now_ns()
+    cv_again(mut w, mut app, mut sh)
+    (std.perf.now_ns() - from) / 1_000_000u64
+}
+
+test "percakapan: a line of 100,000 characters does not make a frame slow" {
+    let line = "kata ".repeat(20000u64)
+    let solid = "x".repeat(100000u64)
+    for long in [line, solid] {
+        for kind in [ItemKind.User, ItemKind.Text, ItemKind.Failed] {
+            let app = CvApp { s: cv_state([Item { kind: .User, text: "tolong" }]), env: cv_env() }
+            let sh = ui.FakeShell {}
+            let w = cv_open(mut app, mut sh)
+            app.s.chats[0u64].items.push(Item { kind, text: long.clone() })
+            // The first layout of it.
+            let first = cv_turn_ms(mut w, mut app, mut sh)
+            // A turn with nothing new, and one scrolled.
+            let again = cv_turn_ms(mut w, mut app, mut sh)
+            cv_wheel(mut w, mut app, mut sh, -200.0)
+            let scrolled = cv_turn_ms(mut w, mut app, mut sh)
+            let _ = dbg((first, again, scrolled))
+            assert again < 33u64 && scrolled < 33u64
+            assert first < 200u64
+        }
+    }
+}
+
+// ---------- by keyboard ----------
+
+priv fn cv_key(mut w: ui.Scene<Msg>, mut app: CvApp, mut sh: ui.FakeShell, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    w.input_with(mut app, .Key { key, mods }, cv_draw, cv_on)
+    cv_again(mut w, mut app, mut sh)
+}
+
+test "percakapan: PageUp and PageDown move by most of a view, Cmd+Up and Cmd+Down to the ends" {
+    let app = CvApp { s: cv_state(cv_history(500u64)), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    assert app.s.conv.follow
+    cv_key(mut w, mut app, mut sh, .PageUp)
+    assert !app.s.conv.follow
+    let before = app.s.conv.top
+    cv_key(mut w, mut app, mut sh, .PageUp)
+    let step = before - app.s.conv.top
+    assert step > 300.0 && step < 780.0
+    cv_key(mut w, mut app, mut sh, .PageDown)
+    assert app.s.conv.top == before && !app.s.conv.follow
+    cv_key(mut w, mut app, mut sh, .PageDown)
+    assert app.s.conv.follow
+    cv_key(mut w, mut app, mut sh, .Up, ui.Mods { cmd: true })
+    assert !app.s.conv.follow && app.s.conv.top == 0.0
+    assert w.rect_of(cv_row(1u64)) is .Some(_)
+    cv_key(mut w, mut app, mut sh, .Down, ui.Mods { cmd: true })
+    assert app.s.conv.follow
+    // Not under the search dialog.
+    app.s.sidebar.searching = true
+    cv_again(mut w, mut app, mut sh)
+    cv_key(mut w, mut app, mut sh, .PageUp)
+    assert app.s.conv.follow
+}
+
+// What the run loop does with a key the text view reports.
+priv fn cv_press(mut w: ui.Scene<Msg>, mut app: CvApp, mut sh: ui.FakeShell, events: u32) {
+    let .Some(msg) = box_scroll(app.s, "s1", events) else { assert false; return }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut app.s, move msg, mut cmds)
+    cv_again(mut w, mut app, mut sh)
+}
+
+test "percakapan: the write box's page keys and ends scroll the conversation too" {
+    let app = CvApp { s: cv_state(cv_history(500u64)), env: cv_env() }
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    app.s.conv.box.win_h = 780.0
+    cv_press(mut w, mut app, mut sh, 128u32)
+    assert !app.s.conv.follow
+    let up = app.s.conv.top
+    cv_press(mut w, mut app, mut sh, 128u32)
+    assert app.s.conv.top < up
+    cv_press(mut w, mut app, mut sh, 256u32)
+    assert app.s.conv.top == up
+    cv_press(mut w, mut app, mut sh, 512u32)
+    assert app.s.conv.top == 0.0 && !app.s.conv.follow
+    cv_press(mut w, mut app, mut sh, 1024u32)
+    assert app.s.conv.follow
+    assert box_scroll(app.s, "s1", 1u32) is .None
+    app.s.sidebar.searching = true
+    assert box_scroll(app.s, "s1", 128u32) is .None
+}

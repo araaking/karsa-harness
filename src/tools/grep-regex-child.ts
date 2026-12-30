@@ -2,8 +2,12 @@
 // nothing inside Bun can interrupt it (not Worker.terminate, not a vm timeout), but a process can be
 // killed. It is sent a file's text and answers with the lines that match (for `multiline`, the lines on
 // which a match starts), the column of the match on each, and the time taken.
+// Run as a script from source; the compiled executable imports it instead (src/cli/main.ts).
 
-const parent = Number(process.argv[2]);
+export {};
+
+// Last argument either way: after this file's path, or after the executable's child argument.
+const parent = Number(process.argv.at(-1));
 // A worker's timers run while the regex holds this thread: once the parent is gone, end the process.
 const watchdog = `setInterval(() => { try { process.kill(${parent}, 0); } catch { process.kill(${process.pid}, "SIGKILL"); } }, 1000);`;
 new Worker(URL.createObjectURL(new Blob([watchdog], { type: "application/javascript" })));

@@ -45,6 +45,8 @@ export interface CreateToolsOptions {
   searchBackend?: "builtin" | "auto";
   /** Diff preview line limit for permission prompts (F1-01). */
   diffPreviewLines?: number;
+  /** A longer line of a diff preview is cut in the middle. Default 2,000. */
+  diffPreviewLineChars?: number;
   /** Enable anchored line edits (F2-13). */
   editAnchors?: boolean;
   /** Environment the child process starts from. Default `process.env`. */
@@ -61,7 +63,7 @@ export interface CreateToolsOptions {
   maxImageBytes?: number;
 }
 
-export type FileToolsOptions = Pick<CreateToolsOptions, "cwd" | "outputsDir" | "fileState" | "maxImageBytes" | "diffPreviewLines" | "editAnchors">;
+export type FileToolsOptions = Pick<CreateToolsOptions, "cwd" | "outputsDir" | "fileState" | "maxImageBytes" | "diffPreviewLines" | "diffPreviewLineChars" | "editAnchors">;
 
 /**
  * `read`, `write` and `edit` over ONE freshness view. Each agent gets its own set and its own
@@ -70,7 +72,10 @@ export type FileToolsOptions = Pick<CreateToolsOptions, "cwd" | "outputsDir" | "
 export function createFileTools(options: FileToolsOptions): Tool[] {
   const { cwd, outputsDir } = options;
   const state = options.fileState ? { fileState: options.fileState } : {};
-  const preview = options.diffPreviewLines !== undefined ? { diffPreviewLines: options.diffPreviewLines } : {};
+  const preview = {
+    ...(options.diffPreviewLines !== undefined ? { diffPreviewLines: options.diffPreviewLines } : {}),
+    ...(options.diffPreviewLineChars !== undefined ? { diffPreviewLineChars: options.diffPreviewLineChars } : {}),
+  };
   const anchors = options.editAnchors === true ? { anchors: true } : {};
   return [
     createReadTool({

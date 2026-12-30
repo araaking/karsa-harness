@@ -1,0 +1,580 @@
+namespace karsa_desktop
+
+// Every character half its size wide: line breaks can be worked out by hand.
+priv fn md_fake(text: str, size: f32, face: u8) -> f32 {
+    let n: f32 = 0.0
+    for _ in text.chars() { n += 1.0 }
+    n * size / 2.0
+}
+
+priv const MD_DOC: str = "# Judul panjang sekali untuk satu baris saja di kolom yang sempit\n\nOngkir dihitung di **satu tempat**, jadi cukup ubah `src/ongkir.ts` lalu jalankan `npm run test -- --watch=false` sekali lagi, lihat [dokumentasi ongkir](https://toko.example/docs/ongkir).\n\n- satu dari daftar yang cukup panjang sehingga harus turun ke baris berikutnya\n  1. anak pertama https://toko.example/sebuah/alamat/yang/sangat/panjang/sekali/tanpa/spasi/sama/sekali?q=1\n\n> Kutipan yang juga panjang, dengan `kode` di dalamnya, supaya garisnya terlihat di beberapa baris.\n\n| Kota | Tarif | Catatan |\n|:--|--:|:-:|\n| Jakarta Selatan | 12.000 | gratis di atas 200.000 |\n| Bandung | 18.000 | - |\n\n```ts\nexport function hitungOngkir(total: number, kota: string) {\n\tif (total >= BATAS_GRATIS) return 0; // lewat batas gratis ongkir untuk semua kota yang dilayani toko\n}\n```\n\n---\n\nSelesai."
+
+priv fn md_answer(src: str, width: f32) -> MdAnswer {
+    let a = MdAnswer.new()
+    a.push(src)
+    a.finish()
+    let widths = MdWidths.new()
+    let _ = a.relayout(width, mut widths, { s, size, face => md_fake(s, size, face) })
+    a
+}
+
+priv fn md_line_width(frags: Vec<MdFrag>) -> f32 {
+    let w: f32 = 0.0
+    for f in frags {
+        w += md_fake(f.text, f.font.size, f.font.face)
+        if f.code { w += MD_CHIP_PAD * 2.0 }
+    }
+    w
+}
+
+// Every line of every row fits the room it has.
+priv fn md_fits(l: MdLayout, width: f32) -> bool {
+    for row in l.rows {
+        match row.kind {
+            .Text { frags } => if row.x + md_line_width(frags) > width {
+                let _ = dbg(md_line_width(frags))
+                return false
+            }
+            .CodeLine { text } => if row.x + md_fake(text, tokens.TEXT_SMALL, tokens.FACE_CODE) + MD_CODE_PAD * 2.0 > width {
+                let _ = dbg(text.clone())
+                return false
+            }
+            .Table { cells, .. } => {
+                let total = row.x
+                for c in cells {
+                    total += c.w
+                    for line in c.lines {
+                        if md_line_width(line) > c.w - MD_CELL_PAD * 2.0 {
+                            let _ = dbg(md_line_width(line))
+                            return false
+                        }
+                    }
+                }
+                if total > width {
+                    let _ = dbg(total)
+                    return false
+                }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
+// The heights of the rows, stacked, are the height of the whole.
+priv fn md_stacks(l: MdLayout) -> bool {
+    let y: f32 = 0.0
+    for row in l.rows {
+        if row.y != y { return false }
+        y += row.h
+    }
+    y == l.height
+}
+
+priv fn md_text_of(l: MdLayout) -> str {
+    let out = ""
+    for row in l.rows {
+        if row.kind is .Text { frags } {
+            for f in frags { out.push(f.text) }
+        }
+    }
+    out
+}
+
+priv fn md_lines(l: MdLayout) -> u64 {
+    let n = 0u64
+    for row in l.rows { if row.kind is .Text { .. } { n += 1u64 } }
+    n
+}
+
+test "a paragraph is as high as its lines" {
+    // "kata " is 35 pt, so four words (133 pt) go in 140.
+    let a = md_answer("kata ".repeat(100u64), 140.0)
+    assert a.layouts.len() == 1u64
+    assert md_lines(a.layouts[0]) == 25u64
+    assert a.height == 25.0 * 22.0
+    assert md_stacks(a.layouts[0])
+}
+
+test "nothing is wider than the column" {
+    for width in [640.0f32, 400.0f32, 260.0f32] {
+        let a = md_answer(MD_DOC, width)
+        assert a.layouts.len() == a.stream.blocks.len()
+        let total: f32 = 0.0
+        for i in 0u64..a.layouts.len() {
+            assert md_fits(a.layouts[i], width)
+            assert md_stacks(a.layouts[i])
+            total += a.layouts[i].height
+        }
+        // Blocks are 12 pt apart.
+        assert a.height == total + MD_BLOCK_GAP * (a.layouts.len() - 1u64).to_f32()
+    }
+}
+
+test "inline code keeps its chip and text its words" {
+    let a = md_answer("ubah `src/ongkir.ts` lalu", 640.0)
+    let .Text { frags } = a.layouts[0].rows[0].kind else { assert false
+        return }
+    assert frags.len() == 3u64
+    assert frags[0].text == "ubah " && !frags[0].code
+    assert frags[1].text == "src/ongkir.ts" && frags[1].code
+    assert frags[2].text == " lalu" && !frags[2].code
+}
+
+test "a word wider than the column is broken and nothing is lost" {
+    let url = "https://toko.example/${"abcdefghij/".repeat(30u64)}akhir"
+    let a = md_answer(url, 200.0)
+    let l = a.layouts[0]
+    assert md_lines(l) > 1u64
+    assert md_fits(l, 200.0)
+    assert md_text_of(l) == url
+    // Characters outside ASCII are not cut in two, nor an accent from its letter.
+    let odd = "漢字漢字漢字漢字漢字e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}👨‍👩‍👧👨‍👩‍👧".repeat(3u64)
+    let b = md_answer(odd, 60.0)
+    assert md_text_of(b.layouts[0]) == odd
+    for row in b.layouts[0].rows {
+        if row.kind is .Text { frags } {
+            for f in frags {
+                assert !f.text.starts_with("\u{301}") && !f.text.starts_with("\u{200D}")
+            }
+        }
+    }
+}
+
+test "a code block keeps every character, with tabs as spaces" {
+    let code = "a\n\tif (x) {}\n\n${"y".repeat(100u64)}"
+    let a = md_answer("```sh\n${code}\n```", 300.0)
+    let l = a.layouts[0]
+    assert l.codes.len() == 1u64 && l.codes[0] == code
+    assert a.code(0u64, 0u64) == code
+    let shown: Vec<str> = []
+    for row in l.rows { if row.kind is .CodeLine { text } { shown.push(text.clone()) } }
+    // 276 pt of room at 6 pt a character: 46 to a line.
+    assert shown == ["a", "    if (x) {}", "", "y".repeat(46u64), "y".repeat(46u64), "y".repeat(8u64)]
+    assert l.height == MD_CODE_HEAD_H + 6.0 * MD_CODE_LINE_H + MD_CODE_FOOT_H
+    assert md_stacks(l)
+}
+
+test "a long code line breaks between words when it can" {
+    // 120 pt of room at 6 pt a character: 20 to a line.
+    let a = md_answer("```\nconst total = hitungOngkir(kota);\n        aaaaaaaaaaaaaaaaaaaaaaaaaaaa\nexport function abcd efgh\n```", 144.0)
+    let shown: Vec<str> = []
+    for row in a.layouts[0].rows { if row.kind is .CodeLine { text } { shown.push(text.clone()) } }
+    assert shown == [
+        "const total = ", "hitungOngkir(kota);",
+        // Indentation alone is not left on a line.
+        "        aaaaaaaaaaaa", "aaaaaaaaaaaaaaaa",
+        // The space a line ends on is not carried to the next one.
+        "export function abcd", "efgh",
+    ]
+}
+
+priv fn md_relayout(mut a: MdAnswer, width: f32, mut widths: MdWidths) -> Option<u64> {
+    a.relayout(width, mut widths, { s, size, face => md_fake(s, size, face) })
+}
+
+test "one very long line streamed into an answer is parsed when laid out, not per piece" {
+    let src = "kata **tebal** `kode` dan ".repeat(7700u64)
+    let a = MdAnswer.new()
+    let widths = MdWidths.new()
+    let from = std.perf.now_ns()
+    let at = 0u64
+    while at < src.len() {
+        let to = std.num.min(at + 21u64, src.len())
+        a.push(src[at..to])
+        at = to
+        assert std.perf.now_ns() - from < 3_000_000_000u64
+    }
+    // All of the text is there at once; the blocks follow at the next relayout, and only one.
+    assert a.source() == src && a.blocks() == 0u64
+    assert md_relayout(mut a, 640.0, mut widths) == .Some(0u64)
+    assert md_relayout(mut a, 640.0, mut widths) == .None
+    assert a.blocks() == 1u64
+    let took = std.perf.now_ns() - from
+    let _ = dbg(took / 1_000_000u64)
+    assert took < 3_000_000_000u64
+}
+
+// Accents and zero-width spaces take no room, as on screen.
+priv fn md_thin(text: str, size: f32, face: u8) -> f32 {
+    let n: f32 = 0.0
+    for c in text.chars() {
+        let u: u32 = c
+        if u != 0x301u32 && u != 0x200Bu32 { n += 1.0 }
+    }
+    n * size / 2.0
+}
+
+test "wrapping code never cuts a character in half" {
+    // Each is longer than what is looked at for one line (16 bytes a column and 64): one cluster of
+    // accents, many clusters of no width, and accents after wide letters.
+    for code in ["e${"\u{301}".repeat(1000u64)}x", "a${"\u{200B}".repeat(1000u64)}x", "漢字${"\u{301}".repeat(1000u64)}"] {
+        let a = MdAnswer.new()
+        a.push("```\n${code}\n```")
+        a.finish()
+        let widths = MdWidths.new()
+        let _ = a.relayout(144.0, mut widths, { s, size, face => md_thin(s, size, face) })
+        let shown = ""
+        for row in a.layouts[0].rows {
+            if row.kind is .CodeLine { text } {
+                assert !text.contains("\u{FFFD}")
+                shown.push(text)
+            }
+        }
+        assert shown == code
+    }
+}
+
+test "only what changed is laid out again" {
+    let a = MdAnswer.new()
+    let widths = MdWidths.new()
+    a.push("satu\n\ndua\n\ntiga\n\nem")
+    // The answer is the first block that changed.
+    assert md_relayout(mut a, 400.0, mut widths) == .Some(0u64)
+    assert md_relayout(mut a, 400.0, mut widths) == .None
+    a.push("pat")
+    assert md_relayout(mut a, 400.0, mut widths) == .Some(3u64)
+    a.push("\n\nlima")
+    assert md_relayout(mut a, 400.0, mut widths) == .Some(3u64)
+    a.finish()
+    assert md_relayout(mut a, 400.0, mut widths) == .Some(4u64)
+    assert md_relayout(mut a, 300.0, mut widths) == .Some(0u64)
+    assert a.height == 5.0 * 22.0 + 4.0 * MD_BLOCK_GAP
+    // A definition after its use changes a finished block, so all are laid out again.
+    let b = MdAnswer.new()
+    b.push("[a][1]\n\nlalu\n\n[1]: https://x.id")
+    assert md_relayout(mut b, 400.0, mut widths) == .Some(0u64)
+    b.finish()
+    assert md_relayout(mut b, 400.0, mut widths) == .Some(0u64)
+    assert b.source() == "[a][1]\n\nlalu\n\n[1]: https://x.id"
+}
+
+test "a block that turns out to be nothing is taken away, and relayout says so" {
+    let a = MdAnswer.new()
+    let widths = MdWidths.new()
+    a.push("satu\n\n[r]:")
+    assert md_relayout(mut a, 400.0, mut widths) == .Some(0u64)
+    assert a.blocks() == 2u64
+    a.push(" https://x.id\n\n")
+    assert md_relayout(mut a, 400.0, mut widths) == .Some(1u64)
+    assert a.blocks() == 1u64 && a.height == 22.0
+    assert md_relayout(mut a, 400.0, mut widths) == .None
+}
+
+test "a word is measured once" {
+    let widths = MdWidths.new()
+    let a = md_answer("kata kata kata kata", 400.0)
+    let calls = 0u64
+    let _ = a.relayout(300.0, mut widths, { s, size, face =>
+        calls += 1u64
+        md_fake(s, size, face)
+    })
+    // "kata" and the space.
+    assert calls == 2u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+
+priv enum MdTap { Open { url: str }, Copy { block: u64, code: u64 } }
+
+priv struct MdGal {
+    pub answer: MdAnswer
+    pub top: f32 = 0.0
+    pub bottom: f32 = 100000.0
+    pub opened: str = ""
+    pub copied: str = ""
+}
+
+priv fn md_act(move a: MdAction) -> MdTap {
+    match move a {
+        .Open { url } => .Open { url: move url }
+        .Copy { block, code } => .Copy { block, code }
+    }
+}
+
+priv fn md_gallery(s: MdGal, mut v: ui.View<MdTap>) {
+    v.col("root", ui.Box {}) { mut v =>
+        draw_markdown(mut v, "md", s.answer, s.top, s.bottom, { move a => md_act(move a) })
+    }
+}
+
+priv fn md_on(mut s: MdGal, move msg: MdTap, move cmds: ui.Cmds<MdTap>) -> ui.Cmds<MdTap> {
+    match move msg {
+        .Open { url } => s.opened = url
+        .Copy { block, code } => s.copied = s.answer.code(block, code)
+    }
+    cmds
+}
+
+priv fn md_box() -> ui.Id { ui.key("root").child("md") }
+
+// The drawn row `ix`, counting every row of every block before it.
+priv fn md_row_id(ix: u64) -> ui.Id { md_box().index(2u64 * ix + 1u64) }
+
+priv fn md_scene(app: MdGal, mut sh: ui.FakeShell) -> ui.Scene<MdTap> {
+    let w = ui.Scene.open<MdTap>(4096, 800.0, 4000.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, md_gallery)
+    w
+}
+
+test "what is drawn is as tall as the layout says, whole or in part" {
+    let app = MdGal { answer: md_answer(MD_DOC, 400.0) }
+    let sh = ui.FakeShell {}
+    let w = md_scene(app, mut sh)
+    let .Some(all) = w.rect_of(md_box()) else { assert false
+        return }
+    assert all.h == app.answer.height && all.w == 400.0
+    let rows = 0u64
+    for l in app.answer.layouts { rows += l.rows.len() }
+    for ix in 0u64..rows { assert w.rect_of(md_row_id(ix)).is_some() }
+    // A window in the middle draws only the rows in it, in the same places.
+    let .Some(tenth) = w.rect_of(md_row_id(10u64)) else { assert false
+        return }
+    let part = MdGal { answer: md_answer(MD_DOC, 400.0), top: tenth.y + 1.0, bottom: tenth.y + 100.0 }
+    let w2 = md_scene(part, mut sh)
+    let .Some(box2) = w2.rect_of(md_box()) else { assert false
+        return }
+    assert box2.h == all.h
+    let .Some(again) = w2.rect_of(md_row_id(10u64)) else { assert false
+        return }
+    assert again.y == tenth.y && again.h == tenth.h
+    assert w2.rect_of(md_row_id(0u64)).is_none()
+    assert w2.rect_of(md_row_id(rows - 1u64)).is_none()
+}
+
+priv fn md_click(mut app: MdGal, mut w: ui.Scene<MdTap>, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    w.input_with(mut app, .Down { x, y }, md_gallery, md_on)
+    w.input_with(mut app, .Up { x, y }, md_gallery, md_on)
+}
+
+// Each block on its own, as the rows of a list would be.
+priv fn md_blocks(s: MdGal, mut v: ui.View<MdTap>) {
+    v.col("root", ui.Box {}) { mut v =>
+        for i in 0u64..s.answer.blocks() {
+            draw_md_block(mut v, "b${i}", s.answer, i, s.top, s.bottom, { move a => md_act(move a) })
+        }
+    }
+}
+
+test "a block can be a list row of its own, however long it is" {
+    let app = MdGal { answer: md_answer("# Judul\n\nparagraf\n\n## Kode\n\n```\n${"baris\n".repeat(10000u64)}```", 400.0), top: 1000.0, bottom: 1400.0 }
+    assert app.answer.blocks() == 4u64
+    let total: f32 = 0.0
+    for i in 0u64..4u64 { total += app.answer.block_height(i) }
+    assert total == app.answer.height
+    // The space above a block is part of its row.
+    assert app.answer.block_height(0u64) == 28.0
+    assert app.answer.block_height(1u64) == MD_BLOCK_GAP + 22.0
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<MdTap>(4096, 800.0, 4000.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, md_blocks)
+    for i in 0u64..4u64 {
+        let .Some(r) = w.rect_of(ui.key("root").child("b${i}")) else {
+            assert false
+            return
+        }
+        assert r.h == app.answer.block_height(i) && r.w == 400.0
+    }
+    // Of the code block's 10,002 rows only those between `top` and `bottom` are built.
+    let built = 0u64
+    for n in 0u64..10002u64 {
+        if w.rect_of(ui.key("root").child("b3").index(2u64 * n + 1u64)).is_some() { built += 1u64 }
+    }
+    assert built >= 20u64 && built <= 22u64
+}
+
+// Where the piece of row `ix` called `key` was drawn, from the left of the answer.
+priv fn md_left(w: ui.Scene<MdTap>, id: ui.Id) -> f32 {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return -1.0
+    }
+    let .Some(box) = w.rect_of(md_box()) else {
+        assert false
+        return -1.0
+    }
+    r.x - box.x
+}
+
+test "indented rows are drawn where the layout puts them" {
+    let src = "biasa\n\n- satu\n\n  > kutip di dalam\n\n10. sepuluh\n\n> - daftar di kutipan"
+    let app = MdGal { answer: md_answer(src, 400.0) }
+    let sh = ui.FakeShell {}
+    let w = md_scene(app, mut sh)
+    let ix = 0u64
+    let indented = 0u64
+    let marked = 0u64
+    for l in app.answer.layouts {
+        for row in l.rows {
+            if row.kind is .Text { .. } {
+                assert md_left(w, md_row_id(ix).child("f0")) == row.x
+                if row.x > 0.0 {
+                    indented += 1u64
+                    let lead = md_row_id(ix).child("lead")
+                    let drawn: Vec<f32> = []
+                    for n in 0u64..8u64 {
+                        if w.rect_of(lead.index(n).child("mark")).is_some() { drawn.push(md_left(w, lead.index(n))) }
+                    }
+                    assert drawn.len() == row.marks.len()
+                    for m in 0u64..row.marks.len() {
+                        assert drawn[m] == row.marks[m].x
+                        marked += 1u64
+                    }
+                }
+            }
+            ix += 1u64
+        }
+    }
+    assert indented >= 4u64 && marked >= 3u64
+}
+
+test "a link opens and Salin copies the code, only when clicked" {
+    let src = "lihat [dokumen](https://x.id/a) dan [jahat](javascript:alert(1))\n\n- daftar\n\n  ```sh\n  a\n  \tb\n  ```"
+    let app = MdGal { answer: md_answer(src, 400.0) }
+    let sh = ui.FakeShell {}
+    let w = md_scene(app, mut sh)
+    assert app.opened == "" && app.copied == ""
+    let link = md_row_id(0u64).child("f1")
+    assert w.a11y.speak(link).contains("tautan")
+    md_click(mut app, mut w, link)
+    assert app.opened == "https://x.id/a"
+    // The other link's text is plain: clicking it does nothing.
+    app.opened = ""
+    md_click(mut app, mut w, md_row_id(0u64).child("f2"))
+    assert app.opened == ""
+    let head = 0u64
+    let n = 0u64
+    for l in app.answer.layouts {
+        for row in l.rows {
+            if row.kind is .CodeHead { .. } { head = n }
+            n += 1u64
+        }
+    }
+    md_click(mut app, mut w, md_row_id(head).child("body").child("copy"))
+    assert app.copied == "a\n\tb"
+}
+
+test "two hundred thousand characters lay out and draw quickly" {
+    let widths = MdWidths.new()
+    for src in ["kata kata **tebal** `kode` ".repeat(7400u64), "x".repeat(200000u64), "```\n${"baris kode\n".repeat(18000u64)}", "漢".repeat(66000u64)] {
+        let a = MdAnswer.new()
+        a.push(src)
+        a.finish()
+        let from = std.perf.now_ns()
+        let _ = a.relayout(640.0, mut widths, { s, size, face => md_fake(s, size, face) })
+        let laid = std.perf.now_ns()
+        // Only what a window shows is drawn, however long the message is.
+        let app = MdGal { answer: move a, top: 1000.0, bottom: 1780.0 }
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<MdTap>(4096, 800.0, 4000.0)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, md_gallery)
+        let drawn = std.perf.now_ns()
+        let _ = dbg((laid - from) / 1_000_000u64)
+        let _ = dbg((drawn - laid) / 1_000_000u64)
+        assert laid - from < 3_000_000_000u64
+        assert drawn - laid < 500_000_000u64
+        let .Some(box) = w.rect_of(md_box()) else { assert false
+            return }
+        assert box.h == app.answer.height
+    }
+}
+
+// The whole line as the window measures it, chips included.
+priv fn md_real_width(sh: ui.Window, frags: Vec<MdFrag>) -> f32 needs { ui.WindowHost } {
+    let w: f32 = 0.0
+    for f in frags {
+        w += sh.measure_text(f.text, f.font.size, f.font.face, "")
+        if f.code { w += MD_CHIP_PAD * 2.0 }
+    }
+    w
+}
+
+// 6,000 words, none twice, in bold, code and plain: far more than the 1024 the view caches.
+priv fn md_many_words() -> str {
+    let src = std.bytes.Bytes.new()
+    for i in 0u64..6000u64 {
+        let style = if i % 7u64 == 3u64 { "**" } else if i % 11u64 == 5u64 { "`" } else { "" }
+        src.push_str("${style}Kata${i}WAVy${style} ")
+        if i % 60u64 == 59u64 { src.push_str("\n\n") }
+    }
+    src.to_str() catch { _ => "" }
+}
+
+test "with the window's real widths thousands of different words stay in their lines" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let sh = ui.Window.open(800.0, 900.0, "md", .Dark, .Headless {})
+        assert sh.font(tokens.FACE_CODE, "Menlo", 0u8)
+        assert sh.font(FACE_ITALIC, ITALIC_FONT, 0u8)
+        // The italic face is a different one.
+        assert sh.measure_text("miring", 14.0, FACE_ITALIC, "") != sh.measure_text("miring", 14.0, ui.FACE_REGULAR, "")
+        let a = MdAnswer.new()
+        a.push(md_many_words())
+        a.finish()
+        let widths = MdWidths.new()
+        let calls = 0u64
+        let from = std.perf.now_ns()
+        let _ = a.relayout(640.0, mut widths, { s, size, face =>
+            calls += 1u64
+            sh.measure_text(s, size, face, "")
+        })
+        let _ = dbg((std.perf.now_ns() - from) / 1_000_000u64)
+        assert calls > 6000u64
+        let height = a.height
+        for l in a.layouts {
+            for row in l.rows {
+                if row.kind is .Text { frags } {
+                    assert md_real_width(sh, frags) <= 640.0
+                }
+            }
+        }
+        // Nothing is measured again, and nothing moves, at the same width or back at it.
+        let _ = a.relayout(400.0, mut widths, { s, size, face => sh.measure_text(s, size, face, "") })
+        calls = 0u64
+        let _ = a.relayout(640.0, mut widths, { s, size, face =>
+            calls += 1u64
+            sh.measure_text(s, size, face, "")
+        })
+        assert calls == 0u64 && a.height == height
+        // Drawn by the real text system, every piece ends inside the column, frame after frame.
+        let app = MdGal { answer: move a, top: 0.0, bottom: 900.0 }
+        let w = ui.Scene.open<MdTap>(4096, 800.0, 900.0)
+        for _ in 0u64..3u64 {
+            let kind = w.step_host_with(app, mut sh, md_gallery)
+            let _ = sh.present_offscreen(mut w, kind, true)
+            let checked = 0u64
+            let ix = 0u64
+            for l in app.answer.layouts {
+                for row in l.rows {
+                    if row.kind is .Text { frags } {
+                        for k in 0u64..frags.len() {
+                            if w.rect_of(md_row_id(ix).child("f${k}")) is .Some(r) {
+                                assert r.x + r.w <= 640.5
+                                checked += 1u64
+                            }
+                        }
+                    }
+                    ix += 1u64
+                }
+            }
+            assert checked > 40u64
+            w.invalidate()
+        }
+    }
+}
+
+test "struck-out words are not joined with the ones beside them" {
+    let a = md_answer("~~lama~~ baru", 600.0)
+    let ok = false
+    if a.layouts[0u64].rows[0u64].kind is .Text { frags } {
+        ok = frags.len() == 2u64 && frags[0u64].strike && !frags[1u64].strike
+    }
+    assert ok
+}

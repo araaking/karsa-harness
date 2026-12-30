@@ -16,6 +16,8 @@ export interface UnifiedDiffResult {
 export interface DiffOptions {
   /** Upper bound for the number of output lines, over all files and hunks. */
   maxLines?: number;
+  /** A longer line is cut in the middle. Default 2,000. */
+  maxLineChars?: number;
   contextLines?: number;
   /** Masks secrets in one line; applied before long lines are cut, so a secret is never cut in half. */
   redact?: ((text: string) => string) | undefined;
@@ -35,9 +37,8 @@ export interface DiffFile {
 
 /** A change script longer than this is not searched for: the changed region is shown as removed + added. */
 const MAX_EDIT_DISTANCE = 2000;
+/** Also the limit built into the compiled kernel: another one is applied by the code below instead. */
 const MAX_LINE_CHARS = 2000;
-const LINE_HEAD_CHARS = 1500;
-const LINE_TAIL_CHARS = 300;
 /** The least a cut hunk needs: a removed line, an added line and the markers between them. */
 const MIN_HUNK_LINES = 4;
 
@@ -194,10 +195,12 @@ function hunksOf(a: readonly string[], b: readonly string[], context: number): H
 }
 
 /** A line too long to show is cut in the middle, and says how much it hides. */
-function capLine(text: string): string {
-  if (text.length <= MAX_LINE_CHARS) return text;
-  const hidden = text.length - LINE_HEAD_CHARS - LINE_TAIL_CHARS;
-  return `${text.slice(0, LINE_HEAD_CHARS)} … (${hidden} characters not shown) … ${text.slice(-LINE_TAIL_CHARS)}`;
+function capLine(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = Math.floor((max * 3) / 4);
+  const tail = Math.floor((max * 3) / 20);
+  const hidden = text.length - head - tail;
+  return `${text.slice(0, head)} … (${hidden} characters not shown) … ${text.slice(text.length - tail)}`;
 }
 
 function sectionOf(file: DiffFile, opts: DiffOptions): Section {
@@ -210,7 +213,8 @@ function sectionOf(file: DiffFile, opts: DiffOptions): Section {
     else header.push(file.oldText !== file.newText ? "(only line endings or the final newline differ)" : "(no textual changes)");
   }
   // Lines are masked here: after the comparison (which needs the real text) and before any cut.
-  const shown = (text: string): string => capLine(opts.redact ? opts.redact(text) : text);
+  const max = opts.maxLineChars ?? MAX_LINE_CHARS;
+  const shown = (text: string): string => capLine(opts.redact ? opts.redact(text) : text, max);
   return {
     header,
     hunks: hunks.map((h) => ({ header: h.header, lines: h.lines.map((l) => ({ kind: l.kind, text: shown(l.text) })) })),
@@ -377,6 +381,7 @@ function decodeSections(bytes: Uint8Array): Section[] {
 
 /** One diff over several files, with one line budget for all of them. */
 export function buildPatchDiff(files: readonly DiffFile[], opts: DiffOptions = {}): UnifiedDiffResult {
+  if ((opts.maxLineChars ?? MAX_LINE_CHARS) !== MAX_LINE_CHARS) return buildPatchDiffTs(files, opts);
   for (const f of files) {
     if (
       hasLoneSurrogate(f.label) ||

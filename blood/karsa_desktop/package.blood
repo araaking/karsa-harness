@@ -1,0 +1,32 @@
+/// Karsa Desktop, the Mac app for Karsa (docs/desktop/PLAN.md).
+Package {
+    name: "karsa_desktop"
+    version: "0.1.0"
+    entry: "karsa_desktop.main"
+    toolchain: "0.0.27"
+    // Only what the app uses today; with no `caps` line it would get all of them. `.Net` and
+    // `.Scheduler` are the engine's HTTP API and its streams.
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    // The write box is macOS' own text view (macos/composer.m), laid over a slot Blood keeps.
+    ffi: .Some { value: Ffi {
+        symbols: ["karsa_composer_*"]
+        macos: Link {
+            c_sources: ["macos/composer.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit"]
+        }
+    } }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "md", source: .Blood }
+        // Plain HTTP to 127.0.0.1 only; no TLS session is ever made.
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

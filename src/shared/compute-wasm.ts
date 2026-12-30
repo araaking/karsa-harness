@@ -1,8 +1,8 @@
 // Lazy synchronous WebAssembly loader for Blood compute kernels (`blood/karsa_compute`).
-// Headless: resolves `.wasm` via `node:path` + `node:fs` without touching process env or stdout/stderr.
+// Headless: reads the imported `.wasm` file via `node:fs` without touching process env or stdout/stderr.
 
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import computeWasm from "../../blood/karsa_compute/karsa_compute.wasm" with { type: "file" };
 
 interface ComputeWasmExports {
   memory: WebAssembly.Memory;
@@ -31,7 +31,6 @@ export type ComputeKernel =
   | "karsa_bm25_rank"
   | "karsa_redact_secrets";
 
-const DEFAULT_WASM_PATH = resolve(import.meta.dir, "..", "..", "blood", "karsa_compute", "karsa_compute.wasm");
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 const textEncoder = new TextEncoder();
@@ -71,7 +70,7 @@ function getExports(): ComputeWasmExports | null {
   if (state === "ready") return exportsCache;
   if (state === "unavailable") return null;
   try {
-    const bytes = readFileSync(wasmPathOverride ?? DEFAULT_WASM_PATH);
+    const bytes = readFileSync(wasmPathOverride ?? computeWasm);
     const mod = new WebAssembly.Module(bytes);
     const instance = new WebAssembly.Instance(mod, {});
     const raw = instance.exports as unknown as Partial<ComputeWasmExports>;
@@ -103,6 +102,11 @@ function getExports(): ComputeWasmExports | null {
     exportsCache = null;
     return null;
   }
+}
+
+/** Whether the compute kernels are usable; loads them on first call. */
+export function isComputeWasmActive(): boolean {
+  return getExports() !== null;
 }
 
 /**

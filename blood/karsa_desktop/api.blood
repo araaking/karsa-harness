@@ -1,0 +1,428 @@
+// The engine's HTTP API (src/cli/frontends/web/web-routes.ts): what each request sends and what its
+// answer means. No network here: net.blood sends it.
+namespace karsa_desktop
+
+/// One request to the engine.
+pub enum Call {
+    GetState,
+    GetSessions { offset: u64 },
+    /// A new session in `cwd`, or the stored session `resume` started again.
+    OpenSession { cwd: str, resume: str },
+    GetSession { id: str },
+    /// Only what is not "" is sent. A model goes with its provider.
+    Patch { id: str, model: str, provider: str, effort: str, mode: str },
+    GetModels { id: str },
+    GetHistory { id: str },
+    Prompt { id: str, text: str },
+    Cancel { id: str },
+    Permit { id: str, ask: str, option: str, feedback: str },
+    Answer { id: str, ask: str, option: str, text: str, cancelled: bool },
+    SetupProviders,
+    SetupModels { preset: str, key: str, base_url: str },
+    SetupSave { preset: str, model: str, key: str, base_url: str },
+}
+
+/// What the engine answered to a `Call`.
+pub enum Reply {
+    /// `status` 0: no answer at all.
+    Failed { status: u16, error: str, code: str },
+    State { server: Server },
+    Sessions { rows: std.Vec<SessionRow>, more: bool },
+    Opened { id: str, model: str },
+    Session { view: SessionView, cwd: str, state: SessionState },
+    Models { models: std.Vec<ModelRow> },
+    History { items: std.Vec<Item>, omitted: u64, cwd: str, title: str },
+    /// The prompt began a turn, or (`steer`) joined the one that runs.
+    Started { steer: bool },
+    /// The engine answered the prompt itself (a slash command).
+    Handled { output: str },
+    Done,
+    /// A setup was saved, with what the engine wants said about it.
+    Saved { notices: std.Vec<str> },
+    Providers { providers: std.Vec<ProviderRow> },
+    ModelIds { models: std.Vec<str> },
+}
+
+pub struct HttpCall {
+    pub method: str
+    pub path: str
+    /// JSON; "" = no body.
+    pub body: str = ""
+    /// Can take minutes (a command may call the model): no short time limit.
+    pub long: bool = false
+}
+
+// ---------- requests ----------
+
+@derive(std.Json)
+priv struct NewBody {
+    @std.Json(omit_empty: true) cwd: str = "",
+    @std.Json(rename: "resumeId", omit_empty: true) resume_id: str = "",
+}
+
+@derive(std.Json)
+priv struct PatchBody {
+    @std.Json(omit_empty: true) model: str = "",
+    @std.Json(omit_empty: true) provider: str = "",
+    @std.Json(omit_empty: true) effort: str = "",
+    @std.Json(rename: "permissionMode", omit_empty: true) mode: str = "",
+}
+
+@derive(std.Json)
+priv struct PromptBody { text: str, wait: bool = false }
+
+@derive(std.Json)
+priv struct PermitBody {
+    id: str,
+    @std.Json(rename: "optionId") option: str,
+    @std.Json(omit_empty: true) feedback: str = "",
+}
+
+@derive(std.Json)
+priv struct AnswerBody {
+    id: str,
+    @std.Json(rename: "optionId", omit_empty: true) option: str = "",
+    @std.Json(omit_empty: true) text: str = "",
+    @std.Json(omit_empty: true) cancelled: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct SetupBody {
+    preset: str,
+    @std.Json(omit_empty: true) model: str = "",
+    @std.Json(rename: "apiKey", omit_empty: true) key: str = "",
+    @std.Json(rename: "baseUrl", omit_empty: true) base_url: str = "",
+}
+
+// One part of a path.
+priv fn path_part(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 0x0Fu8))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+fn session_path(id: str, rest: str) -> str {
+    "/api/sessions/${path_part(id)}${rest}"
+}
+
+priv fn get(path: str) -> HttpCall {
+    HttpCall { method: "GET", path: path.clone() }
+}
+
+priv fn post(path: str, move body: str) -> HttpCall {
+    HttpCall { method: "POST", path: path.clone(), body }
+}
+
+pub fn Call.http(c: Call) -> HttpCall {
+    match c {
+        .GetState => get("/api/state")
+        .GetSessions { offset } => get("/api/sessions?offset=${offset}&limit=100")
+        .OpenSession { cwd, resume } => post("/api/sessions", std.json.encode(NewBody {
+            cwd: if resume.is_empty() { cwd.clone() } else { "" },
+            resume_id: resume.clone(),
+        }))
+        .GetSession { id } => get(session_path(id, ""))
+        .Patch { id, model, provider, effort, mode } => HttpCall {
+            method: "PATCH",
+            path: session_path(id, ""),
+            body: std.json.encode(PatchBody {
+                model: model.clone(),
+                provider: provider.clone(),
+                effort: effort.clone(),
+                mode: mode.clone(),
+            }),
+        }
+        .GetModels { id } => {
+            // The first listing asks the providers.
+            let h = get(session_path(id, "/models"))
+            h.long = true
+            h
+        }
+        .GetHistory { id } => get(session_path(id, "/history"))
+        .Prompt { id, text } => {
+            let h = post(session_path(id, "/prompt"), std.json.encode(PromptBody { text: text.clone() }))
+            h.long = true
+            h
+        }
+        .Cancel { id } => post(session_path(id, "/cancel"), "{}")
+        .Permit { id, ask, option, feedback } => post(
+            session_path(id, "/permission"),
+            std.json.encode(PermitBody { id: ask.clone(), option: option.clone(), feedback: feedback.clone() }),
+        )
+        .Answer { id, ask, option, text, cancelled } => post(
+            session_path(id, "/ask_user"),
+            std.json.encode(AnswerBody {
+                id: ask.clone(),
+                option: option.clone(),
+                text: text.clone(),
+                cancelled: if cancelled { .Some(true) } else { .None },
+            }),
+        )
+        .SetupProviders => get("/api/setup/providers")
+        .SetupModels { preset, key, base_url } => {
+            let h = post("/api/setup/models", std.json.encode(SetupBody {
+                preset: preset.clone(),
+                key: key.clone(),
+                base_url: base_url.clone(),
+            }))
+            h.long = true
+            h
+        }
+        .SetupSave { preset, model, key, base_url } => {
+            let h = post("/api/setup", std.json.encode(SetupBody {
+                preset: preset.clone(),
+                model: model.clone(),
+                key: key.clone(),
+                base_url: base_url.clone(),
+            }))
+            h.long = true
+            h
+        }
+    }
+}
+
+// ---------- answers ----------
+
+@derive(std.Json)
+priv struct WireDefaults {
+    model: str = "",
+    provider: str = "",
+    effort: str = "",
+    @std.Json(rename: "permissionMode") permission_mode: str = "",
+}
+
+@derive(std.Json)
+priv struct WireState {
+    version: str,
+    configured: bool,
+    problem: str = "",
+    setup: bool = false,
+    defaults: Option<WireDefaults> = .None,
+    modes: std.Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct WireRow {
+    @std.Json(rename: "sessionId") id: str,
+    cwd: str = "",
+    title: str = "",
+    @std.Json(rename: "updatedAt") updated_at: str = "",
+    state: str = "",
+}
+
+@derive(std.Json)
+priv struct WireRows { sessions: std.Vec<WireRow>, @std.Json(rename: "hasMore") more: bool = false }
+
+@derive(std.Json)
+priv struct WireOpened { @std.Json(rename: "sessionId") id: str, model: str = "" }
+
+@derive(std.Json)
+priv struct WireSession {
+    cwd: str = "",
+    model: str = "",
+    provider: str = "",
+    effort: str = "",
+    @std.Json(rename: "permissionMode") permission_mode: str = "",
+    mode: str = "",
+    state: str = "",
+}
+
+@derive(std.Json)
+priv struct WireModel {
+    provider: str,
+    @std.Json(rename: "providerName") provider_name: str = "",
+    model: str,
+    section: str = "",
+    favorite: bool = false,
+    current: bool = false,
+}
+
+@derive(std.Json)
+priv struct WireModels { models: std.Vec<WireModel> }
+
+@derive(std.Json)
+priv struct WireProvider {
+    id: str,
+    @std.Json(rename: "needsKey") needs_key: bool = false,
+    @std.Json(rename: "hasKey") has_key: bool = false,
+    current: bool = false,
+    @std.Json(rename: "baseUrl") base_url: str = "",
+}
+
+@derive(std.Json)
+priv struct WireProviders { providers: std.Vec<WireProvider> }
+
+@derive(std.Json)
+priv struct WireIds { models: std.Vec<str> }
+
+@derive(std.Json)
+priv struct WirePrompted { mode: str = "", output: str = "" }
+
+@derive(std.Json)
+priv struct WireSaved { notices: std.Vec<str> = [] }
+
+@derive(std.Json)
+priv struct WireError { error: str = "", code: str = "" }
+
+priv fn history_reply(body: str) -> Reply fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let cwd = c.str_or("cwd", "")?
+    let items = std.Vec.new<Item>()
+    let list = c.field("items")?
+    while list.next_elem()? is .Some(entry) {
+        let kind = entry.str_or("kind", "")?
+        let clipped = entry.bool_or("clipped", false)?
+        if kind == "user" || kind == "assistant_text" {
+            let item = Item {
+                kind: if kind == "user" { .User } else { .Text },
+                text: entry.str_or("text", "")?,
+                clipped,
+            }
+            items.push(move item)
+        } else if kind == "tool_call" {
+            let tool = tool_use(entry.str_or("id", "")?, entry.str_or("name", "")?, entry.get_field("args")?)
+            tool_relative(mut tool, cwd)
+            tool.clipped = tool.clipped || clipped
+            items.push(Item { kind: .Tool, tool })
+        } else if kind == "tool_result" {
+            // One without its call (the window starts there) has nowhere to go.
+            let id = entry.str_or("id", "")?
+            let output = entry.str_or("text", "")?
+            let failed = entry.bool_or("isError", false)?
+            let i = items.len()
+            while i > 0u64 {
+                i -= 1u64
+                if items[i].kind == .Tool && items[i].tool.id == id {
+                    tool_finish(mut items[i].tool, output, failed, 0u64)
+                    if clipped { items[i].tool.clipped = true }
+                    break
+                }
+            }
+        } else if kind == "compaction" {
+            items.push(Item { kind: .Notice, text: COMPACTED_TEXT.clone() })
+        }
+    }
+    .History { items, omitted: c.u64_or("omitted", 0u64)?, cwd, title: c.str_or("title", "")? }
+}
+
+priv fn success(call: Call, status: u16, body: str) -> Reply fails { std.json.Bad } {
+    match call {
+        .GetState => {
+            let w = std.json.decode<WireState>(body)?
+            let server = Server {
+                known: true,
+                configured: w.configured,
+                problem: w.problem.clone(),
+                setup_allowed: w.setup,
+                version: w.version.clone(),
+                modes: w.modes.clone(),
+            }
+            if w.defaults is .Some(d) {
+                server.model = d.model.clone()
+                server.provider = d.provider.clone()
+                server.effort = d.effort.clone()
+                server.permission_mode = d.permission_mode.clone()
+            }
+            .State { server }
+        }
+        .GetSessions { .. } => {
+            let w = std.json.decode<WireRows>(body)?
+            let rows = std.Vec.new<SessionRow>()
+            for r in w.sessions {
+                rows.push(SessionRow {
+                    id: r.id.clone(),
+                    cwd: r.cwd.clone(),
+                    title: r.title.clone(),
+                    updated_at: r.updated_at.clone(),
+                    state: session_state(r.state),
+                })
+            }
+            .Sessions { rows, more: w.more }
+        }
+        .OpenSession { .. } => {
+            let w = std.json.decode<WireOpened>(body)?
+            .Opened { id: w.id.clone(), model: w.model.clone() }
+        }
+        .GetSession { .. } | .Patch { .. } => {
+            let w = std.json.decode<WireSession>(body)?
+            let view = SessionView {
+                model: w.model.clone(),
+                provider: w.provider.clone(),
+                effort: w.effort.clone(),
+                permission_mode: w.permission_mode.clone(),
+                mode: w.mode.clone(),
+            }
+            .Session { view, cwd: w.cwd.clone(), state: session_state(w.state) }
+        }
+        .GetModels { .. } => {
+            let w = std.json.decode<WireModels>(body)?
+            let models = std.Vec.new<ModelRow>()
+            for m in w.models {
+                models.push(ModelRow {
+                    provider: m.provider.clone(),
+                    provider_name: m.provider_name.clone(),
+                    model: m.model.clone(),
+                    section: m.section.clone(),
+                    favorite: m.favorite,
+                    current: m.current,
+                })
+            }
+            .Models { models }
+        }
+        .GetHistory { .. } => history_reply(body)?
+        .Prompt { .. } => {
+            let w = std.json.decode<WirePrompted>(body)?
+            if status == 202u16 { .Started { steer: w.mode == "steer" } } else { .Handled { output: w.output.clone() } }
+        }
+        .Cancel { .. } | .Permit { .. } | .Answer { .. } => .Done
+        // Saved whatever the body says: only its notes are worth reading.
+        .SetupSave { .. } => {
+            let w = try { std.json.decode<WireSaved>(body)? } catch { std.json.Bad { .. } => WireSaved {} }
+            if w.notices.is_empty() { .Done } else { .Saved { notices: w.notices.clone() } }
+        }
+        .SetupProviders => {
+            let w = std.json.decode<WireProviders>(body)?
+            let providers = std.Vec.new<ProviderRow>()
+            for p in w.providers {
+                providers.push(ProviderRow {
+                    id: p.id.clone(),
+                    needs_key: p.needs_key,
+                    has_key: p.has_key,
+                    current: p.current,
+                    base_url: p.base_url.clone(),
+                })
+            }
+            .Providers { providers }
+        }
+        .SetupModels { .. } => {
+            let w = std.json.decode<WireIds>(body)?
+            .ModelIds { models: w.models.clone() }
+        }
+    }
+}
+
+/// What the answer `status` and `body` to `call` means.
+pub fn decode_reply(call: Call, status: u16, body: str) -> Reply {
+    if status < 200u16 || status >= 300u16 {
+        let w = try { std.json.decode<WireError>(body)? } catch { std.json.Bad { .. } => WireError {} }
+        let error = if w.error.is_empty() { "HTTP ${status}" } else { w.error.clone() }
+        return .Failed { status, error, code: w.code.clone() }
+    }
+    try { success(call, status, body)? } catch {
+        std.json.Bad { .. } => .Failed { status, error: "Jawaban mesin tidak bisa dibaca.", code: "" }
+    }
+}

@@ -1,0 +1,148 @@
+namespace karsa_desktop
+
+priv fn tl_use(name: str, args: str) -> ToolUse {
+    tool_use("t", name, .Some(std.json.Cursor.new(args)))
+}
+
+priv fn tl_done(name: str, args: str, output: str) -> str {
+    let tool = tl_use(name, args)
+    tool_finish(mut tool, output, false, 0u64)
+    tool.result.clone()
+}
+
+// The change as "+a", "-b", " c" lines, "#file" and "~" for a gap.
+priv fn tl_diff(tool: ToolUse) -> str {
+    let parts = std.Vec.new<str>()
+    for line in tool.diff {
+        let mark = match line.kind {
+            .Context => " "
+            .Added => "+"
+            .Removed => "-"
+            .File => "#"
+            .Gap => "~"
+        }
+        let number = if line.number == 0u64 { "" } else { "${line.number}" }
+        parts.push("${number}${mark}${line.text}")
+    }
+    std.text.join(parts, "|")
+}
+
+test "tool: each tool has its word and its target" {
+    let cases = [
+        ("read", r#"{"path":"a.ts"}"#, "Baca", "a.ts"),
+        ("write", r#"{"path":"b.ts","content":"x"}"#, "Tulis", "b.ts"),
+        ("edit", r#"{"path":"c.ts","oldText":"a","newText":"b"}"#, "Ubah", "c.ts"),
+        ("apply_patch", r#"{"files":[{"path":"d","content":"x"},{"path":"e","op":"delete"},{"path":"f","op":"delete"}]}"#, "Ubah", "d dan 2 lainnya"),
+        ("bash", r#"{"command":"npm test\nnpm run build"}"#, "Jalankan", "npm test\nnpm run build"),
+        ("grep", r#"{"pattern":"hitungOngkir","path":"src"}"#, "Cari", "hitungOngkir"),
+        ("glob", r#"{"pattern":"**/*.ts"}"#, "Cari", "**/*.ts"),
+        ("ls", r#"{}"#, "Lihat", "."),
+        ("web_fetch", r#"{"url":"https://x"}"#, "Web", "https://x"),
+        ("web_search", r#"{"query":"ongkir"}"#, "Web", "ongkir"),
+        ("todo", r#"{"items":[]}"#, "todo", ""),
+        ("ask_user", r#"{"question":"Kota mana?","options":["a","b"]}"#, "Tanya", "Kota mana?"),
+        ("mcp__db__run", r#"{"limit":1,"query":"select 1"}"#, "mcp__db__run", "select 1"),
+    ]
+    for c in cases {
+        let tool = tl_use(c.0, c.1)
+        assert tool.action == c.2
+        assert tool.target == c.3
+        assert tool.state == .Running
+        assert tool.result == ""
+    }
+    // Arguments that are not what the tool takes still give a line.
+    assert tl_use("read", r#"{"path":5}"#).target == ""
+    assert tl_use("apply_patch", r#"{"files":"nope"}"#).target == ""
+    assert tool_use("t", "bash", .None).action == "Jalankan"
+}
+
+test "tool: an edit is shown line by line, kept, added and removed" {
+    let tool = tl_use("edit", r#"{"path":"o.ts","oldText":"export function f() {\n  return tarif;\n}","newText":"const BATAS = 200_000;\n\nexport function f() {\n  if (x) return 0;\n  return tarif;\n}"}"#)
+    assert tl_diff(tool) == "+const BATAS = 200_000;|+| export function f() {|+  if (x) return 0;|   return tarif;| }"
+    tool_finish(mut tool, "Edited", false, 3u64)
+    assert tool.result == "3 baris ditambah"
+    assert tl_diff(tool) == "3+const BATAS = 200_000;|4+|5 export function f() {|6+  if (x) return 0;|7   return tarif;|8 }"
+    assert tl_done("edit", r#"{"path":"a","oldText":"a\nb\nc","newText":"a\nc"}"#, "") == "1 baris dihapus"
+    assert tl_done("edit", r#"{"path":"a","oldText":"a","newText":"b"}"#, "") == "1 baris ditambah, 1 dihapus"
+    assert tl_done("edit", r#"{"path":"a","oldText":"a","newText":"a"}"#, "") == ""
+}
+
+test "tool: several edits, a write and a patch" {
+    let two = tl_use("edit", r#"{"path":"a","edits":[{"oldText":"a","newText":"b"},{"oldText":"c","newText":"c\nd"}]}"#)
+    assert tl_diff(two) == "-a|+b|~| c|+d"
+    // Only the first change starts at `startLine`.
+    tool_finish(mut two, "", false, 7u64)
+    assert tl_diff(two) == "7-a|7+b|~| c|+d"
+    let anchored = tl_use("edit", r#"{"path":"a","startAnchor":"1#abcd","newText":"n"}"#)
+    assert tl_diff(anchored) == "+n"
+    let write = tl_use("write", r#"{"path":"a","content":"x\ny\n"}"#)
+    assert tl_diff(write) == "+x|+y"
+    tool_finish(mut write, "Created a", false, 0u64)
+    assert write.result == "2 baris ditulis"
+    assert tl_diff(write) == "+x|+y"
+    let patch = tl_use("apply_patch", r#"{"files":[{"path":"n","op":"create","content":"1"},{"path":"g","op":"delete"},{"path":"u","edits":[{"oldText":"o","newText":"p"}]}]}"#)
+    assert tl_diff(patch) == "#n|+1|#g (dihapus)|#u|-o|+p"
+}
+
+test "tool: a change too large to compare is shown removed then added, and a huge one is cut" {
+    let old = "a\n".repeat(600u64)
+    let new = "b\n".repeat(600u64)
+    let tool = tool_use("t", "edit", .Some(std.json.Cursor.new("{\"path\":\"p\",\"oldText\":\"${old.replace("\n", "\\n")}\",\"newText\":\"${new.replace("\n", "\\n")}\"}")))
+    assert tool.diff.len() == 1200u64
+    assert tool.diff[0u64].kind == .Removed && tool.diff[1199u64].kind == .Added
+    let long = "x\n".repeat(3000u64)
+    let big = tool_use("t", "write", .Some(std.json.Cursor.new("{\"path\":\"p\",\"content\":\"${long.replace("\n", "\\n")}\"}")))
+    assert big.diff.len() == 2000u64
+    assert big.clipped
+}
+
+test "tool: what each answer says on the line" {
+    assert tl_done("read", r#"{"path":"a"}"#, "a\nb\nc") == "3 baris"
+    assert tl_done("read", r#"{"path":"a"}"#, "a\nb\n[showing lines 1-2 of 90; use offset/limit to read more]") == "2 baris"
+    assert tl_done("read", r#"{"path":"a"}"#, "[file is empty]") == "0 baris"
+    assert tl_done("read", r#"{"path":"a"}"#, "") == ""
+    assert tl_done("grep", r#"{"pattern":"x"}"#, "a.ts-1- before:\nsrc/a.ts:2: x\nsrc/a.ts:30: x = 1\nsrc/a.ts-31- after\n[matches truncated at 100 / 9 bytes; narrow path/include/pattern]") == "2 hasil"
+    assert tl_done("grep", r#"{"pattern":"x"}"#, "No matches for \"x\" in /w.") == "0 hasil"
+    assert tl_done("glob", r#"{"pattern":"x"}"#, "a\nb\n[3 more matches truncated]") == "2 hasil"
+    assert tl_done("glob", r#"{"pattern":"x"}"#, "No files match \"x\" in /w.") == "0 hasil"
+    assert tl_done("ls", "{}", "src/\na.ts") == "2 isi"
+    assert tl_done("ls", "{}", "[empty folder]") == "0 isi"
+    assert tl_done("bash", r#"{"command":"ls"}"#, "a") == "selesai"
+    assert tl_done("web_search", r#"{"query":"q"}"#, "hits") == ""
+}
+
+test "tool: a failed or refused call, and one that never answered" {
+    let tool = tl_use("bash", r#"{"command":"false"}"#)
+    tool_finish(mut tool, "boom\n[exit 1, 0.1s]", true, 0u64)
+    assert tool.state == .Failed && tool.result == "gagal" && tool.output.starts_with("boom")
+    let denied = tl_use("bash", r#"{"command":"rm"}"#)
+    tool_finish(mut denied, "Permission denied: no reason given.", true, 0u64)
+    assert denied.result == "ditolak"
+    let left = tl_use("bash", r#"{"command":"sleep"}"#)
+    tool_abandon(mut left)
+    assert left.state == .Failed && left.result == "dihentikan"
+    tool_abandon(mut tool)
+    assert tool.result == "gagal"
+}
+
+test "tool: output and arguments are cut at 8,000 characters and marked" {
+    let tool = tl_use("bash", r#"{"command":"ls"}"#)
+    assert !tool.clipped
+    tool_finish(mut tool, "é".repeat(8001u64), false, 0u64)
+    assert tool.clipped && tool.output.len() == 16000u64
+    let long = tool_use("t", "bash", .Some(std.json.Cursor.new("{\"command\":\"${"a".repeat(9000u64)}\"}")))
+    assert long.clipped && long.target.len() == 8000u64
+}
+
+test "tool: paths inside the session's folder are shown from it" {
+    assert relative_path("/w/toko/src/a.ts", "/w/toko") == "src/a.ts"
+    assert relative_path("/w/toko-lain/a.ts", "/w/toko") == "/w/toko-lain/a.ts"
+    assert relative_path("/w/toko", "/w/toko") == "/w/toko"
+    assert relative_path("src/a.ts", "") == "src/a.ts"
+    let tool = tl_use("bash", r#"{"command":"/w/toko/run.sh"}"#)
+    tool_relative(mut tool, "/w/toko")
+    assert tool.target == "/w/toko/run.sh"
+    let patch = tl_use("apply_patch", r#"{"files":[{"path":"/w/toko/a","content":"1"}]}"#)
+    tool_relative(mut patch, "/w/toko")
+    assert patch.target == "a" && patch.diff[0u64].text == "a"
+}

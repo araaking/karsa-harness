@@ -1,0 +1,132 @@
+// The window: the sidebar, the header, and under it one screen at a time. Tasks 15-20 each fill
+// one of the placeholder functions at the end, from their own view_*.blood.
+namespace karsa_desktop
+
+@derive(Copy, Eq)
+pub enum Screen {
+    /// Nothing to show until the engine has answered.
+    Starting,
+    Setup,
+    /// The engine is gone.
+    Stopped,
+    /// The new-session screen.
+    Home,
+    /// The conversation of `State.open`.
+    Chat,
+}
+
+pub fn screen_of(s: State) -> Screen {
+    if s.link == .Down { return .Stopped }
+    if s.setup.shown { return .Setup }
+    // A conversation stays on screen while the engine starts again.
+    if s.open_index() is .Some(_) { return .Chat }
+    if s.link == .Starting || (!s.server.known && s.error.is_empty()) { return .Starting }
+    .Home
+}
+
+/// `path` with the user's home folder written as "~".
+pub fn home_relative(path: str, home: str) -> str {
+    if home.len() > 1u64 {
+        if path == home { return "~" }
+        if path.starts_with("${home}/") { return "~${path[home.len()..path.len()]}" }
+    }
+    path.clone()
+}
+
+pub fn shell_view(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    let screen = screen_of(s)
+    // Setup takes the whole window.
+    let full = screen == .Setup
+    let panel = v.style(ui.Style { bg: .Some(tokens.palette().panel) })
+    // A stack, so that the overlays lie over the window instead of taking room beside it.
+    v.stack("app", ui.Box { h: .Fill }) { mut v =>
+        v.row("window", ui.Box { h: .Fill, style: panel }) { mut v =>
+            if !full && !s.sidebar.hidden { sidebar_view(s, env, mut v) }
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                if !full { header(s, env, mut v) }
+                v.col("content", ui.Box { h: .Fill }) { mut v =>
+                    // One line per screen.
+                    match screen {
+                        .Starting => screen_starting(mut v)
+                        .Setup => screen_setup(s, env, mut v)
+                        .Stopped => screen_stopped(s, env, mut v)
+                        .Home => screen_home(s, env, mut v)
+                        .Chat => screen_conversation(s, env, mut v)
+                    }
+                }
+            }
+        }
+        if !full && s.sidebar.searching { overlay_search(s, env, mut v) }
+        picker_overlay(s, mut v)
+        overlay_dialog(s, env, mut v)
+    }
+    // Under a dialog or Cari sesi the window's shortcuts do nothing.
+    if !full && !s.quit_asked && !s.sidebar.searching {
+        v.key(.Char { ch: 98u32 }, ui.Mods { cmd: true }, .Sidebar { act: .Toggle })
+        v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true }, .NewSession)
+        v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .Sidebar { act: .Search })
+        v.key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, .OpenSetup)
+    }
+}
+
+// The strip above the content: what the conversation is and where it works. With the sidebar
+// hidden it also holds the button that brings it back, right of the traffic lights.
+priv fn header(s: State, env: ViewEnv, mut v: ui.View<Msg>) {
+    let hidden = s.sidebar.hidden
+    let left = if hidden { TOGGLE_X } else { 16.0 }
+    let pad = ui.Insets { left, top: 8.0, right: 16.0, bottom: 0.0 }
+    // What the title and the path may take.
+    let room = v.vp().w - (if hidden { 34.0 } else { tokens.SIDEBAR_W }) - left - 16.0
+    v.row("header", ui.Box { h: .Fixed { pt: tokens.HEADER_H }, align: .Center, pad }) { mut v =>
+        if hidden {
+            toggle_button(s, mut v)
+            v.spacer("after", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
+        }
+        if s.open_index() is .Some(i) { heading(s, i, env, room, mut v) }
+    }
+}
+
+priv fn heading(s: State, i: u64, env: ViewEnv, room: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let title_font = tokens.font(tokens.TEXT_BODY, ui.FACE_MEDIUM)
+    let path_font = tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR)
+    let title_style = v.style(ui.Style { font: title_font, color: .Some(p.text) })
+    let path_style = v.style(ui.Style { font: path_font, color: .Some(p.text3) })
+    let chat = s.chats[i]
+    let named = if !chat.title.is_empty() {
+        chat.title.clone()
+    } else if s.row_index(chat.id) is .Some(r) {
+        s.sessions[r].title.clone()
+    } else {
+        ""
+    }
+    let title = if named.is_empty() { "Sesi baru" } else { named }
+    let path = home_relative(chat.cwd, env.home)
+    // The path keeps up to 40% when the title is long.
+    let path_w = std.f32.min(v.measure_text(path, path_font), room * 0.4)
+    let shown = fit_text(mut v, title, title_font, room - 8.0 - path_w)
+    let rest = room - 8.0 - v.measure_text(shown, title_font)
+    // A long path loses its start: the folder's name is at the end.
+    let place = fit_tail(mut v, path, path_font, rest)
+    v.text("title", shown, title_style)
+    v.spacer("gap", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+    v.text("path", place, path_style)
+}
+
+// ---------- screens ----------
+
+fn screen_starting(mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let style = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(p.text2) })
+    v.col("starting", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.text("text", "Menyalakan Karsa…", style)
+    }
+}
+
+// ---------- seams between the screens ----------
+
+/// Something is drawn over the content, so the native text box (which draws above everything Blood
+/// draws) has to be hidden. Every task that adds an overlay or popover adds its condition here.
+fn overlay_open(s: State) -> bool {
+    s.sidebar.searching || s.quit_asked || s.pick.open != .None || (s.home.menu && screen_of(s) == .Home)
+}

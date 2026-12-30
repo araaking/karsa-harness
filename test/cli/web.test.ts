@@ -4,10 +4,10 @@ import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { loadCliConfig } from "../../src/cli/session/config-loader";
 import { openPageScript } from "./web-page-dom";
-import { waitFor } from "./helpers";
 import { createWebServer, type WebServer } from "../../src/cli/frontends/web/web";
 import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
-import { makeHarness, makeSandbox, writeTestConfig, type Harness, type Sandbox } from "./helpers";
+import { makeHarness, makeSandbox, waitFor, writeTestConfig, type Harness, type Sandbox } from "./helpers";
+import { readUntil, startWeb, webHeaders } from "./web-support";
 
 let sb: Sandbox;
 let server: WebServer | undefined;
@@ -24,32 +24,11 @@ afterEach(async () => {
   await sb.cleanup();
 });
 
-async function startWeb(turns: Turn[], token?: string): Promise<string> {
-  h = makeHarness(sb, { turns });
-  const loaded = await loadCliConfig(h.deps);
-  server = createWebServer({ deps: h.deps, loaded, token, host: "127.0.0.1", port: 0 });
-  const { port } = await server.listen();
-  base = `http://127.0.0.1:${port}`;
-  return base;
+async function start(turns: Turn[], token?: string): Promise<void> {
+  ({ h, server, base } = await startWeb(sb, turns, { token }));
 }
 
-function headers(token: string = server!.token): Record<string, string> {
-  return { "content-type": "application/json", "x-karsa-token": token };
-}
-
-/** Reads an SSE stream until `needle` appears in what arrived (or times out). */
-async function readUntil(res: Response, needle: string, timeoutMs = 8000): Promise<string> {
-  const reader = res.body!.getReader();
-  let text = "";
-  const deadline = Date.now() + timeoutMs;
-  while (!text.includes(needle) && Date.now() < deadline) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    text += new TextDecoder().decode(value);
-  }
-  void reader.cancel().catch(() => {});
-  return text;
-}
+const headers = (token: string = server!.token) => webHeaders(token);
 
 async function openPage(o: Parameters<typeof openPageScript>[1] = {}) {
   const html = await (await fetch(`${base}/?token=${server!.token}`)).text();
@@ -58,7 +37,7 @@ async function openPage(o: Parameters<typeof openPageScript>[1] = {}) {
 
 describe("karsa serve (web UI)", () => {
   test("serves the page, health, sessions list, and a full prompt with a permission round-trip", async () => {
-    await startWeb([
+    await start([
       toolCallTurn([{ id: "w1", name: "write", args: { path: "web.txt", content: "hello web" } }]),
       textReply("written"),
     ]);
@@ -67,7 +46,7 @@ describe("karsa serve (web UI)", () => {
     expect(await page.text()).toContain("Karsa");
 
     expect(await (await fetch(`${base}/api/health`, { headers: headers() })).json()).toEqual({ ok: true });
-    expect(await (await fetch(`${base}/api/sessions`, { headers: headers() })).json()).toEqual({ sessions: [] });
+    expect(await (await fetch(`${base}/api/sessions`, { headers: headers() })).json()).toEqual({ sessions: [], hasMore: false });
 
     const created = await fetch(`${base}/api/sessions`, {
       method: "POST",
@@ -106,7 +85,7 @@ describe("karsa serve (web UI)", () => {
   });
 
   test("unknown sessions are 404 and a busy session steers with 202", async () => {
-    await startWeb([textReply("x")]);
+    await start([textReply("x")]);
     expect((await fetch(`${base}/api/sessions/nope`, { headers: headers() })).status).toBe(404);
     const created = await fetch(`${base}/api/sessions`, {
       method: "POST",
@@ -120,7 +99,7 @@ describe("karsa serve (web UI)", () => {
   test("BUG-57: during a turn a slash command acts or is refused; only plain text steers", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
-    await startWeb([
+    await start([
       async function* () {
         await gate;
         yield* toolCallTurn([{ id: "w1", name: "write", args: { path: "mid.txt", content: "x" } }]);
@@ -150,14 +129,14 @@ describe("karsa serve (web UI)", () => {
   });
 
   test("a token guards the API", async () => {
-    await startWeb([], "sekret");
+    await start([], "sekret");
     expect((await fetch(`${base}/api/sessions`)).status).toBe(401);
     expect((await fetch(`${base}/api/sessions`, { headers: headers("sekret") })).status).toBe(200);
     expect((await fetch(`${base}/api/sessions`, { headers: headers("wrong") })).status).toBe(401);
   });
 
   test("?token= opens the event stream only — never the API; the page itself holds no secret", async () => {
-    await startWeb([textReply("x")], "sekret");
+    await start([textReply("x")], "sekret");
     const page = await fetch(`${base}/`);
     expect(page.status).toBe(200);
     expect(await page.text()).not.toContain("sekret");
@@ -177,7 +156,7 @@ describe("karsa serve (web UI)", () => {
 
   test("a custom [modes.<name>] is offered by the page and accepted for a session", async () => {
     await writeTestConfig(sb, { extra: '[modes."re<view"]\ngroups = ["read"]\n' });
-    await startWeb([]);
+    await start([]);
     const html = await (await fetch(`${base}/?token=${server!.token}`)).text();
     expect(html).toContain("<option>re&lt;view</option>");
     const open = (mode: string) =>
@@ -191,7 +170,7 @@ describe("karsa serve (web UI)", () => {
   });
 
   test("a cross-origin POST and a rebinding Host are refused on a loopback bind", async () => {
-    await startWeb([], "sekret");
+    await start([], "sekret");
     const raw = (headersIn: Record<string, string>) =>
       new Promise<number>((resolvePromise, rejectPromise) => {
         const req = httpRequest(
@@ -212,7 +191,7 @@ describe("karsa serve (web UI)", () => {
   });
 
   test("malformed JSON is a 400, not a 500", async () => {
-    await startWeb([]);
+    await start([]);
     const res = await fetch(`${base}/api/sessions`, {
       method: "POST",
       headers: headers(),
@@ -232,13 +211,13 @@ describe("karsa serve (web UI)", () => {
 
 describe("web front-end fixes (P0-7)", () => {
   test("BUG-13: a malformed percent-encoded session id is a 400, not a 500", async () => {
-    await startWeb([]);
+    await start([]);
     const res = await fetch(`${base}/api/sessions/%E0%A4%A/events?token=${server!.token}`);
     expect(res.status).toBe(400);
   });
 
   test("a wrong ?token= on the event stream is a 401, the right one passes; the compare is constant time", async () => {
-    await startWeb([textReply("x")], "secret-token");
+    await start([textReply("x")], "secret-token");
     const created = await fetch(`${base}/api/sessions`, {
       method: "POST",
       headers: headers("secret-token"),
@@ -253,7 +232,7 @@ describe("web front-end fixes (P0-7)", () => {
   });
 
   test("resumeId accepts session ids only: a path is refused with 400", async () => {
-    await startWeb([]);
+    await start([]);
     for (const resumeId of ["../../etc/passwd", "/tmp/x/session.jsonl", "some\\dir", "log.jsonl"]) {
       const res = await fetch(`${base}/api/sessions`, {
         method: "POST",
@@ -331,7 +310,7 @@ describe("web front-end fixes (P0-7)", () => {
   }, 20_000);
 
   test("BUG-06 / F5: clicking a stored session creates nothing; the first prompt resumes it and streams the returned id", async () => {
-    await startWeb([]);
+    await start([]);
     const page = await openPage({ stored: [{ sessionId: "stored-id-1", title: "old" }] });
     await waitFor(() => page.el("list").children.length === 1, "the session list");
     page.el("list").children[0]!.onclick!();
@@ -347,7 +326,7 @@ describe("web front-end fixes (P0-7)", () => {
   });
 
   test("resuming a stored session through the API continues it (and a second POST reuses the live one)", async () => {
-    await startWeb([textReply("first"), textReply("second")]);
+    await start([textReply("first"), textReply("second")]);
     const { sessionId } = (await (
       await fetch(`${base}/api/sessions`, { method: "POST", headers: headers(), body: JSON.stringify({ cwd: sb.cwd }) })
     ).json()) as { sessionId: string };

@@ -1,0 +1,324 @@
+// The line a tool takes in the conversation (and the change under it), from the engine's name of the
+// tool, its arguments and its answer. Live events and history both go through here.
+namespace karsa_desktop
+
+/// Past this many lines a change is cut.
+priv const DIFF_LINES: u64 = 2000
+// The most the two changed middles may multiply to before they are not compared line by line.
+priv const DIFF_CELLS: u64 = 250000
+
+priv fn tool_action(name: str) -> str {
+    match name {
+        "read" => "Baca"
+        "write" => "Tulis"
+        "edit" | "apply_patch" => "Ubah"
+        "bash" => "Jalankan"
+        "grep" | "glob" => "Cari"
+        "ls" => "Lihat"
+        "web_fetch" | "web_search" => "Web"
+        "ask_user" => "Tanya"
+        _ => name.clone()
+    }
+}
+
+// The string `key` of an object, cut; "" when it is not there or not a string.
+priv fn tool_string(args: std.json.Cursor, key: str, mut cut: bool) -> str {
+    let raw = try { args.opt_str(key)? ?? "" } catch { std.json.Bad { .. } => "" }
+    let (text, lost) = clip(raw, CLIP_CHARS)
+    if lost { cut = true }
+    text
+}
+
+priv fn tool_target(name: str, args: std.json.Cursor, mut cut: bool) -> str {
+    match name {
+        "read" | "write" | "edit" => tool_string(args, "path", mut cut)
+        "ls" => {
+            let path = tool_string(args, "path", mut cut)
+            if path.is_empty() { "." } else { path }
+        }
+        "bash" => tool_string(args, "command", mut cut)
+        "grep" | "glob" => tool_string(args, "pattern", mut cut)
+        "web_fetch" => tool_string(args, "url", mut cut)
+        "web_search" => tool_string(args, "query", mut cut)
+        "apply_patch" => {
+            let first = ""
+            let count: u64 = 0u64
+            try {
+                let files = args.field("files")?
+                while files.next_elem()? is .Some(file) {
+                    if count == 0u64 { first = tool_string(file, "path", mut cut) }
+                    count += 1u64
+                }
+            } catch { std.json.Bad { .. } => {} }
+            if count > 1u64 { first.push(" dan ${count - 1u64} lainnya") }
+            first
+        }
+        _ => {
+            for key in ["path", "command", "pattern", "query", "url", "question"] {
+                let value = tool_string(args, key, mut cut)
+                if !value.is_empty() { return value }
+            }
+            ""
+        }
+    }
+}
+
+priv fn diff_push(mut out: std.Vec<DiffLine>, kind: DiffKind, text: str, mut cut: bool) {
+    if out.len() >= DIFF_LINES {
+        cut = true
+        return
+    }
+    out.push(DiffLine { kind, text: text.clone() })
+}
+
+priv fn diff_all(text: str, kind: DiffKind, mut out: std.Vec<DiffLine>, mut cut: bool) {
+    for line in text.lines() {
+        diff_push(mut out, kind, line, mut cut)
+    }
+}
+
+/// The lines of `old` and `new` in one list: kept, removed and added.
+priv fn diff_pair(old: str, new: str, mut out: std.Vec<DiffLine>, mut cut: bool) {
+    let a = old.lines()
+    let b = new.lines()
+    let head: u64 = 0u64
+    while head < a.len() && head < b.len() && a[head] == b[head] { head += 1u64 }
+    let tail: u64 = 0u64
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1u64 - tail] == b[b.len() - 1u64 - tail] {
+        tail += 1u64
+    }
+    for i in 0u64..head { diff_push(mut out, .Context, a[i], mut cut) }
+    let n = a.len() - head - tail
+    let m = b.len() - head - tail
+    if n * m > DIFF_CELLS {
+        for i in 0u64..n { diff_push(mut out, .Removed, a[head + i], mut cut) }
+        for j in 0u64..m { diff_push(mut out, .Added, b[head + j], mut cut) }
+    } else {
+        // `table[i * (m + 1) + j]`: the longest common subsequence of what starts at `i` and at `j`.
+        let width = m + 1u64
+        let table = std.Vec.filled<u64>((n + 1u64) * width, 0u64)
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            let j = m
+            while j > 0u64 {
+                j -= 1u64
+                table[i * width + j] = if a[head + i] == b[head + j] {
+                    table[(i + 1u64) * width + j + 1u64] + 1u64
+                } else {
+                    std.num.max(table[(i + 1u64) * width + j], table[i * width + j + 1u64])
+                }
+            }
+        }
+        let x: u64 = 0u64
+        let y: u64 = 0u64
+        while x < n || y < m {
+            if x < n && y < m && a[head + x] == b[head + y] {
+                diff_push(mut out, .Context, a[head + x], mut cut)
+                x += 1u64
+                y += 1u64
+            } else if x < n && (y == m || table[(x + 1u64) * width + y] >= table[x * width + y + 1u64]) {
+                diff_push(mut out, .Removed, a[head + x], mut cut)
+                x += 1u64
+            } else {
+                diff_push(mut out, .Added, b[head + y], mut cut)
+                y += 1u64
+            }
+        }
+    }
+    for i in 0u64..tail { diff_push(mut out, .Context, a[a.len() - tail + i], mut cut) }
+}
+
+// The `edits` list of `edit` and of one file of `apply_patch`, a `Gap` between two of them.
+priv fn diff_edits(edits: std.json.Cursor, mut out: std.Vec<DiffLine>, mut cut: bool) fails { std.json.Bad } {
+    let first = true
+    let list = edits.clone()
+    while list.next_elem()? is .Some(edit) {
+        if !first { diff_push(mut out, .Gap, "", mut cut) }
+        first = false
+        let old = tool_string(edit, "oldText", mut cut)
+        let new = tool_string(edit, "newText", mut cut)
+        diff_pair(old, new, mut out, mut cut)
+    }
+}
+
+priv fn tool_diff(name: str, args: std.json.Cursor, mut out: std.Vec<DiffLine>, mut cut: bool)
+fails { std.json.Bad }
+{
+    match name {
+        "write" => {
+            let content = tool_string(args, "content", mut cut)
+            diff_all(content, .Added, mut out, mut cut)
+        }
+        "edit" => {
+            if args.get_field("edits")? is .Some(edits) {
+                diff_edits(edits, mut out, mut cut)?
+            } else {
+                // An anchored edit sends no old text: its new lines show as added.
+                let old = tool_string(args, "oldText", mut cut)
+                let new = tool_string(args, "newText", mut cut)
+                diff_pair(old, new, mut out, mut cut)
+            }
+        }
+        "apply_patch" => {
+            let files = args.field("files")?
+            while files.next_elem()? is .Some(file) {
+                let path = tool_string(file, "path", mut cut)
+                let op = tool_string(file, "op", mut cut)
+                diff_push(mut out, .File, if op == "delete" { "${path} (dihapus)" } else { path }, mut cut)
+                if file.get_field("edits")? is .Some(edits) {
+                    diff_edits(edits, mut out, mut cut)?
+                } else {
+                    let content = tool_string(file, "content", mut cut)
+                    diff_all(content, .Added, mut out, mut cut)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A tool call as it starts. `args` is its arguments object; `.None` when they are not known.
+pub fn tool_use(id: str, name: str, args: Option<std.json.Cursor>) -> ToolUse {
+    let tool = ToolUse { id: id.clone(), name: name.clone(), action: tool_action(name) }
+    let .Some(c) = args else { return tool }
+    let cut = false
+    tool.target = tool_target(name, c, mut cut)
+    // Arguments of another shape leave the change out, not the line.
+    let _ = try tool_diff(name, c, mut tool.diff, mut cut)
+    tool.clipped = cut
+    tool
+}
+
+// "path:12: text" is a match, "path-13- text" a line around one.
+priv fn grep_match(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let mark = line.byte(i)
+        if mark == ':' || mark == '-' {
+            let j = i + 1u64
+            while j < n && line.byte(j) >= '0' && line.byte(j) <= '9' { j += 1u64 }
+            if j > i + 1u64 && j + 1u64 < n && line.byte(j) == mark && line.byte(j + 1u64) == ' ' {
+                return mark == ':'
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// The lines of an answer without the engine's own notes, "[... truncated]".
+priv fn answer_lines(output: str, matches_only: bool) -> u64 {
+    let n: u64 = 0u64
+    for line in output.lines() {
+        let note = line.starts_with("[") && line.ends_with("]")
+        if !note && (!matches_only || grep_match(line)) { n += 1u64 }
+    }
+    n
+}
+
+priv fn change_result(tool: ToolUse) -> str {
+    let added: u64 = 0u64
+    let removed: u64 = 0u64
+    for line in tool.diff {
+        if line.kind == .Added { added += 1u64 }
+        if line.kind == .Removed { removed += 1u64 }
+    }
+    if tool.name == "write" { return "${added} baris ditulis" }
+    if added > 0u64 && removed > 0u64 { return "${added} baris ditambah, ${removed} dihapus" }
+    if added > 0u64 { return "${added} baris ditambah" }
+    if removed > 0u64 { return "${removed} baris dihapus" }
+    ""
+}
+
+priv fn done_result(tool: ToolUse, output: str) -> str {
+    match tool.name {
+        "read" => if output.is_empty() {
+            ""
+        } else if output == "[file is empty]" {
+            "0 baris"
+        } else {
+            "${answer_lines(output, false)} baris"
+        }
+        "grep" => if output.starts_with("No matches") || output.starts_with("Nothing found") {
+            "0 hasil"
+        } else {
+            "${answer_lines(output, true)} hasil"
+        }
+        "glob" => if output.starts_with("No files") { "0 hasil" } else { "${answer_lines(output, false)} hasil" }
+        "ls" => "${answer_lines(output, false)} isi"
+        "edit" | "apply_patch" | "write" => change_result(tool)
+        "bash" => "selesai"
+        _ => ""
+    }
+}
+
+// Numbers the lines of the first change, which starts at `start` in the file.
+priv fn number_diff(mut diff: std.Vec<DiffLine>, start: u64) {
+    let old = start
+    let new = start
+    for line in mut diff {
+        match line.kind {
+            .Context => {
+                line.number = new
+                old += 1u64
+                new += 1u64
+            }
+            .Added => {
+                line.number = new
+                new += 1u64
+            }
+            .Removed => {
+                line.number = old
+                old += 1u64
+            }
+            .Gap => break
+            .File => {}
+        }
+    }
+}
+
+/// Puts a tool's answer on its line. `start_line` is `result.details.startLine`, 0 when there is none
+/// (history has none, so its changes have no line numbers).
+pub fn tool_finish(mut tool: ToolUse, output: str, failed: bool, start_line: u64) {
+    let (text, lost) = clip(output, CLIP_CHARS)
+    tool.output = text
+    if lost { tool.clipped = true }
+    if failed {
+        tool.state = .Failed
+        tool.result = if tool.output.starts_with("Permission denied") { "ditolak" } else { "gagal" }
+        return
+    }
+    tool.state = .Done
+    if start_line > 0u64 { number_diff(mut tool.diff, start_line) }
+    tool.result = done_result(tool, tool.output)
+}
+
+/// A call that never got an answer.
+pub fn tool_abandon(mut tool: ToolUse) {
+    if tool.state != .Running { return }
+    tool.state = .Failed
+    tool.result = "dihentikan"
+}
+
+/// Whether `tool_abandon` gave the call up: an answer for it may still exist.
+pub fn tool_abandoned(tool: ToolUse) -> bool {
+    tool.state == .Failed && tool.result == "dihentikan"
+}
+
+/// `path` from inside `cwd` when it is inside it.
+pub fn relative_path(path: str, cwd: str) -> str {
+    if !cwd.is_empty() && path.len() > cwd.len() + 1u64 && path.starts_with(cwd) && path.byte(cwd.len()) == '/' {
+        return path[cwd.len() + 1u64..path.len()].clone()
+    }
+    path.clone()
+}
+
+/// Makes the paths of a tool's line relative to the session's folder.
+pub fn tool_relative(mut tool: ToolUse, cwd: str) {
+    if tool.name != "bash" { tool.target = relative_path(tool.target, cwd) }
+    for line in mut tool.diff {
+        if line.kind == .File { line.text = relative_path(line.text, cwd) }
+    }
+}

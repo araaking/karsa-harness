@@ -1,4 +1,5 @@
-// The ONE way end-to-end tests start `karsa`. Every run is a real subprocess (`bun src/cli/main.ts`).
+// The ONE way end-to-end tests start `karsa`. Every run is a real subprocess (`bun src/cli/main.ts`,
+// or a compiled executable).
 //
 // SAFETY, checked by `assertSafeSpawn` before anything is spawned:
 //  - KARSA_HOME is a temp folder (never the real ~/.karsa).
@@ -36,6 +37,12 @@ export interface KarsaRunOptions {
   /** Text fed to the process on stdin (for `chat`). Default: no input (closed). */
   stdin?: string;
   timeoutMs?: number;
+  /** A compiled `karsa` to start instead of `bun src/cli/main.ts`. */
+  executable?: string;
+}
+
+function commandLine(args: string[], opts: KarsaRunOptions): string[] {
+  return opts.executable !== undefined ? [opts.executable, ...args] : [process.execPath, MAIN, ...args];
 }
 
 function inside(parent: string, child: string): boolean {
@@ -73,8 +80,10 @@ export function assertSafeSpawn(args: string[], env: Record<string, string>, opt
 
   if (opts.memory === "none") {
     const command = args[0];
-    if (command !== "run" && command !== "chat" && command !== "doctor" && command !== "setup" && command !== "trajectory" && command !== "acp" && command !== "trust") {
-      throw new Error(`SAFETY: the e2e helper only runs run, chat, doctor, setup, trajectory or acp (got "${command}")`);
+    // The bare version line of a compiled binary: it loads no config and touches nothing.
+    const versionOfExecutable = opts.executable !== undefined && args.length === 1 && command === "--version";
+    if (!versionOfExecutable && command !== "run" && command !== "chat" && command !== "doctor" && command !== "setup" && command !== "trajectory" && command !== "acp" && command !== "trust" && command !== "serve") {
+      throw new Error(`SAFETY: the e2e helper only runs run, chat, doctor, setup, trajectory, acp or serve (got "${command}")`);
     }
     // Even when memory is off, never leave the real ingatan home reachable.
     const ih = env.INGATAN_HOME;
@@ -116,14 +125,14 @@ export function buildEnv(opts: KarsaRunOptions): Record<string, string> {
   return env;
 }
 
-/** Runs `bun src/cli/main.ts <args>` in `opts.cwd` and collects exit code, stdout and stderr. */
+/** Runs `karsa <args>` in `opts.cwd` and collects exit code, stdout and stderr. */
 export async function runKarsa(args: string[], opts: KarsaRunOptions): Promise<KarsaRun> {
   if (!opts.karsaHome) throw new Error("SAFETY: karsaHome is required");
   const env = buildEnv(opts);
   assertSafeSpawn(args, env, opts);
 
   const timeoutMs = opts.timeoutMs ?? (opts.memory === "none" ? 60_000 : 240_000);
-  const proc = Bun.spawn([process.execPath, MAIN, ...args], {
+  const proc = Bun.spawn(commandLine(args, opts), {
     cwd: opts.cwd,
     env,
     stdin: opts.stdin !== undefined ? new Blob([opts.stdin]) : "ignore",
@@ -150,6 +159,7 @@ export async function runKarsa(args: string[], opts: KarsaRunOptions): Promise<K
 
 /** A running `karsa` you talk to while it runs (`karsa acp`): same safety checks as `runKarsa`. */
 export interface KarsaProcess {
+  readonly pid: number;
   /** Every complete line written to stdout so far. */
   readonly stdoutLines: string[];
   /** Everything written to stderr so far. */
@@ -169,7 +179,7 @@ export function startKarsa(args: string[], opts: KarsaRunOptions): KarsaProcess 
   if (!opts.karsaHome) throw new Error("SAFETY: karsaHome is required");
   const env = buildEnv(opts);
   assertSafeSpawn(args, env, opts);
-  const proc = Bun.spawn([process.execPath, MAIN, ...args], {
+  const proc = Bun.spawn(commandLine(args, opts), {
     cwd: opts.cwd,
     env,
     stdin: "pipe",
@@ -208,6 +218,7 @@ export function startKarsa(args: string[], opts: KarsaRunOptions): KarsaProcess 
   })();
 
   return {
+    pid: proc.pid,
     stdoutLines,
     stderr: () => stderrText,
     sendLine(line) {
@@ -229,6 +240,48 @@ stderr: ${stderrText.slice(-1500)}`);
     kill() {
       killed = true;
       proc.kill();
+    },
+  };
+}
+
+/** A `karsa` started by a parent of its own, for tests of what happens when that parent is killed. */
+export interface ParentedKarsa {
+  /** Resolves with the pid of `karsa`. */
+  readonly pid: Promise<number>;
+  /** `kill -9` on the parent: nobody tells `karsa`, its pipes just close. */
+  killParent(): void;
+  /** The parent closes the stdin of `karsa` and stays alive. */
+  closeInput(): void;
+}
+
+/** Same safety checks as `runKarsa`; test/e2e/parent-of-karsa.ts stands between the test and `karsa`. */
+export function startKarsaUnderParent(args: string[], opts: KarsaRunOptions): ParentedKarsa {
+  if (!opts.karsaHome) throw new Error("SAFETY: karsaHome is required");
+  const env = buildEnv(opts);
+  assertSafeSpawn(args, env, opts);
+  const parent = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "parent-of-karsa.ts"), ...commandLine(args, opts)], {
+    cwd: opts.cwd,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const pid = (async () => {
+    let text = "";
+    for await (const chunk of parent.stdout) {
+      text += new TextDecoder().decode(chunk);
+      if (text.includes("\n")) break;
+    }
+    const n = Number(text.trim());
+    if (!Number.isInteger(n) || n <= 1) throw new Error(`the parent of karsa did not report a pid (got "${text}")`);
+    return n;
+  })();
+  return {
+    pid,
+    killParent: () => parent.kill("SIGKILL"),
+    closeInput() {
+      parent.stdin.write("close\n");
+      parent.stdin.flush();
     },
   };
 }

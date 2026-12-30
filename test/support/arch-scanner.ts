@@ -40,6 +40,11 @@ const ALLOWED_IMPORTS: Record<string, string[]> = {
   cli: ["cli", "core", "llm", "tools", "permissions", "memory", "config", "prompt", "skills", "review", "acp", "mcp", "shared"],
 };
 
+// The compiled Blood kernels are data, not project code. Their loaders import them as files, which
+// is what makes `bun build --compile` embed them; nothing else outside src/ is reachable this way.
+const KERNEL_LOADERS: ReadonlySet<string> = new Set(["shared", "permissions"]);
+const KERNEL_FILE = /^blood\/[^/]+\/[^/]+\.wasm$/;
+
 // Forbidden text inside src/core and src/llm. Matched against the raw source.
 const ANSI: { label: string; pattern: RegExp } = {
   label: "ANSI escape sequence",
@@ -239,6 +244,7 @@ export function scanSources(files: SourceFile[]): Violation[] {
         if (!targetMod) {
           // `package.json` (the version) is the only file outside src/ the program reads as a module.
           if (mod === "cli" && target === "package.json") continue;
+          if (KERNEL_LOADERS.has(mod) && KERNEL_FILE.test(target)) continue;
           out.push({ path, rule: "import-boundary", message: `${mod} must not import from outside src/ (${spec})` });
           continue;
         }

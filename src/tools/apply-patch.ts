@@ -191,7 +191,7 @@ async function rollBack(applied: readonly PreparedOp[], fileState: FileStateStor
   }
 }
 
-export function createApplyPatchTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number }): Tool {
+export function createApplyPatchTool(options: { cwd: string; fileState?: FileStateStore; diffPreviewLines?: number; diffPreviewLineChars?: number }): Tool {
   return {
     name: "apply_patch",
     description:
@@ -240,7 +240,7 @@ export function createApplyPatchTool(options: { cwd: string; fileState?: FileSta
           note: "note" in old ? old.note : undefined,
         };
       });
-      const d = buildPatchDiff(files, { maxLines: options.diffPreviewLines, redact });
+      const d = buildPatchDiff(files, { maxLines: options.diffPreviewLines, maxLineChars: options.diffPreviewLineChars, redact });
       return { diff: d.diff, files: prep.ops.map((o) => o.abs), truncated: d.truncated };
     },
     async execute(_id, params): Promise<ToolResult> {

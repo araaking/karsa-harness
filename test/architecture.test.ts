@@ -99,6 +99,15 @@ describe("scanner: passing samples", () => {
   test("memory/ingatan may import its own parent folder", () => {
     clean("src/memory/ingatan/a.ts", `import { x } from "../types";`);
   });
+  test("the kernel loaders may import their .wasm under blood/ as a file", () => {
+    for (const [path, kernel] of [
+      ["src/shared/search-wasm.ts", "karsa_search"],
+      ["src/shared/compute-wasm.ts", "karsa_compute"],
+      ["src/permissions/perms-wasm.ts", "karsa_perms"],
+    ] as const) {
+      clean(path, `import wasm from "../../blood/${kernel}/${kernel}.wasm" with { type: "file" };`);
+    }
+  });
   test("bare package imports and commented-out imports are ignored", () => {
     clean(
       "src/core/types.ts",
@@ -128,6 +137,18 @@ describe("scanner: import rules", () => {
   });
   test("prompt importing tools fails", () => {
     expect(rulesFor("src/prompt/a.ts", `import { x } from "../tools/read";`)).toEqual(["import-boundary"]);
+  });
+  test("the kernel exception covers only blood/*/*.wasm, from shared and permissions", () => {
+    for (const [path, spec] of [
+      ["src/shared/a.ts", "../../blood/karsa_search/lib.blood"],
+      ["src/shared/a.ts", "../../vendor/a/a.wasm"],
+      ["src/permissions/a.ts", "../../test/blood/a.wasm"],
+      ["src/core/a.ts", "../../blood/karsa_search/karsa_search.wasm"],
+      ["src/tools/a.ts", "../../blood/karsa_search/karsa_search.wasm"],
+      ["src/cli/a.ts", "../../blood/karsa_search/karsa_search.wasm"],
+    ] as const) {
+      expect(rulesFor(path, `import x from "${spec}";`)).toEqual(["import-boundary"]);
+    }
   });
   test("nested file resolves relative paths (memory/ingatan -> ../../tools)", () => {
     expect(rulesFor("src/memory/ingatan/a.ts", `import { x } from "../../tools/read";`)).toEqual([
@@ -362,7 +383,7 @@ async function staticClosure(entry: string): Promise<{ files: Set<string>; packa
         if (!imp.path.startsWith("node:")) packages.add(imp.path);
         continue;
       }
-      if (target.endsWith(".json")) continue;
+      if (target.endsWith(".json") || target.endsWith(".wasm")) continue;
       const file = (await Bun.file(join(root, `${target}.ts`)).exists()) ? `${target}.ts` : `${target}/index.ts`;
       queue.push(file);
     }

@@ -43,6 +43,8 @@ export interface SessionGateInputs {
   isPlanMode?: (() => boolean) | undefined;
   getPermissionMode?: (() => PermissionMode) | undefined;
   folderTrusted: boolean;
+  repoConfigTouched?: boolean | undefined;
+  onRepoConfigTouched?: GateOptions["onRepoConfigTouched"];
   /** `[instructions] files`. */
   instructionNames: readonly string[];
   homedir?: string | undefined;
@@ -58,6 +60,8 @@ export function buildSessionGate(inputs: SessionGateInputs): NonNullable<Hooks["
   const baseGate = createGate({
     cwd: inputs.cwd,
     folderTrusted: inputs.folderTrusted,
+    ...(inputs.repoConfigTouched ? { repoConfigTouched: true } : {}),
+    ...(inputs.onRepoConfigTouched ? { onRepoConfigTouched: inputs.onRepoConfigTouched } : {}),
     instructionFiles: instructionFileReader(inputs.cwd, inputs.instructionNames, inputs.homedir),
     ...(inputs.additionalCwds !== undefined ? { additionalCwds: inputs.additionalCwds } : {}),
     mode: inputs.mode,
@@ -105,7 +109,7 @@ export function buildSessionGate(inputs: SessionGateInputs): NonNullable<Hooks["
 }
 
 export interface GateSetInputs {
-  opts: Pick<SessionOptions, "mode" | "ask" | "gateObserver" | "allow" | "allowAll" | "additionalCwds">;
+  opts: Pick<SessionOptions, "mode" | "ask" | "gateObserver" | "allow" | "allowAll" | "additionalCwds" | "repoConfigTouched">;
   config: Config;
   home: string;
   cwd: string;
@@ -120,6 +124,8 @@ export interface GateSetInputs {
   customMode: NonNullable<GateOptions["getCustomMode"]>;
   isPlanMode: () => boolean;
   getPermissionMode: () => PermissionMode;
+  /** Any of the session's gates saw `.git` written. */
+  onRepoConfigTouched: () => void;
   onWarning: (message: string) => void;
 }
 
@@ -139,6 +145,7 @@ export function buildGateSet(i: GateSetInputs) {
     tools: i.tools, memoryTools: i.memoryTools, skillsEnabled: i.skillsEnabled,
     isPlanMode: i.isPlanMode,
     getPermissionMode: i.getPermissionMode, folderTrusted: trust.trusted, onWarning,
+    repoConfigTouched: opts.repoConfigTouched, onRepoConfigTouched: i.onRepoConfigTouched,
     instructionNames: config.instructions.files, homedir: deps.homedir,
     diffPreview: config.permissions.diffPreview ?? true,
     checkEstop: i.shell.checkEstop,

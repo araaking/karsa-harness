@@ -4,7 +4,7 @@ export { createOpenAiCompatClient, type OpenAiCompatOptions } from "./openai-com
 export { bindToProvider } from "./origin";
 export { costOf, contextWindowOf, PRICES, CONTEXT_WINDOWS, type ModelPrice, type PriceTier, type PriceOverrides } from "./pricing";
 export { parseSse, SseParser, SSE_DONE, type SseEvent } from "./sse";
-export { listModelIds, LIST_MODELS_TIMEOUT_MS, type ModelsProvider } from "./models";
+export { keyCheckStatus, listModelIds, LIST_MODELS_TIMEOUT_MS, type ModelsProvider } from "./models";
 export {
   parseModelsDevCatalog,
   parseModelsDevRegistry,

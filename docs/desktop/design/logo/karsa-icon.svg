@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- App icon, logo "C · Niat" (owner's choice): the k of the karsa wordmark with its leg replaced by an amber dot,
+     on a dark rounded square in the macOS icon grid (824 of 1024). The mark is drawn in a 512 grid and scaled.
+     Colours: the palette's `raised`, `text` and `wait`. Source: FigCraft "Karsa Desktop", page "Logo".
+     After a change: sh blood/karsa_desktop/macos/make-icon.sh -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#1F1F1F"/>
+  <g transform="translate(100 100) scale(1.609375)">
+    <path d="M197 121L197 390" fill="none" stroke="#EDEDED" stroke-width="43"/>
+    <path d="M197 303L209 303C262 303 305 260 305 207" fill="none" stroke="#EDEDED" stroke-width="43" stroke-linejoin="round"/>
+    <circle cx="304" cy="363" r="27" fill="#E8B04A"/>
+  </g>
+</svg>

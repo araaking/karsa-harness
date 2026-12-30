@@ -1,0 +1,356 @@
+namespace karsa_desktop.markdown
+
+priv const MD_SENTENCE: str = "Ongkir dihitung di **satu tempat**, jadi cukup ubah `src/ongkir.ts` lalu jalankan test."
+
+// Every kind of block and inline piece, with multi-byte text, a CRLF and an unclosed fence at the end.
+priv const MD_SAMPLE: str = "[r]: https://ref.id\n# Judul é\n\nOngkir **satu** _tempat_, `kode` dan [tautan](https://a.id) 漢 🎉 a[0].\nBaris kedua  \nbaris keras [r][r].\n\n- satu\n- dua\n  1. tiga\n\n3. empat\n4. lima\n\n> kutip\n> > dalam\n\n| a | b |\n|:--|--:|\n| 1 | 2 \\| 3 |\n| hanya |\n\n```ts\nconst x = 1\r\n\tif (a) {}\n\n```\n<div>html</div>\n\nSetext\n===\n\n- [x] selesai\n\n  lanjutan\n\n---\nakhir\n```\nbelum ditutup"
+
+priv fn md_plain(text: str) -> Span { Span { text: text.clone() } }
+
+priv fn md_para(text: str) -> MdBlock { MdBlock.Paragraph { spans: [md_plain(text)] } }
+
+priv fn md_spans(src: str) -> Vec<Span> {
+    let blocks = parse(src)
+    assert blocks.len() == 1u64
+    match blocks[0] {
+        .Paragraph { spans } => spans.clone()
+        _ => {
+            assert false
+            []
+        }
+    }
+}
+
+// The whole text of a span list, and whether any of it is a link.
+priv fn md_text(spans: Vec<Span>) -> str {
+    let out = ""
+    for s in spans { out.push(s.text) }
+    out
+}
+
+priv fn md_links(spans: Vec<Span>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in spans { if !s.link.is_empty() { out.push(s.link.clone()) } }
+    out
+}
+
+test "the gate sentence is five pieces with the right marks" {
+    let spans = md_spans(MD_SENTENCE)
+    assert spans.len() == 5u64
+    assert spans[0] == md_plain("Ongkir dihitung di ")
+    assert spans[1] == Span { text: "satu tempat", bold: true }
+    assert spans[2] == md_plain(", jadi cukup ubah ")
+    assert spans[3] == Span { text: "src/ongkir.ts", code: true }
+    assert spans[4] == md_plain(" lalu jalankan test.")
+}
+
+test "struck-out text keeps its mark, with what is inside it" {
+    let spans = md_spans("lama ~~Rp50.000 **penuh** `kode`~~ kini")
+    assert spans.len() == 6u64
+    assert spans[0] == md_plain("lama ")
+    assert spans[1] == Span { text: "Rp50.000 ", strike: true }
+    assert spans[2] == Span { text: "penuh", bold: true, strike: true }
+    assert spans[3] == Span { text: " ", strike: true }
+    assert spans[4] == Span { text: "kode", code: true, strike: true }
+    assert spans[5] == md_plain(" kini")
+}
+
+test "italic, bold italic and breaks" {
+    let spans = md_spans("a *b **c** d*\ne  \nf")
+    assert spans.len() == 5u64
+    assert spans[1] == Span { text: "b ", italic: true }
+    assert spans[2] == Span { text: "c", bold: true, italic: true }
+    assert spans[3] == Span { text: " d", italic: true }
+    // A line break in the source is a space; two trailing spaces make a real one.
+    assert spans[4] == md_plain(" e\nf")
+}
+
+test "a code block that is not closed yet is still code while it streams" {
+    let s = Stream.new()
+    s.push("Lihat:\n\n```rs\nfn a() {")
+    let _ = s.update()
+    assert s.blocks.len() == 2u64
+    assert s.blocks[1] == MdBlock.Code { lang: "rs", text: "fn a() {" }
+    assert s.stable == 1u64
+    s.push("\n\n# bukan judul\n")
+    let _ = s.update()
+    assert s.blocks[1] == MdBlock.Code { lang: "rs", text: "fn a() {\n\n# bukan judul" }
+    s.push("}\n```\n")
+    let _ = s.update()
+    assert s.blocks[1] == MdBlock.Code { lang: "rs", text: "fn a() {\n\n# bukan judul\n}" }
+    assert s.stable == 2u64
+    assert parse("```\nx") == [MdBlock.Code { lang: "", text: "x" }]
+    // Only the first word of the info string names the language.
+    assert parse("~~~ python title=x\n1\n~~~") == [MdBlock.Code { lang: "python", text: "1" }]
+}
+
+test "raw HTML is shown as text" {
+    assert parse("<script>alert(1)</script>") == [md_para("<script>alert(1)</script>")]
+    assert parse("<div>\n  <b>x</b>\n</div>") == [md_para("<div>\n  <b>x</b>\n</div>")]
+    assert md_spans("a <b>tebal</b> <img src=x onerror=y>") == [md_plain("a <b>tebal</b> <img src=x onerror=y>")]
+}
+
+test "only http, https and mailto addresses are links" {
+    for src in [
+        "[a](javascript:alert(1))",
+        "[a](JaVaScRiPt:alert(1))",
+        "[a](&#106;avascript:alert(1))",
+        "[a](java&#9;script:alert(1))",
+        "[a](data:text/html,x)",
+        "[a](file:///etc/passwd)",
+        "[a](vbscript:x)",
+        "[a](src/ongkir.ts)",
+        "[a](//evil.example)",
+        "[a](#bagian)",
+        "[a](http:evil)",
+        "[a](<https://a.id/dengan spasi>)",
+        "[a](https://)",
+        "[a][x]\n\n[x]: javascript:alert(1)",
+    ] {
+        assert parse(src) == [md_para("a")]
+    }
+    assert parse("<javascript:alert(1)>") == [md_para("javascript:alert(1)")]
+    assert md_links(md_spans("[a](http://x.id)")) == ["http://x.id"]
+    assert md_links(md_spans("[a](HTTPS://x.id/p?q=1&r=2#s)")) == ["HTTPS://x.id/p?q=1&r=2#s"]
+    assert md_links(md_spans("[a](mailto:a@b.id)")) == ["mailto:a@b.id"]
+    assert md_links(md_spans("<a@b.id>")) == ["mailto:a@b.id"]
+    assert md_links(md_spans("lihat www.x.id dan https://y.id/z.")) == ["http://www.x.id", "https://y.id/z"]
+    assert md_spans("[**tebal**](https://x.id)") == [Span { text: "tebal", bold: true, link: "https://x.id" }]
+}
+
+test "an image is its description and is never a link" {
+    assert parse("![peta](http://x.id/p.png)") == [md_para("peta")]
+    assert parse("![](http://x.id/p.png)") == [md_para("http://x.id/p.png")]
+}
+
+test "headings, rules and nesting" {
+    let blocks = parse("# satu\n### tiga\n\n---\n\n> a\n> > b\n\n- c\n  - d\n")
+    assert blocks.len() == 5u64
+    assert blocks[0] == MdBlock.Heading { level: 1u64, spans: [md_plain("satu")] }
+    assert blocks[1] == MdBlock.Heading { level: 3u64, spans: [md_plain("tiga")] }
+    assert blocks[2] == MdBlock.Rule
+    assert blocks[3] == MdBlock.Quote { blocks: [md_para("a"), MdBlock.Quote { blocks: [md_para("b")] }] }
+    let inner = MdBlock.List { ordered: false, start: 0u64, tight: true, items: [ListItem { blocks: [md_para("d")] }] }
+    assert blocks[4] == MdBlock.List { ordered: false, start: 0u64, tight: true, items: [ListItem { blocks: [md_para("c"), inner] }] }
+}
+
+test "lists keep their first number, their task boxes and whether they are loose" {
+    assert parse("3. a\n4. b\n") == [MdBlock.List {
+        ordered: true, start: 3u64, tight: true,
+        items: [ListItem { blocks: [md_para("a")] }, ListItem { blocks: [md_para("b")] }],
+    }]
+    assert parse("- [x] a\n\n- [ ] b\n") == [MdBlock.List {
+        ordered: false, start: 0u64, tight: false,
+        items: [ListItem { task: .Done, blocks: [md_para("a")] }, ListItem { task: .Todo, blocks: [md_para("b")] }],
+    }]
+}
+
+test "a table has its header, alignments and rows" {
+    let blocks = parse("| a | **b** | c |\n|:--|--:|:-:|\n| 1 | 2 \\| 3 | `x|y` |\n| hanya |\n| 4 | 5 | 6 | lebih |\n")
+    assert blocks == [MdBlock.Table {
+        aligns: [.Left, .Right, .Center],
+        header: [[md_plain("a")], [Span { text: "b", bold: true }], [md_plain("c")]],
+        rows: [
+            [[md_plain("1")], [md_plain("2 | 3")], [Span { text: "x|y", code: true }]],
+            [[md_plain("hanya")]],
+            [[md_plain("4")], [md_plain("5")], [md_plain("6")]],
+        ],
+    }]
+}
+
+test "a table too wide to draw is shown as its source" {
+    let src = "${"|a".repeat(40u64)}|\n${"|-".repeat(40u64)}|\n"
+    let blocks = parse(src)
+    assert blocks.len() == 1u64
+    assert blocks[0] is .Code { .. }
+}
+
+test "cutting the text anywhere gives the same blocks as parsing it at once" {
+    let whole = parse(MD_SAMPLE)
+    let bytes: [u8] = MD_SAMPLE
+    for i in 0u64..bytes.len + 1u64 {
+        let s = Stream.new()
+        s.push_bytes(bytes[0u64..i])
+        let _ = s.update()
+        // What will not change again is already what the finished message shows.
+        for k in 0u64..s.stable { assert s.blocks[k] == whole[k] }
+        s.push_bytes(bytes[i..bytes.len])
+        s.finish()
+        assert s.blocks == whole
+        assert s.stable == whole.len()
+        assert s.source() == MD_SAMPLE
+    }
+}
+
+test "one byte at a time gives the same blocks" {
+    let s = Stream.new()
+    let bytes: [u8] = MD_SAMPLE
+    for i in 0u64..bytes.len {
+        s.push_bytes(bytes[i..i + 1u64])
+        let _ = s.update()
+    }
+    s.finish()
+    assert s.blocks.len() > 8u64
+    assert s.blocks == parse(MD_SAMPLE)
+}
+
+// A link by reference is left out: while its block is unfinished it is still plain text, because
+// the unfinished end is parsed without the definitions before it.
+test "what streams in is shown the way the same text parses on its own" {
+    let sample = MD_SAMPLE.replace("[r]: https://ref.id\n", "")
+    let bytes: [u8] = sample
+    let s = Stream.new()
+    for i in 0u64..bytes.len {
+        s.push_bytes(bytes[i..i + 1u64])
+        let _ = s.update()
+        if sample.is_char_boundary(i + 1u64) {
+            assert s.blocks == parse(sample[0u64..i + 1u64])
+        }
+    }
+    assert s.blocks.len() > 8u64
+}
+
+test "finished blocks are kept as they are while the last one grows" {
+    let s = Stream.new()
+    s.push("satu a[0] dan [ini]\n\nduaaa")
+    let _ = s.update()
+    // A bracket must not hold everything after it back until the end.
+    assert s.stable == 1u64
+    assert s.blocks.len() == 2u64
+    s.push(" lagi\n\ntiga")
+    let _ = s.update()
+    assert s.stable == 2u64
+    assert s.blocks[1] == md_para("duaaa lagi")
+    assert s.blocks[2] == md_para("tiga")
+    assert s.revision == 0u64
+}
+
+test "a link defined after its use becomes a link when the message ends" {
+    let s = Stream.new()
+    s.push("lihat [ini][1]\n\nlalu\n\n[1]: https://x.id\n")
+    let _ = s.update()
+    assert s.blocks[0] == md_para("lihat [ini][1]")
+    s.finish()
+    assert md_links(match s.blocks[0] { .Paragraph { spans } => spans.clone(), _ => [] }) == ["https://x.id"]
+    assert s.revision == 1u64
+}
+
+test "control characters do not reach the screen" {
+    let s = Stream.new()
+    s.push_bytes(b"a\x00b\tc")
+    s.finish()
+    assert s.blocks == [md_para("a\u{FFFD}b c")]
+}
+
+// How many containers deep the first block goes.
+priv fn md_depth(blocks: Vec<MdBlock>) -> u64 {
+    let deepest = 0u64
+    for b in blocks {
+        let here = match b {
+            .Quote { blocks } => 1u64 + md_depth(blocks)
+            .List { items, .. } => {
+                let most = 0u64
+                for item in items { most = std.num.max(most, md_depth(item.blocks)) }
+                1u64 + most
+            }
+            _ => 0u64
+        }
+        deepest = std.num.max(deepest, here)
+    }
+    deepest
+}
+
+test "nesting stops at a depth that can be drawn" {
+    let quotes = parse("${">".repeat(20000u64)} dalam")
+    assert md_depth(quotes) == MAX_DEPTH
+    let lists = parse("${"- ".repeat(5000u64)}dalam")
+    assert md_depth(lists) == MAX_DEPTH
+    let mixed = parse("${"> - ".repeat(3000u64)}dalam\n\nluar")
+    assert md_depth(mixed) <= MAX_DEPTH
+    assert mixed[mixed.len() - 1u64] == md_para("luar")
+}
+
+// A debug build on a busy Mac: the limit only has to tell "linear" from "quadratic".
+priv const MD_SLOW_NS: u64 = 3_000_000_000u64
+
+priv fn md_quick(src: str) -> Vec<MdBlock> {
+    let from = std.perf.now_ns()
+    let blocks = parse(src)
+    let took = std.perf.now_ns() - from
+    let _ = dbg(took / 1_000_000u64)
+    assert took < MD_SLOW_NS
+    blocks
+}
+
+test "two hundred thousand characters do not stall the parser" {
+    assert md_quick("a".repeat(200000u64)).len() == 1u64
+    assert md_quick("```\n${"x = 1\n".repeat(33000u64)}").len() == 1u64
+    let _ = md_quick("*a ".repeat(66000u64))
+    let _ = md_quick("[".repeat(200000u64))
+    let _ = md_quick("` ".repeat(100000u64))
+    let _ = md_quick("kata kata **tebal** `kode`\n".repeat(8000u64))
+    let _ = md_quick("- a\n".repeat(50000u64))
+}
+
+test "a long answer arriving in small pieces does not stall" {
+    let from = std.perf.now_ns()
+    let s = Stream.new()
+    for _ in 0u64..2000u64 {
+        s.push("kata kata **tebal** `kode` lagi.\n\n")
+        let _ = s.update()
+    }
+    s.finish()
+    assert s.blocks.len() == 2000u64
+    let took = std.perf.now_ns() - from
+    let _ = dbg(took / 1_000_000u64)
+    assert took < MD_SLOW_NS
+}
+
+// A delta stream sends a long paragraph as one line in small pieces: a piece may cost no more than
+// itself. The time is checked inside the loop so that a slow one fails at once.
+test "one very long line arriving in small pieces is not parsed for each piece" {
+    let src = "kata **tebal** `kode` dan ".repeat(7700u64)
+    let bytes: [u8] = src
+    let s = Stream.new()
+    let from = std.perf.now_ns()
+    let at = 0u64
+    while at < bytes.len {
+        let to = std.num.min(at + 21u64, bytes.len)
+        s.push_bytes(bytes[at..to])
+        at = to
+        assert std.perf.now_ns() - from < MD_SLOW_NS
+    }
+    s.finish()
+    let took = std.perf.now_ns() - from
+    let _ = dbg(took / 1_000_000u64)
+    assert took < MD_SLOW_NS
+    assert s.blocks == parse(src) && s.source() == src
+}
+
+test "what is pushed is read by update, and only once" {
+    let s = Stream.new()
+    s.push("satu\n\ndu")
+    s.push("a")
+    assert s.blocks.len() == 0u64 && s.source() == "satu\n\ndua"
+    assert s.update()
+    assert s.blocks == parse("satu\n\ndua") && s.stable == 1u64
+    assert !s.update()
+}
+
+test "an address with hidden or reordering characters is not a link" {
+    for odd in [
+        "\u{202E}", "\u{202A}", "\u{2066}", "\u{200E}", "\u{200B}", "\u{FEFF}", "\u{AD}", "\u{E0041}",
+        "\u{85}", "\u{A0}", "\u{2003}", "\u{2028}", "\u{3000}", "\u{3164}",
+    ] {
+        assert md_links(md_spans("[a](https://x.id/${odd}fdp.exe)")) == []
+    }
+    // Written as an entity it is the same character.
+    assert md_links(md_spans("[a](https://x.id/&#x202E;fdp.exe)")) == []
+    // Letters outside ASCII are fine, and so is the encoded form, which hides nothing.
+    assert md_links(md_spans("[a](https://x.id/Batík_漢)")) == ["https://x.id/Batík_漢"]
+    assert md_links(md_spans("[a](https://x.id/%E2%80%AE)")) == ["https://x.id/%E2%80%AE"]
+}
+
+test "a long language name is cut between characters" {
+    assert parse("```a${"é".repeat(20u64)}\n1\n```") == [MdBlock.Code { lang: "a${"é".repeat(15u64)}", text: "1" }]
+}

@@ -1,0 +1,762 @@
+// The model, effort and permission pickers in the write box's tool row, their popover, and the
+// setup screen's list of models, which is the same popover. What they keep is `State.pick`.
+namespace karsa_desktop
+
+/// Which list is open. `Setup` is the model list of the setup screen.
+@derive(Copy, Eq)
+pub enum PickKind { None, Model, Effort, Mode, Setup }
+
+/// Where the control that opens a list was last under the pointer, in window points.
+@derive(Copy, Eq)
+pub struct PickAnchor {
+    pub known: bool = false
+    pub on: Screen = .Starting
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// Changed only by `pick_apply`, through `Msg.Pick`.
+pub struct PickState {
+    pub open: PickKind = .None
+    /// What is typed in the search field.
+    pub query: str = ""
+    /// The row the keys lit, counting only rows that can be chosen. Until a key moved it, the value
+    /// in use is lit, or the first match while something is typed.
+    pub active: u64 = 0u64
+    pub moved: bool = false
+    /// How far the list is scrolled, in points, and whether it keeps the lit row in sight.
+    pub scroll: f32 = 0.0
+    pub follow: bool = true
+    pub model_at: PickAnchor = PickAnchor {}
+    pub effort_at: PickAnchor = PickAnchor {}
+    pub mode_at: PickAnchor = PickAnchor {}
+    pub setup_at: PickAnchor = PickAnchor {}
+}
+
+pub enum PickAct {
+    /// `focus`: the search field that takes the keys (`ui.Id.none()`: there is none).
+    Open { kind: PickKind, focus: ui.Id },
+    /// Esc, or a click outside: nothing changes.
+    Close,
+    Seen { kind: PickKind, at: PickAnchor },
+    Query { text: str },
+    /// An arrow key: `by` rows down.
+    Step { by: i64 },
+    /// The wheel moved the list to `to`.
+    Scroll { to: f32 },
+    /// Enter: the lit row.
+    Accept,
+    /// A click on the `at`-th row that can be chosen.
+    Choose { at: u64 },
+    /// A click on a part of the list that chooses nothing: the search field keeps the keys.
+    Refocus,
+}
+
+/// One line of a list: a section's name, or something to choose.
+pub struct PickRow {
+    pub option: bool = true
+    /// A section after another one: space above.
+    pub gap: bool = false
+    pub label: str = ""
+    pub info: str = ""
+    pub current: bool = false
+    pub provider: str = ""
+    pub value: str = ""
+}
+
+/// What the tool row shows.
+pub struct PickNow {
+    /// False for an external engine, and before the engine has said what it runs.
+    pub shown: bool = false
+    /// "" = not known yet.
+    pub model: str = ""
+    pub effort: str = ""
+    pub mode: str = ""
+    /// The provider of `model`, when the session has said.
+    pub provider: str = ""
+}
+
+pub const PICK_AUTO_WARNING: str = "Karsa akan menjalankan perintah tanpa bertanya di sesi ini."
+
+priv const PICK_FAVORITES: str = "★ Favorites"
+priv const PICK_RECENT: str = "Recently used"
+
+priv const PICK_MODEL_W: f32 = 400.0
+priv const PICK_EFFORT_W: f32 = 200.0
+priv const PICK_MODE_W: f32 = 240.0
+priv const PICK_MAX_H: f32 = 360.0
+priv const PICK_SETUP_H: f32 = 320.0
+priv const PICK_HEAD_H: f32 = 28.0
+priv const PICK_GAP_H: f32 = 8.0
+/// From the top of a tool row control up to the bottom of its popover: clear of a one-line write box.
+priv const PICK_LIFT: f32 = 56.0
+
+// ---------- words ----------
+
+pub fn effort_label(effort: str) -> str {
+    if effort == "off" { return "mati" }
+    if effort == "low" { return "rendah" }
+    if effort == "medium" { return "sedang" }
+    if effort == "high" { return "tinggi" }
+    if effort == "xhigh" { return "sangat tinggi" }
+    if effort == "max" { return "maksimal" }
+    effort.clone()
+}
+
+pub fn mode_label(mode: str) -> str {
+    if mode == "strict" { return "tanya semua" }
+    if mode == "ask" { return "tanya dulu" }
+    if mode == "auto-edit" { return "edit otomatis" }
+    if mode == "auto" { return "otomatis" }
+    mode.clone()
+}
+
+/// The engine's section names, in the app's words: "Favorit", "Anthropic", "Ollama (cadangan)".
+pub fn section_label(section: str) -> str {
+    if section == PICK_FAVORITES { return "Favorit" }
+    if section == PICK_RECENT { return "Terakhir dipakai" }
+    let parts = section.split(" — ")
+    if parts.is_empty() { return section.clone() }
+    let name = parts[0u64].replace(" (primary)", "").replace(" (fallback)", " (cadangan)")
+    if parts.len() < 2u64 { return name }
+    "${name} — ${parts[1u64].replace(" is not set", " belum diisi")}"
+}
+
+/// An error that says a key variable is missing: the setup screen can fill it.
+pub fn picker_needs_setup(error: str) -> bool {
+    error.contains("environment variable") && error.contains("is not set")
+}
+
+// ---------- rows ----------
+
+priv fn pick_matches(model: str, provider: str, want: str) -> bool {
+    want.is_empty() || std.text.ascii_lower_str(model).contains(want) || std.text.ascii_lower_str(provider).contains(want)
+}
+
+/// The engine's models, section by section, those that match `query`. Favourites come first because
+/// the engine lists them first.
+pub fn model_pick_rows(models: std.Vec<ModelRow>, query: str, provider: str, model: str) -> std.Vec<PickRow> {
+    let want = std.text.ascii_lower_str(query.trim())
+    let sections = std.Vec.new<str>()
+    for m in models {
+        if pick_matches(m.model, m.provider_name, want) && !sections.contains(m.section) { sections.push(m.section.clone()) }
+    }
+    let rows = std.Vec.new<PickRow>()
+    for section in sections {
+        if !section.is_empty() { rows.push(PickRow { option: false, gap: !rows.is_empty(), label: section_label(section) }) }
+        // Only these sections mix providers, so only they name one on each row.
+        let mixed = section == PICK_FAVORITES || section == PICK_RECENT
+        for m in models {
+            if m.section != section || !pick_matches(m.model, m.provider_name, want) { continue }
+            // What the session says it runs; before it has, what the engine marked.
+            let current = if model.is_empty() { m.current } else { m.model == model && m.provider == provider }
+            rows.push(PickRow {
+                label: m.model.clone(),
+                info: if mixed { m.provider_name.clone() } else { "" },
+                current,
+                provider: m.provider.clone(),
+                value: m.model.clone(),
+            })
+        }
+    }
+    rows
+}
+
+pub fn effort_pick_rows(current: str) -> std.Vec<PickRow> {
+    let values: std.Vec<str> = ["low", "medium", "high", "xhigh", "max", "off"]
+    let rows = std.Vec.new<PickRow>()
+    for value in values {
+        rows.push(PickRow { label: effort_label(value), current: value == current, value: value.clone() })
+    }
+    rows
+}
+
+pub fn mode_pick_rows(current: str) -> std.Vec<PickRow> {
+    let values: std.Vec<str> = ["strict", "ask", "auto-edit", "auto"]
+    let rows = std.Vec.new<PickRow>()
+    for value in values {
+        rows.push(PickRow { label: mode_label(value), current: value == current, value: value.clone() })
+    }
+    rows
+}
+
+pub fn setup_pick_rows(models: std.Vec<str>, query: str, chosen: str) -> std.Vec<PickRow> {
+    let want = std.text.ascii_lower_str(query.trim())
+    let rows = std.Vec.new<PickRow>()
+    for m in models {
+        if pick_matches(m, "", want) { rows.push(PickRow { label: m.clone(), current: m == chosen, value: m.clone() }) }
+    }
+    rows
+}
+
+priv fn pick_first(wanted: str, now: str) -> str {
+    if wanted.is_empty() { now.clone() } else { wanted.clone() }
+}
+
+/// The model, effort and permission mode of what is on screen.
+pub fn pick_now(s: State) -> PickNow {
+    if !s.server.known { return PickNow {} }
+    if s.open_index() is .Some(i) {
+        if s.chats[i].settings is .Some(set) {
+            if set.provider.is_empty() { return PickNow {} }
+            return PickNow {
+                shown: true,
+                model: pick_first(s.chats[i].want_model, set.model),
+                provider: pick_first(s.chats[i].want_provider, set.provider),
+                effort: pick_first(s.chats[i].want_effort, set.effort),
+                mode: pick_first(s.chats[i].want_mode, set.permission_mode),
+            }
+        }
+        if s.server.provider.is_empty() { return PickNow {} }
+        // Not started yet. A session with a reply keeps its own model, which only it knows.
+        let fresh = s.chats[i].history == .Ready && s.chats[i].omitted == 0u64
+            && !(s.chats[i].items.any { item => item.kind == .Text || item.kind == .Tool })
+        return PickNow {
+            shown: true,
+            model: pick_first(s.chats[i].want_model, if fresh { s.server.model } else { "" }),
+            provider: pick_first(s.chats[i].want_provider, if fresh { s.server.provider } else { "" }),
+            effort: pick_first(s.chats[i].want_effort, s.server.effort),
+            mode: pick_first(s.chats[i].want_mode, s.server.permission_mode),
+        }
+    }
+    if s.server.provider.is_empty() { return PickNow {} }
+    PickNow {
+        shown: true,
+        model: s.server.model.clone(),
+        provider: s.server.provider.clone(),
+        effort: pick_first(s.new_effort, s.server.effort),
+        mode: pick_first(s.new_mode, s.server.permission_mode),
+    }
+}
+
+/// Why the last action of what is on screen failed.
+pub fn pick_error(s: State) -> str {
+    if s.open_index() is .Some(i) { return s.chats[i].error.clone() }
+    s.error.clone()
+}
+
+priv fn pick_loading(s: State) -> bool {
+    if s.open_index() is .Some(i) { return s.chats[i].loading_models || s.chats[i].want_models || s.chats[i].resuming }
+    s.creating
+}
+
+/// The rows of the open list.
+pub fn pick_rows(s: State) -> std.Vec<PickRow> {
+    match s.pick.open {
+        .None => []
+        .Model => {
+            if s.open_index() is .Some(i) {
+                let now = pick_now(s)
+                model_pick_rows(s.chats[i].models, s.pick.query, now.provider, now.model)
+            } else {
+                []
+            }
+        }
+        .Effort => effort_pick_rows(pick_now(s).effort)
+        .Mode => mode_pick_rows(pick_now(s).mode)
+        .Setup => setup_pick_rows(s.setup.models, s.pick.query, s.setup.model)
+    }
+}
+
+priv fn pick_count(rows: std.Vec<PickRow>) -> u64 {
+    let n: u64 = 0u64
+    for row in rows {
+        if row.option { n += 1u64 }
+    }
+    n
+}
+
+/// The lit row, counting only rows that can be chosen.
+pub fn pick_active(pick: PickState, rows: std.Vec<PickRow>) -> u64 {
+    let n = pick_count(rows)
+    if n == 0u64 { return 0u64 }
+    if pick.moved { return std.num.min(pick.active, n - 1u64) }
+    if !pick.query.is_empty() { return 0u64 }
+    let at: u64 = 0u64
+    for row in rows {
+        if !row.option { continue }
+        if row.current { return at }
+        at += 1u64
+    }
+    0u64
+}
+
+// ---------- changes ----------
+
+pub fn pick_apply(mut s: State, move act: PickAct) {
+    match move act {
+        .Open { kind, .. } => pick_open(mut s, kind)
+        .Close => pick_close(mut s)
+        .Seen { kind, at } => match kind {
+            .Model => s.pick.model_at = at
+            .Effort => s.pick.effort_at = at
+            .Mode => s.pick.mode_at = at
+            .Setup => s.pick.setup_at = at
+            .None => {}
+        }
+        .Query { text } => {
+            s.pick.query = text
+            s.pick.moved = false
+            s.pick.scroll = 0.0
+            s.pick.follow = true
+        }
+        .Step { by } => {
+            let rows = pick_rows(s)
+            let n = pick_count(rows)
+            if n == 0u64 { return }
+            let at = pick_active(s.pick, rows)
+            if by < 0 {
+                if at > 0u64 { at -= 1u64 }
+            } else if at + 1u64 < n {
+                at += 1u64
+            }
+            s.pick.active = at
+            s.pick.moved = true
+            s.pick.follow = true
+        }
+        .Scroll { to } => {
+            s.pick.scroll = to
+            s.pick.follow = false
+        }
+        .Accept => {
+            let rows = pick_rows(s)
+            let at = pick_active(s.pick, rows)
+            pick_choose(mut s, rows, at)
+        }
+        .Choose { at } => {
+            let rows = pick_rows(s)
+            pick_choose(mut s, rows, at)
+        }
+        .Refocus => {}
+    }
+}
+
+priv fn pick_reset(mut s: State) {
+    s.pick.query = ""
+    s.pick.moved = false
+    s.pick.active = 0u64
+    s.pick.scroll = 0.0
+    s.pick.follow = true
+}
+
+pub fn pick_close(mut s: State) {
+    s.pick.open = .None
+    pick_reset(mut s)
+    // The refusal was the list's.
+    if s.open_index() is .Some(i) && s.chats[i].error == BUSY_MODEL_TEXT { s.chats[i].error = "" }
+}
+
+priv fn pick_open(mut s: State, kind: PickKind) {
+    // Not while the engine starts again: nothing that would be chosen could be sent.
+    if kind == .None || s.link != .Up || (kind == .Setup && s.setup.saving) { return }
+    if kind == .Setup && s.setup.models.is_empty() {
+        apply(mut s, .SetupList)
+        // Nothing to list: the screen says what is missing.
+        if !s.setup.listing { return }
+    }
+    pick_reset(mut s)
+    s.pick.open = kind
+    // A session that is open is started to show what it runs. A new one is made only for the model
+    // list, which is the session's: effort and mode are kept until there is one.
+    if kind == .Model || (kind != .Setup && !s.open.is_empty()) { apply(mut s, .LoadModels) }
+}
+
+priv fn pick_choose(mut s: State, rows: std.Vec<PickRow>, at: u64) {
+    let seen: u64 = 0u64
+    for row in rows {
+        if !row.option { continue }
+        if seen == at {
+            pick_take(mut s, row)
+            return
+        }
+        seen += 1u64
+    }
+}
+
+priv fn pick_take(mut s: State, row: PickRow) {
+    match s.pick.open {
+        .None => {}
+        .Model => {
+            // Sending the model in use again would reset its effort.
+            if !row.current {
+                apply(mut s, .PickModel { provider: row.provider.clone(), model: row.value.clone() })
+                // Refused while a task runs: the list stays and says why.
+                if !pick_error(s).is_empty() { return }
+            }
+            pick_close(mut s)
+        }
+        .Effort => {
+            if !row.current { apply(mut s, .SetEffort { effort: row.value.clone() }) }
+            pick_close(mut s)
+        }
+        .Mode => {
+            if !row.current {
+                apply(mut s, .SetPermissionMode { mode: row.value.clone() })
+                // "otomatis" stays open to say what it means.
+                if row.value == "auto" {
+                    s.pick.moved = false
+                    return
+                }
+            }
+            pick_close(mut s)
+        }
+        .Setup => {
+            apply(mut s, .SetupModel { model: row.value.clone() })
+            pick_close(mut s)
+        }
+    }
+}
+
+// ---------- the tool row ----------
+
+/// The search field of the popover, wherever it is drawn: `picker_overlay` puts it there.
+pub fn pick_search_id() -> ui.Id {
+    ui.key("app").child("pick").child("frame").child("middle").child("panel").child("head").child("search")
+}
+
+/// What `msg` wants the keyboard on.
+pub fn pick_focus(msg: Msg) -> Option<ui.Id> {
+    if msg is .Pick { act } && act is .Open { focus, .. } && !focus.is_none() { return .Some(focus) }
+    if msg is .Pick { act } && act is .Refocus { return .Some(pick_search_id()) }
+    .None
+}
+
+/// Sends where the control just declared is, when the pointer is on it and that changed. A popover
+/// opens above it.
+pub fn pick_watch(kind: PickKind, seen: PickAnchor, on: Screen, mut v: ui.View<Msg>) {
+    v.on_input_masked(ui.InputMask.of(.Move), { move event =>
+        match event.kind {
+            .Move => {
+                let at = PickAnchor { known: true, on, x: event.rect.x, y: event.rect.y, w: event.rect.w, h: event.rect.h }
+                if at == seen { .Pass } else { .Send(.Pick { act: .Seen { kind, at } }) }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+priv struct PickTrigger {
+    kind: PickKind
+    label: str
+    /// What a screen reader says.
+    name: str
+    /// The quieter second word of the model control.
+    detail: bool = false
+    chevron: bool = true
+    left: f32 = 8.0
+    right: f32 = 4.0
+}
+
+priv fn pick_trigger(s: State, key: str, trigger: PickTrigger, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let fill = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        radius: tokens.RADIUS
+        pad: ui.Insets { left: trigger.left, top: 0.0, right: trigger.right, bottom: 0.0 }
+        // Tab reaches these from the write box: where it landed has to show.
+        focus_for: v.scope_id().child(key)
+    })
+    let id = v.scope_id().child(key)
+    let ink = if !trigger.detail || v.is_hovered(id) { p.text2 } else { p.text3 }
+    let style = v.style(ui.Style { font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR), color: .Some(ink) })
+    let chevron = trigger.chevron
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: tokens.ROW_H }, align: .Center, gap: 4.0, style: fill }) { mut v =>
+        v.text("label", trigger.label, style)
+        if chevron { icon(mut v, "chevron", .ChevronDown, p.text3) }
+    }
+    let kind = trigger.kind
+    let focus = if kind == .Model { pick_search_id() } else { ui.Id.none() }
+    v.on_click(.Pick { act: .Open { kind, focus } })
+    v.describe_label(trigger.name)
+    let seen = match kind {
+        .Model => s.pick.model_at
+        .Effort => s.pick.effort_at
+        _ => s.pick.mode_at
+    }
+    pick_watch(kind, seen, screen_of(s), mut v)
+}
+
+/// The pickers in the write box's tool row: permission mode at the left, model and effort at the
+/// right, before the send button.
+fn composer_pickers(s: State, _env: ViewEnv, mut v: ui.View<Msg>) {
+    let now = pick_now(s)
+    let vp = v.vp()
+    let column = std.f32.min(tokens.COLUMN_W, vp.w - (if s.sidebar.hidden { 0.0 } else { tokens.SIDEBAR_W }) - 32.0)
+    // Shorter in a narrow window, where the row has no room for more.
+    let way_out = if column < 560.0 { "Pengaturan" } else { "Buka Pengaturan" }
+    let needs_setup = picker_needs_setup(pick_error(s))
+    if now.shown {
+        let label = if now.mode.is_empty() { "Izin" } else { "Izin: ${mode_label(now.mode)}" }
+        pick_trigger(s, "pick_mode", PickTrigger { kind: .Mode, label: label.clone(), name: label }, mut v)
+    }
+    if needs_setup { button(mut v, "pick_setup", way_out, .Secondary, .OpenSetup) }
+    v.spacer("pick_gap", .Fill, .Fixed { pt: 1.0 })
+    if !now.shown { return }
+    let font = tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR)
+    let known = if now.model.is_empty() { "model" } else { now.model.clone() }
+    let effort = if now.effort.is_empty() { "usaha" } else { effort_label(now.effort) }
+    // A long model name gives way, so the other controls are whole in a narrow window.
+    // The box's padding, the gap and the send button.
+    let used: f32 = 56.0
+    let chevron_w = 4.0 + tokens.ICON
+    let mode = if now.mode.is_empty() { "Izin" } else { "Izin: ${mode_label(now.mode)}" }
+    used += v.measure_text(mode, font) + 12.0 + chevron_w
+    used += v.measure_text(effort, font) + 6.0 + chevron_w
+    if needs_setup { used += v.measure_text(way_out, tokens.font(tokens.TEXT_BODY, ui.FACE_MEDIUM)) + 24.0 }
+    // The model control's own padding, and a little to spare.
+    let model = fit_text(mut v, known, font, std.f32.max(std.f32.min(column - used - 16.0, 220.0), 24.0))
+    pick_trigger(s, "pick_model", PickTrigger { kind: .Model, label: model, name: "Model: ${known}", chevron: false, right: 2.0 }, mut v)
+    let name = if now.effort.is_empty() { "Usaha" } else { "Usaha: ${effort}" }
+    pick_trigger(s, "pick_effort", PickTrigger { kind: .Effort, label: effort, name, detail: true, left: 2.0 }, mut v)
+}
+
+// ---------- the popover ----------
+
+/// Where a popover goes: its left edge, and `y` from the top of the window or from its bottom.
+@derive(Copy)
+pub struct PickBox {
+    pub left: f32
+    pub width: f32
+    pub from_top: bool
+    pub y: f32
+    pub max_h: f32
+}
+
+/// Above the write box, at its left or right edge; on the setup screen under the model row.
+pub fn pick_place(pick: PickState, on: Screen, vp: ui.Size, side_w: f32, text_h: f32 = 22.0) -> PickBox {
+    if pick.open == .Setup {
+        let a = pick.setup_at
+        let known = a.known && a.on == on
+        let width = if known { a.w } else { std.f32.min(472.0, vp.w - 16.0) }
+        let left = if known { a.x } else { (vp.w - width) / 2.0 }
+        let top = if known { a.y + a.h + 4.0 } else { vp.h / 2.0 }
+        let below = vp.h - top - 8.0
+        // Over the row instead when there is more room there.
+        if known && below < 240.0 && a.y - 12.0 > below {
+            return PickBox { left, width, from_top: false, y: vp.h - a.y + 4.0, max_h: std.f32.min(a.y - 12.0, PICK_SETUP_H) }
+        }
+        return PickBox { left, width, from_top: true, y: top, max_h: std.f32.min(below, PICK_SETUP_H) }
+    }
+    let content = vp.w - side_w
+    let column = std.f32.min(tokens.COLUMN_W, content - 32.0)
+    let column_x = side_w + (content - column) / 2.0
+    let width = match pick.open {
+        .Effort => PICK_EFFORT_W
+        .Mode => PICK_MODE_W
+        _ => PICK_MODEL_W
+    }
+    let left = if pick.open == .Mode { column_x } else { column_x + column - width }
+    let anchor = match pick.open {
+        .Effort => pick.effort_at
+        .Mode => pick.mode_at
+        _ => pick.model_at
+    }
+    // Without a pointer (the keyboard), where a one-line write box normally is.
+    let more = std.f32.max(text_h - 22.0, 0.0)
+    let bottom = if anchor.known && anchor.on == on {
+        anchor.y - PICK_LIFT - more
+    } else if on == .Home {
+        vp.h * 0.455
+    } else {
+        vp.h - 111.0 - more
+    }
+    let edge = std.f32.min(std.f32.max(bottom, 240.0), vp.h - 8.0)
+    PickBox { left, width, from_top: false, y: vp.h - edge, max_h: std.f32.min(PICK_MAX_H, edge - 52.0) }
+}
+
+/// The open list over everything; a click outside or Esc closes it.
+pub fn picker_overlay(s: State, mut v: ui.View<Msg>) {
+    if s.pick.open == .None { return }
+    let on = screen_of(s)
+    let side_w = if on == .Setup || s.sidebar.hidden { 0.0 } else { tokens.SIDEBAR_W }
+    let at = pick_place(s.pick, on, v.vp(), side_w, s.conv.box.text_h)
+    let veil = v.style(ui.Style { overlay: true })
+    v.stack("pick", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        v.rect("outside", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.Pick { act: .Close })
+        v.decorative()
+        v.col("frame", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, if at.from_top { .Fixed { pt: at.y } } else { .Fill })
+            v.row("middle", ui.Box {}) { mut v =>
+                v.spacer("left", .Fixed { pt: at.left }, .Fixed { pt: 0.0 })
+                pick_panel(s, at, mut v)
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, if at.from_top { .Fill } else { .Fixed { pt: at.y } })
+        }
+    }
+}
+
+priv fn pick_panel(s: State, at: PickBox, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let panel = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.raised)
+        border_w: 1.0
+        border: .Some(tokens.over(p.raised, p.line))
+        radius: tokens.RADIUS_LARGE
+        pad: ui.Insets.all(8.0)
+        shadow_blur: 14.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.35
+    })
+    let search = s.pick.open == .Model || s.pick.open == .Setup
+    v.col("panel", ui.Box { w: .Fixed { pt: at.width }, style: panel }) { mut v =>
+        if search {
+            pick_search(s, mut v)
+            // Also when something else took the keys.
+            v.key(.Escape, ui.Mods {}, .Pick { act: .Close })
+        } else {
+            v.key(.Up, ui.Mods {}, .Pick { act: .Step { by: -1 } })
+            v.key(.Down, ui.Mods {}, .Pick { act: .Step { by: 1 } })
+            v.key(.Enter, ui.Mods {}, .Pick { act: .Accept })
+            v.key(.Escape, ui.Mods {}, .Pick { act: .Close })
+        }
+        let rows = pick_rows(s)
+        if !rows.is_empty() {
+            // The panel's padding and border, the search line and one line of a note.
+            let chrome: f32 = if search { 18.0 + 45.0 + 32.0 } else { 18.0 + 40.0 }
+            pick_list(s, rows, at.width, std.f32.max(at.max_h - chrome, 72.0), mut v)
+        }
+        match s.pick.open {
+            .Model => {
+                if rows.is_empty() {
+                    let why = if pick_loading(s) { "Memuat daftar model…" }
+                        else if !s.pick.query.is_empty() { "Tidak ada model yang cocok." }
+                        else { "Belum ada model." }
+                    pick_note("empty", why, p.text2, mut v)
+                }
+                let error = pick_error(s)
+                if !error.is_empty() { pick_note("error", error, p.bad, mut v) }
+            }
+            .Setup => {
+                if rows.is_empty() {
+                    pick_note("empty", if s.setup.listing { "Memuat daftar model…" } else { "Tidak ada model yang cocok." }, p.text2, mut v)
+                }
+            }
+            .Mode => { if pick_now(s).mode == "auto" { pick_note("auto", PICK_AUTO_WARNING, p.wait, mut v) } }
+            .Effort | .None => {}
+        }
+    }
+    // A click on a section's name or the space around takes the focus off the search field.
+    if search { v.on_click(.Pick { act: .Refocus }) }
+}
+
+priv fn pick_search(s: State, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("head", ui.Box { h: .Fixed { pt: tokens.LIST_ROW_H }, align: .Center, gap: 8.0, style: inset }) { mut v =>
+        icon(mut v, "glass", .Search, p.text3)
+        let field = v.style(ui.Style {
+            font: tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR)
+            // The hint is drawn in the same ink, so it is quiet until something is typed.
+            color: .Some(if s.pick.query.is_empty() { p.text3 } else { p.text })
+            caret_ink: .Some(p.text)
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(ui.Color.clear())
+            pad: ui.Insets.zero()
+        })
+        v.field("search", "Cari model", s.pick.query, ui.FieldSpec { h: .Fixed { pt: tokens.ROW_H }, style: field }, { move text =>
+            .Pick { act: .Query { text: text.clone() } }
+        })
+        v.on_key(.Up, ui.Mods {}, .Pick { act: .Step { by: -1 } })
+        v.on_key(.Down, ui.Mods {}, .Pick { act: .Step { by: 1 } })
+        v.on_key(.Enter, ui.Mods {}, .Pick { act: .Accept })
+        v.on_key(.Escape, ui.Mods {}, .Pick { act: .Close })
+    }
+    let line = v.style(ui.Style { bg: .Some(tokens.over(p.raised, p.line)) })
+    v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+    v.spacer("under", .Fill, .Fixed { pt: PICK_GAP_H })
+}
+
+priv fn pick_note(key: str, text: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0) })
+    let style = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(ink) })
+    v.col(key, ui.Box { style: inset }) { mut v => v.text_box("text", text, .Fill, .Hug, style) }
+}
+
+priv fn pick_row_h(row: PickRow) -> f32 {
+    if row.option { tokens.LIST_ROW_H } else if row.gap { PICK_HEAD_H + PICK_GAP_H } else { PICK_HEAD_H }
+}
+
+/// The scroll offset that shows the row from `top`, `height` tall, moving as little as it can.
+pub fn pick_follow(scroll: f32, top: f32, height: f32, view_h: f32, total: f32) -> f32 {
+    let max = std.f32.max(total - view_h, 0.0)
+    let at = std.f32.min(scroll, max)
+    if top < at {
+        at = top
+    } else if top + height > at + view_h {
+        at = top + height - view_h
+    }
+    std.f32.max(std.f32.min(at, max), 0.0)
+}
+
+// Only the rows in sight are built: a provider can list hundreds of models.
+priv fn pick_list(s: State, rows: std.Vec<PickRow>, width: f32, max_h: f32, mut v: ui.View<Msg>) {
+    let lit = pick_active(s.pick, rows)
+    // For each row, how many rows before it can be chosen; and where the lit one starts.
+    let at = std.Vec.new<u64>()
+    let options: u64 = 0u64
+    let total: f32 = 0.0
+    let lit_top: f32 = 0.0
+    for row in rows {
+        at.push(options)
+        if row.option {
+            // The first choice brings its section's name into sight too.
+            if options == lit { lit_top = if options == 0u64 { 0.0 } else { total } }
+            options += 1u64
+        }
+        total += pick_row_h(row)
+    }
+    let view_h = std.f32.min(total, max_h)
+    let max = std.f32.max(total - view_h, 0.0)
+    let scroll = if s.pick.follow {
+        pick_follow(s.pick.scroll, lit_top, tokens.LIST_ROW_H, view_h, total)
+    } else {
+        std.f32.max(std.f32.min(s.pick.scroll, max), 0.0)
+    }
+    let box = ui.Box { h: .Fixed { pt: view_h } }
+    v.col("rows", box) { mut v =>
+        let list = ui.VList.from(rows.len(), 0u64, [], [], view_h, 56.0)
+        for row in rows { let _ = list.push(pick_row_h(row), false) }
+        let _ = list.scroll_by(scroll)
+        let shown = list.shown()
+        v.list("list", box, shown) { mut v =>
+            for i in shown.first..shown.end {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: pick_row_h(rows[i]) } }) { mut v => pick_row(rows[i], at[i], at[i] == lit, width, mut v) }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel), { move event =>
+        match event.kind {
+            .Wheel { dy, .. } => .Send(.Pick { act: .Scroll { to: std.f32.max(std.f32.min(scroll + dy, max), 0.0) } })
+            _ => .Pass
+        }
+    })
+}
+
+// `width` is the popover's: what it leaves a text is that less its padding and border.
+priv fn pick_row(row: PickRow, at: u64, lit: bool, width: f32, mut v: ui.View<Msg>) {
+    if !row.option {
+        let p = tokens.palette()
+        let style = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(p.text3) })
+        let inset = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+        let shown = fit_text(mut v, row.label, tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), width - 18.0 - 24.0)
+        v.col("section", ui.Box { h: .Fixed { pt: pick_row_h(row) }, justify: .End }) { mut v =>
+            v.row("name", ui.Box { h: .Fixed { pt: PICK_HEAD_H }, align: .Center, style: inset }) { mut v => v.text("text", shown, style) }
+        }
+        // The list keeps a click on it: the panel's own handler does not get it.
+        v.on_click(.Pick { act: .Refocus })
+        return
+    }
+    let label_font = tokens.font(tokens.TEXT_BODY, ui.FACE_MEDIUM)
+    let info_w = v.measure_text(row.info, tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR))
+    // The row's padding, the note and the gap before it come off too.
+    let shown = fit_text(mut v, row.label, label_font, width - 18.0 - 24.0 - 12.0 - info_w)
+    list_row(mut v, "option", ListRow { label: shown, info: row.info.clone(), selected: lit, on: .Raised }, .Pick { act: .Choose { at } })
+    v.describe_label(if row.info.is_empty() { row.label.clone() } else { "${row.label}, ${row.info}" })
+    if lit { v.describe(ui.SELECTED, "") }
+}

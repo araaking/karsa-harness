@@ -1,0 +1,268 @@
+namespace karsa_desktop
+
+@derive(Copy, Eq)
+priv enum Tap { Idle, Working, Waiting, Selected, Folder, Menu, Row, Press, Icon, Pick }
+
+priv struct Gallery {
+    pub last: Option<Tap> = .None
+}
+
+priv fn on(mut s: Gallery, move msg: Tap, move cmds: ui.Cmds<Tap>) -> ui.Cmds<Tap> {
+    s.last = .Some(msg)
+    cmds
+}
+
+// Every widget in every state, on each surface the design puts it on.
+priv fn gallery(s: Gallery, mut v: ui.View<Tap>) {
+    let p = tokens.palette()
+    let strip = v.style(ui.Style { bg: .Some(p.strip) })
+    let panel = v.style(ui.Style { bg: .Some(p.panel) })
+    let raised = v.style(ui.Style { bg: .Some(p.raised) })
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("strip", ui.Box { w: .Fixed { pt: tokens.SIDEBAR_ROW_W }, style: strip }) { mut v =>
+            session_row(mut v, "idle", "Balas ulasan pembeli", "5 hari", .Idle, false, .Idle)
+            session_row(mut v, "working", "Gratis ongkir", "baru saja", .Working, false, .Working)
+            session_row(mut v, "waiting", "Rapikan laporan stok", "1 jam", .Waiting, false, .Waiting)
+            session_row(mut v, "selected", "Perbaiki login Google", "kemarin", .Idle, true, .Selected)
+            session_row(mut v, "chosen", "Halaman retur barang", "6 hari", .Waiting, true, .Selected)
+            session_row(mut v, "fresh", "Sesi baru", "", .Idle, true, .Selected)
+            folder_row(mut v, "open", "toko-online", true, .Folder)
+            folder_row(mut v, "shut", "profil-usaha", false, .Folder)
+            list_row(mut v, "menu", ListRow { label: "Sesi baru", info: "⌘N", icon: .Some(.Pen), compact: true, on: .Strip }, .Menu)
+            icon_button(mut v, "toggle", IconButton { icon: .Sidebar, label: "Sembunyikan sidebar", badge: true }, .Icon)
+            icon_button(mut v, "add", IconButton { icon: .Plus, label: "Tambah folder", kind: .Quiet, size: 24.0 }, .Icon)
+        }
+        v.col("panel", ui.Box { w: .Fixed { pt: 480.0 }, style: panel }) { mut v =>
+            list_row(mut v, "row", ListRow { label: "OpenRouter", info: "Banyak model, satu kunci" }, .Row)
+            list_row(mut v, "picked", ListRow { label: "Anthropic", info: "Claude", selected: true }, .Row)
+            list_row(mut v, "bare", ListRow { label: "Tolak" }, .Row)
+            picker_label(mut v, "folder", "toko-online", "", .Pick)
+            button(mut v, "start", "Mulai", .Primary, .Press)
+            button(mut v, "cancel", "Batal", .Plain, .Press)
+            wordmark(mut v)
+        }
+        v.col("raised", ui.Box { w: .Fixed { pt: 480.0 }, style: raised }) { mut v =>
+            list_row(mut v, "row", ListRow { label: "claude-opus-5-6", info: "Anthropic", on: .Raised }, .Row)
+            list_row(mut v, "picked", ListRow { label: "Izinkan sekali", info: "Enter", selected: true, on: .Raised }, .Row)
+            picker_label(mut v, "model", "claude-sonnet-5-6", "sedang", .Pick, "Model: claude-sonnet-5-6, sedang")
+            button(mut v, "soft", "Tombol", .Secondary, .Press)
+            button(mut v, "stop", "Hentikan dan keluar", .Danger, .Press)
+            button(mut v, "plain", "Batal", .Plain, .Press)
+            icon_button(mut v, "empty", IconButton { icon: .SendUp, label: "Kirim", kind: .Soft }, .Icon)
+            icon_button(mut v, "send", IconButton { icon: .SendUp, label: "Kirim", kind: .Solid }, .Icon)
+            icon_button(mut v, "halt", IconButton { icon: .Stop, label: "Hentikan", kind: .Stop }, .Icon)
+        }
+    }
+}
+
+priv fn strip(key: str) -> ui.Id { ui.key("root").child("strip").child(key) }
+priv fn panel(key: str) -> ui.Id { ui.key("root").child("panel").child(key) }
+priv fn raised(key: str) -> ui.Id { ui.key("root").child("raised").child(key) }
+
+priv fn open_gallery(app: Gallery, mut sh: ui.FakeShell) -> ui.Scene<Tap> {
+    let w = ui.Scene.open<Tap>(512, 600.0, 1400.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gallery)
+    w
+}
+
+priv fn low_contrast(w: ui.Scene<Tap>) -> u64 {
+    let out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(w, ui.ContrastConfig {}, mut out)
+    for f in out { let _ = dbg(f.measured) }
+    out.len()
+}
+
+priv fn centre(w: ui.Scene<Tap>, id: ui.Id) -> (f32, f32) {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return (0.0, 0.0)
+    }
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+// WCAG 2.1 relative luminance, from the linear channels `ui.Color` stores.
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let la = luminance(a)
+    let lb = luminance(b)
+    if la > lb { (la + 0.05) / (lb + 0.05) } else { (lb + 0.05) / (la + 0.05) }
+}
+
+priv fn readable(ink: ui.Color, surfaces: [ui.Color]) -> bool {
+    for s in surfaces {
+        if contrast(ink, s) < 4.5 {
+            let _ = dbg(contrast(ink, s))
+            return false
+        }
+    }
+    true
+}
+
+test "every text colour is readable on each surface it is used on" {
+    let p = tokens.palette()
+    assert readable(p.text, [p.strip, p.panel, p.raised, p.hover, p.add_bg])
+    assert readable(p.text2, [p.strip, p.panel, p.raised, p.hover])
+    // text3 is left off `hover` on purpose: 4.2:1. Widgets switch to text2 there.
+    assert readable(p.text3, [p.strip, p.panel, p.raised])
+    assert readable(p.solid_ink, [p.solid])
+    assert readable(p.add, [p.add_bg])
+    assert readable(p.bad, [p.panel, p.raised, p.hover])
+}
+
+// The lint has to see our kind of text, or the two tests after this one prove nothing.
+priv fn faint(s: Gallery, mut v: ui.View<Tap>) {
+    let p = tokens.palette()
+    let bg = v.style(ui.Style { bg: .Some(p.hover) })
+    let ink = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(p.text3) })
+    v.col("root", ui.Box { h: .Fill, style: bg }) { mut v => v.label_styled("samar", ink) }
+}
+
+test "the contrast lint reports faint text" {
+    let w = ui.Scene.open<Tap>(8, 200.0, 100.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(Gallery {}, mut sh, ui.OutlineText {}, faint)
+    assert low_contrast(w) == 1u64
+}
+
+test "every widget draws its text at 4.5:1 or better" {
+    let sh = ui.FakeShell {}
+    let w = open_gallery(Gallery {}, mut sh)
+    assert low_contrast(w) == 0u64
+}
+
+test "widgets stay readable under the pointer" {
+    let app = Gallery {}
+    let sh = ui.FakeShell {}
+    let w = open_gallery(app, mut sh)
+    for id in [strip("idle"), strip("shut"), strip("menu"), panel("row"), panel("folder"), raised("row"), raised("model"), raised("stop")] {
+        let (x, y) = centre(w, id)
+        w.input_with(mut app, .Move { x, y }, gallery, on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, gallery)
+        assert low_contrast(w) == 0u64
+    }
+}
+
+test "a waiting session says so in its accessible name" {
+    let sh = ui.FakeShell {}
+    let w = open_gallery(Gallery {}, mut sh)
+    assert w.a11y.speak(strip("waiting")).contains("menunggu jawaban")
+    assert w.a11y.speak(strip("chosen")).contains("menunggu jawaban")
+    assert w.a11y.speak(strip("working")).contains("sedang bekerja")
+    assert !w.a11y.speak(strip("working")).contains("menunggu jawaban")
+    assert !w.a11y.speak(strip("idle")).contains("menunggu jawaban")
+    assert w.a11y.speak(strip("idle")).contains("Balas ulasan pembeli")
+    assert w.a11y.speak(strip("selected")).contains("selected")
+    // A new session has no time yet.
+    assert w.a11y.speak(strip("fresh")) == "Sesi baru, button, selected"
+}
+
+test "a waiting badge is spoken, not only drawn" {
+    let sh = ui.FakeShell {}
+    let w = open_gallery(Gallery {}, mut sh)
+    assert w.a11y.speak(strip("toggle")) == "Sembunyikan sidebar, ada sesi menunggu jawaban, button"
+}
+
+test "a list row says its note after its name" {
+    let sh = ui.FakeShell {}
+    let w = open_gallery(Gallery {}, mut sh)
+    assert w.a11y.speak(raised("row")) == "claude-opus-5-6, Anthropic, button"
+    assert w.a11y.speak(panel("picked")) == "Anthropic, Claude, button, selected"
+    assert w.a11y.speak(panel("bare")) == "Tolak, button"
+}
+
+test "a shut folder is announced as shut" {
+    let sh = ui.FakeShell {}
+    let w = open_gallery(Gallery {}, mut sh)
+    assert w.a11y.speak(strip("shut")) == "Folder profil-usaha, tertutup, button"
+    assert w.a11y.speak(strip("open")) == "Folder toko-online, button, expanded"
+}
+
+test "a picker can be named for what it changes" {
+    let sh = ui.FakeShell {}
+    let w = open_gallery(Gallery {}, mut sh)
+    assert w.a11y.speak(raised("model")) == "Model: claude-sonnet-5-6, sedang, button"
+    // Without a name it reads what it shows.
+    assert w.a11y.speak(panel("folder")) == "toko-online, button"
+}
+
+test "a picture-only button is named for a screen reader" {
+    let sh = ui.FakeShell {}
+    let w = open_gallery(Gallery {}, mut sh)
+    assert w.a11y.speak(strip("add")) == "Tambah folder, button"
+    assert w.a11y.speak(raised("halt")) == "Hentikan, button"
+}
+
+test "each widget sends its message when clicked" {
+    let app = Gallery {}
+    let sh = ui.FakeShell {}
+    let w = open_gallery(app, mut sh)
+    let cases = [
+        (strip("waiting"), Tap.Waiting),
+        (strip("shut"), Tap.Folder),
+        (strip("menu"), Tap.Menu),
+        (strip("add"), Tap.Icon),
+        (panel("row"), Tap.Row),
+        (panel("start"), Tap.Press),
+        (raised("model"), Tap.Pick),
+        (raised("send"), Tap.Icon),
+    ]
+    for (id, want) in cases {
+        app.last = .None
+        let (x, y) = centre(w, id)
+        w.input_with(mut app, .Down { x, y }, gallery, on)
+        w.input_with(mut app, .Up { x, y }, gallery, on)
+        assert app.last == .Some(want)
+    }
+}
+
+// A scene's root is as wide as the window, so the sidebar width goes on a column inside it.
+priv fn long_title(s: Gallery, mut v: ui.View<Tap>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed { pt: tokens.SIDEBAR_ROW_W } }) { mut v =>
+            session_row(mut v, "row", "Tambahkan laporan penjualan mingguan untuk semua cabang toko, lengkap dengan grafik dan ringkasan 🎉", "baru saja", .Idle, false, .Idle)
+        }
+    }
+}
+
+test "a long session title stays on one line, left of the time" {
+    let w = ui.Scene.open<Tap>(32, 400.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(Gallery {}, mut sh, ui.OutlineText {}, long_title)
+    let row = ui.key("root").child("side").child("row")
+    let .Some(title) = w.rect_of(row.child("name").child("title")) else {
+        assert false
+        return
+    }
+    let .Some(time) = w.rect_of(row.child("time")) else {
+        assert false
+        return
+    }
+    assert title.h <= 24.0
+    assert title.x + title.w <= time.x
+    assert time.x + time.w <= tokens.SIDEBAR_ROW_W
+}
+
+priv fn measure_fit(s: Gallery, mut v: ui.View<Tap>) {
+    let font = tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR)
+    v.col("root", ui.Box {}) { mut v =>
+        v.text("short", fit_text(mut v, "Gratis ongkir", font, 500.0), ui.StyleId.none())
+        let cut = fit_text(mut v, "ééééééééééééééééééééééééééééééééééééééé", font, 80.0)
+        assert cut.ends_with("…")
+        assert v.measure_text(cut, font) <= 80.0
+        assert fit_text(mut v, "Gratis ongkir", font, 500.0) == "Gratis ongkir"
+    }
+}
+
+test "fit_text cuts only what does not fit, between characters" {
+    let w = ui.Scene.open<Tap>(16, 600.0, 100.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(Gallery {}, mut sh, ui.OutlineText {}, measure_fit)
+}
+
+test "a translucent token flattens the way the design tool draws it" {
+    let p = tokens.palette()
+    // The write box border in the design is #363636: white 10% over `raised`, blended in sRGB.
+    assert tokens.over(p.raised, p.line) == ui.Color.from_rgb(0x363636u32, 1.0)
+}

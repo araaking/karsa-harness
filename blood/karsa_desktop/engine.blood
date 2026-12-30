@@ -1,0 +1,355 @@
+// Starts, watches and stops the Karsa engine: `karsa serve`, a Bun executable that runs as a child
+// of the app. The engine's half of this is src/cli/frontends/web/web-lifecycle.ts.
+//
+// The engine cannot outlive the app: it stops when its stdin closes, which the system does however
+// the app ends. Its stderr goes to a file, so nothing has to drain it while the app is busy.
+namespace karsa_desktop
+
+/// The `api` of the ready file this app understands.
+pub const ENGINE_API: i64 = 1
+/// How long a started engine has to write its ready file.
+pub const ENGINE_READY_MS: u64 = 10000
+/// How long `stop` waits after closing stdin before it kills. The engine cuts its cleanup at 4 s.
+pub const ENGINE_STOP_MS: u64 = 5000
+/// How long the login shell has to print its environment.
+pub const ENGINE_SHELL_MS: u64 = 5000
+
+priv const LOG_LINES: u64 = 20
+// What is read of a log, and what is left of one that grew past LOG_MAX.
+priv const LOG_TAIL: u64 = 65536
+priv const LOG_MAX: u64 = 1048576
+priv const ENV_MAX: u64 = 1048576
+
+// The markers keep what an rc file prints out of the variables. The command spells them in two
+// parts, so that a shell that echoes it does not print a marker.
+priv const ENV_SCRIPT: str = "printf '__KARSA_ENV_%s__' BEGIN; /usr/bin/env -0; printf '__KARSA_ENV_%s__' END"
+priv const ENV_BEGIN: str = "__KARSA_ENV_BEGIN__"
+priv const ENV_END: str = "__KARSA_ENV_END__"
+
+pub enum EngineError {
+    NotFound,
+    /// `log` is the engine's last stderr lines without the token, or why it could not be run.
+    NotReady { log: str },
+    WrongApi { found: i64 },
+}
+
+/// Where the engine listens. `token` is the `x-karsa-token` header: never log it.
+pub struct EngineInfo {
+    pub port: u16
+    pub token: str
+    pub version: str
+}
+
+@derive(Copy)
+pub struct EngineLimits {
+    pub ready_ms: u64 = ENGINE_READY_MS
+    pub stop_ms: u64 = ENGINE_STOP_MS
+    pub shell_ms: u64 = ENGINE_SHELL_MS
+}
+
+/// A running engine. `stop` is the only way to let go of it.
+pub linear struct Engine {
+    priv child: std.sys.IoChild
+    priv about: EngineInfo
+    // This start's folder: the ready file and the log.
+    priv run: str
+    priv stop_ms: u64
+}
+
+/// Starts `bin` (an absolute path) with `home_dir` as the user's home: its `HOME` and working folder.
+/// Blocks for the login shell (5 s at most) and then for the engine (10 s), so not for the UI thread.
+pub fn Engine.start(bin: str, home_dir: str) -> Engine
+needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock }
+fails { EngineError }
+{
+    Engine.start_with(bin, home_dir, EngineLimits {})?
+}
+
+/// `start` with other time limits.
+pub fn Engine.start_with(bin: str, home_dir: str, limits: EngineLimits) -> Engine
+needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock }
+fails { EngineError }
+{
+    if !(std.sys.Fs.exists(bin) ?? false) { fail .NotFound }
+    let token = random_hex(32u64)?
+    let env = engine_env(home_dir, token, limits.shell_ms)
+    let run = new_run_dir()?
+    let child = try { spawn_engine(bin, home_dir, run, move env)? } catch {
+        std.sys.IoError { kind, .. } => {
+            remove_run(run)
+            fail .NotReady { log: "Mesin Karsa tidak bisa dijalankan: ${std.sys.IoKind.message(kind)}" }
+        }
+    }
+    match wait_ready(mut child, ready_path(run), limits.ready_ms) {
+        .Ready { port, version } => Engine {
+            child,
+            about: EngineInfo { port, token, version: version.clone() },
+            run,
+            stop_ms: limits.stop_ms,
+        }
+        .OtherApi { found } => {
+            end_child(move child, limits.stop_ms)
+            remove_run(run)
+            fail .WrongApi { found }
+        }
+        .Silent => {
+            child.abort()
+            let log = last_lines(log_path(run), token)
+            remove_run(run)
+            fail .NotReady { log }
+        }
+    }
+}
+
+pub fn Engine.info(e: Engine) -> EngineInfo {
+    e.about.clone()
+}
+
+/// Whether the engine still runs. Never waits, so a timer can ask; it also keeps the log from
+/// growing without end.
+pub fn Engine.alive(mut e: Engine) -> bool needs { std.sys.Fs } {
+    trim_log(log_path(e.run))
+    try { e.child.try_wait()?.is_none() } catch { std.sys.IoError { .. } => false }
+}
+
+/// The last 20 lines the engine wrote to stderr, without the token. There until `stop`, also
+/// after the engine died.
+pub fn Engine.log_tail(e: Engine) -> str needs { std.sys.Fs } {
+    last_lines(log_path(e.run), e.about.token)
+}
+
+/// Closes the engine's stdin, waits for it to end, and kills it after 5 seconds.
+pub fn Engine.stop(move e: Engine) needs { std.sys.Process, std.sys.Fs } {
+    let Engine { child, run, stop_ms, .. } = move e
+    end_child(move child, stop_ms)
+    remove_run(run)
+}
+
+priv fn end_child(move child: std.sys.IoChild, ms: u64) needs { std.sys.Process } {
+    child.close_stdin()
+    // Failing or not, it is killed next.
+    let _ = try child.wait_within(ms * 1000000u64)
+    // Kills an engine that is still there, and what is left in its process group.
+    child.abort()
+}
+
+priv fn spawn_engine(bin: str, home_dir: str, run: str, move env: std.Vec<str>) -> std.sys.IoChild
+needs { std.sys.Process }
+fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(bin)
+    // `--full-diffs`: what a permission question shows of a change is all of it.
+    for word in ["serve", "--port", "0", "--allow-setup", "--exit-on-stdin-close", "--full-diffs", "--ready-file"] {
+        std.sys.arg(mut cmd, word)
+    }
+    std.sys.arg(mut cmd, ready_path(run))
+    std.sys.in_dir(mut cmd, home_dir)
+    cmd.env = .Some(env)
+    // stdin is the safety line; stdout only repeats the address.
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .File { path: log_path(run), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { EngineError } {
+    try { std.enc.hex_str(std.sys.Random.bytes(n)?.view_of()) } catch {
+        std.os.Errno { code } => fail .NotReady { log: "Angka acak tidak tersedia (errno ${code})." }
+    }
+}
+
+// A new folder for every start: a crash leaves the old ready file behind.
+priv fn new_run_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { EngineError } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let dir = std.path.join(base, "karsa-engine-${random_hex(8u64)?}")
+    try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch {
+        std.sys.IoError { kind, .. } => fail .NotReady { log: "Folder sementara tidak bisa dibuat: ${std.sys.IoKind.message(kind)}" }
+    }
+    dir
+}
+
+priv fn ready_path(run: str) -> str { std.path.join(run, "ready.json") }
+
+priv fn log_path(run: str) -> str { std.path.join(run, "engine.log") }
+
+priv fn remove_run(run: str) needs { std.sys.Fs } {
+    // Left behind, it is in TMPDIR, which the system clears.
+    let _ = try std.sys.Fs.remove_tree(run)
+}
+
+priv enum Readiness {
+    Ready { port: u16, version: str },
+    OtherApi { found: i64 },
+    Silent,
+}
+
+@derive(std.Json, Copy)
+priv struct ReadyApi { api: i64 }
+
+@derive(std.Json)
+priv struct ReadyFile { port: u64, pid: u64, version: str }
+
+priv fn wait_ready(mut child: std.sys.IoChild, path: str, ms: u64) -> Readiness
+needs { std.sys.Fs, std.sys.Clock }
+{
+    // Asked now: a wait that reaps the child leaves it 0.
+    let pid = child.pid()
+    let until = std.sys.Clock.now() + ms * 1000000u64
+    while true {
+        let gone = try { child.wait_within(20000000u64)?.is_some() } catch { std.sys.IoError { .. } => true }
+        if read_ready(path, pid) is .Some(found) { return found.clone() }
+        if gone || std.sys.Clock.now() >= until { break }
+    }
+    .Silent
+}
+
+// What the ready file says, when it is whole and the child's own.
+priv fn read_ready(path: str, pid: u32) -> Option<Readiness> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    // The api first: the rest of another version's file may look different.
+    let api = try { std.json.decode<ReadyApi>(text)?.api } catch { std.json.Bad { .. } => return .None }
+    if api != ENGINE_API { return .Some(.OtherApi { found: api }) }
+    let file = try { std.json.decode<ReadyFile>(text)? } catch { std.json.Bad { .. } => return .None }
+    if file.pid != pid.to_u64() || file.port == 0u64 || file.port > 65535u64 { return .None }
+    .Some(.Ready { port: file.port.to_u16(), version: file.version.clone() })
+}
+
+// What the engine runs with: the login shell's variables, so that PATH is the user's, or the app's
+// own when the shell does not give them in time. Without the two that the Bun inside the engine
+// obeys: BUN_BE_BUN makes it plain `bun`, BUN_OPTIONS can make it run a file first (`--preload`).
+priv fn engine_env(home_dir: str, token: str, shell_ms: u64) -> std.Vec<str>
+needs { std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    let own = std.Vec.new<str>()
+    for pair in std.sys.Env.vars() {
+        own.push("${pair.0}=${pair.1}")
+    }
+    let env = login_env(home_dir, with_var(own, "HOME", home_dir), shell_ms) ?? own
+    let env = with_var(env, "HOME", home_dir)
+    let env = with_var(env, "PWD", home_dir)
+    let env = without_var(without_var(env, "BUN_BE_BUN"), "BUN_OPTIONS")
+    with_var(env, "KARSA_WEB_TOKEN", token)
+}
+
+// `env` with `name` set once.
+priv fn with_var(env: std.Vec<str>, name: str, value: str) -> std.Vec<str> {
+    let out = without_var(env, name)
+    out.push("${name}=${value}")
+    out
+}
+
+priv fn without_var(env: std.Vec<str>, name: str) -> std.Vec<str> {
+    let out = std.Vec.new<str>()
+    let prefix = "${name}="
+    for entry in env {
+        if !entry.starts_with(prefix) { out.push(entry.clone()) }
+    }
+    out
+}
+
+priv fn login_env(home_dir: str, move env: std.Vec<str>, ms: u64) -> Option<std.Vec<str>>
+needs { std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    let cmd = std.sys.command(std.sys.Env.var_non_empty("SHELL") ?? "/bin/zsh")
+    for word in ["-l", "-i", "-c", ENV_SCRIPT] {
+        std.sys.arg(mut cmd, word)
+    }
+    std.sys.in_dir(mut cmd, home_dir)
+    cmd.env = .Some(env)
+    // A session of its own (`detached`): an interactive shell must not reach for the terminal the
+    // app may have been started from.
+    let shell = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+    } catch { std.sys.IoError { .. } => return .None }
+    let out = std.bytes.Bytes.new()
+    read_env(mut shell, mut out, ms)
+    // Ends the shell, and what its rc files left running.
+    shell.abort()
+    parse_env(out.view_of())
+}
+
+// Reads until the closing marker, the end of the output, or the time is up.
+priv fn read_env(mut shell: std.sys.IoChild, mut out: std.bytes.Bytes, ms: u64) needs { std.sys.Clock } {
+    let marker = std.bytes.of_str(ENV_END)
+    let until = std.sys.Clock.now() + ms * 1000000u64
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= until || out.len() > ENV_MAX { return }
+        let n = try { shell.read_stdout_within(mut out, until - now)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 || std.bytes.rfind(out.view_of(), marker).is_some() { return }
+    }
+}
+
+// The `NAME=value` entries between the markers; none without both markers.
+priv fn parse_env(out: [u8]) -> Option<std.Vec<str>> {
+    let begin = std.bytes.of_str(ENV_BEGIN)
+    let stop = std.bytes.rfind(out, std.bytes.of_str(ENV_END)) ?? 0u64
+    let at = std.bytes.rfind(out[0u64..stop], begin) ?? stop
+    if at == stop { return .None }
+    let env = std.Vec.new<str>()
+    let from = at + begin.len()
+    while from < stop {
+        let nul = std.bytes.find_byte(out, from, stop, 0u8)
+        // One that is not UTF-8 is left out.
+        let entry = std.text.from_utf8_slice(out[from..nul]) ?? ""
+        if (entry.find("=") ?? 0u64) > 0u64 { env.push(entry) }
+        from = nul + 1u64
+    }
+    if env.is_empty() { .None } else { .Some(env) }
+}
+
+// The end of the file, and whether that starts somewhere inside it.
+priv fn read_tail(path: str) -> (std.Vec<u8>, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let from = if size > LOG_TAIL { size - LOG_TAIL } else { 0u64 }
+    (std.sys.Fs.read_exact_at(fd, from, size - from)?, from > 0u64)
+}
+
+priv fn last_lines(path: str, token: str) -> str needs { std.sys.Fs } {
+    let (bytes, partial) = try { read_tail(path)? } catch { std.sys.IoError { .. } => return "" }
+    let text = std.sys.decode_utf8_lossy(bytes).replace(token, "[token]")
+    let lines = text.lines()
+    let n = lines.len()
+    // A line cut by the read may hold the end of the token: leave it, or its start, out.
+    if partial && n == 1u64 {
+        let only = lines[0u64]
+        return only[only.floor_char_boundary(token.len())..only.len()].clone()
+    }
+    let first = if partial && n > 1u64 { 1u64 } else { 0u64 }
+    let from = if n > first + LOG_LINES { n - LOG_LINES } else { first }
+    std.text.join(lines.slice(from, n), "\n")
+}
+
+priv fn trim_log(path: str) needs { std.sys.Fs } {
+    let size = try { std.sys.Fs.lstat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    if size <= LOG_MAX { return }
+    // A log that cannot be cut is left as it is, and tried again at the next call.
+    let _ = try cut_log(path)
+}
+
+priv fn cut_log(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (tail, _) = read_tail(path)?
+    let bytes = tail.view_of()
+    // From the start of a line: a cut one could hold half of the token.
+    let from = match std.bytes.find_byte_opt(bytes, 10u8) {
+        .Some(at) => at + 1u64
+        .None => bytes.len()
+    }
+    // The same file, not a new one in its place: the engine's stderr stays open on it.
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0u64)?
+    std.sys.Fs.write_all(fd, bytes[from..bytes.len()])?
+}

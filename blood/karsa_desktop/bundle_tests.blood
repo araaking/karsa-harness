@@ -1,0 +1,53 @@
+namespace karsa_desktop
+
+priv fn found(self_path: str) -> str {
+    bundled_engine(self_path) ?? "none"
+}
+
+priv fn chosen(self_path: str, named: Option<str>) -> str {
+    engine_for(self_path, named) ?? "none"
+}
+
+test "the engine sits in Resources, beside the MacOS folder of the running app" {
+    assert found("/Applications/Karsa.app/Contents/MacOS/Karsa")
+        == "/Applications/Karsa.app/Contents/Resources/karsa-engine"
+    // Where it is run from does not matter, nor what the user renamed it to.
+    assert found("/Volumes/Karsa 0.1/My Apps/Karsa copy.app/Contents/MacOS/Karsa")
+        == "/Volumes/Karsa 0.1/My Apps/Karsa copy.app/Contents/Resources/karsa-engine"
+}
+
+test "a program that is not in an app bundle has no bundled engine" {
+    assert found("/Users/a/karsa-harness/blood/karsa_desktop/.blood/build/karsa_desktop") == "none"
+    assert found("/opt/Contents/MacOS/Karsa") == "none"
+    assert found("/Applications/Karsa.app/Contents/Resources/karsa-engine") == "none"
+    assert found("/Applications/Karsa.app/Contents/MacOS/") == "none"
+    assert found("/Applications/Karsa.app/Contents/MacOS/sub/Karsa") == "none"
+    assert found("Karsa") == "none"
+    assert found("") == "none"
+    // Too short a fit for the bundle layout would start inside one of these letters.
+    assert found("/ééééééééééé/x") == "none"
+}
+
+test "outside a bundle KARSA_ENGINE names the engine, by an absolute path" {
+    let dev = "/tmp/build/karsa_desktop"
+    assert chosen(dev, .Some("/tmp/karsa-engine")) == "/tmp/karsa-engine"
+    assert chosen(dev, .Some("karsa-engine")) == "none"
+    assert chosen(dev, .Some("")) == "none"
+    assert chosen(dev, .None) == "none"
+}
+
+test "inside a bundle KARSA_ENGINE does not replace the engine that shipped with the app" {
+    assert chosen("/Applications/Karsa.app/Contents/MacOS/Karsa", .Some("/tmp/other"))
+        == "/Applications/Karsa.app/Contents/Resources/karsa-engine"
+}
+
+test "an extension in other letters is still a bundle: the Mac's file system does not tell them apart" {
+    assert chosen("/Applications/Karsa.APP/Contents/MacOS/Karsa", .Some("/tmp/other"))
+        == "/Applications/Karsa.APP/Contents/Resources/karsa-engine"
+    // Only the match ignores case: the path handed back is spelled as it was.
+    assert found("/Users/É/Karsa.App/Contents/MacOS/Karsa") == "/Users/É/Karsa.App/Contents/Resources/karsa-engine"
+}
+
+test "a program that cannot learn its own path takes no engine from KARSA_ENGINE" {
+    assert chosen("", .Some("/tmp/other")) == "none"
+}
