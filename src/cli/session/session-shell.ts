@@ -41,6 +41,17 @@ export interface SessionShell {
   close(): Promise<void>;
 }
 
+/** Where common programs keep logins under the home folder: hidden from commands in the OS sandbox. */
+const CREDENTIAL_PATHS = [
+  ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".password-store",
+  ".netrc", "_netrc", ".git-credentials", ".config/git/credentials", ".config/gh", ".config/glab-cli", ".config/hub",
+  ".npmrc", ".yarnrc.yml", ".pypirc", ".pgpass", ".my.cnf", ".vault-token",
+  ".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials", ".terraform.d/credentials.tfrc.json",
+  ".docker/config.json", ".config/containers/auth.json", ".config/gcloud", ".config/op", ".config/rclone",
+  ".claude/.credentials.json", ".claude.json", ".codex/auth.json", ".gemini/oauth_creds.json",
+  ".local/share/keyrings", "Library/Keychains",
+];
+
 export interface SessionShellOptions {
   config: Pick<Config, "bash" | "sandbox" | "memory">;
   cwd: string;
@@ -72,7 +83,10 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
         policy: {
           writable: [cwd, ...(config.sandbox?.extraWritable ?? [])],
           masked: [
-            join(userHome, ".ssh"), join(userHome, ".aws"), join(userHome, ".gnupg"), home,
+            ...CREDENTIAL_PATHS.map((path) => join(userHome, path)), home,
+            // Sockets of the user's session bus, keyring, ssh-agent and rootless containers: they start or
+            // sign things outside the sandbox. Linux only; a path that does not exist is left out.
+            ...(launcher === "bwrap" && process.getuid ? [`/run/user/${process.getuid()}`] : []),
             ...memoryDataDirs({ settings: config.memory.settings, env: deps.env, userHome, cwd }),
           ],
           network: config.sandbox?.network === true,

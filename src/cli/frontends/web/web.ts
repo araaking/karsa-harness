@@ -20,6 +20,9 @@ import { createWebState, type WebStateOptions } from "./web-state";
 
 export { DEFAULT_ASK_TIMEOUT_MS } from "./web-state";
 
+/** Characters a token needs on an address other computers can reach. */
+const MIN_NETWORK_TOKEN = 16;
+
 export const SERVE_HELP = `Usage: karsa serve [options]
 
 Starts a small web UI for Karsa (sessions, chat, permission questions in the browser).
@@ -30,8 +33,9 @@ Options:
       --engine <e>    Who does the work of new sessions: karsa (default), claude-cli or acp. On a
                       non-loopback address an external engine needs an API key (use_api_key = true)
       --token <t>     The token the API needs (x-karsa-token header; the page reads it from ?token= and
-                      keeps it for the tab). Default: the KARSA_WEB_TOKEN environment variable; without
-                      one, a random token is made and printed in the URL
+                      keeps it for the tab). Default: the KARSA_WEB_TOKEN environment variable, which
+                      other users of this computer cannot see; without one, a random token is made and
+                      printed in the URL. At least 16 characters for a non-loopback address
       --ready-file <path>
                       Once listening, write { api, port, pid, version } to this file (mode 0600);
                       it is removed when the server stops
@@ -90,6 +94,12 @@ export function createWebServer(opts: CreateWebServerOptions): WebServer {
   if (!isLoopbackHost(bindHost) && !opts.token) {
     throw new CliError(
       `Refusing to bind the web UI to ${bindHost} without a token: pass --token <t> (or set KARSA_WEB_TOKEN). The UI can run commands, so it must never be open to the network unauthenticated.`,
+      2,
+    );
+  }
+  if (!isLoopbackHost(bindHost) && (opts.token ?? "").length < MIN_NETWORK_TOKEN) {
+    throw new CliError(
+      `The token for ${bindHost} is too short: use at least ${MIN_NETWORK_TOKEN} characters (e.g. \`openssl rand -hex 16\`). Whoever guesses it can run commands on this computer.`,
       2,
     );
   }
@@ -153,6 +163,12 @@ export async function serveCommand(args: string[], deps: CliDeps): Promise<numbe
   const loaded = allowSetup ? undefined : await loadCliConfig(deps);
   const token = values.token || deps.env.KARSA_WEB_TOKEN || undefined;
   const host = values.host ?? "127.0.0.1";
+  if (values.token) {
+    deps.stderr.write("warning: other users of this computer can read --token in the process list; set KARSA_WEB_TOKEN instead\n");
+  }
+  if (!isLoopbackHost(host)) {
+    deps.stderr.write(`warning: the web UI on ${host} is plain HTTP: the token can be read on the network. Prefer an SSH tunnel or a TLS proxy\n`);
+  }
   const engine = parseEngineFlag(values.engine);
   const web = createWebServer({
     deps,

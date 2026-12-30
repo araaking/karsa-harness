@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { loadCliConfig } from "../../src/cli/session/config-loader";
+import { realTimers } from "../../src/cli/timers";
 import { openPageScript } from "./web-page-dom";
 import { createWebServer, type WebServer } from "../../src/cli/frontends/web/web";
 import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
@@ -206,6 +207,40 @@ describe("karsa serve (web UI)", () => {
     expect(() =>
       createWebServer({ deps: hh.deps, loaded, host: "0.0.0.0", port: 0 }),
     ).toThrow(/without a token/);
+  });
+
+  test("a non-loopback host needs a token that cannot be guessed; loopback takes any", async () => {
+    const hh = makeHarness(sb, { turns: [] });
+    const loaded = await loadCliConfig(hh.deps);
+    expect(() => createWebServer({ deps: hh.deps, loaded, host: "0.0.0.0", port: 0, token: "short" })).toThrow(/at least 16 characters/);
+    expect(() => createWebServer({ deps: hh.deps, loaded, host: "0.0.0.0", port: 0, token: "0123456789abcdef" })).not.toThrow();
+    expect(() => createWebServer({ deps: hh.deps, loaded, port: 0, token: "short" })).not.toThrow();
+  });
+
+  test("all streams of one session share one ping timer, which ends with the last of them", async () => {
+    let running = 0;
+    const pings: (() => void)[] = [];
+    const timers = {
+      ...realTimers,
+      every(_ms: number, run: () => void) {
+        running++;
+        pings.push(run);
+        return () => void running--;
+      },
+    };
+    ({ h, server, base } = await startWeb(sb, [], { timers }));
+    const created = await fetch(`${base}/api/sessions`, { method: "POST", headers: headers(), body: JSON.stringify({ cwd: sb.cwd }) });
+    const { sessionId } = (await created.json()) as { sessionId: string };
+    const idle = running;
+    const open = () => fetch(`${base}/api/sessions/${sessionId}/events?token=${server!.token}`);
+    const [one, two] = [await open(), await open()];
+    expect(running - idle).toBe(1);
+    pings.at(-1)!();
+    expect(await readUntil(one, ": ping")).toContain(": ping"); // ends this stream
+    await Bun.sleep(100);
+    expect(running - idle).toBe(1);
+    expect(await readUntil(two, ": ping")).toContain(": ping"); // the one timer reached both
+    await waitFor(() => running === idle, "the ping timer to end", 5000);
   });
 });
 

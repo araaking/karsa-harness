@@ -54,6 +54,8 @@ export interface GateOptions {
    * prompt if the repository's own config and hooks name no program.
    */
   folderTrusted?: boolean;
+  /** The configured shell of the bash tool (`[bash] shell`), when it is not the default. */
+  shell?: string;
   /** An earlier gate of this conversation already saw `.git` written: start with the git allows off. */
   repoConfigTouched?: boolean;
   /** Told when this gate turns the git allows off, so that a later gate can start that way. */
@@ -129,6 +131,7 @@ export type PolicyInputs = Pick<
   | "isPlanMode"
   | "getPermissionMode"
   | "instructionFiles"
+  | "shell"
 >;
 
 export function policyContext(
@@ -151,6 +154,7 @@ export function policyContext(
     ...(options.isPlanMode?.() ? { planMode: true } : {}),
     ...(options.getPermissionMode ? { permissionMode: options.getPermissionMode() } : {}),
     ...(options.instructionFiles ? { instructionFiles: options.instructionFiles() } : {}),
+    ...(options.shell !== undefined ? { shell: options.shell } : {}),
     sessionGrants,
     repoConfigTouched,
   };

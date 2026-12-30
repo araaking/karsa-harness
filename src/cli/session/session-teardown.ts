@@ -19,6 +19,8 @@ export interface SessionStopInputs {
   agent: Agent;
   checkpoints: CheckpointController | undefined;
   flushSpend: () => Promise<void>;
+  /** Stops passing on warnings about failed native kernels. */
+  ignoreKernels: () => void;
   capSpill: () => void;
   onWarning: (message: string) => void;
 }
@@ -51,5 +53,6 @@ export function createSessionStop(i: SessionStopInputs): () => Promise<void> {
     await i.checkpoints?.settle();
     await i.flushSpend();
     i.capSpill();
+    i.ignoreKernels();
   };
 }

@@ -79,6 +79,63 @@ describe("file rule store", () => {
     expect(createFileRuleStore(file).list()).toEqual([{ kind: "tool", tool: "y" }]);
   });
 
+  test("a corrupt file is kept as a copy before it is replaced", () => {
+    const file = fresh();
+    createFileRuleStore(file).add({ kind: "tool", tool: "x" });
+    writeFileSync(file, '{ "version": 1, "rules": [ half');
+    createFileRuleStore(file).add({ kind: "tool", tool: "y" });
+    expect(readFileSync(`${file}.corrupt`, "utf8")).toBe('{ "version": 1, "rules": [ half');
+    if (process.platform !== "win32") expect(statSync(`${file}.corrupt`).mode & 0o777).toBe(0o600);
+  });
+
+  test("a rule taken out of the file stops counting in a store that is already open", () => {
+    const file = fresh();
+    const store = createFileRuleStore(file);
+    store.add({ kind: "bash_prefix", prefix: "git push" });
+    store.add({ kind: "tool", tool: "keep" });
+    writeFileSync(file, JSON.stringify({ version: 1, rules: [{ kind: "tool", tool: "keep" }] }));
+    expect(store.list()).toEqual([{ kind: "tool", tool: "keep" }]);
+    // ...and the next answer does not write it back.
+    store.add({ kind: "tool", tool: "new" });
+    expect(JSON.parse(readFileSync(file, "utf8")).rules).toEqual([{ kind: "tool", tool: "keep" }, { kind: "tool", tool: "new" }]);
+    rmSync(file);
+    expect(store.list()).toEqual([]);
+  });
+
+  test("two sessions of one project keep each other's rules", () => {
+    const file = fresh();
+    const a = createFileRuleStore(file);
+    const b = createFileRuleStore(file);
+    expect([a.list(), b.list()]).toEqual([[], []]);
+    a.add({ kind: "tool", tool: "a" });
+    b.add({ kind: "tool", tool: "b" });
+    a.add({ kind: "tool", tool: "c" });
+    const all = ["a", "b", "c"].map((tool) => ({ kind: "tool", tool }) as const);
+    expect(a.list()).toEqual(all);
+    expect(b.list()).toEqual(all);
+  });
+
+  test("an unreadable or corrupt file is reported once, and again after it changed", () => {
+    const file = fresh();
+    const errors: Error[] = [];
+    const store = createFileRuleStore(file, { onError: (e) => errors.push(e) });
+    store.add({ kind: "tool", tool: "x" });
+    writeFileSync(file, "broken");
+    store.list();
+    store.list();
+    expect(errors).toHaveLength(1);
+    writeFileSync(file, "broken differently");
+    store.list();
+    expect(errors).toHaveLength(2);
+    rmSync(file);
+    mkdirSync(file); // reading a folder fails
+    store.list();
+    store.list();
+    expect(errors).toHaveLength(3);
+    expect(store.list()).toEqual([]);
+    expect(() => store.add({ kind: "tool", tool: "y" })).toThrow("cannot be read");
+  });
+
   test("writes are atomic: no temp files are left behind and the file is always valid JSON", () => {
     const file = fresh();
     const store = createFileRuleStore(file);

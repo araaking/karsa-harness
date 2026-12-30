@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import permsWasm from "../../blood/karsa_perms/karsa_perms.wasm" with { type: "file" };
 import type { ToolCallInfo } from "../core/hooks";
+import { kernelFailed } from "../shared/kernel-status";
 import type { FolderMove } from "./bash-analysis";
 import { actionAndResource, type DecidingStep, type Decision, type Explanation, type GuardedWrite, type PolicyContext, type Verdict } from "./policy";
 import type { ConfigVerdict, Platform, Rule } from "./rules";
@@ -95,6 +96,11 @@ export function setPermsWasmPathForTest(path: string | undefined): void {
 
 export function isPermsWasmActive(): boolean {
   return getRuntime() !== null;
+}
+
+function switchOff(): void {
+  runtime = null;
+  kernelFailed("permissions");
 }
 
 function getRuntime(): WasmRuntime | null {
@@ -466,7 +472,7 @@ function callStrBool(fn: keyof WasmExports, s: string): boolean | undefined {
     if (res === 0) return false;
     return undefined;
   } catch (e) {
-    if (e instanceof WebAssembly.RuntimeError) runtime = null;
+    if (e instanceof WebAssembly.RuntimeError) switchOff();
     return undefined;
   }
 }
@@ -484,7 +490,7 @@ function callBufBool(fn: keyof WasmExports, fill: (w: BufWriter) => void): boole
     return undefined;
   } catch (e) {
     if (e instanceof LoneSurrogateError) return undefined;
-    if (e instanceof WebAssembly.RuntimeError) runtime = null;
+    if (e instanceof WebAssembly.RuntimeError) switchOff();
     return undefined;
   }
 }
@@ -501,7 +507,7 @@ function callBufI32(fn: keyof WasmExports, fill: (w: BufWriter) => void): number
     return res;
   } catch (e) {
     if (e instanceof LoneSurrogateError) return undefined;
-    if (e instanceof WebAssembly.RuntimeError) runtime = null;
+    if (e instanceof WebAssembly.RuntimeError) switchOff();
     return undefined;
   }
 }
@@ -523,7 +529,7 @@ function callStrOut<T>(fn: keyof WasmExports, s: string, read: (r: BufReader) =>
     if (status !== 0) return undefined;
     return { value: read(new BufReader(rt.exports.memory.buffer, rt.outPtr)) };
   } catch (e) {
-    if (e instanceof WebAssembly.RuntimeError) runtime = null;
+    if (e instanceof WebAssembly.RuntimeError) switchOff();
     return undefined;
   }
 }
@@ -546,7 +552,7 @@ function callBufOut<T>(fn: keyof WasmExports, fill: (w: BufWriter) => void, read
     return { value: read(new BufReader(rt.exports.memory.buffer, rt.outPtr)) };
   } catch (e) {
     if (e instanceof LoneSurrogateError) return undefined;
-    if (e instanceof WebAssembly.RuntimeError) runtime = null;
+    if (e instanceof WebAssembly.RuntimeError) switchOff();
     return undefined;
   }
 }
@@ -667,7 +673,7 @@ export function wasmScanBash(cmd: string, depth: number): ShellFinding[] | undef
     }
     return out;
   } catch (e) {
-    if (e instanceof WebAssembly.RuntimeError) runtime = null;
+    if (e instanceof WebAssembly.RuntimeError) switchOff();
     return undefined;
   }
 }

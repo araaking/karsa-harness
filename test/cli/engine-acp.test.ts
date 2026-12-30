@@ -426,7 +426,7 @@ describe("acp engine: refusals", () => {
     const h = fx.harness();
     await expect(openHost(h, { session: { shared: "more than one Telegram user may talk to this bot" } })).rejects.toThrow(/\[engine\.acp\] use_api_key/);
     const loaded = await loadCliConfig(h.deps);
-    expect(() => createWebServer({ deps: h.deps, loaded, host: "0.0.0.0", token: "t" })).toThrow(/use_api_key/);
+    expect(() => createWebServer({ deps: h.deps, loaded, host: "0.0.0.0", token: "0123456789abcdef" })).toThrow(/use_api_key/);
     await createWebServer({ deps: h.deps, loaded, host: "127.0.0.1", port: 0 }).close();
     expect(fx.argv()).toEqual([]);
 

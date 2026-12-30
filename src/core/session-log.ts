@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { close, fsync, open as openFd, write } from "node:fs";
 import { link, mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -205,6 +206,7 @@ export async function processStartToken(pid: number): Promise<string | undefined
 
 let ownToken: Promise<string | undefined> | undefined;
 let lockTmpCounter = 0;
+const STALE_CLAIM_MS = 5_000;
 
 /** `<pid> <start>\n`; older versions wrote the pid alone, and still read the first number. */
 function parseLock(raw: string): { pid: number; start?: string } | undefined {
@@ -224,6 +226,7 @@ async function acquireWriterLock(path: string): Promise<string> {
   ownToken ??= processStartToken(process.pid);
   const token = await ownToken;
   const content = `${process.pid}${token ? ` ${token}` : ""}\n`;
+  const giveUp = Date.now() + 2 * STALE_CLAIM_MS;
   for (let attempt = 0; attempt < 3; attempt++) {
     const tmpPath = `${lockPath}.${process.pid}.${++lockTmpCounter}.tmp`;
     let linked = false;
@@ -274,9 +277,37 @@ async function acquireWriterLock(path: string): Promise<string> {
       const now = owner.start ? await processStartToken(owner.pid) : undefined;
       if (now === undefined || now === owner.start) throw new SessionLockedError(path, owner.pid);
     }
-    await unlink(lockPath).catch(() => {});
+    if (!(await breakLock(lockPath, raw))) {
+      attempt--; // someone else is taking it over: look again at what they leave
+      if (Date.now() > giveUp) break;
+      await new Promise<void>((r) => setTimeout(r, 20));
+    }
   }
   throw new Error(`could not take the writer lock for ${path}`);
+}
+
+/**
+ * Removes a lock without an owner, if it still says `raw`. Two processes may have seen the same dead
+ * owner: without a claim the slower one would remove the lock the faster one has just made. False when
+ * another process holds the claim.
+ */
+async function breakLock(lockPath: string, raw: string): Promise<boolean> {
+  const claim = `${lockPath}.take.${createHash("sha1").update(raw).digest("hex").slice(0, 12)}`;
+  try {
+    await writeFile(claim, `${process.pid}\n`, { flag: "wx", mode: FILE_MODE });
+  } catch (e) {
+    if (errnoCode(e) !== "EEXIST") throw e;
+    // Taking over takes milliseconds: an old claim was left by a process that died doing it.
+    const age = await stat(claim).then((s) => Date.now() - s.mtimeMs, () => 0);
+    if (age > STALE_CLAIM_MS) await unlink(claim).catch(() => {});
+    return false;
+  }
+  try {
+    if ((await readFile(lockPath, "utf8").catch(() => undefined)) === raw) await unlink(lockPath).catch(() => {});
+    return true;
+  } finally {
+    await unlink(claim).catch(() => {});
+  }
 }
 
 /**

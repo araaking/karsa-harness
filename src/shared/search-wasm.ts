@@ -3,6 +3,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import searchWasm from "../../blood/karsa_search/karsa_search.wasm" with { type: "file" };
+import { kernelFailed } from "./kernel-status";
 
 interface SearchWasmExports {
   memory: WebAssembly.Memory;
@@ -131,6 +132,7 @@ function initRuntime(): WasmRuntime | undefined {
 
 function disableRuntime(): void {
   runtime = "disabled";
+  kernelFailed("search");
 }
 
 function withInputBytes<R>(rt: WasmRuntime, bytes: Uint8Array, fn: (ptr: number, len: number) => R): R {

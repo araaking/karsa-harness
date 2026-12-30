@@ -99,6 +99,7 @@ export async function permCommand(args: string[], deps: CliDeps): Promise<number
       knownTools: new Set([...tools.map((t) => t.name), ASK_USER_TOOL]),
       getPermissionMode: () => permissionMode,
       instructionFiles: instructionFileReader(cwd, config.instructions.files, deps.homedir),
+      ...(config.bash.shell !== undefined ? { shell: config.bash.shell } : {}),
     });
     const customMode = modeRestriction(config.modes, mode);
     decision = explain(call, { ...ctx, ...(await repoFacts(call, cwd, trust.trusted)), ...(customMode ? { customMode } : {}) });

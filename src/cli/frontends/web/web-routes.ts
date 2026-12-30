@@ -203,6 +203,24 @@ async function answerQuestion(ws: WebSession, req: IncomingMessage, res: ServerR
   json(res, 200, { ok: true });
 }
 
+/** The ping timer of each hub that has streams: `ping` reaches all of them, so one is enough. */
+const pings = new WeakMap<SseHub, { streams: number; stop: () => void }>();
+
+/** Keeps the streams of `hub` alive until the returned function has been called for each of them. */
+function keepAlive(ctx: RouteContext, hub: SseHub): () => void {
+  const entry = pings.get(hub) ?? { streams: 0, stop: ctx.timers.every(PING_MS, () => hub.ping()) };
+  entry.streams++;
+  pings.set(hub, entry);
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    if (--entry.streams > 0) return;
+    entry.stop();
+    pings.delete(hub);
+  };
+}
+
 /** An event stream of `hub` on `res`, kept alive with pings; `replay` goes first. */
 function stream(
   ctx: RouteContext,
@@ -213,7 +231,7 @@ function stream(
 ): void {
   res.writeHead(200, { "content-type": "text/event-stream", connection: "keep-alive" });
   const remove = hub.add(res, replay);
-  const stopPing = ctx.timers.every(PING_MS, () => hub.ping());
+  const stopPing = keepAlive(ctx, hub);
   const done = () => {
     stopPing();
     remove();

@@ -3,6 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import computeWasm from "../../blood/karsa_compute/karsa_compute.wasm" with { type: "file" };
+import { kernelFailed } from "./kernel-status";
 
 interface ComputeWasmExports {
   memory: WebAssembly.Memory;
@@ -154,6 +155,7 @@ export function callComputeWasm<T>(
     if (err instanceof WebAssembly.RuntimeError) {
       state = "unavailable";
       exportsCache = null;
+      kernelFailed("compute");
     }
     return null;
   } finally {

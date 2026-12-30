@@ -104,4 +104,49 @@ describe("parseSse", () => {
     expect(winner).toBe("done");
     expect(out).toHaveLength(1);
   });
+
+  test("does not keep the chunks it has read while a signal is attached", async () => {
+    const CHUNK = 256 * 1024;
+    const COUNT = 200;
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          if (sent++ >= COUNT) return c.close();
+          const chunk = new Uint8Array(CHUNK).fill(32);
+          chunk.set(new TextEncoder().encode("data: 1\n\n:"));
+          chunk[CHUNK - 1] = 10;
+          c.enqueue(chunk);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    Bun.gc(true);
+    const before = process.memoryUsage().external;
+    let events = 0;
+    let held = 0;
+    for await (const _ of parseSse(stream, new AbortController().signal)) {
+      if (++events < COUNT) continue;
+      await Bun.sleep(1);
+      Bun.gc(true);
+      held = process.memoryUsage().external - before;
+    }
+    expect(events).toBe(COUNT);
+    expect(held).toBeLessThan((COUNT * CHUNK) / 5); // all of it was kept once
+  });
+
+  test("a read error reaches the reader, and the signal has no listener left afterwards", async () => {
+    const { signal } = new AbortController();
+    let listeners = 0;
+    const add = signal.addEventListener.bind(signal);
+    const remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = ((...a: Parameters<typeof add>) => (listeners++, add(...a))) as typeof signal.addEventListener;
+    signal.removeEventListener = ((...a: Parameters<typeof remove>) => (listeners--, remove(...a))) as typeof signal.removeEventListener;
+    const broken = new ReadableStream<Uint8Array>({ pull: (c) => c.error(new Error("cut off")) });
+    const read = async () => {
+      for await (const _ of parseSse(broken, signal));
+    };
+    await expect(read()).rejects.toThrow("cut off");
+    expect(listeners).toBe(0);
+  });
 });

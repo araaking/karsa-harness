@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { atomicWriteFile, atomicWriteFileSync, writePrivateFile } from "../../src/shared/atomic-file";
@@ -30,6 +30,23 @@ describe("atomic file writes", () => {
     await expect(failing).rejects.toThrow("no");
     expect(readFileSync(f, "utf8")).toBe("old");
     expect(readdirSync(dir)).toEqual(["a.json"]);
+  });
+
+  test("the synchronous writer retries a rename that Windows refuses for a moment, and only there", () => {
+    const f = join(dir, "a.json");
+    writeFileSync(f, "old");
+    let calls = 0;
+    const refusing = (times: number) => (from: string, to: string) => {
+      if (++calls <= times) throw Object.assign(new Error("busy"), { code: "EPERM" });
+      renameSync(from, to);
+    };
+    atomicWriteFileSync(f, "new", { platform: "win32", rename: refusing(2) });
+    expect([calls, readFileSync(f, "utf8")]).toEqual([3, "new"]);
+    calls = 0;
+    expect(() => atomicWriteFileSync(f, "newer", { platform: "linux", rename: refusing(1) })).toThrow("busy");
+    calls = 0;
+    expect(() => atomicWriteFileSync(f, "newer", { platform: "win32", rename: refusing(99) })).toThrow("busy");
+    expect([calls, readFileSync(f, "utf8"), readdirSync(dir)]).toEqual([6, "new", ["a.json"]]);
   });
 
   test.skipIf(!posix)("an existing file keeps its mode unless forceMode is set", () => {

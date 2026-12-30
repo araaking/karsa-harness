@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { copyFileSync, readFileSync } from "node:fs";
 import { atomicWriteFileSync } from "../shared/atomic-file";
 import { errnoCode, errorMessage } from "../shared/errors";
 
@@ -46,9 +46,19 @@ export function createMemoryRuleStore(initial: SavedRule[] = []): RuleStore {
   };
 }
 
-/** JSON file `{ version: 1, rules: [...] }`. Missing file = empty; corrupt file = empty plus `onError`. */
+/**
+ * JSON file `{ version: 1, rules: [...] }`. Missing file = empty; corrupt file = empty plus `onError`
+ * (once per content). The file is read again for every `list` and `add`: another session may have saved
+ * a rule, and a rule the user deleted must stop counting at once.
+ */
 export function createFileRuleStore(filePath: string, opts: { onError?: (err: Error) => void } = {}): RuleStore {
-  let cache: SavedRule[] | undefined;
+  interface Content {
+    text: string | undefined;
+    rules: SavedRule[];
+    corrupt: boolean;
+  }
+  let last: Content | undefined;
+  let unreadable = false;
 
   const report = (err: unknown): void => {
     try {
@@ -58,36 +68,46 @@ export function createFileRuleStore(filePath: string, opts: { onError?: (err: Er
     }
   };
 
-  const load = (): SavedRule[] => {
-    if (cache) return cache;
-    let text: string;
+  const load = (): Content => {
+    let text: string | undefined;
     try {
       text = readFileSync(filePath, "utf8");
+      unreadable = false;
     } catch (err) {
-      if (errnoCode(err) !== "ENOENT") report(err);
-      return (cache = []);
+      if (errnoCode(err) !== "ENOENT" && !unreadable) {
+        unreadable = true;
+        report(err);
+      }
     }
+    if (last && last.text === text) return last;
+    if (text === undefined) return (last = { text, rules: [], corrupt: false });
     try {
       const data: unknown = JSON.parse(text);
       const d = data as { version?: unknown; rules?: unknown };
       if (typeof data !== "object" || data === null || d.version !== 1 || !Array.isArray(d.rules)) {
         throw new Error("unexpected shape (expected { version: 1, rules: [...] })");
       }
-      return (cache = d.rules.filter(isSavedRule));
+      return (last = { text, rules: d.rules.filter(isSavedRule), corrupt: false });
     } catch (err) {
       report(new Error(`permissions file ${filePath} is corrupt and was ignored: ${errorMessage(err)}`));
-      return (cache = []);
+      return (last = { text, rules: [], corrupt: true });
     }
   };
 
   return {
-    list: () => load(),
+    list: () => load().rules,
     add(rule) {
-      const rules = load();
+      const { rules, corrupt } = load();
       if (rules.some((r) => sameRule(r, rule))) return;
-      rules.push(rule);
+      if (unreadable) throw new Error(`permissions file ${filePath} cannot be read, so the rule was not saved`);
+      // It may be a hand edit that is not finished: the write below must not be the end of it.
+      if (corrupt) copyFileSync(filePath, `${filePath}.corrupt`);
       // Owner-only (POSIX; Windows ignores the mode): the rules say what runs without asking.
-      atomicWriteFileSync(filePath, `${JSON.stringify({ version: 1, rules }, null, 2)}\n`, { mode: 0o600, forceMode: true, dirMode: 0o700 });
+      atomicWriteFileSync(filePath, `${JSON.stringify({ version: 1, rules: [...rules, rule] }, null, 2)}\n`, {
+        mode: 0o600,
+        forceMode: true,
+        dirMode: 0o700,
+      });
     },
   };
 }

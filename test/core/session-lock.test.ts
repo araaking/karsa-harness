@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, unlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createFileSink, processStartToken, SessionLockedError, SessionLog, type SessionEntry } from "../../src/core/session-log";
 import { makeTmp } from "../tools/helpers";
@@ -70,6 +71,47 @@ describe("session log writer lock", () => {
     await expect(refused.ensureWritable()).rejects.toThrow(SessionLockedError);
     await refused.close();
     expect(await readFile(`${path}.lock`, "utf8")).toBe(`${process.ppid}\n`);
+  });
+
+  describe("taking over a lock whose owner is gone", () => {
+    const DEAD = "999999999 x\n";
+    const claim = () => `${path}.lock.take.${createHash("sha1").update(DEAD).digest("hex").slice(0, 12)}`;
+
+    test("waits for another process that is doing it, and then respects that process's lock", async () => {
+      await writeFile(`${path}.lock`, DEAD);
+      await writeFile(claim(), "1\n");
+      const sink = createFileSink(path);
+      const opened = sink.ensureWritable();
+      opened.catch(() => {});
+      await Bun.sleep(60);
+      expect(await readFile(`${path}.lock`, "utf8")).toBe(DEAD); // not touched while someone else holds the claim
+      // The other process finishes: its own lock is in place, then the claim goes.
+      await writeFile(`${path}.lock`, `${process.ppid}\n`);
+      await unlink(claim());
+      await expect(opened).rejects.toThrow(SessionLockedError);
+      expect(await readFile(`${path}.lock`, "utf8")).toBe(`${process.ppid}\n`);
+      await sink.close();
+    });
+
+    test("a claim left by a process that died is not waited for", async () => {
+      await writeFile(`${path}.lock`, DEAD);
+      await writeFile(claim(), "1\n");
+      const old = new Date(Date.now() - 60_000);
+      await utimes(claim(), old, old);
+      const sink = createFileSink(path);
+      await sink.ensureWritable();
+      expect(existsSync(claim())).toBe(false);
+      expect((await readFile(`${path}.lock`, "utf8")).startsWith(`${process.pid} `)).toBe(true);
+      await sink.close();
+    });
+
+    test("leaves no claim behind", async () => {
+      await writeFile(`${path}.lock`, DEAD);
+      const sink = createFileSink(path);
+      await sink.append(entry(1));
+      await sink.close();
+      expect(await readdir(tmp.dir)).toEqual(["s.jsonl"]);
+    });
   });
 
   test("a locked log is reported once, not once per entry", async () => {

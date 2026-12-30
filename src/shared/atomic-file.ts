@@ -26,6 +26,9 @@ export interface AtomicWriteOptions extends CommonOptions {
 const RENAME_RETRIES = 5;
 const RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 
+const mayRetryRename = (platform: NodeJS.Platform, e: unknown, attempt: number): boolean =>
+  platform === "win32" && RENAME_RETRY_CODES.has(errnoCode(e) ?? "") && attempt < RENAME_RETRIES;
+
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function tempName(target: string): string {
@@ -69,8 +72,7 @@ export async function atomicWriteFile(path: string, data: string | Uint8Array, o
         created = false;
         return;
       } catch (e) {
-        const retryable = platform === "win32" && RENAME_RETRY_CODES.has(errnoCode(e) ?? "") && attempt < RENAME_RETRIES;
-        if (!retryable) throw e;
+        if (!mayRetryRename(platform, e, attempt)) throw e;
         await sleep(20 + attempt * 20);
       }
     }
@@ -79,8 +81,18 @@ export async function atomicWriteFile(path: string, data: string | Uint8Array, o
   }
 }
 
-/** Synchronous variant for small state files (no fsync: losing the last write is fine, a torn file is not). */
-export function atomicWriteFileSync(path: string, data: string, opts: CommonOptions = {}): void {
+export interface AtomicWriteSyncOptions extends CommonOptions {
+  platform?: NodeJS.Platform;
+  /** Replacement for `fs.renameSync` (tests inject failures). */
+  rename?: (from: string, to: string) => void;
+}
+
+/**
+ * Synchronous variant for small state files (no fsync: losing the last write is fine, a torn file is
+ * not). It retries a rename that Windows refuses as the asynchronous one does, blocking for 0.3 s at most.
+ */
+export function atomicWriteFileSync(path: string, data: string, opts: AtomicWriteSyncOptions = {}): void {
+  const platform = opts.platform ?? process.platform;
   let target = resolve(path);
   let mode = opts.mode;
   if (opts.dirMode !== undefined) mkdirSync(dirname(target), { recursive: true, mode: opts.dirMode });
@@ -94,7 +106,15 @@ export function atomicWriteFileSync(path: string, data: string, opts: CommonOpti
   const temp = tempName(target);
   try {
     writeFileSync(temp, data, { encoding: "utf8", flag: "wx", ...(mode !== undefined ? { mode } : {}) });
-    renameSync(temp, target);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        (opts.rename ?? renameSync)(temp, target);
+        break;
+      } catch (e) {
+        if (!mayRetryRename(platform, e, attempt)) throw e;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 + attempt * 20);
+      }
+    }
   } catch (e) {
     try {
       unlinkSync(temp);

@@ -184,6 +184,7 @@ async function explainDenied(
       readOnlyTools: new Set(tools.filter((t) => t.readOnly === true).map((t) => t.name)),
       getPermissionMode: () => session.permissionMode,
       instructionFiles: instructionFileReader(cwd, session.config.instructions.files, deps.homedir),
+      ...(session.config.bash.shell !== undefined ? { shell: session.config.bash.shell } : {}),
     });
     const { allowWith } = explain(call, { ...policy, ...(await repoFacts(call, cwd, session.trust.trusted)) });
     out.push({

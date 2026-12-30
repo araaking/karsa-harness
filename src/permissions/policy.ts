@@ -24,6 +24,7 @@ import {
   writingText,
 } from "./bash-analysis";
 import { bashLinks, bashPaths, type LinkedWord } from "./bash-links";
+import { commandBase } from "./wrappers";
 import {
   guardedNames,
   isAgentConfigPath,
@@ -88,6 +89,8 @@ export interface PolicyContext {
   gitContentSafe?: boolean;
   /** Instruction files beyond AGENTS.md and CLAUDE.md: the configured names and the files they import. */
   instructionFiles?: readonly string[];
+  /** The configured shell of the bash tool. Commands are read as bash; another shell may read them differently. */
+  shell?: string;
   /** Optional custom mode / profile restrictions (F2-07): narrows allowed groups and edit paths. */
   customMode?: { groups?: readonly ToolGroup[]; editGlobs?: readonly string[] };
 }
@@ -527,37 +530,69 @@ const allow = (step: "explicit" | "saved" | "session" | "builtin"): Verdict => (
 const deny = (reason: string): Verdict => ({ kind: "deny", reason });
 
 /**
- * The context without the saved bash prefixes that match this command but may not cover it, and the
- * first of those. Done here, in front of both kernels, so that rules saved by older versions count too.
+ * The context without the shortcuts that may not cover this call, and why the question is back because
+ * of it. Done here, in front of both kernels, so that rules saved by older versions count too:
+ *  - a saved bash prefix that matches a command able to run any program;
+ *  - auto mode and "always in this folder", for a file tool aimed at a secret file.
  */
-function withCoveringRules(original: ToolCallInfo, ctx: PolicyContext): { ctx: PolicyContext; dropped?: string } {
-  const { action, resource } = actionAndResource(judge(original, ctx).call);
-  if (action !== "bash" || resource.length > MAX_CHECKED_COMMAND) return { ctx };
-  const drops = (r: SavedRule): boolean =>
-    r.kind === "bash_prefix" && commandHasPrefix(resource, r.prefix) && !savedPrefixCovers(r.prefix, resource);
-  const dropped = ctx.saved.find(drops);
-  if (dropped?.kind !== "bash_prefix") return { ctx };
-  return { ctx: { ...ctx, saved: ctx.saved.filter((r) => !drops(r)) }, dropped: dropped.prefix };
+function withoutOverreach(original: ToolCallInfo, ctx: PolicyContext): { ctx: PolicyContext; why?: string } {
+  const { call } = judge(original, ctx);
+  const { action, resource } = actionAndResource(call);
+  if (action === "bash" && resource.length <= MAX_CHECKED_COMMAND) {
+    const drops = (r: SavedRule): boolean =>
+      r.kind === "bash_prefix" && commandHasPrefix(resource, r.prefix) && !savedPrefixCovers(r.prefix, resource);
+    const dropped = ctx.saved.find(drops);
+    if (dropped?.kind !== "bash_prefix") return { ctx };
+    return {
+      ctx: { ...ctx, saved: ctx.saved.filter((r) => !drops(r)) },
+      why: `the saved "always" answer for \`${dropped.prefix}\` does not cover a command that can run any other program; allow it with --allow ${JSON.stringify(dropped.prefix)} or a [[permissions.rules]] entry for bash`,
+    };
+  }
+  if (action !== "read" && !WRITE_ACTIONS.has(action)) return { ctx };
+  const auto = ctx.permissionMode === "auto" || (ctx.allowAll && ctx.permissionMode !== "strict");
+  const inFolder = ctx.saved.some((r) => r.kind === "tool_in_cwd" && r.tool === call.name);
+  if ((!auto && !inFolder) || !targetIsSecret(resource, ctx.cwd, ctx.platform)) return { ctx };
+  return {
+    ctx: {
+      ...ctx,
+      saved: ctx.saved.filter((r) => r.kind !== "tool_in_cwd"),
+      ...(auto ? { allowAll: false, permissionMode: "ask" as const } : {}),
+    },
+    why: `this is a secret file, which auto mode and "always" answers for a folder do not cover; allow it with --allow ${call.name} or a [[permissions.rules]] entry`,
+  };
 }
 
-/** A question that a saved answer used to spare says why it is back (an unattended run only sees this). */
-function sayDropped<D extends Decision>(decision: D, dropped: string | undefined): D {
-  const { verdict } = decision;
-  if (dropped === undefined || verdict.kind !== "ask" || verdict.byRule || verdict.reason !== undefined) return decision;
-  const reason = `the saved "always" answer for \`${dropped}\` does not cover a command that can run any other program; allow it with --allow ${JSON.stringify(dropped)} or a [[permissions.rules]] entry for bash`;
-  return { ...decision, verdict: { ...verdict, reason } };
+/** A question that a shortcut used to spare says why it is back (an unattended run only sees this). */
+function sayWhy<V extends Verdict>(verdict: V, why: string | undefined): V {
+  if (why === undefined || verdict.kind !== "ask" || verdict.byRule || verdict.reason !== undefined) return verdict;
+  return { ...verdict, reason: why };
+}
+
+const BASH_LIKE: ReadonlySet<string> = new Set(["bash", "sh", "dash", "ash"]);
+/** Close enough to bash, except that a bare `(…)` runs a command in them (fish, zsh glob qualifiers). */
+const PAREN_SHELLS: ReadonlySet<string> = new Set(["zsh", "fish", "ksh", "mksh"]);
+
+/** Takes back an allow that rests on reading the command as bash would, when another shell runs it. */
+function forShell<V extends Verdict>(verdict: V, original: ToolCallInfo, ctx: PolicyContext): V | Verdict {
+  if (ctx.shell === undefined || verdict.kind !== "allow" || (verdict.step !== "builtin" && verdict.step !== "saved")) return verdict;
+  const { action, resource } = actionAndResource(judge(original, ctx).call);
+  if (action !== "bash") return verdict;
+  const name = commandBase(ctx.shell.replace(/\\/g, "/"));
+  if (BASH_LIKE.has(name) || (PAREN_SHELLS.has(name) && !resource.includes("("))) return verdict;
+  return { kind: "ask", reason: `the configured shell (${name}) may read this command differently from bash, which the check assumes` };
 }
 
 /** Evaluates the decision order of PLAN.md "Izin" (first match wins) and says which step decided. */
 export function decide(original: ToolCallInfo, given: PolicyContext): Decision {
-  const { ctx: context, dropped } = withCoveringRules(original, given);
+  const { ctx: context, why } = withoutOverreach(original, given);
   const { action, resource } = actionAndResource(judge(original, context).call);
   if (action === "bash" && resource.length > MAX_CHECKED_COMMAND) {
-    const why = `this command is too long to be checked (${resource.length} characters, at most ${MAX_CHECKED_COMMAND}); write long text with the write tool, or split the command`;
-    return { step: "hard-deny", verdict: deny(why) };
+    const tooLong = `this command is too long to be checked (${resource.length} characters, at most ${MAX_CHECKED_COMMAND}); write long text with the write tool, or split the command`;
+    return { step: "hard-deny", verdict: deny(tooLong) };
   }
   const decision = wasmPolicyDecide(original, context, buildHostFacts(original, context)) ?? decideFallback(original, context);
-  return sayDropped(decision, dropped);
+  const verdict = forShell(sayWhy(decision.verdict, why), original, context);
+  return verdict.kind === decision.verdict.kind ? { ...decision, verdict } : { step: "default", verdict };
 }
 
 function decideFallback(original: ToolCallInfo, context: PolicyContext): Decision {
@@ -749,13 +784,24 @@ function sessionGrantAppliesFallback(
   return true;
 }
 
-export function evaluate(call: ToolCallInfo, ctx: PolicyContext): Verdict {
+/** `withoutOverreach` for every target of the call: one that takes a shortcut away takes it from the whole call. */
+function coveringTargets(call: ToolCallInfo, given: PolicyContext): { ctx: PolicyContext; why?: string } {
+  let ctx = given;
+  let why: string | undefined;
+  for (const target of targetsOf(call) ?? [call]) {
+    const next = withoutOverreach(target, ctx);
+    ctx = next.ctx;
+    why ??= next.why;
+  }
+  return { ctx, ...(why !== undefined ? { why } : {}) };
+}
+
+export function evaluate(call: ToolCallInfo, given: PolicyContext): Verdict {
   const targets = targetsOf(call);
-  if (!targets) return decide(call, ctx).verdict;
+  if (!targets) return decide(call, given).verdict;
+  const { ctx, why } = coveringTargets(call, given);
   const hostFacts = targets.map((t) => buildHostFacts(t, ctx));
-  const wasm = wasmPolicyEvaluateTargets(targets, ctx, hostFacts);
-  if (wasm !== undefined) return wasm;
-  return evaluateFallback(call, ctx);
+  return sayWhy(wasmPolicyEvaluateTargets(targets, ctx, hostFacts) ?? evaluateFallback(call, ctx), why);
 }
 
 function evaluateFallback(call: ToolCallInfo, ctx: PolicyContext): Verdict {
@@ -809,8 +855,12 @@ function howToAllow(call: ToolCallInfo, ctx: PolicyContext, decision: Decision):
 
 /** What the gate would decide for this call, which step decided, and how to allow it. */
 export function explain(call: ToolCallInfo, given: PolicyContext): Explanation {
-  const { ctx, dropped } = withCoveringRules(call, given);
-  return sayDropped(explainCall(call, ctx), dropped);
+  const { ctx, why } = coveringTargets(call, given);
+  const explained = explainCall(call, ctx);
+  const verdict = forShell(sayWhy(explained.verdict, why), call, ctx);
+  if (verdict.kind === explained.verdict.kind) return { ...explained, verdict };
+  const allowWith = howToAllow(call, ctx, { step: "default", verdict });
+  return { step: "default", verdict, ...(allowWith !== undefined ? { allowWith } : {}) };
 }
 
 function explainCall(call: ToolCallInfo, ctx: PolicyContext): Explanation {
@@ -832,6 +882,8 @@ function explainCall(call: ToolCallInfo, ctx: PolicyContext): Explanation {
  */
 export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule | null {
   const rule = derivedRule(call, ctx);
+  // Such a rule never covers a secret file, so it is not offered for one.
+  if (rule?.kind === "tool_in_cwd" && targetIsSecret(actionAndResource(call).resource, ctx.cwd, ctx.platform)) return null;
   if (rule?.kind !== "bash_prefix") return rule;
   const prefix = savablePrefix(rule.prefix, actionAndResource(call).resource);
   return prefix === null ? null : { kind: "bash_prefix", prefix };

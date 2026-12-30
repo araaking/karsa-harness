@@ -8,6 +8,7 @@ import {
   userInstructionsPath, type SessionModeName, type SubagentConfig,
 } from "../../config";
 import { createFileSink, type Agent, type FileSink, type SecretRedactor } from "../../core";
+import { onKernelFailure } from "../../shared/kernel-status";
 import { applySessionRetention, createSpillCap } from "./session-housekeeping";
 import { createSessionShell, type SessionShell } from "./session-shell";
 import { makeMemoryProvider } from "./config-loader";
@@ -84,6 +85,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
   const started: StartedServices = {};
   const sink: FileSink = createFileSink(sessionLogPath(dir), { durability: config.sessions?.durability });
   let shell: SessionShell | undefined;
+  const ignoreKernels = onKernelFailure(onWarning);
   try {
     // A resumed log that another process is writing must be refused now: its entries would be lost.
     if (resume) {
@@ -248,7 +250,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     const followReview = createReviewFollow({ kit: reviewKit, config, providers, model: () => agent.model, primaryModel, windowOf });
     const stop = createSessionStop({
       lifecycle, pool, shell, stopMcp: () => stopMcpServers(started), memory: memorySession, agent, checkpoints,
-      flushSpend: spend.flush, capSpill, onWarning,
+      flushSpend: spend.flush, capSpill, ignoreKernels, onWarning,
     });
 
     return {
@@ -318,6 +320,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
     };
   } catch (e) {
     // Do not leave a started memory session (and its child process) behind.
+    ignoreKernels();
     await shell?.close();
     await stopMcpServers(started);
     if (started.memory) await started.memory.stop().catch(() => {});

@@ -20,6 +20,30 @@ entries are keyed by commit until the first release.
 - The check (`src/permissions/saved-prefix.ts`) runs in front of both the WASM kernel and the TypeScript fallback; the
   kernels are unchanged. It is a list of known shapes, not a sandbox.
 
+### Security — secret files in auto mode, revoked rules, the sandbox and `karsa serve` (audit SEC-03 to SEC-06, SEC-08, SEC-09)
+
+- **Behaviour change:** `read`, `write`, `edit` and `apply_patch` on a secret-looking file ask in `auto` mode and with
+  `--allow-all`, as `cat .env` already did, and an "always in this project" answer does not cover them. `karsa run
+  --allow-all` therefore denies them; `--allow read` (or `write`, …) and config rules still allow them.
+- `permissions.json` is read again for every decision: a rule you delete stops counting in sessions that are already
+  running and is not written back, and two sessions of one project keep each other's rules. A corrupt file is copied to
+  `permissions.json.corrupt` before it is replaced, and one that cannot be read is not overwritten.
+- With a `[bash] shell` other than bash, sh or dash the built-in allows and saved prefixes are limited, because the
+  check reads commands as bash: `zsh` and `fish` ask for a command with `(`, other shells ask every time.
+- The OS sandbox hides more logins (`~/.netrc`, `~/.npmrc`, `~/.git-credentials`, `~/.config/gh`, `~/.kube`,
+  `~/.config/gcloud`, …) and, on Linux, `/run/user/<uid>`. Not tried with a real bubblewrap yet.
+- **Behaviour change:** `karsa serve` on a non-loopback address refuses a token shorter than 16 characters. It warns
+  when `--token` is used (the process list shows it) and that the address is plain HTTP.
+
+### Fixed — stream memory, ACP writes, lock takeover, silent kernel failures (audit PERF-12, BUG-01, BUG-06 to BUG-08)
+
+- A model stream no longer keeps every chunk until it ends (52 MB held for a 52 MB stream before, 0.3 MB now).
+- `write` through an ACP client refuses a file the model has not read, or that the user changed in the editor since.
+- Two processes that find the same abandoned session lock can no longer both take it.
+- A native kernel that fails while running is reported once instead of silently falling back.
+- A rename that Windows refuses for a moment is retried for small state files too, so an "always" answer is not lost.
+- `karsa serve` pings all streams of a session from one timer.
+
 ### Added — Karsa Desktop, a Mac app (owner request)
 
 - `blood/karsa_desktop`: a Mac app (macOS 15+, Apple Silicon) written in Blood 0.0.27, with an Indonesian UI:

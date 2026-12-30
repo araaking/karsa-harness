@@ -717,12 +717,11 @@ describe("protected targets: .git and Karsa's data folder (BUG-25)", () => {
     expect(await classify({ store }, fileCall("write", `${CWD}/.karsa/x.json`))).toBe("ask");
   });
 
-  test("--allow-all still asks for protected writes; ordinary writes and .env reads behave as before", async () => {
+  test("--allow-all still asks for protected writes; ordinary writes run", async () => {
     expect(await classify({ allowAll: true }, fileCall("write", gitConfig))).toBe("ask");
     expect(await classify({ allowAll: true }, fileCall("write", hook))).toBe("ask");
     expect(await classify({ allowAll: true }, fileCall("write", `${CWD}/notes.txt`))).toBe("allow");
     expect(await classify({ allowAll: true }, fileCall("write", "/etc/x"))).toBe("allow");
-    expect(await classify({}, bash("cat .env"))).toBe("ask");
   });
 
   test("an explicit config allow rule still wins", async () => {

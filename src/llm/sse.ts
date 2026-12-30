@@ -96,18 +96,21 @@ export async function* parseSse(
 ): AsyncGenerator<SseEvent, void, void> {
   const reader = body.getReader();
   const parser = new SseParser();
-  const aborted = signal
-    ? new Promise<"aborted">((resolve) => {
-        if (signal.aborted) resolve("aborted");
-        else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
-      })
-    : undefined;
+  // One abort listener for the whole stream: a `Promise.race` against one long-lived promise would keep
+  // every chunk until the stream ends.
+  let wake: ((v: undefined) => void) | undefined;
+  const onAbort = (): void => wake?.(undefined);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const readOrAbort = () =>
+    new Promise<Awaited<ReturnType<typeof reader.read>> | undefined>((resolve, reject) => {
+      wake = resolve;
+      reader.read().then(resolve, reject);
+      if (signal?.aborted) resolve(undefined);
+    });
   try {
     while (true) {
-      const pending = reader.read();
-      pending.catch(() => {}); // a read abandoned on abort may reject later; never unhandled
-      const result = aborted ? await Promise.race([pending, aborted]) : await pending;
-      if (result === "aborted") return;
+      const result = await readOrAbort();
+      if (result === undefined) return;
       if (result.done) break;
       for (const event of parser.push(result.value)) {
         if (event.data === SSE_DONE) return;
@@ -119,6 +122,7 @@ export async function* parseSse(
       yield event;
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     reader.cancel().catch(() => {});
   }
 }

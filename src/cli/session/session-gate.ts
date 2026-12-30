@@ -43,6 +43,8 @@ export interface SessionGateInputs {
   isPlanMode?: (() => boolean) | undefined;
   getPermissionMode?: (() => PermissionMode) | undefined;
   folderTrusted: boolean;
+  /** `[bash] shell`. */
+  shell?: string | undefined;
   repoConfigTouched?: boolean | undefined;
   onRepoConfigTouched?: GateOptions["onRepoConfigTouched"];
   /** `[instructions] files`. */
@@ -60,6 +62,7 @@ export function buildSessionGate(inputs: SessionGateInputs): NonNullable<Hooks["
   const baseGate = createGate({
     cwd: inputs.cwd,
     folderTrusted: inputs.folderTrusted,
+    ...(inputs.shell !== undefined ? { shell: inputs.shell } : {}),
     ...(inputs.repoConfigTouched ? { repoConfigTouched: true } : {}),
     ...(inputs.onRepoConfigTouched ? { onRepoConfigTouched: inputs.onRepoConfigTouched } : {}),
     instructionFiles: instructionFileReader(inputs.cwd, inputs.instructionNames, inputs.homedir),
@@ -145,6 +148,7 @@ export function buildGateSet(i: GateSetInputs) {
     tools: i.tools, memoryTools: i.memoryTools, skillsEnabled: i.skillsEnabled,
     isPlanMode: i.isPlanMode,
     getPermissionMode: i.getPermissionMode, folderTrusted: trust.trusted, onWarning,
+    shell: config.bash.shell,
     repoConfigTouched: opts.repoConfigTouched, onRepoConfigTouched: i.onRepoConfigTouched,
     instructionNames: config.instructions.files, homedir: deps.homedir,
     diffPreview: config.permissions.diffPreview ?? true,

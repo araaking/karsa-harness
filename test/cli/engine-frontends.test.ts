@@ -31,7 +31,7 @@ describe("shared use of the owner's login is refused", () => {
   test("serve on a non-loopback address and a multi-user bot refuse to start", async () => {
     const h = fx.harness();
     const loaded = await loadCliConfig(h.deps);
-    expect(() => createWebServer({ deps: h.deps, loaded, host: "0.0.0.0", token: "t" })).toThrow(/use_api_key/);
+    expect(() => createWebServer({ deps: h.deps, loaded, host: "0.0.0.0", token: "0123456789abcdef" })).toThrow(/use_api_key/);
     await createWebServer({ deps: h.deps, loaded, host: "127.0.0.1", port: 0 }).close();
 
     await fx.cleanup();

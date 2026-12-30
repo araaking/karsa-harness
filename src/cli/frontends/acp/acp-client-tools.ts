@@ -1,11 +1,12 @@
 // The `read`, `write` and `bash` tools when the ACP client provides the file system or the terminal.
 
+import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { Type } from "@sinclair/typebox";
 import type { ClientFs, ClientTerminal } from "../../../acp";
-import { hashContent, type FileStateStore, type Tool } from "../../../core";
+import { hashContent, withPathLock, type FileStateStore, type Tool } from "../../../core";
 import { truncateMiddle } from "../../../tools";
-import { capDiffText, looksBinary } from "../../../tools/util";
+import { capDiffText, fileStateProblem, looksBinary } from "../../../tools/util";
 import { errorMessage } from "../../deps";
 
 const errResult = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
@@ -95,30 +96,40 @@ export function clientWriteTool(fs: ClientFs, cwd: string, fileState?: FileState
       const content = typeof p.content === "string" ? p.content : undefined;
       if (path === "" || content === undefined) return errResult("write needs a path and content.");
       const abs = absOf(path);
-      let prevState: "absent" | "known" | "unknown" = "unknown";
+      let prevState = "unknown" as "absent" | "known" | "unknown";
       let previousText: string | undefined;
-      if (fs.canRead) {
-        try {
-          const prev = await fs.readTextFile(abs, signal);
-          const buf = Buffer.from(prev, "utf8");
-          if (buf.length <= 256 * 1024 && !looksBinary(buf)) {
-            previousText = prev;
-            prevState = "known";
+      const problem = await withPathLock(abs, async (): Promise<string | null> => {
+        if (fs.canRead) {
+          let prev: string | undefined;
+          try {
+            prev = await fs.readTextFile(abs, signal);
+          } catch (e) {
+            const msg = errorMessage(e).toLowerCase();
+            if (msg.includes("not found") || msg.includes("enoent") || msg.includes("no such")) prevState = "absent";
+            // Any other error may be how this client says "no such file": the local disk decides.
+            else if (fileState && existsSync(abs)) return `Cannot check ${abs} before overwriting it: ${errorMessage(e)}`;
           }
-        } catch (e) {
-          const msg = errorMessage(e).toLowerCase();
-          if (msg.includes("not found") || msg.includes("enoent") || msg.includes("no such")) {
-            prevState = "absent";
+          if (prev !== undefined) {
+            const buf = Buffer.from(prev, "utf8");
+            // The user may have changed the open buffer since the model read it.
+            const status = fileState?.check(abs, { mtimeMs: 0, size: buf.length, hash: hashContent(prev) });
+            const stale = status && fileStateProblem(status, abs, "overwrite");
+            if (stale) return stale;
+            if (buf.length <= 256 * 1024 && !looksBinary(buf)) {
+              previousText = prev;
+              prevState = "known";
+            }
           }
         }
-      }
-      try {
-        await fs.writeTextFile(abs, content, signal);
-      } catch (e) {
-        return errResult(`Cannot write ${abs}: ${errorMessage(e)}`);
-      }
-      // Client writes are never blocked by the store; they only record what the file now holds.
-      fileState?.recordWrite(abs, { mtimeMs: 0, size: Buffer.byteLength(content, "utf8") }, hashContent(content));
+        try {
+          await fs.writeTextFile(abs, content, signal);
+        } catch (e) {
+          return `Cannot write ${abs}: ${errorMessage(e)}`;
+        }
+        fileState?.recordWrite(abs, { mtimeMs: 0, size: Buffer.byteLength(content, "utf8") }, hashContent(content));
+        return null;
+      });
+      if (problem !== null) return errResult(problem);
       const newCapped = capDiffText(content);
       const oldCapped = previousText !== undefined ? capDiffText(previousText) : undefined;
       const diff =
