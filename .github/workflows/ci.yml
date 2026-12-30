@@ -53,3 +53,25 @@ jobs:
           mkdir -p "$HOME/.blood/toolchains/v0.0.26"
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.26"
       - run: sh scripts/build-kernels.sh --check
+
+  desktop:
+    # Logic and layout of the Mac app. What needs a window (tag "window"), the bundle, its signature and the
+    # DMG can only be checked on a Mac.
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    timeout-minutes: 15
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-19 curl git lld-19 zsh
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.27
+        run: |
+          curl -fsSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz
+          echo "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  /tmp/blood.tar.gz" | sha256sum -c
+          mkdir -p "$HOME/.blood/toolchains/v0.0.27"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.27"
+      - run: $HOME/.blood/toolchains/v0.0.27/blood check
+        working-directory: blood/karsa_desktop
+      - run: $HOME/.blood/toolchains/v0.0.27/blood test --skip-tag window
+        working-directory: blood/karsa_desktop

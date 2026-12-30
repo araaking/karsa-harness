@@ -417,7 +417,7 @@ test "percakapan: whatever happens to the items, what is kept shows what a new l
         for step in 0u64..40u64 {
             let n = app.s.chats[0u64].items.len()
             let at = if n == 0u64 { 0u64 } else { r.below(n) }
-            let act = if n == 0u64 { 0u64 } else { r.below(12u64) }
+            let act = if n == 0u64 { 0u64 } else { r.below(13u64) }
             match act {
                 0 | 1 => app.s.chats[0u64].items.push(cv_random_item(mut r, step))
                 2 => { let _ = try std.Vec.insert(mut app.s.chats[0u64].items, at, cv_random_item(mut r, step)) }
@@ -430,6 +430,10 @@ test "percakapan: whatever happens to the items, what is kept shows what a new l
                 }
                 9 => app.s.chats[0u64].items[at].tool.result = "hasil ${step}"
                 10 => app.s.chats[0u64].busy = !app.s.chats[0u64].busy
+                11 => for k in 0u64..r.below(6u64) {
+                    let _ = try std.Vec.insert(mut app.s.chats[0u64].items, k, cv_random_item(mut r, step))
+                    app.s.chats[0u64].older.items += 1u64
+                }
                 _ => win_w = if win_w == 1200.0 { 700.0 } else { 1200.0 }
             }
             // A new width waits: once to see it, once to take it.
@@ -578,4 +582,104 @@ test "izin: the question shows all of a long change" {
     let added = 0u64
     for row in rows { if row.kind == .Added { added += 1u64 } }
     assert added == 300u64
+}
+
+// ---------- older history ----------
+
+// What the runner does with an answer of the engine.
+priv fn cv_msg(mut w: ui.Scene<Msg>, mut app: CvApp, mut sh: ui.FakeShell, move msg: Msg) {
+    apply(mut app.s, move msg)
+    cv_again(mut w, mut app, mut sh)
+}
+
+priv fn cv_older_row() -> ui.Id { cv_row(1u64).child("older") }
+
+priv fn cv_page(n: u64, omitted: u64) -> Msg {
+    let items = std.Vec.new<Item>()
+    for i in 0u64..n { items.push(Item { kind: if i % 2u64 == 0u64 { .User } else { .Text }, text: "lama ${i}" }) }
+    .Replied { call: .GetOlder { id: "s1", before: 9u64 }, reply: .History { items, omitted, cwd: "/w/toko", title: "Judul", answers: [] } }
+}
+
+test "percakapan: older messages come in front by click, and what is on screen stays" {
+    let app = CvApp { s: cv_state(cv_history(60u64)), env: cv_env() }
+    app.s.chats[0u64].omitted = 9u64
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    cv_wheel(mut w, mut app, mut sh, -100000.0)
+    let load = cv_older_row().child("load")
+    assert w.a11y.speak(load).starts_with("Muat pesan lama (9)")
+    let .Some(box) = w.rect_of(cv_older_row()) else { assert false; return }
+    assert box.h == 28.0 && box.w == 640.0
+
+    // It fails: that is said, and the same place offers it again.
+    cv_click(mut w, mut app, mut sh, load)
+    assert app.s.chats[0u64].older.load == .Loading
+    assert w.a11y.speak(cv_older_row().child("text")).starts_with("Memuat pesan lama") && w.rect_of(load) is .None
+    cv_msg(mut w, mut app, mut sh, .Replied { call: .GetOlder { id: "s1", before: 9u64 }, reply: .Failed { status: 0u16, error: "", code: "" } })
+    assert w.a11y.speak(cv_older_row().child("text")).starts_with("Pesan lama gagal dimuat")
+    assert w.a11y.speak(load).starts_with("Coba lagi")
+    cv_click(mut w, mut app, mut sh, load)
+
+    // Meanwhile the reply goes on at the end. The first message that was here keeps its place.
+    let row = cv_row_of(app.s.conv, .Bubble, 0u64)
+    let .Some(before) = w.rect_of(cv_row(row)) else { assert false; return }
+    app.s.chats[0u64].items.push(Item { kind: .Text, text: "baru\n\nlagi", streaming: true })
+    cv_msg(mut w, mut app, mut sh, cv_page(8u64, 0u64))
+    let .Some(after) = w.rect_of(cv_row(cv_row_of(app.s.conv, .Bubble, 8u64))) else { assert false; return }
+    assert after.y == before.y && !app.s.conv.follow && app.s.conv.top > 0.0
+    // The start is reached: nothing is left to load.
+    assert !(app.s.conv.rows.any { r => r.kind == .Omitted })
+    cv_wheel(mut w, mut app, mut sh, -100000.0)
+    let .Some(first) = w.rect_of(cv_row(cv_row_of(app.s.conv, .Bubble, 0u64))) else { assert false; return }
+    assert first.y == 44.0
+}
+
+test "percakapan: at the end of the conversation older messages move nothing either" {
+    let app = CvApp { s: cv_state([Item { kind: .User, text: "tanya" }, Item { kind: .Text, text: "jawab" }]), env: cv_env() }
+    app.s.chats[0u64].omitted = 9u64
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    let .Some(before) = w.rect_of(cv_row(cv_row_of(app.s.conv, .Bubble, 0u64))) else { assert false; return }
+    cv_click(mut w, mut app, mut sh, cv_older_row().child("load"))
+    cv_msg(mut w, mut app, mut sh, cv_page(40u64, 2u64))
+    let .Some(after) = w.rect_of(cv_row(cv_row_of(app.s.conv, .Bubble, 40u64))) else { assert false; return }
+    assert after.y == before.y && app.s.conv.follow && app.s.conv.omitted == 2u64
+}
+
+// How often memory was asked for to lay out eight older messages before `n` items.
+priv fn cv_older_allocs(n: u64) -> u64 {
+    let app = CvApp { s: cv_state(cv_history(n)), env: cv_env() }
+    app.s.chats[0u64].omitted = 9u64
+    let _ = cv_layout(mut app)
+    apply(mut app.s, .Conv { act: .LoadOlder })
+    apply(mut app.s, cv_page(8u64, 0u64))
+    let before = std.perf.heap_allocs()
+    assert cv_layout(mut app)
+    std.perf.heap_allocs() - before
+}
+
+test "percakapan: an older page is laid out, not what was there" {
+    let few = cv_older_allocs(30u64)
+    let many = cv_older_allocs(900u64)
+    let _ = dbg((few, many))
+    // The lists of views and rows grow a few times more.
+    assert many <= few + 20u64
+}
+
+test "percakapan: while the provider is asked again, the line counts down and says how to stop" {
+    let app = CvApp { s: cv_state([Item { kind: .User, text: "tolong" }]), env: cv_env() }
+    app.s.chats[0u64].busy = true
+    app.s.now_s = app.env.now_s
+    apply(mut app.s, .Streamed { session: "s1", event: .Retrying { attempt: 2u64, max: 4u64, delay_ms: 12000u64, status: 429u64 } })
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    let status = cv_conv().child("status")
+    assert w.a11y.speak(status).contains("Penyedia sedang sibuk. Mencoba lagi dalam 12 detik (2 dari 4)")
+    assert w.a11y.speak(status.child("elapsed")).starts_with("Esc untuk berhenti")
+    app.env.now_s += 5
+    cv_again(mut w, mut app, mut sh)
+    assert w.a11y.speak(status).contains("Mencoba lagi dalam 7 detik (2 dari 4)")
+    cv_key(mut w, mut app, mut sh, .Escape)
+    assert app.s.chats[0u64].stopping && w.a11y.speak(status).contains("Menghentikan")
+    assert !w.a11y.speak(status.child("elapsed")).contains("Esc")
 }

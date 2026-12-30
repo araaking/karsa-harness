@@ -98,6 +98,8 @@ describe(".github/workflows", () => {
     expect(ci).not.toMatch(/bun-version:/);
     const blood = /^BLOOD_VERSION=(.+)$/m.exec(read("scripts/build-kernels.sh"))![1]!;
     expect(ci).toContain(`/v${blood}/blood-${blood}-linux-x86_64.tar.gz`);
+    const app = /toolchain: "(.+)"/.exec(read("blood/karsa_desktop/package.blood"))![1]!;
+    expect(ci).toContain(`/v${app}/blood-${app}-linux-x86_64.tar.gz`);
   });
 });
 

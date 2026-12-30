@@ -508,6 +508,7 @@ priv fn md_many_words() -> str {
     src.to_str() catch { _ => "" }
 }
 
+@tag("window")
 test "with the window's real widths thousands of different words stay in their lines" {
     provide { std.sys.Host, ui.WindowHost } {
         let sh = ui.Window.open(800.0, 900.0, "md", .Dark, .Headless {})

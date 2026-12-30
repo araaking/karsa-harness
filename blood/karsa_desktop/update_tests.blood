@@ -12,6 +12,7 @@ priv fn up_call(c: Call) -> str {
         .Patch { id, model, provider, effort, mode } => "patch ${id} ${model}|${provider}|${effort}|${mode}"
         .GetModels { id } => "models ${id}"
         .GetHistory { id } => "history ${id}"
+        .GetOlder { id, before } => "older ${id} ${before}"
         .Prompt { id, text } => "prompt ${id} ${text}"
         .Cancel { id } => "cancel ${id}"
         .Permit { id, ask, option, feedback } => "permit ${id} ${ask} ${option} ${feedback}"
@@ -58,7 +59,7 @@ priv fn up_view(mode: str) -> SessionView {
 }
 
 priv fn up_history(mut s: State, id: str, move items: std.Vec<Item>) {
-    up_reply(mut s, .GetHistory { id: id.clone() }, .History { items, omitted: 0u64, cwd: "/w/toko", title: "Judul" })
+    up_reply(mut s, .GetHistory { id: id.clone() }, .History { items, omitted: 0u64, cwd: "/w/toko", title: "Judul", answers: [] })
 }
 
 priv fn up_row(id: str) -> SessionRow {
@@ -1186,4 +1187,161 @@ test "update: an effort chosen with a model still to be applied goes with it" {
     s.out.clear()
     up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
     assert up_log(mut s).starts_with("patch s1 m2|p2|high|")
+}
+
+// ---------- older history ----------
+
+priv fn up_page(items: std.Vec<Item>, omitted: u64, answers: std.Vec<ToolUse>) -> Reply {
+    .History { items: items.clone(), omitted, cwd: "/w/toko", title: "Judul", answers: answers.clone() }
+}
+
+priv fn up_older(before: u64) -> Call { .GetOlder { id: "s1", before } }
+
+// `s1` open, with 6 older items and the answer of a call that is one of them.
+priv fn up_cut() -> State {
+    let s = up_start()
+    apply(mut s, .OpenSession { id: "s1" })
+    let answer = ToolUse { id: "t1", output: "x\ny", state: .Done }
+    up_reply(mut s, .GetHistory { id: "s1" }, up_page([up_user("tiga"), up_text("jawab tiga")], 6u64, [answer]))
+    s.out.clear()
+    s
+}
+
+test "update: older pages go in front, up to the start, each asked for once" {
+    let s = up_cut()
+    let i = up_chat(s, "s1")
+    // It has a model of its own, which the older items may say more of.
+    s.server.model = "m0"
+    s.server.provider = "p0"
+    apply(mut s, .Conv { act: .LoadOlder })
+    assert up_log(mut s) == "older s1 6" && s.chats[i].older.load == .Loading
+    apply(mut s, .Conv { act: .LoadOlder })
+    assert up_log(mut s) == ""
+    // What comes meanwhile stays at the end.
+    up_event(mut s, "s1", .UserMessage { text: "empat" })
+    up_event(mut s, "s1", .Delta { text: "jawab em" })
+    // The page ends in two calls: the answer of one was the first thing after it; the other has none.
+    let calls: std.Vec<Item> = [up_user("dua"), Item { kind: .Tool, tool: tool_use("t1", "read", .None) }, Item { kind: .Tool, tool: tool_use("t2", "read", .None) }]
+    let first = ToolUse { id: "t0", output: "boom", state: .Failed, clipped: true }
+    up_reply(mut s, up_older(6u64), up_page(calls, 2u64, [first]))
+    assert up_items(s) == "user:dua / tool:Baca  2 baris / tool:Baca  dihentikan / user:tiga / text:jawab tiga / user:empat / text:jawab em"
+    assert s.chats[i].omitted == 2u64 && s.chats[i].older.load == .Nothing && s.chats[i].older.items == 3u64
+    // The reply goes on where it was.
+    up_event(mut s, "s1", .Delta { text: "pat" })
+    apply(mut s, .Conv { act: .LoadOlder })
+    assert up_log(mut s) == "older s1 2"
+    up_reply(mut s, up_older(2u64), up_page([up_user("satu"), Item { kind: .Tool, tool: tool_use("t0", "bash", .None) }], 0u64, []))
+    assert up_items(s).starts_with("user:satu / tool:Jalankan  gagal / user:dua / ") && up_items(s).ends_with(" / text:jawab empat")
+    assert s.chats[i].items[1u64].tool.clipped && s.chats[i].omitted == 0u64
+    // The start is reached: there is nothing to ask for, and the session is not taken for a new one.
+    apply(mut s, .Conv { act: .LoadOlder })
+    assert up_log(mut s) == "" && pick_now(s).model == ""
+}
+
+test "update: a page that failed can be asked for again, one that is not wanted any more is dropped" {
+    let page = up_page([up_user("dua")], 0u64, [])
+    let s = up_cut()
+    let i = up_chat(s, "s1")
+    apply(mut s, .Conv { act: .LoadOlder })
+    up_reply(mut s, up_older(6u64), .Failed { status: 500u16, error: "rusak", code: "" })
+    assert s.chats[i].older.load == .Failed && s.chats[i].omitted == 6u64 && s.chats[i].error == ""
+    apply(mut s, .Conv { act: .LoadOlder })
+    assert up_log(mut s) == "older s1 6; older s1 6"
+
+    // The history is read again meanwhile, and says itself what is left out.
+    apply(mut s, .OpenSession { id: "s1" })
+    up_reply(mut s, up_older(6u64), page.clone())
+    assert up_items(s) == "user:tiga / text:jawab tiga"
+    // Not while it is read.
+    apply(mut s, .Conv { act: .LoadOlder })
+    assert up_log(mut s) == "history s1"
+    up_history(mut s, "s1", [up_user("tiga")])
+    assert up_items(s) == "user:tiga" && s.chats[i].omitted == 0u64
+
+    // Another session is opened, and this one again.
+    let t = up_cut()
+    apply(mut t, .Conv { act: .LoadOlder })
+    apply(mut t, .OpenSession { id: "s2" })
+    up_reply(mut t, up_older(6u64), page)
+    let k = up_chat(t, "s1")
+    assert t.chats[k].items.len() == 2u64 && t.chats[k].omitted == 6u64
+
+    // The engine goes: its last answers count for nothing, and nothing is asked of it.
+    let u = up_cut()
+    apply(mut u, .Conv { act: .LoadOlder })
+    apply(mut u, .EngineDown { why: "mati" })
+    up_reply(mut u, up_older(6u64), .Failed { status: 0u16, error: "", code: "" })
+    assert u.chats[up_chat(u, "s1")].older.load == .Nothing
+    u.out.clear()
+    apply(mut u, .Conv { act: .LoadOlder })
+    assert up_log(mut u) == ""
+}
+
+test "update: the history read again keeps the older pages when it begins where they end" {
+    let s = up_cut()
+    let i = up_chat(s, "s1")
+    apply(mut s, .Conv { act: .LoadOlder })
+    up_reply(mut s, up_older(6u64), up_page([up_user("lanjut")], 5u64, []))
+    // A prompt with the same words as one in the older page is not taken for it.
+    s.chats[i].items.push(Item { kind: .User, text: "lanjut", sent: .Pending })
+    apply(mut s, .OpenSession { id: "s1" })
+    up_reply(mut s, .GetHistory { id: "s1" }, up_page([up_user("tiga"), up_text("jawab tiga"), up_user("lanjut")], 6u64, []))
+    assert up_items(s) == "user:lanjut / user:tiga / text:jawab tiga / user:lanjut"
+    assert s.chats[i].omitted == 5u64 && s.chats[i].older.items == 1u64
+    // It moved on: what lies between is not here, so the older page goes too.
+    apply(mut s, .OpenSession { id: "s1" })
+    up_reply(mut s, .GetHistory { id: "s1" }, up_page([up_text("jawab tiga"), up_user("lanjut")], 7u64, []))
+    assert up_items(s) == "text:jawab tiga / user:lanjut"
+    assert s.chats[i].omitted == 7u64 && s.chats[i].older.items == 0u64
+}
+
+// ---------- the provider is asked again ----------
+
+test "update: a wait for the provider shows until the turn goes on or ends" {
+    let wait: Event = .Retrying { attempt: 2u64, max: 4u64, delay_ms: 11200u64, status: 429u64 }
+    let s = up_live()
+    let i = up_chat(s, "s1")
+    s.now_s = 1000
+    s.chats[i].busy = true
+    up_event(mut s, "s1", wait.clone())
+    assert conv_status(s.chats[i], 1000) == .Some("Penyedia sedang sibuk. Mencoba lagi dalam 12 detik (2 dari 4)")
+    assert conv_status(s.chats[i], 1011) == .Some("Penyedia sedang sibuk. Mencoba lagi dalam 1 detik (2 dari 4)")
+    assert conv_status(s.chats[i], 1012) == .Some("Penyedia sedang sibuk. Mencoba lagi… (2 dari 4)")
+    // A notice says nothing of the provider.
+    up_event(mut s, "s1", .Notice { text: "catatan" })
+    assert s.chats[i].retry.is_some()
+    up_event(mut s, "s1", .Retrying { attempt: 3u64, max: 4u64, delay_ms: 1u64, status: 0u64 })
+    assert conv_status(s.chats[i], 1000) == .Some("Penyedia tidak terjangkau. Mencoba lagi dalam 1 detik (3 dari 4)")
+    up_event(mut s, "s1", .Retrying { attempt: 4u64, max: 4u64, delay_ms: 2000u64, status: 500u64 })
+    assert conv_status(s.chats[i], 1000) == .Some("Penyedia sedang bermasalah. Mencoba lagi dalam 2 detik (4 dari 4)")
+    // It answers, first with thinking that is not shown.
+    up_wire(mut s, "s1", "agent", r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#)
+    assert conv_status(s.chats[i], 1000) == .Some("Berpikir…")
+
+    for event in [Event.Delta { text: "a" }, Event.AgentEnd, Event.TurnResult { stop: "error", explanation: "x" }, Event.Closed] {
+        s.chats[i].busy = true
+        up_event(mut s, "s1", wait.clone())
+        assert s.chats[i].retry.is_some()
+        up_event(mut s, "s1", event.clone())
+        assert s.chats[i].retry.is_none()
+    }
+
+    let t = up_live()
+    let k = up_chat(t, "s1")
+    t.chats[k].busy = true
+    up_event(mut t, "s1", wait.clone())
+    apply(mut t, .Stop)
+    assert conv_status(t.chats[k], 1000) == .Some("Menghentikan…") && t.chats[k].retry.is_none()
+    // One that was on its way when Stop was pressed.
+    up_event(mut t, "s1", wait.clone())
+    assert conv_status(t.chats[k], 1000) == .Some("Menghentikan…") && t.chats[k].retry.is_none()
+
+    for lost in [Msg.EngineDown { why: "mati" }, Msg.StreamEnded { session: "s1", status: 0u16 }] {
+        let u = up_live()
+        let n = up_chat(u, "s1")
+        u.chats[n].busy = true
+        up_event(mut u, "s1", wait.clone())
+        apply(mut u, lost.clone())
+        assert u.chats[n].retry.is_none()
+    }
 }

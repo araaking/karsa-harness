@@ -68,7 +68,7 @@ test "events: the parts of a turn" {
     assert events_none("agent", r#"{"type":"message_update","delta":{"type":"thinking_delta","text":"a"}}"#)
     assert events_none("agent", r#"{"type":"turn_start"}"#)
     assert events_none("agent", r#"{"type":"turn_end","message":{"#)
-    assert events_none("agent", r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#)
+    assert events_parse("agent", r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#) is .Began
     assert events_none("agent", r#"{"type":"tool_execution_update","toolCallId":"t"}"#)
     assert events_none("agent", r#"{"type":"message_end","message":{"role":"tool","content":[]}}"#)
     assert events_none("agent", r#"{"type":"images_removed","removed":1,"reason":"r"}"#)
@@ -152,4 +152,11 @@ test "events: a detail cut here or by the engine is marked as cut" {
     } else { assert false }
     let there = events_parse("permission", r#"{"id":"q","toolCallId":"t","tool":"write","summary":"s","detail":"a","detailCut":true,"options":[]}"#)
     assert there is .Asked { ask: other } && other.cut && other.detail == "a"
+}
+
+test "events: a new try at the provider, its wait not a whole number and its status not always there" {
+    let busy = events_parse("agent", r#"{"type":"retry","attempt":2,"max":4,"delayMs":12034.7181,"status":429}"#)
+    assert busy is .Retrying { attempt, max, delay_ms, status } && attempt == 2u64 && max == 4u64 && delay_ms == 12034u64 && status == 429u64
+    let gone = events_parse("agent", r#"{"type":"retry","attempt":1,"max":4,"delayMs":500}"#)
+    assert gone is .Retrying { attempt, delay_ms, status, .. } && attempt == 1u64 && delay_ms == 500u64 && status == 0u64
 }

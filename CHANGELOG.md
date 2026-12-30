@@ -34,8 +34,10 @@ entries are keyed by commit until the first release.
   not change are not laid out again. At 3,000 open lines one piece costs 8 µs instead of 476 µs (measured on Linux
   without a window).
 - Fixed: the end of a reply could be lost when an earlier, finished reply had the same text so far.
-- `blood check` and `blood test` with 0.0.27 on Linux: 315 of 320 pass; the other five need `/bin/zsh` or a real
-  window, and fail there without these changes too. Not tried on a Mac yet.
+- "Muat pesan lama" loads the history before what is shown, page by page, without moving what is on screen.
+- While the engine waits to ask the provider again, the status line says so, with the seconds left.
+- `blood check` and `blood test` with 0.0.27 on Linux: 325 of 330 pass; the other five need `/bin/zsh` or a real
+  window, and fail there without these changes too. CI runs them now (CI-03). Not tried on a Mac yet.
 
 ### Security — a saved "always" answer no longer covers running any program (audit SEC-01, SEC-02)
 

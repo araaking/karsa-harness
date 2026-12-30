@@ -90,6 +90,10 @@ pub enum Event {
     Removed { id: str },
     AgentStart,
     AgentEnd,
+    /// The provider was busy or out of reach (`status` 0) and is asked again after `delay_ms`.
+    Retrying { attempt: u64, max: u64, delay_ms: u64, status: u64 },
+    /// A message begins: a provider that was asked again answers.
+    Began,
     Delta { text: str },
     /// The reply, whole: `Text` and `Tool` items in its order.
     Answered { items: std.Vec<Item> },
@@ -143,14 +147,22 @@ priv fn event_text(content: std.json.Cursor, last_only: bool) -> str fails { std
 
 priv fn agent_event(data: str) -> Option<Event> fails { std.json.Bad } {
     // These carry whole messages or growing output that nothing here reads.
-    for skipped in ["{\"type\":\"turn_end\"", "{\"type\":\"message_start\"", "{\"type\":\"tool_execution_update\""] {
+    for skipped in ["{\"type\":\"turn_end\"", "{\"type\":\"tool_execution_update\""] {
         if data.starts_with(skipped) { return .None }
     }
+    if data.starts_with("{\"type\":\"message_start\"") { return .Some(.Began) }
     let c = std.json.Cursor.new(data)
     let kind = c.str_or("type", "")?
     match kind {
         "agent_start" => .Some(.AgentStart)
         "agent_end" => .Some(.AgentEnd)
+        "retry" => .Some(.Retrying {
+            attempt: c.u64_or("attempt", 0u64)?,
+            max: c.u64_or("max", 0u64)?,
+            // Drawn at random by the engine, so it has a fraction.
+            delay_ms: std.f64.max(c.f64_or("delayMs", 0.0)?, 0.0).to_u64(),
+            status: c.u64_or("status", 0u64)?,
+        })
         "message_update" => {
             let delta = c.field("delta")?
             if delta.str_or("type", "")? != "text_delta" { return .None }

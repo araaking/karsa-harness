@@ -13,6 +13,8 @@ pub enum Call {
     Patch { id: str, model: str, provider: str, effort: str, mode: str },
     GetModels { id: str },
     GetHistory { id: str },
+    /// The page before the one whose answer said `omitted: before`.
+    GetOlder { id: str, before: u64 },
     Prompt { id: str, text: str },
     Cancel { id: str },
     Permit { id: str, ask: str, option: str, feedback: str },
@@ -31,7 +33,8 @@ pub enum Reply {
     Opened { id: str, model: str },
     Session { view: SessionView, cwd: str, state: SessionState },
     Models { models: std.Vec<ModelRow> },
-    History { items: std.Vec<Item>, omitted: u64, cwd: str, title: str },
+    /// `answers`: the results of calls that are older than `items`.
+    History { items: std.Vec<Item>, omitted: u64, cwd: str, title: str, answers: std.Vec<ToolUse> },
     /// The prompt began a turn, or (`steer`) joined the one that runs.
     Started { steer: bool },
     /// The engine answered the prompt itself (a slash command).
@@ -160,6 +163,7 @@ pub fn Call.http(c: Call) -> HttpCall {
             h
         }
         .GetHistory { id } => get(session_path(id, "/history"))
+        .GetOlder { id, before } => get(session_path(id, "/history?before=${before}"))
         .Prompt { id, text } => {
             let h = post(session_path(id, "/prompt"), std.json.encode(PromptBody { text: text.clone() }))
             h.long = true
@@ -289,6 +293,7 @@ priv fn history_reply(body: str) -> Reply fails { std.json.Bad } {
     let c = std.json.Cursor.new(body)
     let cwd = c.str_or("cwd", "")?
     let items = std.Vec.new<Item>()
+    let answers = std.Vec.new<ToolUse>()
     let list = c.field("items")?
     while list.next_elem()? is .Some(entry) {
         let kind = entry.str_or("kind", "")?
@@ -307,24 +312,21 @@ priv fn history_reply(body: str) -> Reply fails { std.json.Bad } {
             tool.diff_cut = tool.diff_cut || clipped
             items.push(Item { kind: .Tool, tool })
         } else if kind == "tool_result" {
-            // One without its call (the window starts there) has nowhere to go.
             let id = entry.str_or("id", "")?
             let output = entry.str_or("text", "")?
             let failed = entry.bool_or("isError", false)?
-            let i = items.len()
-            while i > 0u64 {
-                i -= 1u64
-                if items[i].kind == .Tool && items[i].tool.id == id {
-                    tool_finish(mut items[i].tool, output, failed, 0u64)
-                    if clipped { items[i].tool.clipped = true }
-                    break
-                }
+            if find_tool(items, id) is .Some(i) {
+                tool_finish(mut items[i].tool, output, failed, 0u64)
+                if clipped { items[i].tool.clipped = true }
+            } else {
+                // Its call is in the page before this one.
+                answers.push(ToolUse { id, output, state: if failed { .Failed } else { .Done }, clipped })
             }
         } else if kind == "compaction" {
             items.push(Item { kind: .Notice, text: COMPACTED_TEXT.clone() })
         }
     }
-    .History { items, omitted: c.u64_or("omitted", 0u64)?, cwd, title: c.str_or("title", "")? }
+    .History { items, omitted: c.u64_or("omitted", 0u64)?, cwd, title: c.str_or("title", "")?, answers }
 }
 
 priv fn success(call: Call, status: u16, body: str) -> Reply fails { std.json.Bad } {
@@ -391,7 +393,7 @@ priv fn success(call: Call, status: u16, body: str) -> Reply fails { std.json.Ba
             }
             .Models { models }
         }
-        .GetHistory { .. } => history_reply(body)?
+        .GetHistory { .. } | .GetOlder { .. } => history_reply(body)?
         .Prompt { .. } => {
             let w = std.json.decode<WirePrompted>(body)?
             if status == 202u16 { .Started { steer: w.mode == "steer" } } else { .Handled { output: w.output.clone() } }

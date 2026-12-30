@@ -168,6 +168,30 @@ pub struct SessionView {
     pub mode: str = ""
 }
 
+/// The wait before the provider is asked again.
+@derive(Copy)
+pub struct Retry {
+    /// Which new try comes after it, of at most `max`.
+    pub attempt: u64
+    pub max: u64
+    /// When it ends, in wall seconds.
+    pub until_s: i64
+    /// The provider's answer; 0 = none.
+    pub status: u64
+}
+
+/// The history before what was read first.
+pub struct Older {
+    /// The page before the first item: `Ready` is not used.
+    pub load: Load = .Nothing
+    /// How many of `Chat.items`, from the first, came as such pages.
+    pub items: u64 = 0
+    /// `Chat.omitted` as it was before them.
+    pub from: u64 = 0
+    /// Results of calls that are in the page before the first item.
+    pub answers: std.Vec<ToolUse> = []
+}
+
 /// What the app holds about one session: the open one, those that run or wait, and those opened
 /// before.
 pub struct Chat {
@@ -177,6 +201,7 @@ pub struct Chat {
     pub items: std.Vec<Item> = []
     /// How many older items the engine left out.
     pub omitted: u64 = 0
+    pub older: Older = Older {}
     pub history: Load = .Nothing
     pub feed: Feed = .Off
     /// The engine holds the session: it takes prompts and has settings and models.
@@ -188,6 +213,8 @@ pub struct Chat {
     /// The turn said `agent_end` but not yet `turn_result`: text is not sent meanwhile.
     pub ending: bool = false
     pub stopping: bool = false
+    /// The turn waits for the provider: until its next event.
+    pub retry: Option<Retry> = .None
     /// Questions waiting for an answer, oldest first.
     pub asks: std.Vec<Ask> = []
     /// The id of the question whose answer is on its way.

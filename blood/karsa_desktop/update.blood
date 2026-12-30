@@ -538,6 +538,54 @@ priv fn merge_history(mut chat: Chat, move fresh: std.Vec<Item>) {
     chat.fresh_history = !missing.contains(true)
 }
 
+// The history was read (again). The older pages that were loaded stay before it when it begins where
+// they end; else something would be missing between them.
+priv fn got_history(mut chat: Chat, move items: std.Vec<Item>, omitted: u64, move answers: std.Vec<ToolUse>) {
+    let older = std.Vec.new<Item>()
+    let rest = std.Vec.new<Item>()
+    for item in move std.mem.take(mut chat.items) {
+        if older.len() < chat.older.items { older.push(move item) } else { rest.push(move item) }
+    }
+    chat.items = rest
+    merge_history(mut chat, move items)
+    if older.is_empty() || omitted != chat.older.from {
+        chat.omitted = omitted
+        chat.older = Older { from: omitted, answers }
+        return
+    }
+    for item in move std.mem.take(mut chat.items) { older.push(move item) }
+    chat.items = older
+}
+
+priv fn load_older(mut chat: Chat, mut out: std.Vec<Cmd>) {
+    // A history that is being read says anew what is left out.
+    if chat.omitted == 0u64 || chat.history == .Loading || chat.older.load == .Loading { return }
+    chat.older.load = .Loading
+    request(mut out, .GetOlder { id: chat.id.clone(), before: chat.omitted })
+}
+
+// The page before the first item goes in front.
+priv fn add_older(mut chat: Chat, move page: std.Vec<Item>, omitted: u64, move answers: std.Vec<ToolUse>) {
+    let items = page
+    let open = answers
+    for answer in move std.mem.take(mut chat.older.answers) {
+        if running_tool(items, answer.id) is .Some(j) {
+            tool_finish(mut items[j].tool, answer.output, answer.state == .Failed, 0u64)
+            if answer.clipped { items[j].tool.clipped = true }
+        } else {
+            open.push(move answer)
+        }
+    }
+    // All that came after is here: a call still without an answer never got one.
+    abandon_tools(mut items)
+    chat.older.items += items.len()
+    chat.older.answers = open
+    chat.older.load = .Nothing
+    chat.omitted = omitted
+    for item in move std.mem.take(mut chat.items) { items.push(move item) }
+    chat.items = items
+}
+
 // Whether the turn with `after` turns behind it holds a reply that begins with `text`.
 priv fn logged_reply(history: std.Vec<Item>, after: u64, text: str) -> bool {
     let seen: u64 = 0u64
@@ -636,6 +684,8 @@ pub fn quit_tasks(s: State) -> std.Vec<str> {
 priv fn load_history(mut chat: Chat, mut out: std.Vec<Cmd>) {
     if chat.history == .Loading { return }
     chat.history = .Loading
+    // A page on its way is dropped when it comes (`GetOlder`).
+    chat.older.load = .Nothing
     // What is here now was logged before the history is read.
     for item in mut chat.items { item.late = false }
     chat.response.clear()
@@ -701,6 +751,7 @@ priv fn no_turn(mut chat: Chat) {
     chat.busy = false
     chat.ending = false
     chat.stopping = false
+    chat.retry = .None
     chat.turn_started = false
     chat.asks.clear()
     chat.answering = ""
@@ -731,6 +782,7 @@ priv fn set_aside(mut chat: Chat) {
 priv fn leave(mut s: State) {
     let .Some(i) = s.open_index() else { return }
     set_aside(mut s.chats[i])
+    s.chats[i].older.load = .Nothing
     if !engaged(s.chats[i]) && row_state(s, s.open) == .Idle { unwatch(mut s.chats[i], mut s.out) }
 }
 
@@ -752,6 +804,7 @@ priv fn release_old(mut s: State) {
         s.chats[i].items = []
         s.chats[i].history = .Nothing
         s.chats[i].omitted = 0u64
+        s.chats[i].older = Older {}
         s.chats[i].tail = ""
         s.chats[i].response.clear()
     }
@@ -1068,14 +1121,13 @@ priv fn got_session_reply(mut s: State, id: str, move call: Call, move reply: Re
             }
         }
         .GetHistory { .. } => match move reply {
-            .History { items, omitted, cwd, title } => {
+            .History { items, omitted, cwd, title, answers } => {
                 if s.chats[i].cwd.is_empty() { s.chats[i].cwd = cwd }
                 if s.chats[i].title.is_empty() { s.chats[i].title = title.clone() }
                 if s.row_index(id) is .Some(r) {
                     if s.sessions[r].title.is_empty() { s.sessions[r].title = title }
                 }
-                s.chats[i].omitted = omitted
-                merge_history(mut s.chats[i], move items)
+                got_history(mut s.chats[i], move items, omitted, move answers)
             }
             .Failed { status, error, .. } => {
                 // A session without a log yet has an empty history.
@@ -1087,6 +1139,15 @@ priv fn got_session_reply(mut s: State, id: str, move call: Call, move reply: Re
                 }
             }
             _ => {}
+        }
+        .GetOlder { before, .. } => {
+            // Asked before the history was read again or the session was left.
+            if s.chats[i].older.load != .Loading || before != s.chats[i].omitted { return }
+            match move reply {
+                .History { items, omitted, answers, .. } => add_older(mut s.chats[i], move items, omitted, move answers)
+                .Failed { .. } => s.chats[i].older.load = .Failed
+                _ => {}
+            }
         }
         .Prompt { text, .. } => {
             s.chats[i].posting = false
@@ -1258,6 +1319,7 @@ priv fn replied(mut s: State, move call: Call, move reply: Reply) {
             got_session_reply(mut s, id.clone(), .Patch { id, model, provider, effort, mode }, move reply)
         .GetModels { id } => got_session_reply(mut s, id.clone(), .GetModels { id }, move reply)
         .GetHistory { id } => got_session_reply(mut s, id.clone(), .GetHistory { id }, move reply)
+        .GetOlder { id, before } => got_session_reply(mut s, id.clone(), .GetOlder { id, before }, move reply)
         .Prompt { id, text } => got_session_reply(mut s, id.clone(), .Prompt { id, text }, move reply)
         .Cancel { id } => got_session_reply(mut s, id.clone(), .Cancel { id }, move reply)
         .Permit { id, ask, option, feedback } =>
@@ -1380,6 +1442,8 @@ priv fn session_event(mut s: State, session: str, move event: Event) {
     let .Some(i) = s.chat_index(session) else { return }
     // Of a session that is not open only what its line, its questions and its end need is kept.
     let shown = s.open == session
+    // The turn goes on, so the provider answered or was given up. A notice is not of the turn.
+    if !(event is .Notice { .. }) { s.chats[i].retry = .None }
     match move event {
         .AgentStart => {
             s.chats[i].busy = true
@@ -1389,6 +1453,11 @@ priv fn session_event(mut s: State, session: str, move event: Event) {
             s.chats[i].checking = false
         }
         .AgentEnd => s.chats[i].ending = true
+        .Retrying { attempt, max, delay_ms, status } => if !s.chats[i].stopping {
+            let until_s = s.now_s + ((delay_ms + 999u64) / 1000u64).to_i64()
+            s.chats[i].retry = .Some(Retry { attempt, max, until_s, status })
+        }
+        .Began => {}
         .Delta { text } => {
             if shown {
                 add_delta(mut s.chats[i], text)
@@ -1470,6 +1539,7 @@ priv fn engine_down(mut s: State, move why: str) {
         chat.loading_models = false
         chat.stale = false
         if chat.history == .Loading { chat.history = .Nothing }
+        chat.older.load = .Nothing
         keep_cut_reply(mut chat)
         no_turn(mut chat)
         finish_streaming(mut chat)
@@ -1519,6 +1589,7 @@ priv fn stop(mut s: State) {
     if s.chats[i].posting { s.chats[i].cancel_posted = true }
     if s.chats[i].busy || s.chats[i].posting {
         s.chats[i].stopping = true
+        s.chats[i].retry = .None
         request(mut s.out, .Cancel { id: s.chats[i].id.clone() })
     }
 }

@@ -11,7 +11,7 @@ Instructions for coding agents working on Karsa Harness. The source of truth is 
 - Mac app and DMG (Apple Silicon): `sh scripts/build-desktop.sh`, output in `dist/`.
 
 ## Mac app (`blood/karsa_desktop`)
-Blood `0.0.27`, pinned in `package.blood`; upgrading it is a task of its own (check `macos/composer.m` then: it uses `blood_mac_nswindow`, which is not public API, and replaces an `NSApplication` method). `bun test` and CI do not build or test the app.
+Blood `0.0.27`, pinned in `package.blood`; upgrading it is a task of its own (check `macos/composer.m` then: it uses `blood_mac_nswindow`, which is not public API, and replaces an `NSApplication` method). `bun test` does not test the app; CI runs `blood check` and `blood test` on Linux, without the tests tagged `window`, and never builds the bundle.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CACHE_MAX_GB=3

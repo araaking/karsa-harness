@@ -9,7 +9,7 @@ namespace karsa_desktop
 pub enum RowKind {
     /// The space between two items.
     Space,
-    /// "N pesan lama tidak ditampilkan".
+    /// "Muat pesan lama (142)", or how that goes.
     Omitted,
     /// One line of a user message.
     Bubble,
@@ -93,6 +93,8 @@ pub struct ConvState {
     pub height: f32 = 0.0
     pub views: std.Vec<ConvItem> = []
     pub omitted: u64 = 0
+    /// How many of `views`, from the first, are of older pages (`Chat.older`).
+    pub older: u64 = 0
     /// The last turn still runs: its answer has no "Salin" yet.
     pub running: bool = false
     pub widths: MdWidths = MdWidths.new()
@@ -123,6 +125,7 @@ pub enum ConvAct {
     /// A wheel over the conversation: `by` points down, `max` as far as it goes.
     Scroll { by: f32, max: f32 },
     CopyItem { item: u64 },
+    LoadOlder,
     CopyCode { item: u64, block: u64, code: u64 },
     /// Show all of a long change, or only its ends again. `top` is how far down the conversation is.
     FoldDiff { item: u64, top: f32 },
@@ -164,6 +167,10 @@ pub fn conv_apply(mut s: State, move act: ConvAct) {
         }
         .CopyCode { item, block, code } => {
             if item < s.conv.views.len() { s.jobs.push(.Copy { text: s.conv.views[item].md.code(block, code) }) }
+        }
+        .LoadOlder => {
+            if s.link != .Up { return }
+            if s.open_index() is .Some(i) { load_older(mut s.chats[i], mut s.out) }
         }
         .FoldDiff { item, top } => {
             let .Some(i) = s.open_index() else { return }
@@ -611,7 +618,7 @@ priv fn conv_copyable(c: ConvState) -> std.Vec<bool> {
 priv fn conv_rows(mut c: ConvState) {
     let copyable = conv_copyable(c)
     let b = ConvRows {}
-    if c.omitted > 0u64 { conv_add(mut b, .Omitted, 0u64, 0u64, CONV_SMALL_H) }
+    if c.omitted > 0u64 { conv_add(mut b, .Omitted, 0u64, 0u64, tokens.ROW_H) }
     let prev: Option<u64> = .None
     for i in 0u64..c.views.len() {
         if !conv_item_shows(c.views[i]) { continue }
@@ -682,16 +689,29 @@ priv fn conv_switch(mut c: ConvState, id: str) {
     c.rows.clear()
     c.height = 0.0
     c.omitted = 0u64
+    c.older = 0u64
     c.follow = true
     c.top = 0.0
     c.link = ""
     c.copied = .None
 }
 
+// The first row of an item from `from` on: which item, and where.
+priv fn conv_first_row(c: ConvState, from: u64) -> Option<(u64, f32)> {
+    for row in c.rows {
+        if row.kind != .Omitted && row.kind != .Space && row.item >= from { return .Some((row.item, row.y)) }
+    }
+    .None
+}
+
 // Lays out the items of `chat` at `width`, keeping what did not change. True when the rows changed.
 priv fn conv_items(mut c: ConvState, chat: Chat, width: f32, measure: (str, f32, u8) -> f32) -> bool {
     let relaid = width != c.width
     c.width = width
+    // How many older items came in front, and what was first before them.
+    let front = if chat.older.items > c.older { chat.older.items - c.older } else { 0u64 }
+    let held = conv_first_row(c, 0u64)
+    c.older = chat.older.items
     let changed = relaid || c.views.len() != chat.items.len() || c.omitted != chat.omitted || c.running != chat.busy
     c.running = chat.busy
     // Views that are where they were are brought up to date in place: nearly always all of them.
@@ -734,6 +754,14 @@ priv fn conv_items(mut c: ConvState, chat: Chat, width: f32, measure: (str, f32,
     c.omitted = chat.omitted
     if sent { c.follow = true }
     if changed { conv_rows(mut c) }
+    if front > 0u64 {
+        // The items have other numbers now.
+        c.copied = .None
+        // What is on screen stays where it is.
+        if !c.follow && held is .Some(was) {
+            if conv_first_row(c, was.0 + front) is .Some(now) { c.top += now.1 - was.1 }
+        }
+    }
     changed
 }
 
@@ -808,14 +836,28 @@ priv fn conv_verb(name: str) -> str {
     }
 }
 
+/// "Penyedia sedang sibuk. Mencoba lagi dalam 12 detik (2 dari 4)"; without the time once it has
+/// passed, while the provider has not begun to answer.
+pub fn conv_retry(retry: Retry, now_s: i64) -> str {
+    let why = match retry.status {
+        0 => "Penyedia tidak terjangkau"
+        429 | 503 | 529 => "Penyedia sedang sibuk"
+        _ => "Penyedia sedang bermasalah"
+    }
+    let left = retry.until_s - now_s
+    let when = if left > 0 { " dalam ${left} detik" } else { "…" }
+    "${why}. Mencoba lagi${when} (${retry.attempt} dari ${retry.max})"
+}
+
 /// The line under the conversation while the session works; `.None` when it does not.
-pub fn conv_status(chat: Chat) -> Option<str> {
+pub fn conv_status(chat: Chat, now_s: i64) -> Option<str> {
     if !chat.asks.is_empty() { return .None }
     if chat.stopping { return .Some("Menghentikan…") }
     if !chat.busy && !chat.posting {
         if chat.queued.is_empty() { return .None }
         return .Some("Menyalakan sesi…")
     }
+    if chat.retry is .Some(retry) { return .Some(conv_retry(retry, now_s)) }
     let i = chat.items.len()
     while i > 0u64 {
         i -= 1u64
@@ -957,6 +999,26 @@ priv fn conv_diff_row(view: ConvItem, row: ConvRow, width: f32, mut v: ui.View<M
     }
 }
 
+// What is before the first item here.
+priv fn conv_older_row(load: Load, omitted: u64, width: f32, mut v: ui.View<Msg>) {
+    let p = tokens.palette()
+    let quiet = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.text3)
+    let bad = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.bad)
+    v.row("older", ui.Box { w: .Fixed { pt: width }, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        match load {
+            .Loading => {
+                icon(mut v, "spin", .Spinner, p.text2)
+                v.text("text", "Memuat pesan lama…", quiet)
+            }
+            .Failed => {
+                v.text("text", "Pesan lama gagal dimuat", bad)
+                button(mut v, "load", "Coba lagi", .Plain, .Conv { act: .LoadOlder })
+            }
+            .Nothing | .Ready => button(mut v, "load", "Muat pesan lama (${omitted})", .Plain, .Conv { act: .LoadOlder })
+        }
+    }
+}
+
 // `at` is how far down the conversation is shown.
 priv fn conv_fold_row(view: ConvItem, row: ConvRow, width: f32, at: f32, mut v: ui.View<Msg>) {
     let p = tokens.palette()
@@ -979,8 +1041,7 @@ priv fn conv_row_view(s: State, i: u64, row: ConvRow, top: f32, view_h: f32, mut
     let item = row.item
     if row.kind == .Space { return }
     if row.kind == .Omitted {
-        let quiet = v.style(ui.Style { font: tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR), color: .Some(p.text3), text_align: .Some(.Center) })
-        v.text_box("omitted", "${s.conv.omitted} pesan lama tidak ditampilkan", .Fixed { pt: width }, .Hug, quiet)
+        conv_older_row(s.chats[i].older.load, s.conv.omitted, width, mut v)
         return
     }
     // The items may have moved since the rows were laid out; the next layout follows at once.
@@ -1133,7 +1194,7 @@ priv fn conv_link_card(s: State, width: f32, mut v: ui.View<Msg>) {
 // Everything under the list, which takes its height from it.
 priv fn conv_bottom_h(s: State, i: u64) -> f32 {
     let h: f32 = 0.0
-    if conv_status(s.chats[i]).is_some() { h += CONV_STATUS_H + CONV_STATUS_GAP }
+    if conv_status(s.chats[i], s.now_s).is_some() { h += CONV_STATUS_H + CONV_STATUS_GAP }
     if !s.chats[i].error.is_empty() && !s.conv.error_lines.is_empty() {
         h += s.conv.error_lines.len().to_f32() * CONV_SMALL_H + 8.0
     }
@@ -1143,9 +1204,9 @@ priv fn conv_bottom_h(s: State, i: u64) -> f32 {
 }
 
 priv fn conv_status_row(s: State, env: ViewEnv, i: u64, width: f32, mut v: ui.View<Msg>) {
-    let .Some(said) = conv_status(s.chats[i]) else { return }
+    let .Some(said) = conv_status(s.chats[i], env.now_s) else { return }
     let p = tokens.palette()
-    let elapsed = if conv_since(s.conv, s.chats[i].id) is .Some(since) { conv_elapsed(env.now_s - since) } else { "" }
+    let elapsed = if s.chats[i].retry.is_some() { "Esc untuk berhenti" } else if conv_since(s.conv, s.chats[i].id) is .Some(since) { conv_elapsed(env.now_s - since) } else { "" }
     let font = tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR)
     let ink = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.text2)
     let quiet = conv_style(mut v, tokens.TEXT_SMALL, ui.FACE_REGULAR, p.text3)

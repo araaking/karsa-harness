@@ -14,6 +14,7 @@ test "api: each call is the route, method and body the engine takes" {
     assert api_line(.GetSession { id: "s1" }) == "GET /api/sessions/s1"
     assert api_line(.GetModels { id: "s1" }) == "GET /api/sessions/s1/models"
     assert api_line(.GetHistory { id: "a/b c" }) == "GET /api/sessions/a%2Fb%20c/history"
+    assert api_line(.GetOlder { id: "s1", before: 40u64 }) == "GET /api/sessions/s1/history?before=40"
     assert api_line(.Patch { id: "s1", model: "m", provider: "p", effort: "", mode: "" }) == r#"PATCH /api/sessions/s1 {"model":"m","provider":"p"}"#
     assert api_line(.Patch { id: "s1", model: "", provider: "", effort: "high", mode: "auto-edit" }) == r#"PATCH /api/sessions/s1 {"effort":"high","permissionMode":"auto-edit"}"#
     assert api_line(.Prompt { id: "s1", text: "halo\n" }) == r#"POST /api/sessions/s1/prompt {"text":"halo\n","wait":false}"#
@@ -94,7 +95,7 @@ test "api: history becomes items, with paths inside the folder made short" {
     ]}"#
     let reply = decode_reply(.GetHistory { id: "s1" }, 200u16, body)
     let items = match move reply {
-        .History { items, omitted, cwd, title } => {
+        .History { items, omitted, cwd, title, .. } => {
             assert omitted == 3u64 && cwd == "/w/toko" && title == "T"
             items
         }
@@ -146,4 +147,19 @@ test "api: failures carry the status, the sentence and the code" {
     assert plain is .Failed { status, error, .. } && status == 502u16 && error == "HTTP 502"
     let broken = decode_reply(.GetState, 200u16, "not json")
     assert broken is .Failed { .. }
+}
+
+test "api: an answer whose call is in an older page is kept for it" {
+    let body = r#"{"sessionId":"s1","cwd":"/w","omitted":7,"items":[
+        {"kind":"tool_result","id":"t1","isError":false,"text":"a\nb","clipped":true},
+        {"kind":"tool_result","id":"t2","isError":true,"text":"boom"},
+        {"kind":"tool_call","id":"t1","name":"ls","args":{}},
+        {"kind":"tool_result","id":"t1","isError":false,"text":"a"}
+    ]}"#
+    if decode_reply(.GetOlder { id: "s1", before: 11u64 }, 200u16, body) is .History { items, omitted, answers, .. } {
+        assert omitted == 7u64 && items.len() == 1u64 && items[0u64].tool.result == "1 isi"
+        assert answers.len() == 2u64
+        assert answers[0u64].id == "t1" && answers[0u64].output == "a\nb" && answers[0u64].state == .Done && answers[0u64].clipped
+        assert answers[1u64].id == "t2" && answers[1u64].state == .Failed && !answers[1u64].clipped
+    } else { assert false }
 }

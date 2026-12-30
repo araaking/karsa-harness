@@ -472,6 +472,7 @@ priv fn ak_run_to(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, now_ms: 
     assert ak_turn_run(mut r, mut s)
 }
 
+@tag("window")
 test "izin: in the run loop the first row has the keys once the question takes answers" {
     provide { std.sys.Host, ui.WindowHost } {
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
