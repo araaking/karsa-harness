@@ -7,6 +7,19 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Security — a saved "always" answer no longer covers running any program (audit SEC-01, SEC-02)
+
+- A saved bash prefix such as `git config`, `git rebase`, `python3`, `/bin/bash` or `/usr/bin/git` let every later
+  command with that prefix run without a question, including ones that start another program
+  (`git config core.hooksPath …`, `python3 -c …`). Such prefixes are not offered any more, and options that name a
+  program (`git fetch --upload-pack`, `tar --checkpoint-action`, `rg --pre`, …) ask despite a saved prefix.
+- **Behaviour change:** rules already in `permissions.json` are judged the same way. They stay in the file, but their
+  commands ask again, and `karsa run` (schedules too) denies them and says why. `--allow "<prefix>"` and
+  `[[permissions.rules]]` are not limited.
+- An interpreter is saved with its script: `python3 t.py`, not `python3`.
+- The check (`src/permissions/saved-prefix.ts`) runs in front of both the WASM kernel and the TypeScript fallback; the
+  kernels are unchanged. It is a list of known shapes, not a sandbox.
+
 ### Added — Karsa Desktop, a Mac app (owner request)
 
 - `blood/karsa_desktop`: a Mac app (macOS 15+, Apple Silicon) written in Blood 0.0.27, with an Indonesian UI:

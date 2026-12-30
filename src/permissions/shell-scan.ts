@@ -34,7 +34,7 @@ const INTERPRETERS: ReadonlySet<string> = new Set([
 const SHELLS_WITH_C: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "mksh", "posh", "yash", "rbash"]);
 const AWKS: ReadonlySet<string> = new Set(["awk", "gawk", "mawk", "nawk"]);
 /** Interpreter check tolerant of version suffixes (`python3.11`, `perl5`, `php8.2`, …). */
-function isInterpreter(word: string): boolean {
+export function isInterpreter(word: string): boolean {
   if (word === "") return false;
   if (INTERPRETERS.has(word)) return true;
   return INTERPRETERS.has(word.replace(/[0-9.]+$/, ""));

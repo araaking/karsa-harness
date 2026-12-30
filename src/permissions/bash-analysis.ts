@@ -41,8 +41,8 @@ export const TWO_WORD_COMMANDS: ReadonlySet<string> = new Set([
   "kubectl", "dotnet", "python", "node",
 ]);
 
-/** Commands that run arbitrary other commands; never offered as a saved prefix. */
-const BLANKET_COMMANDS: ReadonlySet<string> = new Set([
+/** Commands that run arbitrary other commands; never offered as a saved prefix (`saved-prefix.ts` knows more). */
+export const BLANKET_COMMANDS: ReadonlySet<string> = new Set([
   "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "cmd", "powershell", "pwsh", "su", "eval", "source", ".",
   ...WRAPPERS.keys(),
 ]);

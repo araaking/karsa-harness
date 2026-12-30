@@ -45,6 +45,7 @@ import {
   type HostFactsInput,
 } from "./perms-wasm";
 import { globMatch, isInsideCwd, realizeAllowPattern, resolveConfigRules, resolveRealTarget, type MatchContext, type Platform, type Rule } from "./rules";
+import { savablePrefix, savedPrefixCovers } from "./saved-prefix";
 import { blockingFindings, hasScanFindings } from "./shell-scan";
 import type { SavedRule } from "./store";
 
@@ -525,16 +526,38 @@ export function sessionGrantApplies(
 const allow = (step: "explicit" | "saved" | "session" | "builtin"): Verdict => ({ kind: "allow", step });
 const deny = (reason: string): Verdict => ({ kind: "deny", reason });
 
+/**
+ * The context without the saved bash prefixes that match this command but may not cover it, and the
+ * first of those. Done here, in front of both kernels, so that rules saved by older versions count too.
+ */
+function withCoveringRules(original: ToolCallInfo, ctx: PolicyContext): { ctx: PolicyContext; dropped?: string } {
+  const { action, resource } = actionAndResource(judge(original, ctx).call);
+  if (action !== "bash" || resource.length > MAX_CHECKED_COMMAND) return { ctx };
+  const drops = (r: SavedRule): boolean =>
+    r.kind === "bash_prefix" && commandHasPrefix(resource, r.prefix) && !savedPrefixCovers(r.prefix, resource);
+  const dropped = ctx.saved.find(drops);
+  if (dropped?.kind !== "bash_prefix") return { ctx };
+  return { ctx: { ...ctx, saved: ctx.saved.filter((r) => !drops(r)) }, dropped: dropped.prefix };
+}
+
+/** A question that a saved answer used to spare says why it is back (an unattended run only sees this). */
+function sayDropped<D extends Decision>(decision: D, dropped: string | undefined): D {
+  const { verdict } = decision;
+  if (dropped === undefined || verdict.kind !== "ask" || verdict.byRule || verdict.reason !== undefined) return decision;
+  const reason = `the saved "always" answer for \`${dropped}\` does not cover a command that can run any other program; allow it with --allow ${JSON.stringify(dropped)} or a [[permissions.rules]] entry for bash`;
+  return { ...decision, verdict: { ...verdict, reason } };
+}
+
 /** Evaluates the decision order of PLAN.md "Izin" (first match wins) and says which step decided. */
-export function decide(original: ToolCallInfo, context: PolicyContext): Decision {
+export function decide(original: ToolCallInfo, given: PolicyContext): Decision {
+  const { ctx: context, dropped } = withCoveringRules(original, given);
   const { action, resource } = actionAndResource(judge(original, context).call);
   if (action === "bash" && resource.length > MAX_CHECKED_COMMAND) {
     const why = `this command is too long to be checked (${resource.length} characters, at most ${MAX_CHECKED_COMMAND}); write long text with the write tool, or split the command`;
     return { step: "hard-deny", verdict: deny(why) };
   }
-  const wasm = wasmPolicyDecide(original, context, buildHostFacts(original, context));
-  if (wasm !== undefined) return wasm;
-  return decideFallback(original, context);
+  const decision = wasmPolicyDecide(original, context, buildHostFacts(original, context)) ?? decideFallback(original, context);
+  return sayDropped(decision, dropped);
 }
 
 function decideFallback(original: ToolCallInfo, context: PolicyContext): Decision {
@@ -785,7 +808,12 @@ function howToAllow(call: ToolCallInfo, ctx: PolicyContext, decision: Decision):
 }
 
 /** What the gate would decide for this call, which step decided, and how to allow it. */
-export function explain(call: ToolCallInfo, ctx: PolicyContext): Explanation {
+export function explain(call: ToolCallInfo, given: PolicyContext): Explanation {
+  const { ctx, dropped } = withCoveringRules(call, given);
+  return sayDropped(explainCall(call, ctx), dropped);
+}
+
+function explainCall(call: ToolCallInfo, ctx: PolicyContext): Explanation {
   const targets = targetsOf(call) ?? [];
   const host = buildHostFacts(call, ctx, { forExplain: true });
   const targetHosts = targets.map((t) => buildHostFacts(t, ctx, { forExplain: true }));
@@ -803,10 +831,17 @@ export function explain(call: ToolCallInfo, ctx: PolicyContext): Explanation {
  * (its only asks are for paths outside cwd, and a saved rule would open every path).
  */
 export function savedRuleFor(call: ToolCallInfo, ctx: PolicyContext): SavedRule | null {
+  const rule = derivedRule(call, ctx);
+  if (rule?.kind !== "bash_prefix") return rule;
+  const prefix = savablePrefix(rule.prefix, actionAndResource(call).resource);
+  return prefix === null ? null : { kind: "bash_prefix", prefix };
+}
+
+function derivedRule(call: ToolCallInfo, ctx: PolicyContext): SavedRule | null {
   const targets = targetsOf(call);
   if (targets) {
     // Offered only when one rule covers every file of the patch.
-    const rules = targets.map((t) => savedRuleFor(t, ctx));
+    const rules = targets.map((t) => derivedRule(t, ctx));
     return rules.every((r) => r !== null) ? rules[0]! : null;
   }
   const wasm = wasmPolicySavedRule(call, ctx, buildHostFacts(call, ctx, { forSavedRule: true }));
