@@ -7,6 +7,7 @@ import { readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { checkpointsDir, parseSessionFolder, sessionLogPath } from "../../config";
 import { isPidAlive } from "../../shared/process-tree";
+import { KEPT_INDEX_DIR, keptIndexName, keptIndexPath } from "./checkpoint-index";
 
 export const CHECKPOINT_RETENTION = {
   maxAgeMs: 14 * 24 * 60 * 60 * 1000,
@@ -167,6 +168,15 @@ async function gcRepo(gitDir: string, prune: string): Promise<void> {
   }
 }
 
+/** Kept indexes of sessions without a ref. A session that lost its index only takes one slower snapshot. */
+async function removeOrphanIndexes(gitDir: string, ids: readonly string[]): Promise<void> {
+  const owned = new Set(ids.map(keptIndexName));
+  const dir = join(gitDir, KEPT_INDEX_DIR);
+  for (const name of await readdir(dir).catch(() => [])) {
+    if (!owned.has(name)) await rm(join(dir, name), { force: true }).catch(() => {});
+  }
+}
+
 /**
  * Removes legacy shadow repos and per-session refs in shared worktree repos older than
  * {@link CHECKPOINT_RETENTION.maxAgeMs} and all but the newest `keep`, never the running
@@ -196,6 +206,7 @@ export async function pruneCheckpoints(
     const info = await readSharedRefs(dir);
     if (info.shared) {
       shared.push({ name, dir, refs: info.refs, used: await lastUsed(dir) });
+      await removeOrphanIndexes(join(dir, ".git"), [...info.refs.map((ref) => ref.id), safeCurrent]);
     } else {
       legacy.push({ name, used: await lastUsed(dir) });
     }
@@ -260,6 +271,7 @@ export async function pruneCheckpoints(
     if (deletedPacked || removedLoose) {
       await rm(join(gitDir, "logs", sessionRef), { force: true }).catch(() => {});
       await rm(join(gitDir, "logs", cursorRef), { force: true }).catch(() => {});
+      await rm(keptIndexPath(gitDir, ref.id), { force: true }).catch(() => {});
       removed.push(ref.id);
       needGc.add(repoDir);
     }

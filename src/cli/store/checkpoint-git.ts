@@ -23,6 +23,8 @@ export interface GitRunOptions {
   indexFile?: string;
   /** Per-session exclude file passed via `-c core.excludesFile=...` (additive to `info/exclude`). */
   excludesFile?: string;
+  /** Set when `indexFile` was made from the session's kept index, which is dated `since` (ms). */
+  kept?: { parent: string; since: number };
 }
 
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";

@@ -211,19 +211,23 @@ async function restorePlanned(
   const root = realExistingSync(store.cwd) ?? resolve(store.cwd);
   for (const path of remove) {
     const abs = safeWorktreeTarget(store.cwd, path);
-    if (abs === undefined) continue;
+    if (abs === undefined) {
+      result.conflicts.push(path); // its folder now leads out of the workspace
+      continue;
+    }
     rmSync(abs, { force: true });
     removeEmptyParents(root, abs);
     result.removedFiles.push(path);
   }
   for (const path of restore) {
     const abs = safeWorktreeTarget(store.cwd, path);
-    if (abs === undefined) continue;
     try {
+      if (abs === undefined) throw new Error("outside the workspace");
       await writeStored(store, abs, plan.content.get(path)!);
       result.restoredFiles.push(path);
     } catch {
-      // Something is in the way (a folder with the user's files): left as it is, and said so.
+      // Something is in the way (a folder with the user's files, or one that now leads out of the
+      // workspace): left as it is, and said so.
       result.conflicts.push(path);
     }
   }

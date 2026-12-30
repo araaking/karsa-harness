@@ -2,7 +2,7 @@
 // is never deleted, whatever happened to the snapshots. Real git, temp folders only.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { delimiter, join } from "node:path";
@@ -354,6 +354,53 @@ describe("checkpoints on every surface share one shadow repo (F2-02)", () => {
     expect(await c.list()).toEqual([]);
     await expect(c.undo()).rejects.toThrow(/home directory/);
     expect(warnings.join(" ")).toContain("unavailable");
+  }, 60_000);
+});
+
+// Windows needs a privilege for symlinks.
+describe.skipIf(process.platform === "win32")("a folder that became a symlink out of the workspace (BUG-05)", () => {
+  /** The agent changes `dir/a.txt` and adds `dir/new.txt`; then `dir` is moved out and linked to. */
+  const moveOut = async (): Promise<{ c: CheckpointController; outside: string }> => {
+    await put({ "dir/a.txt": "a0\n", "top.txt": "t0\n" });
+    const c = controller();
+    await turn(c, () => put({ "dir/a.txt": "agent\n", "dir/new.txt": "agent\n", "top.txt": "agent\n" }));
+    const outside = join(tmp.dir, "outside");
+    await rename(join(cwd, "dir"), outside);
+    await symlink(outside, join(cwd, "dir"));
+    return { c, outside };
+  };
+
+  test("/undo and /undo force name the files they could not reach and touch nothing outside", async () => {
+    const { c, outside } = await moveOut();
+    const safe = await c.undo({ mode: "safe" });
+    expect(safe.restoredFiles).toEqual(["top.txt"]);
+    expect(safe.conflicts).toEqual(["dir/a.txt", "dir/new.txt"]);
+    const forced = await c.undo({ mode: "force" });
+    expect(forced.restoredFiles).toEqual([]);
+    expect(forced.removedFiles).toEqual([]);
+    expect(forced.conflicts.sort()).toEqual(["dir/a.txt", "dir/new.txt"]);
+    expect(forced.applied).toBe(false);
+    expect(await readFile(join(outside, "a.txt"), "utf8")).toBe("agent\n");
+    expect(await readFile(join(outside, "new.txt"), "utf8")).toBe("agent\n");
+  }, 60_000);
+
+  test("/undo all does the same when the link itself is ignored, and restores the rest", async () => {
+    const { c, outside } = await moveOut();
+    await put({ ".gitignore": "dir\n" });
+    const r = await c.undo({ mode: "all" });
+    expect(r.restoredFiles).toEqual(["top.txt"]);
+    expect(r.conflicts).toEqual(["dir/a.txt"]);
+    expect(await read("top.txt")).toBe("t0\n");
+    expect(await readFile(join(outside, "a.txt"), "utf8")).toBe("agent\n");
+  }, 60_000);
+
+  test("/undo all takes the link away and restores the folder when the link is not ignored", async () => {
+    const { c, outside } = await moveOut();
+    const r = await c.undo({ mode: "all" });
+    expect(r.conflicts).toEqual([]);
+    expect((await lstat(join(cwd, "dir"))).isDirectory()).toBe(true);
+    expect(await read("dir/a.txt")).toBe("a0\n");
+    expect(await readFile(join(outside, "a.txt"), "utf8")).toBe("agent\n");
   }, 60_000);
 });
 

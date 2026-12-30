@@ -39,6 +39,21 @@ entries are keyed by commit until the first release.
 - `blood check` and `blood test` with 0.0.27 on Linux: 325 of 330 pass; the other five need `/bin/zsh` or a real
   window, and fail there without these changes too. CI runs them now (CI-03). Not tried on a Mac yet.
 
+### Changed — a checkpoint only reads the files that changed (audit PERF-01)
+
+- Every snapshot (two per prompt, plus `/diff` and `/undo`) filled a new git index, so git read and hashed the whole
+  workspace each time. A session now keeps its index in the shadow repo (`karsa-index/<session>.v1.index`) and resets it
+  to its last snapshot before each use. What a snapshot stores is the same.
+- The kept index is only a cache. A missing or damaged one (its checksum is verified), one from a snapshot that failed,
+  and files whose date was set back all make the next snapshot read everything, as before. Files changed in the last
+  minute are always compared by content.
+- It is removed with the session's checkpoints. Old per-session repos work as before.
+
+### Fixed — `/undo` names the files it could not reach (audit BUG-05)
+
+- When a folder had become a symlink out of the workspace, `/undo force`, `/undo all` and `/rewind files … force` skipped
+  its files without a word. They are now listed as conflicts; nothing outside the workspace is touched, as before.
+
 ### Security — a saved "always" answer no longer covers running any program (audit SEC-01, SEC-02)
 
 - A saved bash prefix such as `git config`, `git rebase`, `python3`, `/bin/bash` or `/usr/bin/git` let every later

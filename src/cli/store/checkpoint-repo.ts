@@ -23,6 +23,7 @@ import { findGitRoot } from "../../prompt";
 import { atomicWriteFileSync } from "../../shared/atomic-file";
 import { realExistingSync } from "../../shared/real-path";
 import { CHECKPOINT_ATTRIBUTES, writeExclude, writeSessionExcludeFile } from "./checkpoint-exclude";
+import { keepIndex, keptIndexPath, reseedIndex, seedIndex } from "./checkpoint-index";
 import {
   cleanGitEnv,
   gitBounded,
@@ -239,6 +240,11 @@ function deleteSessionRefsInRepo(gitDir: string, safeId: string): void {
       // best effort
     }
   }
+  try {
+    rmSync(keptIndexPath(gitDir, safeId), { force: true });
+  } catch {
+    // best effort: the next retention run removes it
+  }
 }
 
 export function deleteCheckpoints(home: string, sessionId: string, cwd?: string): void {
@@ -347,6 +353,10 @@ export async function resolveRef(store: CheckpointStore, ref: string): Promise<s
   }
 }
 
+/**
+ * Runs `work` on an index holding the files of `seedRef` (none: an empty index). A shared repo uses one
+ * of its own per call, made from the session's kept index when there is one. Call it within `exclusive`.
+ */
 export async function withTempIndex<T>(
   store: CheckpointStore,
   seedRef: string | undefined,
@@ -362,12 +372,13 @@ export async function withTempIndex<T>(
   const token = `${sanitizeId(store.sessionId)}-${process.pid}-${randomBytes(4).toString("hex")}`;
   const indexFile = join(tmpDir, `${token}.index`);
   const excludesFile = join(tmpDir, `${token}.exclude`);
+  const startedAt = Date.now();
   try {
-    if (seedRef !== undefined) {
-      await runGit(store, ["read-tree", seedRef], undefined, { indexFile });
-    }
+    const kept = seedRef !== undefined ? await seedIndex(store, seedRef, indexFile) : undefined;
     writeSessionExcludeFile(store, excludesFile);
-    return await work({ indexFile, excludesFile });
+    const result = await work({ indexFile, excludesFile, ...(kept !== undefined ? { kept } : {}) });
+    keepIndex(store, indexFile, startedAt);
+    return result;
   } finally {
     rmSync(indexFile, { force: true });
     rmSync(`${indexFile}.lock`, { force: true });
@@ -454,6 +465,7 @@ async function checkWorkspaceSizeWith(store: CheckpointStore, opts: GitRunOption
   const names = [...seen];
 
   let bytes = 0;
+  let doubtful = false;
   const unstorable: string[] = [];
   const inspect = async (name: string): Promise<void> => {
     // An untracked nested repository is listed as `dir/`, a stored one (gitlink) as `dir`.
@@ -472,6 +484,11 @@ async function checkWorkspaceSizeWith(store: CheckpointStore, opts: GitRunOption
       }
       isFile = info.isFile();
       size = info.size;
+      // Written since the last snapshot but dated before it (`cp -p`, `tar x`): git compares ctimes by
+      // the second only and may take the file for unchanged.
+      if (opts.kept !== undefined && info.mtimeMs < opts.kept.since && info.ctimeMs >= opts.kept.since) {
+        doubtful ||= !untrackedSet.has(name);
+      }
     } catch {
       // deleted meanwhile: counts as a file, not bytes
     }
@@ -493,14 +510,9 @@ async function checkWorkspaceSizeWith(store: CheckpointStore, opts: GitRunOption
   }
   if (store.legacy) writeExclude(store);
   else if (opts.excludesFile !== undefined) writeSessionExcludeFile(store, opts.excludesFile);
+  if (doubtful) await reseedIndex(store, opts);
   await removeFromIndex(store, unstorable, opts);
   return { ok: true };
-}
-
-export async function checkWorkspaceSize(store: CheckpointStore): Promise<GuardVerdict> {
-  await ensureRepo(store);
-  const currentRef = await resolveRef(store, store.ref);
-  return withTempIndex(store, currentRef, (opts) => checkWorkspaceSizeWith(store, opts));
 }
 
 const sessionQueue = new Map<string, Promise<unknown>>();
@@ -515,6 +527,14 @@ export function exclusive<T>(store: CheckpointStore, work: () => Promise<T>): Pr
     run.catch(() => {}),
   );
   return run;
+}
+
+export function checkWorkspaceSize(store: CheckpointStore): Promise<GuardVerdict> {
+  return exclusive(store, async () => {
+    await ensureRepo(store);
+    const currentRef = await resolveRef(store, store.ref);
+    return withTempIndex(store, currentRef, (opts) => checkWorkspaceSizeWith(store, opts));
+  });
 }
 
 /** Resolves when nothing is queued for this session on the shadow repo and no git process of it is running. */

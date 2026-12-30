@@ -1,7 +1,8 @@
 // Shadow-git checkpoints: shared per-worktree git repository under
 // `<home>/checkpoints/<hash(realpath worktree)>/` with per-session refs `refs/karsa/s/<sessionId>`
-// and a temp `GIT_INDEX_FILE` per snapshot (safe for parallel sessions). Legacy per-session repos
-// under `<home>/checkpoints/<sessionId>/` continue to be read/restored on `HEAD`.
+// and an index of its own for each session (`checkpoint-index.ts`), so parallel sessions never share
+// one. Legacy per-session repos under `<home>/checkpoints/<sessionId>/` continue to be read/restored
+// on `HEAD`.
 // The user's own `.git` is never touched.
 
 export { CHECKPOINT_LIMITS } from "./checkpoint-git";
