@@ -212,6 +212,8 @@ pub struct Chat {
     pub busy: bool = false
     /// The turn said `agent_end` but not yet `turn_result`: text is not sent meanwhile.
     pub ending: bool = false
+    /// Since when (`now_s`) the turn looks over with no `turn_result` (`settle_turns`).
+    pub unsettled: Option<i64> = .None
     pub stopping: bool = false
     /// The turn waits for the provider: until its next event.
     pub retry: Option<Retry> = .None

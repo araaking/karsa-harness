@@ -387,6 +387,7 @@ needs { ui.WindowHost, Composer, std.sys.Clock, std.sys.Process }
     let now_ms = std.sys.Clock.now() / 1000000u64
     let changed = box_read(mut r, mut s, now_ms)
     conv_requests(mut s)
+    settle_turns(mut s)
     conv_busy_track(mut s.conv, s.chats, s.now_s)
     let lost = if s.open_index() is .Some(i) && rejoining(s.chats[i]) { s.open.clone() } else { "" }
     if conv_lost_track(mut s.conv, lost, now_ms, s.now_s) { changed = true }
@@ -441,5 +442,5 @@ fn conv_timers(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let waits = (s.conv.width > 0.0 && s.conv.want_w != s.conv.width) || ask_waits(s) || s.conv.copied.is_some()
         || (!s.conv.lost.is_empty() && !s.conv.lost_shown)
     if waits { sh.every("conv", std.time.millis(100), .Wake) }
-    if composer_busy(s) || s.conv.lost_shown { sh.every("busy", std.time.seconds(1), .Wake) }
+    if composer_busy(s) || s.conv.lost_shown || settle_waits(s) { sh.every("busy", std.time.seconds(1), .Wake) }
 }

@@ -1346,3 +1346,138 @@ test "update: a wait for the provider shows until the turn goes on or ends" {
         assert u.chats[n].retry.is_none()
     }
 }
+
+// ---------- a turn that gets no `turn_result` ----------
+
+// `s1`'s turn said `agent_end` at second 100 and no more, with "lanjut" waiting to be sent.
+priv fn up_ended() -> State {
+    let s = up_working()
+    s.now_s = 100
+    up_event(mut s, "s1", .AgentEnd)
+    apply(mut s, .SetDraft { text: "lanjut" })
+    apply(mut s, .Send)
+    s.out.clear()
+    s
+}
+
+// The run loop's turn at second `now_s`, and what it asked for.
+priv fn up_settle(mut s: State, now_s: i64) -> str {
+    s.now_s = now_s
+    settle_turns(mut s)
+    up_log(mut s)
+}
+
+// The engine's answer to that question.
+priv fn up_told(mut s: State, id: str, state: SessionState) {
+    up_reply(mut s, .GetSession { id: id.clone() }, .Session { view: up_view("ask"), cwd: "/w/toko", state })
+}
+
+test "update: a turn with no turn_result is asked about once after two seconds, and what waits is sent" {
+    let s = up_ended()
+    let i = up_chat(s, "s1")
+    assert s.chats[i].queued == "lanjut" && settle_waits(s)
+    assert up_settle(mut s, 101) == ""
+    assert up_settle(mut s, 102) == ""
+    assert up_settle(mut s, 103) == "session s1"
+    assert !settle_waits(s)
+    assert up_settle(mut s, 104) == ""
+    assert up_settle(mut s, 160) == ""
+    up_told(mut s, "s1", .Idle)
+    assert up_log(mut s) == "prompt s1 lanjut"
+    assert s.chats[i].queued.is_empty() && s.chats[i].busy && !s.chats[i].ending
+}
+
+test "update: a turn that ends with its turn_result is not asked about" {
+    let s = up_working()
+    s.now_s = 100
+    up_event(mut s, "s1", .AgentEnd)
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    s.out.clear()
+    assert !settle_waits(s)
+    assert up_settle(mut s, 200) == ""
+}
+
+test "update: a new agent_start or a lost stream cancels the question, a replayed stream brings it back" {
+    let s = up_ended()
+    up_event(mut s, "s1", .AgentStart)
+    assert !settle_waits(s)
+    assert up_settle(mut s, 200) == ""
+    up_event(mut s, "s1", .AgentEnd)
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: "" })
+    s.out.clear()
+    assert !settle_waits(s)
+    assert up_settle(mut s, 300) == ""
+    apply(mut s, .StreamOpened { session: "s1", resumed: true })
+    assert up_settle(mut s, 303) == "session s1"
+}
+
+test "update: a session that is not open is asked about too" {
+    let s = up_live()
+    up_event(mut s, "", .Session { id: "s2", cwd: "/w/toko", state: .Working })
+    apply(mut s, .StreamOpened { session: "s2", resumed: false })
+    up_event(mut s, "s2", .AgentStart)
+    s.now_s = 100
+    up_event(mut s, "s2", .AgentEnd)
+    s.out.clear()
+    assert s.open == "s1" && settle_waits(s)
+    assert up_settle(mut s, 103) == "session s2"
+    up_told(mut s, "s2", .Idle)
+    assert up_log(mut s) == "unwatch s2"
+    assert !s.chats[up_chat(s, "s2")].busy
+}
+
+test "update: a session the engine calls idle while its turn is open here is asked about" {
+    let s = up_working()
+    s.now_s = 100
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Idle })
+    let i = up_chat(s, "s1")
+    assert s.chats[i].busy
+    assert up_settle(mut s, 103) == "session s1"
+    up_told(mut s, "s1", .Idle)
+    assert !s.chats[i].busy
+}
+
+test "update: a turn the engine still calls working keeps what waits and is not asked about again" {
+    let s = up_ended()
+    let i = up_chat(s, "s1")
+    assert up_settle(mut s, 103) == "session s1"
+    up_told(mut s, "s1", .Working)
+    assert up_log(mut s) == ""
+    assert s.chats[i].busy && s.chats[i].queued == "lanjut" && !s.chats[i].checking
+    assert up_settle(mut s, 200) == ""
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    assert up_log(mut s) == "prompt s1 lanjut"
+}
+
+test "update: a question about a turn that fails keeps what waits" {
+    let s = up_ended()
+    let i = up_chat(s, "s1")
+    assert up_settle(mut s, 103) == "session s1"
+    up_reply(mut s, .GetSession { id: "s1" }, .Failed { status: 0u16, error: "timeout", code: "" })
+    assert up_log(mut s) == ""
+    assert s.chats[i].queued == "lanjut" && !s.chats[i].checking
+    assert up_settle(mut s, 200) == ""
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    assert up_log(mut s) == "prompt s1 lanjut"
+}
+
+test "update: a session that is gone when asked about is started again for what waits" {
+    let s = up_ended()
+    let i = up_chat(s, "s1")
+    assert up_settle(mut s, 103) == "session s1"
+    up_reply(mut s, .GetSession { id: "s1" }, .Failed { status: 404u16, error: "gone", code: "" })
+    assert up_log(mut s) == "unwatch s1; resume s1"
+    assert s.chats[i].queued == "lanjut" && !s.chats[i].live
+}
+
+test "update: a prompt being posted is answered before the turn is asked about" {
+    let s = up_working()
+    apply(mut s, .SetDraft { text: "arahan" })
+    apply(mut s, .Send)
+    s.now_s = 100
+    up_event(mut s, "s1", .AgentEnd)
+    s.out.clear()
+    assert up_settle(mut s, 200) == ""
+    up_reply(mut s, .Prompt { id: "s1", text: "arahan" }, .Started { steer: true })
+    assert up_settle(mut s, 201) == "session s1"
+}

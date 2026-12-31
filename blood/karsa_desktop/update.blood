@@ -733,6 +733,7 @@ priv fn advance(mut chat: Chat, mut out: std.Vec<Cmd>) {
     chat.posting = true
     chat.stopping = false
     chat.checking = false
+    chat.unsettled = .None
     request(mut out, .Prompt { id: chat.id.clone(), text: std.mem.take(mut chat.queued) })
 }
 
@@ -762,6 +763,7 @@ priv fn drop_queued(mut chat: Chat) {
 priv fn no_turn(mut chat: Chat) {
     chat.busy = false
     chat.ending = false
+    chat.unsettled = .None
     chat.stopping = false
     chat.retry = .None
     chat.turn_started = false
@@ -1088,8 +1090,14 @@ priv fn got_session_reply(mut s: State, id: str, move call: Call, move reply: Re
                 }
             }
             .Failed { status, .. } => {
+                if status == 404u16 {
+                    s.chats[i].live = false
+                    if s.chats[i].checking && s.chats[i].busy {
+                        session_gone(mut s, i)
+                        return
+                    }
+                }
                 s.chats[i].checking = false
-                if status == 404u16 { s.chats[i].live = false }
             }
             _ => {}
         }
@@ -1370,6 +1378,8 @@ priv fn stream_opened(mut s: State, session: str, resumed: bool) {
         request(mut s.out, .GetSession { id: session.clone() })
     }
     s.chats[i].stale = false
+    // `turn_result` is not replayed: one that went by while the stream was away stays away.
+    if resumed && s.chats[i].ending { s.chats[i].unsettled = .Some(s.now_s) }
     advance(mut s.chats[i], mut s.out)
 }
 
@@ -1383,6 +1393,8 @@ priv fn stream_ended(mut s: State, session: str, status: u16, last: str) {
     let wanted = s.open == session || engaged(s.chats[i]) || row_state(s, session) != .Idle
     s.chats[i].feed = .Off
     s.chats[i].lost += 1u64
+    // What the stream's return asks or replays says whether the turn still runs.
+    s.chats[i].unsettled = .None
     if status == 404u16 {
         no_turn(mut s.chats[i])
         s.chats[i].live = false
@@ -1418,6 +1430,36 @@ priv fn believe(mut s: State, i: u64, state: SessionState) {
     if s.open != id && !engaged(s.chats[i]) { unwatch(mut s.chats[i], mut s.out) }
 }
 
+// The engine no longer has the session whose turn was asked about: what waits to be sent starts it
+// again. A prompt that is being posted is answered first, and asked about again then.
+priv fn session_gone(mut s: State, i: u64) {
+    if s.chats[i].posting { return }
+    set_row(mut s, s.chats[i].id, .Idle)
+    retired(mut s.chats[i], mut s.out)
+}
+
+// Seconds a turn may look over before the engine is asked whether it is.
+priv const SETTLE_S: i64 = 2
+
+/// Whether a turn's end is still open, so the run loop has to keep waking.
+fn settle_waits(s: State) -> bool {
+    s.chats.any { c => c.unsettled.is_some() }
+}
+
+/// A turn that ended (`agent_end`, or the engine says idle) and got no `turn_result`, such as one
+/// the engine began by itself, is asked about once; `believe` does the rest.
+fn settle_turns(mut s: State) {
+    if s.link != .Up { return }
+    for i in 0u64..s.chats.len() {
+        let .Some(since) = s.chats[i].unsettled else { continue }
+        // Whole seconds: only more than `SETTLE_S` apart is surely that long.
+        if s.chats[i].posting || s.now_s - since <= SETTLE_S { continue }
+        s.chats[i].unsettled = .None
+        s.chats[i].checking = true
+        request(mut s.out, .GetSession { id: s.chats[i].id.clone() })
+    }
+}
+
 priv fn turn_over(mut s: State, i: u64, stop: str, explanation: str) {
     no_turn(mut s.chats[i])
     s.chats[i].tail = ""
@@ -1446,6 +1488,11 @@ priv fn server_event(mut s: State, move event: Event) {
             } else if s.chat_index(id) is .Some(i) {
                 s.chats[i].live = true
                 if s.chats[i].feed != .On && !rejoining(s.chats[i]) { s.chats[i].busy = false }
+                // Idle there and busy here: `turn_result` may never come (`settle_turns`). Not while
+                // the stream is away: what was missed may still come.
+                if s.chats[i].feed == .On && s.chats[i].busy && !s.chats[i].posting && s.chats[i].unsettled.is_none() {
+                    s.chats[i].unsettled = .Some(s.now_s)
+                }
                 // While its turn is open here, `turn_result` is still to come.
                 if s.open != id && !engaged(s.chats[i]) { unwatch(mut s.chats[i], mut s.out) }
             }
@@ -1471,8 +1518,12 @@ priv fn session_event(mut s: State, session: str, move event: Event) {
             if !s.chats[i].cancel_posted { s.chats[i].stopping = false }
             s.chats[i].turn_started = true
             s.chats[i].checking = false
+            s.chats[i].unsettled = .None
         }
-        .AgentEnd => s.chats[i].ending = true
+        .AgentEnd => {
+            s.chats[i].ending = true
+            s.chats[i].unsettled = .Some(s.now_s)
+        }
         .Retrying { attempt, max, delay_ms, status } => if !s.chats[i].stopping {
             let until_s = s.now_s + ((delay_ms + 999u64) / 1000u64).to_i64()
             s.chats[i].retry = .Some(Retry { attempt, max, until_s, status })
