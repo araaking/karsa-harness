@@ -24,6 +24,7 @@ import {
   writingText,
 } from "./bash-analysis";
 import { bashLinks, bashPaths, type LinkedWord } from "./bash-links";
+import { isMcpTool } from "./outside";
 import { commandBase } from "./wrappers";
 import {
   guardedNames,
@@ -89,6 +90,10 @@ export interface PolicyContext {
   gitContentSafe?: boolean;
   /** Instruction files beyond AGENTS.md and CLAUDE.md: the configured names and the files they import. */
   instructionFiles?: readonly string[];
+  /** Text from the web or an MCP server is in this session (see `outside.ts`). */
+  outsideText?: boolean;
+  /** Tools of `defaultAllowTools` that save what later sessions read: asked about once `outsideText` is set. */
+  lastingTools?: ReadonlySet<string>;
   /** The configured shell of the bash tool. Commands are read as bash; another shell may read them differently. */
   shell?: string;
   /** Optional custom mode / profile restrictions (F2-07): narrows allowed groups and edit paths. */
@@ -156,8 +161,6 @@ function isGuardedSkillCall(call: ToolCallInfo): boolean {
 type ToolSets = Pick<PolicyContext, "irreversibleTools" | "readOnlyTools" | "knownTools">;
 
 const MCP_CALL = "mcp_call";
-export const isMcpTool = (name: string): boolean =>
-  name === MCP_CALL || name.startsWith("mcp__") || name.startsWith("mcp_resource_");
 
 /** `set` with `name` in it or not. */
 function withName(set: ReadonlySet<string> | undefined, name: string, member: boolean): ReadonlySet<string> {
@@ -533,7 +536,8 @@ const deny = (reason: string): Verdict => ({ kind: "deny", reason });
  * The context without the shortcuts that may not cover this call, and why the question is back because
  * of it. Done here, in front of both kernels, so that rules saved by older versions count too:
  *  - a saved bash prefix that matches a command able to run any program;
- *  - auto mode and "always in this folder", for a file tool aimed at a secret file.
+ *  - auto mode and "always in this folder", for a file tool aimed at a secret file;
+ *  - the default allow of a tool that saves lasting memory, once text from outside is in the session.
  */
 function withoutOverreach(original: ToolCallInfo, ctx: PolicyContext): { ctx: PolicyContext; why?: string } {
   const { call } = judge(original, ctx);
@@ -546,6 +550,12 @@ function withoutOverreach(original: ToolCallInfo, ctx: PolicyContext): { ctx: Po
     return {
       ctx: { ...ctx, saved: ctx.saved.filter((r) => !drops(r)) },
       why: `the saved "always" answer for \`${dropped.prefix}\` does not cover a command that can run any other program; allow it with --allow ${JSON.stringify(dropped.prefix)} or a [[permissions.rules]] entry for bash`,
+    };
+  }
+  if (ctx.outsideText && ctx.lastingTools?.has(call.name) && ctx.defaultAllowTools.has(call.name)) {
+    return {
+      ctx: { ...ctx, defaultAllowTools: withName(ctx.defaultAllowTools, call.name, false) },
+      why: `this saves lasting memory, and text from the web or an MCP server is in this session; allow it with --allow ${call.name} or a [[permissions.rules]] entry`,
     };
   }
   if (action !== "read" && !WRITE_ACTIONS.has(action)) return { ctx };

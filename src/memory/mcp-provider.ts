@@ -319,6 +319,7 @@ export function createGenericMcpMemoryProvider(settings: Record<string, unknown>
                 action: name,
                 resource: name,
                 summary: `Memory ${t.name}${shown && shown !== "{}" ? ` ${shown.slice(0, 120)}` : ""}`,
+                ...(shown.length > 120 ? { detail: `Memory ${t.name} ${shown}` } : {}),
               };
             },
             ...(t.destructive ? { irreversible: true } : {}),

@@ -20,6 +20,7 @@ import { buildSessionSystem, createContextProviderSet } from "./session-context"
 import { createCompactionFlush } from "./session-flush";
 import { createSessionRedactor, resolveApiKey, secretEnvNames } from "./session-env";
 import { buildGateSet } from "./session-gate";
+import { resumedWithOutsideText } from "./outside-text";
 import { buildMainAgent, followAgentEvents } from "./session-agent";
 import { isKnownModel } from "./model-switch";
 import { buildLlmChain, buildVariantLlmConfig } from "./session-llm";
@@ -145,6 +146,7 @@ export async function openSession(opts: SessionOptions): Promise<Session> {
       skillsEnabled: toolset.skills !== undefined, checkpoints, shell, customMode: modes.customMode,
       isPlanMode: modes.planMode, getPermissionMode: modes.permissionMode, onWarning,
       onRepoConfigTouched: () => { repoConfigTouched = true; },
+      outsideText: { seen: resume !== undefined && resumedWithOutsideText(resume.entries) },
     });
     const providersFor = createContextProviderSet({
       cwd, additionalCwds: opts.additionalCwds, shellPath: config.bash.shell, env: deps.env, now: deps.now,

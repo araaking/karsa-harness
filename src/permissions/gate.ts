@@ -5,6 +5,7 @@ import { revealInvisible, stripTerminalControls } from "../shared/terminal-text"
 import { MAX_CHECKED_COMMAND, mayPrintGitContent, redirectsGit, runsGit } from "./bash-analysis";
 import { visitedFolders, type LinkedWord } from "./bash-links";
 import { inspectRepoConfig, tracksNoSecrets } from "./git-inspect";
+import { bringsOutsideText, type OutsideText } from "./outside";
 import {
   actionAndResource,
   bashEscape,
@@ -54,6 +55,10 @@ export interface GateOptions {
    * prompt if the repository's own config and hooks name no program.
    */
   folderTrusted?: boolean;
+  /** Tools among `defaultAllowTools` that save lasting memory: asked about once text from outside has come in. */
+  lastingTools?: ReadonlySet<string>;
+  /** Whether it has, shared by the gates of one session. Default: known to this gate only. */
+  outsideText?: OutsideText;
   /** The configured shell of the bash tool (`[bash] shell`), when it is not the default. */
   shell?: string;
   /** An earlier gate of this conversation already saw `.git` written: start with the git allows off. */
@@ -104,6 +109,8 @@ const GUARDED_NOTES = {
   "agent-config": "[agent instructions or config: asked every time]",
   protected: "[.git or Karsa's data folder: asked every time]",
 } as const;
+
+const OUTSIDE_NOTE = "[lasting memory, and text from the web or an MCP server is in this session]";
 
 /** `word -> target` for each link a question has to show. File names are data, so control characters go. */
 function linkNotes(links: readonly LinkedWord[]): string[] {
@@ -193,6 +200,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     const target = judge(call, options).call;
     return options.checkEstop?.(call) ?? (target !== call ? options.checkEstop?.(target) : undefined);
   };
+  const outside = options.outsideText ?? { seen: false };
   const allowed = (call: ToolCallInfo, source: "rule" | "user"): GateDecision => {
     // Asked again: a stop may have been engaged while the question was open (F2-09).
     const stopped = estopFor(call);
@@ -200,6 +208,11 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     if (!repoConfigTouched && touchesRepoConfig(call, options.cwd, platform)) {
       repoConfigTouched = true;
       options.onRepoConfigTouched?.();
+    }
+    if (!outside.seen) {
+      const target = judge(call, options).call;
+      const { action, resource } = actionAndResource(target);
+      outside.seen = bringsOutsideText(target.name, action === "bash" ? resource : undefined);
     }
     return { decision: "allow", source };
   };
@@ -209,6 +222,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     return {
       ...policyContext(options, sessionGrants, repoConfigTouched),
       ...(customMode ? { customMode } : {}),
+      ...(outside.seen && options.lastingTools ? { outsideText: true, lastingTools: options.lastingTools } : {}),
     };
   };
 
@@ -291,6 +305,7 @@ export function createGate(options: GateOptions): Hooks["beforeToolCall"] {
     const summary = [
       baseSummary,
       ...(guarded ? [GUARDED_NOTES[guarded]] : []),
+      ...(ctx.outsideText && ctx.lastingTools?.has(target.name) ? [OUTSIDE_NOTE] : []),
       ...(scanNote.length > 0 ? [`[shell scan: ${scanNote.join(", ")}]`] : []),
       ...(links.length > 0 ? [`[${links.join(", ")}]`] : []),
     ].join(" ");

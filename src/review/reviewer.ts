@@ -79,6 +79,8 @@ export interface ReviewerOptions {
   onOutcome(outcome: ReviewOutcome): void;
   /** Number of the last review log that already exists, so numbering continues. Default 0. */
   startIndex?: number;
+  /** Tool calls whose result the review is not shown (see `DigestOptions.omitResult`). */
+  omitResult?: (tool: string, args: unknown) => boolean;
   /** Messages the digest keeps. Default 24. */
   tail?: number;
   /** A due review starts after this long without a new prompt; 0 starts it at once. Default 25 s. */
@@ -273,7 +275,7 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
         ? "curate"
         : kind;
     const fence = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
-    const history = digestHistory(options.source.messages, { tail: options.tail ?? DIGEST_TAIL, fence });
+    const history = digestHistory(options.source.messages, { tail: options.tail ?? DIGEST_TAIL, fence, omitResult: options.omitResult });
     const cur: Current = { kind: runKind, run: undefined, done: Promise.resolve(), cancelled: false };
     current = cur;
     // `execute` guards its own work, but bookkeeping after the guarded block can still throw
@@ -397,7 +399,7 @@ export function createReviewer(options: ReviewerOptions): Reviewer {
     async flush(dropped: readonly Message[], signal?: AbortSignal): Promise<ReviewOutcome | undefined> {
       if (disposed || !nudges.memoryOn || dropped.length === 0 || signal?.aborted) return undefined;
       const fence = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
-      const history = digestHistory(dropped, { tail: options.tail ?? DIGEST_TAIL, fence });
+      const history = digestHistory(dropped, { tail: options.tail ?? DIGEST_TAIL, fence, omitResult: options.omitResult });
       const cur: Current = { kind: "flush", run: undefined, done: Promise.resolve(), cancelled: false };
       let captured: ReviewOutcome | undefined;
       const onAbort = () => {

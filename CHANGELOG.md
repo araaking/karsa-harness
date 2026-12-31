@@ -7,6 +7,15 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Security — a web page cannot quietly write to memory (audit SEC-07)
+
+- **Behaviour change:** once text from the web, an MCP server or `curl`/`wget`/`gh` is in a session, memory tools that
+  save ask before they run and show the whole text; `karsa run` denies them and says why. Until then, and for reading
+  memory, nothing changes. A "this session" or "always" answer, `--allow <tool>`, config rules and `auto` mode cover it.
+- Children share this with their parent, and a resumed session still knows. With an external engine it holds for the
+  calls that reach Karsa's permission question.
+- The background review and the flush before a compaction are no longer shown the results of web and MCP calls.
+
 ### Fixed & Changed — Windows, checked kernels, licence files (audit CI-01, CI-02, CI-04, SEC-06, TOOL-01, TOOL-02)
 
 - Windows: a program is no longer looked up in the project's folder before `PATH`, where a `git.exe` in a repository

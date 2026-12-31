@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { buildReviewPrompt, digestHistory, Nudges, NOTHING_TO_SAVE, type NudgeOptions } from "../../src/review";
+import { OMITTED_RESULT } from "../../src/review/digest";
 import type { Message } from "../../src/llm/types";
 import { asstCall, asstMsg, toolMsg, userMsg } from "./helpers";
 
@@ -104,6 +105,18 @@ describe("digestHistory", () => {
       if (x.role === "tool") expect(ids.has(x.toolCallId)).toBe(true);
     }
   }
+
+  test("results the review must not see are replaced; the calls and everything else stay", () => {
+    const m = conversation(3);
+    const seen: string[] = [];
+    const d = digestHistory(m, { fence: "f00", omitResult: (tool, args) => (seen.push(`${tool} ${JSON.stringify(args)}`), seen.length === 2) });
+    expect(seen).toHaveLength(3);
+    const tools = d.filter((x) => x.role === "tool").map(textOf);
+    expect(tools[1]).toBe(OMITTED_RESULT);
+    expect(tools[0]).toContain("tool-output-f00");
+    expect(d.filter((x) => x.role !== "tool")).toEqual(m.filter((x) => x.role !== "tool"));
+    expectValid(d);
+  });
 
   test("a short history is returned whole", () => {
     const m = conversation(3);

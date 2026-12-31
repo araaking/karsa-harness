@@ -5,7 +5,8 @@
 
 import { permissionsPath, type Config, type PermissionMode } from "../../config";
 import type { AskPermission, GateDecision, Hooks, Tool, ToolCallInfo } from "../../core";
-import { createFileRuleStore, createGate, type GateOptions } from "../../permissions";
+import { createFileRuleStore, createGate, type GateOptions, type OutsideText } from "../../permissions";
+import { lastingMemoryTools } from "./outside-text";
 import { projectInstructionFiles } from "../../prompt";
 import { SKILLS_LIST_TOOL, SKILL_VIEW_TOOL } from "../../skills";
 import { ASK_USER_TOOL } from "../../tools";
@@ -45,6 +46,7 @@ export interface SessionGateInputs {
   folderTrusted: boolean;
   /** `[bash] shell`. */
   shell?: string | undefined;
+  outsideText: OutsideText;
   repoConfigTouched?: boolean | undefined;
   onRepoConfigTouched?: GateOptions["onRepoConfigTouched"];
   /** `[instructions] files`. */
@@ -63,6 +65,8 @@ export function buildSessionGate(inputs: SessionGateInputs): NonNullable<Hooks["
     cwd: inputs.cwd,
     folderTrusted: inputs.folderTrusted,
     ...(inputs.shell !== undefined ? { shell: inputs.shell } : {}),
+    outsideText: inputs.outsideText,
+    lastingTools: lastingMemoryTools(memoryTools),
     ...(inputs.repoConfigTouched ? { repoConfigTouched: true } : {}),
     ...(inputs.onRepoConfigTouched ? { onRepoConfigTouched: inputs.onRepoConfigTouched } : {}),
     instructionFiles: instructionFileReader(inputs.cwd, inputs.instructionNames, inputs.homedir),
@@ -127,6 +131,7 @@ export interface GateSetInputs {
   customMode: NonNullable<GateOptions["getCustomMode"]>;
   isPlanMode: () => boolean;
   getPermissionMode: () => PermissionMode;
+  outsideText: OutsideText;
   /** Any of the session's gates saw `.git` written. */
   onRepoConfigTouched: () => void;
   onWarning: (message: string) => void;
@@ -148,7 +153,7 @@ export function buildGateSet(i: GateSetInputs) {
     tools: i.tools, memoryTools: i.memoryTools, skillsEnabled: i.skillsEnabled,
     isPlanMode: i.isPlanMode,
     getPermissionMode: i.getPermissionMode, folderTrusted: trust.trusted, onWarning,
-    shell: config.bash.shell,
+    shell: config.bash.shell, outsideText: i.outsideText,
     repoConfigTouched: opts.repoConfigTouched, onRepoConfigTouched: i.onRepoConfigTouched,
     instructionNames: config.instructions.files, homedir: deps.homedir,
     diffPreview: config.permissions.diffPreview ?? true,

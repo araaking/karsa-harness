@@ -107,7 +107,8 @@ function fenced(text: string, fence: string): string {
  * images replaced by `[image]` (the review model may be text-only and a base64 image can be
  * megabytes), thinking and provider-opaque blocks dropped. The original is never changed.
  */
-function capMessage(m: Message, maxResultChars: number, maxArgsChars: number, fence: string | undefined): Message {
+function capMessage(m: Message, maxResultChars: number, maxArgsChars: number, fence: string | undefined, omitted: ReadonlySet<string>): Message {
+  if (m.role === "tool" && omitted.has(m.toolCallId)) return { ...m, content: [{ type: "text", text: OMITTED_RESULT }] };
   let changed = false;
   const content: Content[] = [];
   for (const c of m.content) {
@@ -134,12 +135,17 @@ function capMessage(m: Message, maxResultChars: number, maxArgsChars: number, fe
   return { ...m, content } as Message;
 }
 
+/** What stands for a result that `DigestOptions.omitResult` leaves out. */
+export const OMITTED_RESULT = "[not shown to the review: text from the web or an MCP server]";
+
 export interface DigestOptions {
   tail?: number;
   maxResultChars?: number;
   /** Cut for tool-call arguments in the kept tail (default {@link MAX_ARGS_CHARS}). */
   maxArgsChars?: number;
   maxSummaryChars?: number;
+  /** Calls whose result the review must not see: it could tell the review what to save. */
+  omitResult?: ((tool: string, args: unknown) => boolean) | undefined;
   /** Wraps every kept tool result in tags carrying this id (see {@link fenceTag}). */
   fence?: string;
 }
@@ -158,9 +164,16 @@ export function digestHistory(messages: readonly Message[], options: DigestOptio
   let start = Math.max(0, messages.length - tail);
   while (start > 0 && messages[start]?.role === "tool") start--;
 
+  const omitted = new Set<string>();
+  if (o.omitResult) {
+    for (const m of messages.slice(start)) {
+      if (m.role !== "assistant") continue;
+      for (const c of m.content) if (c.type === "tool_call" && o.omitResult(c.name, c.args)) omitted.add(c.id);
+    }
+  }
   const kept = messages
     .slice(start)
-    .map((m) => capMessage(m, o.maxResultChars ?? MAX_RESULT_CHARS, o.maxArgsChars ?? MAX_ARGS_CHARS, o.fence));
+    .map((m) => capMessage(m, o.maxResultChars ?? MAX_RESULT_CHARS, o.maxArgsChars ?? MAX_ARGS_CHARS, o.fence, omitted));
   const older = messages.slice(0, start);
   if (older.length > 0) {
     const text = summaryText(older, o.maxSummaryChars ?? MAX_SUMMARY_CHARS);

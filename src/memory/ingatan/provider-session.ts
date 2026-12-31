@@ -12,6 +12,7 @@ import type { CliRunner } from "./cli-runner";
 import { captureEpisode } from "./episode";
 import type { McpConnection, McpConnectOptions } from "./mcp";
 import {
+  argsText,
   buildGuidance,
   EPISODE_UNSUPPORTED_WARNING,
   extractDirective,
@@ -92,7 +93,11 @@ export async function startIngatanSession(
         name: `${TOOL_PREFIX}${t.name}`,
         description: t.description,
         parameters: t.inputSchema,
-        describe: (params) => ({ action: t.name, resource: "", summary: `${t.name} ${summarizeArgs(params)}` }),
+        describe(params) {
+          const summary = `${t.name} ${summarizeArgs(params)}`;
+          const full = `${t.name} ${argsText(params)}`;
+          return { action: t.name, resource: "", summary, ...(full !== summary ? { detail: full } : {}) };
+        },
         async execute(_id, params, signal): Promise<ToolResult> {
           const args = isRecord(params) ? params : {};
           try {

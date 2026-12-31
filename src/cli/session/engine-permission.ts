@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { estopPath } from "../../config";
 import type { AskPermission, GateDecision, PermissionRequest, Tool, ToolCallInfo } from "../../core";
-import { blockingFindings, clearsEstop, hardDeny, reachesEstopState } from "../../permissions";
+import { blockingFindings, bringsOutsideText, clearsEstop, hardDeny, reachesEstopState, type OutsideText } from "../../permissions";
 import { isRecord } from "../../shared/is-record";
 import { revealInvisible } from "../../shared/terminal-text";
 import { errorMessage } from "../deps";
@@ -63,6 +63,9 @@ export interface EnginePermissionInputs {
   karsaTools: ReadonlyMap<string, Tool>;
   /** Karsa's tools that need no question (memory tools that can be undone). */
   allowed: ReadonlySet<string>;
+  /** Those of `allowed` that save: they ask once text from the web or an MCP server is in the session. */
+  lasting: ReadonlySet<string>;
+  outsideText: OutsideText;
   redact(text: string): string;
   observer?: SessionOptions["gateObserver"];
   onWarning(message: string): void;
@@ -87,6 +90,11 @@ function detailOf(toolName: string, input: unknown): string {
     return `${path}\n--- replace ---\n${args.old_string}\n+++ with +++\n${args.new_string}`;
   }
   return JSON.stringify(input, null, 2) ?? "";
+}
+
+/** `bringsOutsideText` for a call of the engine's own tools, or of an MCP server's. */
+export function engineCallBringsOutsideText(toolName: string, args: unknown): boolean {
+  return bringsOutsideText(ALIASES[toolName] ?? toolName, bashCommand(toolName, args));
 }
 
 export function createEnginePermission(i: EnginePermissionInputs): EnginePermissionHandler {
@@ -156,12 +164,14 @@ export function createEnginePermission(i: EnginePermissionInputs): EnginePermiss
       if (readEstopState(i.home).all) i.agent()?.abort();
       return { decision: "deny", source: "rule", reason: stopped };
     }
-    if (i.allowed.has(call.toolName)) return { decision: "allow", source: "rule" };
+    const held = i.outsideText.seen && i.lasting.has(call.toolName);
+    if (i.allowed.has(call.toolName) && !held) return { decision: "allow", source: "rule" };
     if (call.toolName === "AskUserQuestion") {
       return { decision: "deny", source: "rule", reason: "Karsa cannot show this question; ask it in your reply instead" };
     }
     if (i.mode !== "interactive" || !i.ask) {
-      return { decision: "deny", source: "unattended", reason: "needs approval, and nobody is present to give it" };
+      const why = held ? ": it saves lasting memory, and text from the web or an MCP server is in this session" : "";
+      return { decision: "deny", source: "unattended", reason: `needs approval, and nobody is present to give it${why}` };
     }
     const asked = request(call);
     const outcome = await i.ask(asked, signal);

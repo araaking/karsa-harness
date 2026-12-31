@@ -15,7 +15,8 @@ import { claimEngineNotice } from "../store/engine-notice-store";
 import { estopReasonFor, readEstopState } from "../store/estop-store";
 import { makeMemoryProvider } from "./config-loader";
 import { describeClaudeTool } from "./engine-display";
-import { claudePermissionPrompt, createEnginePermission } from "./engine-permission";
+import { claudePermissionPrompt, createEnginePermission, engineCallBringsOutsideText } from "./engine-permission";
+import { isRecord } from "../../shared/is-record";
 import { assertSharedUseAllowed, ENGINE_NOTICE_VERSION, engineLabel, engineNotice, type ExternalEngineKind } from "./engine-select";
 import { createExternalDriver, engineSettings } from "./external-driver";
 import { imageByteLimitForConfig } from "./llm";
@@ -122,9 +123,15 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
     // Filled in once the server says which names its tools got.
     const karsaTools = new Map<string, Tool>();
     const allowed = new Set<string>();
+    const lasting = new Set<string>();
+    const memoryNames = new Set<string>();
+    const outsideText = { seen: false };
+    const noteCall = (name: string, args: unknown): void => {
+      if (!memoryNames.has(name) && engineCallBringsOutsideText(name, args)) outsideText.seen = true;
+    };
     const agentOf = () => agentRef.agent;
     const permission = createEnginePermission({
-      home, cwd, platform: deps.platform, mode: opts.mode, ask: opts.ask, agent: agentOf, karsaTools, allowed, redact,
+      home, cwd, platform: deps.platform, mode: opts.mode, ask: opts.ask, agent: agentOf, karsaTools, allowed, lasting, outsideText, redact,
       observer: opts.gateObserver, onWarning,
     });
     const serverTools = new Set(memory.tools.map((t) => t.name));
@@ -149,7 +156,14 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
     for (const [name, tool] of bridge.tools) {
       karsaTools.set(name, tool);
       // As in Karsa's own engine: a memory tool that can be undone needs no question.
-      if (memory.tools.includes(tool) && !tool.irreversible) allowed.add(name);
+      if (!memory.tools.includes(tool)) continue;
+      memoryNames.add(name);
+      if (tool.irreversible) continue;
+      allowed.add(name);
+      if (!tool.readOnly) lasting.add(name);
+    }
+    for (const e of resume?.entries ?? []) {
+      if (e.type === "tool/call" && isRecord(e.data)) noteCall(String(e.data.name), e.data.args);
     }
     const built = await createExternalDriver({ opts, config, kind, settings, cwd, dir, bridge, permission, redact });
     started.remove = built.remove;
@@ -198,6 +212,7 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
     agentRef.agent = agent;
     const capSpill = createSpillCap(config, outputsDir);
     agent.subscribe((event) => {
+      if (event.type === "tool_execution_start") noteCall(event.toolName, event.args);
       if (event.type === "tool_execution_end") capSpill();
       if (event.type === "agent_end") void checkpoints?.onTurnEnd();
     });

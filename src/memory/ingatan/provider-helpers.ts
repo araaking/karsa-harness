@@ -130,13 +130,17 @@ export function hasProperty(schema: Record<string, unknown>, name: string): bool
 }
 
 export function summarizeArgs(args: unknown): string {
-  let s: string;
-  try {
-    s = JSON.stringify(args) ?? "";
-  } catch {
-    s = String(args);
-  }
+  const s = argsText(args);
   return s.length > 200 ? `${s.slice(0, 200)}...` : s;
+}
+
+/** The arguments as JSON, uncut. */
+export function argsText(args: unknown): string {
+  try {
+    return JSON.stringify(args) ?? "";
+  } catch {
+    return String(args);
+  }
 }
 
 /** `[status] name: detail`; continuation lines of the detail are indented under it. */

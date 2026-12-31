@@ -6,6 +6,7 @@ import type { Config } from "../../config";
 import type { Agent, Hooks, Tool } from "../../core";
 import { createReviewer, type Reviewer } from "../../review";
 import { errorMessage } from "../deps";
+import { callBringsOutsideText } from "./outside-text";
 import { createReviewRun, formatReviewNotice, lastReviewIndex, saveLabel, type ReviewKit } from "./review";
 
 export interface CompactionFlushInputs {
@@ -32,6 +33,7 @@ export function createCompactionFlush(inputs: CompactionFlushInputs): Hooks["bef
         logReview: (data) => agent.logReview(data),
       },
       createRun: (request) => createReviewRun(kit, request, { autoAcceptSkills: config.autoAcceptSkills }),
+      omitResult: callBringsOutsideText,
       memoryPossible: true,
       memoryInterval: 1,
       skillPossible: false,

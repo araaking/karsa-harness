@@ -8,6 +8,7 @@ import type { LlmClient, Usage } from "../../llm";
 import { createGate, createMemoryRuleStore, type GateOptions } from "../../permissions";
 import { errorMessage } from "../../shared/errors";
 import { stagedSkillManage } from "../../skills";
+import { callBringsOutsideText } from "./outside-text";
 import { snapshotSkills } from "../store/skill-snapshots";
 import type { SpendMeter } from "../store/spend";
 import {
@@ -301,6 +302,7 @@ export async function startReviewer(opts: StartReviewerOptions): Promise<Reviewe
   const reviewer = createReviewer({
     source: agent,
     createRun: (request) => createReviewRun(kit, request, { autoAcceptSkills }),
+    omitResult: callBringsOutsideText,
     idleMs: reviewTiming.idleMs,
     memoryPossible: kit.memoryTools.length > 0,
     skillPossible: kit.skillTools.length > 0,
