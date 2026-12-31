@@ -1,7 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { runCli, VERSION } from "../../src/cli";
+import { CHAT_HELP } from "../../src/cli/frontends/chat/chat-help";
 import { makeHarness, makeSandbox, waitFor, writeTestConfig, type Sandbox } from "./helpers";
 import { fakeTty } from "./tty";
+
+/** A preload that makes loading the chat module fail. */
+const CHAT_TRAP = String.raw`Bun.plugin({
+  name: "chat-trap",
+  setup(build) {
+    build.onLoad({ filter: /[\\/]frontends[\\/]chat[\\/]chat\.ts$/ }, () => ({
+      contents: 'throw new Error("the chat was loaded");',
+      loader: "ts",
+    }));
+  },
+});
+`;
 
 let sb: Sandbox;
 beforeEach(async () => {
@@ -81,6 +96,32 @@ describe("runCli: version and help", () => {
     // None of that needed a config or created one.
     expect(await Bun.file(`${sb.home}/config.toml`).exists()).toBe(false);
   });
+
+  test("chat --help, chat -h and help chat show the help without loading the chat", async () => {
+    // A process of its own: this one loaded the chat long ago. There the chat module only throws.
+    const trap = join(sb.root, "trap.ts");
+    await writeFile(trap, CHAT_TRAP);
+    const main = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
+    const run = async (...args: string[]) => {
+      const proc = Bun.spawn([process.execPath, "--no-env-file", "--preload", trap, main, ...args], {
+        cwd: sb.cwd,
+        env: { ...process.env, HOME: sb.root, USERPROFILE: sb.root, KARSA_HOME: sb.home, INGATAN_HOME: join(sb.root, "ingatan") },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      return { code, stdout, stderr };
+    };
+    for (const args of [["chat", "--help"], ["chat", "-h"], ["help", "chat"]]) {
+      const got = await run(...args);
+      expect([got.code, got.stdout], got.stderr).toEqual([0, CHAT_HELP]);
+    }
+    // The trap works: with anything beside --help the command itself is loaded.
+    const loaded = await run("chat", "--help", "--list");
+    expect(loaded.code).toBe(1);
+    expect(loaded.stderr).toContain("the chat was loaded");
+  }, 20_000);
 
   test("an unknown command is a usage error", async () => {
     const h = makeHarness(sb);

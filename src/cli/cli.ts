@@ -120,14 +120,28 @@ const COMMANDS: Record<string, () => Promise<CommandEntry>> = {
   },
 };
 
+/** Help kept in a file of its own, so that asking for it does not load the command. */
+const LIGHT_HELP: Record<string, () => Promise<string>> = {
+  chat: async () => (await import("./frontends/chat/chat-help")).CHAT_HELP,
+};
+
+/** Stands in for the command on `--help`, where it would only print this. */
+const helpEntry = (help: string): CommandEntry => ({
+  help,
+  run: async (_args, deps) => {
+    deps.stdout.write(help);
+    return 0;
+  },
+});
+
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   // `karsa` alone on a terminal starts the chat; with either end piped it prints the help.
   const bare = argv.length === 0 && deps.stdin.isTTY === true && deps.stdout.isTTY === true;
   const [first, ...rest] = bare ? ["chat"] : argv;
   if (first === undefined || first === "--help" || first === "-h" || first === "help") {
     if (first === "help" && rest[0] !== undefined && Object.hasOwn(COMMANDS, rest[0])) {
-      const entry = await COMMANDS[rest[0]]!();
-      deps.stdout.write(entry.help);
+      const light = LIGHT_HELP[rest[0]];
+      deps.stdout.write(light ? await light() : (await COMMANDS[rest[0]]!()).help);
       return 0;
     }
     deps.stdout.write(MAIN_HELP);
@@ -143,7 +157,10 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   }
   try {
     const home = resolveHome(deps.env, deps.homedir ?? homedir());
-    const [env, entry] = await Promise.all([mergeHomeEnv(home, deps.env), COMMANDS[first]!()]);
+    // Only on its own: with anything beside it, the command's parser has the say.
+    const light = rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h") ? LIGHT_HELP[first] : undefined;
+    const load = light ? async () => helpEntry(await light()) : COMMANDS[first]!;
+    const [env, entry] = await Promise.all([mergeHomeEnv(home, deps.env), load()]);
     return await entry.run(rest, env === deps.env ? deps : { ...deps, env, shellEnv: deps.env });
   } catch (e) {
     if (e instanceof CliError) {

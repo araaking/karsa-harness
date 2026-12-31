@@ -44,9 +44,12 @@ export function createComposerRenderer(
   let cachedMetaLine: string | undefined;
   let cachedFooterRow = "";
   let footerDirty = true;
+  /** The rows on screen and the size they were drawn for; unset when the next draw must be a whole one. */
+  let onScreen: { lines: string[]; width: number; height: number | undefined } | undefined;
 
   // The cursor position saved at the top of the frame; redraws clear from there.
   const toFrameTop = () => (drawnFrame ? "\x1b8\r\x1b[J" : "\r\x1b[J");
+  const toRow = (row: number) => (row > 0 ? `\x1b8\x1b[${row}B` : "\x1b8");
 
   const computeChrome = (width: number): void => {
     if (width !== cachedWidth) {
@@ -100,6 +103,8 @@ export function createComposerRenderer(
         width === cachedWidth
       ) {
         stdout.write(`${syncStart}\r\x1b[K${input.rows[0]}${cursorMove}${syncEnd}`);
+        // Above the input are the rule and, when there is one, the meta bar.
+        if (onScreen) onScreen.lines[cachedMetaLine !== undefined ? 2 : 1] = input.rows[0]!;
         return;
       }
 
@@ -123,14 +128,32 @@ export function createComposerRenderer(
       const cursorRow = lines.length + input.cursorRow;
       lines.push(...input.rows, cachedRule, ...below);
 
-      // Scroll first, then save the top of the frame, so drawing it cannot move the saved position.
-      const room = lines.length - 1;
-      const anchor = `${room > 0 ? `${"\n".repeat(room)}\x1b[${room}A` : ""}\r\x1b7`;
-      const upFromBottom = lines.length - 1 - cursorRow;
-      const moveUp = upFromBottom > 0 ? `\x1b[${upFromBottom}A` : "";
+      // A row can be written on its own only when each line is one row and the whole frame is on screen.
+      const height = stdout.rows;
+      const addressable =
+        height !== undefined &&
+        lines.length <= height &&
+        (stdout.columns ?? width) >= width &&
+        !lines.some((line) => line.includes("\n"));
+      const old =
+        addressable && onScreen?.width === width && onScreen.height === height && onScreen.lines.length === lines.length
+          ? onScreen.lines
+          : undefined;
+      if (old) {
+        let changed = "";
+        for (const [i, line] of lines.entries()) if (line !== old[i]) changed += `${toRow(i)}\r\x1b[K${line}`;
+        stdout.write(`${syncStart}${changed}${toRow(cursorRow)}${cursorMove}${syncEnd}`);
+      } else {
+        // Scroll first, then save the top of the frame, so drawing it cannot move the saved position.
+        const room = lines.length - 1;
+        const anchor = `${room > 0 ? `${"\n".repeat(room)}\x1b[${room}A` : ""}\r\x1b7`;
+        const upFromBottom = lines.length - 1 - cursorRow;
+        const moveUp = upFromBottom > 0 ? `\x1b[${upFromBottom}A` : "";
 
-      stdout.write(`${syncStart}${toFrameTop()}${anchor}${lines.join("\n")}${moveUp}${cursorMove}${syncEnd}`);
-      drawnFrame = true;
+        stdout.write(`${syncStart}${toFrameTop()}${anchor}${lines.join("\n")}${moveUp}${cursorMove}${syncEnd}`);
+        drawnFrame = true;
+      }
+      onScreen = addressable ? { lines, width, height } : undefined;
       prevBelow = showMenu || state.statusNotice !== undefined;
       prevClipped = input.clipped;
       prevRowCount = input.rows.length;
@@ -146,10 +169,12 @@ export function createComposerRenderer(
       footerDirty = true;
       // The chrome changed: skip the input-line-only repaint.
       prevClipped = true;
+      onScreen = undefined;
     },
 
     resetFrame(): void {
       drawnFrame = false;
+      onScreen = undefined;
     },
   };
 }

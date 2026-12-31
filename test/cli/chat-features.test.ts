@@ -14,7 +14,7 @@ import { readSpend } from "../../src/cli/store/spend";
 import type { LlmRequest } from "../../src/llm/types";
 import { textReply, toolCallTurn, type Turn } from "../support/fake-llm";
 import { fakeMemory, makeHarness, makeSandbox, scriptedStdin, sessionFolder, waitFor, writeTestConfig, type FakeMemory, type HarnessOptions, type Sandbox } from "./helpers";
-import { fakeTty } from "./tty";
+import { fakeTty, virtualScreen } from "./tty";
 
 let sb: Sandbox;
 beforeEach(async () => {
@@ -106,10 +106,16 @@ describe("composer first", () => {
     await chat.seen("Ask anything");
     chat.type("keep me\r");
     await chat.seen("Waiting for the session");
-    chat.tty.clear();
+    // Unchanged rows are not written again, so look at what is on screen.
+    const onScreen = () => {
+      const screen = virtualScreen(chat.tty.stdout.columns, chat.tty.stdout.rows);
+      screen.write(chat.tty.text());
+      return screen.lines();
+    };
+    expect(onScreen().join("\n")).toContain("Waiting for the session");
     chat.type("\x03");
-    await chat.seen("keep me");
-    expect(chat.tty.text()).not.toContain("Waiting for the session");
+    await waitFor(() => !onScreen().join("\n").includes("Waiting for the session"), "the notice row to go");
+    expect(onScreen()).toContain("❯ keep me");
     chat.signal("SIGTERM");
     release();
     expect(await chat.done).toBe(143);

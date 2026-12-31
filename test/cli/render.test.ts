@@ -270,6 +270,182 @@ describe("formatDuration", () => {
   });
 });
 
+describe("frameMs: streamed text is written at most once per frame", () => {
+  /** A clock for `frameMs` that moves only when told to. */
+  function frames() {
+    let at = 0;
+    let due: { at: number; run: () => void } | undefined;
+    return {
+      clock: {
+        now: () => at,
+        after(ms: number, run: () => void) {
+          const mine = { at: at + ms, run };
+          due = mine;
+          return () => {
+            if (due === mine) due = undefined;
+          };
+        },
+      },
+      advance(ms: number) {
+        at += ms;
+        if (due === undefined || due.at > at) return;
+        const { run } = due;
+        due = undefined;
+        run();
+      },
+      armed: () => due !== undefined,
+    };
+  }
+  /** A stream that keeps each write apart. */
+  function writes() {
+    const list: string[] = [];
+    return { list, write: (chunk: string) => void list.push(chunk) };
+  }
+  type Stream = { write: (chunk: string) => unknown };
+  const create = (text: Stream, info: Stream, extra: Partial<Parameters<typeof createRenderer>[0]> = {}) =>
+    createRenderer({
+      text,
+      info,
+      color: true,
+      pretty: true,
+      describe: () => undefined,
+      costOf: () => 0,
+      maxTurns: 5,
+      now: () => 0,
+      showThinking: true,
+      ...extra,
+    });
+  function paced() {
+    const out = writes();
+    const f = frames();
+    return { out, f, r: create(out, out, { frameMs: 33, frameClock: f.clock }) };
+  }
+  type Renderer = ReturnType<typeof createRenderer>;
+  const delta = (r: Renderer, type: "text_delta" | "thinking_delta", text: string) =>
+    r.listener({ type: "message_update", message: { role: "assistant", content: [] }, delta: { type, text } });
+  const say = (r: Renderer, text: string) => delta(r, "text_delta", text);
+
+  test("the first piece goes out at once, later ones together when the frame ends", () => {
+    const { r, out, f } = paced();
+    say(r, "one ");
+    expect(out.list).toEqual(["one "]);
+    expect(f.armed()).toBe(false);
+    say(r, "two ");
+    say(r, "three ");
+    expect(out.list).toEqual(["one "]);
+    expect(f.armed()).toBe(true);
+    f.advance(33);
+    expect(out.list).toEqual(["one ", "two three "]);
+    expect(f.armed()).toBe(false);
+    // Quiet for a frame: the next piece is not held.
+    f.advance(33);
+    say(r, "four ");
+    expect(out.list).toEqual(["one ", "two three ", "four "]);
+    expect(f.armed()).toBe(false);
+  });
+
+  test("more than 16 KB held is written without waiting", () => {
+    const { r, out, f } = paced();
+    say(r, "a ");
+    say(r, "b".repeat(16 * 1024 + 1));
+    expect(out.list).toHaveLength(2);
+    expect(f.armed()).toBe(false);
+  });
+
+  const after: [string, (r: Renderer) => void][] = [
+    ["a tool row", (r) => r.listener({ type: "tool_execution_start", toolCallId: "c", toolName: "read", args: {} })],
+    ["a retry", (r) => r.listener({ type: "retry", attempt: 1, max: 3, delayMs: 1000 })],
+    ["the end of the turn", (r) => r.listener({ type: "agent_end", stopReason: "end_turn" })],
+    ["the end of the message", (r) => r.listener({ type: "message_end", message: { role: "assistant", content: [] } })],
+    ["breakLine", (r) => r.breakLine()],
+    ["flush", (r) => r.flush()],
+    ["dispose", (r) => r.dispose?.()],
+  ];
+  test.each(after)("held text goes out first, and no timer stays: %s", (_name, act) => {
+    const { r, out, f } = paced();
+    say(r, "first ");
+    say(r, "held");
+    act(r);
+    expect(out.list[1]).toStartWith("held");
+    expect(f.armed()).toBe(false);
+  });
+
+  /** Text, thinking, tools, a retry, a compaction and a failed end; a number is time passing. */
+  const script = (r: Renderer, pass: (ms: number) => void) => {
+    const think = (text: string) => delta(r, "thinking_delta", text);
+    const text = (...pieces: string[]) => pieces.forEach((p) => say(r, p));
+    r.listener({ type: "agent_start" });
+    r.listener({ type: "turn_start" });
+    think("plan ");
+    think("it\n");
+    pass(40);
+    think("more");
+    think(" thought");
+    text("Some **bo", "ld** and ", "`co", "de` text\n");
+    pass(10);
+    text("```js\n", "const a", " = 1;\n", "```\n", "- item ", "one\n", "| a | b");
+    pass(40);
+    r.listener({ type: "tool_execution_start", toolCallId: "c", toolName: "edit", args: {} });
+    r.listener(toolEnd({ toolName: "edit", durationMs: 3, result: { content: [], details: { diff: { oldText: "a", newText: "b" } } } }));
+    r.listener({ type: "turn_start" });
+    text("After ", "the ", "tool ");
+    r.listener({ type: "retry", attempt: 1, max: 3, delayMs: 2000, status: 529 });
+    text("again ", "and ");
+    think("hm ");
+    text("back ");
+    r.listener({ type: "compaction", droppedMessages: 3, summary: "s" });
+    text("last ", "*words");
+    r.listener(assistant(usage(10, 5)));
+    r.listener({ type: "agent_end", stopReason: "error", error: "HTTP 500" });
+    r.dispose?.();
+  };
+
+  test.each([
+    ["one stream for text and info, as in chat", true],
+    ["separate streams", false],
+  ])("the output is the same as without frameMs, in fewer writes: %s", (_name, shared) => {
+    const run = (frameMs: number | undefined) => {
+      const text = writes();
+      const info = shared ? text : writes();
+      const f = frames();
+      script(create(text, info, frameMs === undefined ? {} : { frameMs, frameClock: f.clock }), f.advance);
+      return { text: text.list, info: info.list };
+    };
+    const plain = run(undefined);
+    const merged = run(33);
+    expect(merged.text.join("")).toBe(plain.text.join(""));
+    expect(merged.info.join("")).toBe(plain.info.join(""));
+    expect(merged.text.length).toBeLessThan(plain.text.length);
+  });
+
+  test("without frameMs each piece is its own write", () => {
+    const out = writes();
+    const r = create(out, out);
+    say(r, "one ");
+    say(r, "two ");
+    expect(out.list).toEqual(["one ", "two "]);
+  });
+
+  test("a write that fails when the frame ends is thrown by the next event, not by the timer", () => {
+    let broken = false;
+    const out = {
+      write: () => {
+        if (broken) throw new Error("EPIPE");
+      },
+    };
+    const f = frames();
+    const r = create(out, out, { frameMs: 33, frameClock: f.clock });
+    say(r, "one ");
+    say(r, "two ");
+    broken = true;
+    expect(() => f.advance(33)).not.toThrow();
+    broken = false;
+    expect(() => r.listener({ type: "turn_start" })).toThrow("EPIPE");
+    expect(() => r.listener({ type: "turn_start" })).not.toThrow();
+    r.dispose?.();
+  });
+});
+
 describe("shortCwd (BUG-73)", () => {
   test("shortens only the home folder and what is inside it, not a sibling that starts like it", () => {
     const home = join(sep, "home", "a");

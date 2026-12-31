@@ -26,7 +26,8 @@ export interface SteerInput {
 export function createSteerInput(
   stdin: InStream,
   stdout: OutStream,
-  on: { line(text: string): void; interrupt(): void },
+  /** `before` is called ahead of what is written here, so that output held elsewhere goes first. */
+  on: { line(text: string): void; interrupt(): void; before?(): void },
 ): SteerInput {
   const rawIn = stdin as RawInStream;
   const out = stdout as TtyOutStream;
@@ -60,6 +61,7 @@ export function createSteerInput(
   };
 
   const apply = (key: Key): void => {
+    on.before?.();
     switch (key.type) {
       case "text":
         return edit(cursor, cursor, key.text);
@@ -109,6 +111,7 @@ export function createSteerInput(
       keys = createKeyReader((batch) => {
         for (const key of batch) if (keys) apply(key);
       });
+      on.before?.();
       enableMode(out, "bracketedPaste");
       nameReader(stdin, "steering");
       rawIn.on("data", onData);
@@ -126,9 +129,11 @@ export function createSteerInput(
         // Ignore already-closed stream teardown errors.
       }
       rawIn.pause?.();
+      on.before?.();
       out.write(disableMode(out, "bracketedPaste"));
     },
     print(line) {
+      on.before?.();
       out.write(`\r\x1b[K${line}\n`);
       if (buf !== "") redraw();
     },

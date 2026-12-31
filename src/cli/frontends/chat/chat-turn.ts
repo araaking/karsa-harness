@@ -43,6 +43,7 @@ export async function runTurnWithSteering(scope: ChatScope, start: () => Promise
     ? createSteerInput(deps.stdin, deps.stdout, {
         line: (typed) => submit(typed, (line) => raw!.print(line)),
         interrupt: () => ui.onInterrupt(),
+        before: () => ui.flushOutput(),
       })
     : undefined;
   // A terminal without raw mode (no `setRawMode`) is read line by line.

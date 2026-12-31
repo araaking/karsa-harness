@@ -22,6 +22,9 @@ export interface ChatUsage {
   costUsd: number | undefined;
 }
 
+/** About thirty writes a second while an answer streams: enough for the eye, fewer redraws and packets. */
+const FRAME_MS = 33;
+
 export function createChatRenderer(scope: ChatScope, showThinking: boolean, usage: ChatUsage) {
   const { ui, loaded } = scope;
   const { deps, color, pretty } = ui;
@@ -31,6 +34,7 @@ export function createChatRenderer(scope: ChatScope, showThinking: boolean, usag
     info: deps.stdout,
     color,
     pretty,
+    ...(pretty ? { frameMs: FRAME_MS } : {}),
     describe: session.describe,
     costOf: session.costOf,
     ...(session.contextWindow !== undefined ? { contextWindow: session.contextWindow } : {}),

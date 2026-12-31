@@ -3,10 +3,12 @@ import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { runCli } from "../../src/cli";
+import { createSteerInput } from "../../src/cli/frontends/chat/chat-steer";
+import { createChatUi } from "../../src/cli/frontends/chat/chat-ui";
 import { pickerClock } from "../../src/cli/ui/prompt-ui";
 import { textReply, toolCallTurn, waitUntilAborted } from "../support/fake-llm";
 import { fakeMemory, makeHarness, makeSandbox, scriptedStdin, waitFor, writeTestConfig, type Sandbox } from "./helpers";
-import { fakeTty } from "./tty";
+import { delivered, fakeTty } from "./tty";
 
 let sb: Sandbox;
 const realNow = pickerClock.now;
@@ -206,4 +208,62 @@ describe.skipIf(process.platform === "win32")("karsa chat: Ctrl+C during a slash
     chat.tty.stdin.write("/exit\r");
     expect(await chat.done).toBe(0);
   }, 20_000);
+});
+
+describe("karsa chat: held output (frameMs)", () => {
+  test("the exit hook that writes held text is gone when the chat ends", async () => {
+    const run = async (id: string) => {
+      const tty = fakeTty(100);
+      const h = makeHarness(sb, { turns: [], stdin: tty.stdin });
+      h.deps.stdout = tty.stdout;
+      h.deps.newSessionId = () => id;
+      const done = runCli(["chat"], h.deps);
+      await waitFor(() => tty.text().includes(id), "the open session");
+      tty.stdin.write("/exit\r");
+      expect(await done, h.err.text()).toBe(0);
+    };
+    // The first chat of a process installs hooks that stay (terminal modes).
+    await run("sessaaaa");
+    const before = process.listenerCount("exit");
+    await run("sessbbbb");
+    expect(process.listenerCount("exit")).toBe(before);
+  });
+
+  test("steering says so before every write it makes", async () => {
+    const tty = fakeTty();
+    const log: string[] = [];
+    const stdout = { isTTY: true, columns: 80, write: () => void log.push("write") };
+    const steer = createSteerInput(tty.stdin, stdout, {
+      before: () => void log.push("before"),
+      line: () => {},
+      interrupt: () => {},
+    });
+    const announced = () => {
+      expect(log[0]).toBe("before");
+      expect(log).toContain("write");
+      log.length = 0;
+    };
+    steer.start();
+    announced();
+    tty.stdin.write("a");
+    await delivered();
+    announced();
+    steer.print("a note");
+    announced();
+    steer.stop();
+    announced();
+  });
+
+  test("what the chat prints itself comes after held output", () => {
+    const h = makeHarness(sb);
+    const log: string[] = [];
+    h.deps.stdout = { write: (s) => void log.push(s) };
+    h.deps.stderr = { write: (s) => void log.push(s) };
+    const ui = createChatUi(h.deps, []);
+    ui.flushOutput = () => void log.push("held");
+    ui.out("a");
+    ui.warn("b");
+    ui.reader.print("c", h.deps.stdout);
+    expect(log).toEqual(["held", "a\n", "held", "warning: b\n", "held", "c\n"]);
+  });
 });

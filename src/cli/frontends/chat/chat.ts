@@ -235,6 +235,7 @@ async function runChatSession(
   const { agent } = host.session;
   notices = noticeQueue;
   ui.breakLine = () => screen.breakLine();
+  ui.flushOutput = screen.flush;
   ui.onInterrupt = (signal) => {
     const stopping = signal === "SIGTERM" || signal === "SIGHUP";
     const busy = agent.running || scope.command !== undefined;
@@ -247,6 +248,8 @@ async function runChatSession(
   };
   offDeps ??= deps.interrupts?.((sig) => ui.onInterrupt(sig));
 
+  // Text still held for its frame goes out even when the process is ended from outside.
+  process.on("exit", screen.flush);
   let failure: unknown;
   try {
     if (!ui.rawTty) printChatHeader(scope, resume, skippedTrustRoot);
@@ -255,6 +258,7 @@ async function runChatSession(
     failure = e;
   } finally {
     screen.dispose?.();
+    process.off("exit", screen.flush);
   }
 
   const switching = scope.switchTo !== undefined && failure === undefined && !ui.leaving;

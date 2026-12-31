@@ -30,6 +30,8 @@ export interface ChatUi {
   onInterrupt(signal?: NodeJS.Signals): void;
   /** Ends a streamed line before a question; set once a renderer exists. */
   breakLine(): void;
+  /** Writes what the renderer still holds; called before anything else is written to the terminal. */
+  flushOutput(): void;
   /** Stop and restart the steering input around a question; set while a turn runs. */
   steerPause?: (() => void) | undefined;
   steerResume?: (() => void) | undefined;
@@ -72,9 +74,14 @@ export function createChatUi(deps: CliDeps, commandNames: readonly string[]): Ch
     pretty: color,
     rawTty: isRawTty(deps.stdin, deps.stdout),
     s,
-    out: (line) => void deps.stdout.write(`${line}\n`),
+    out: (line) => {
+      ui.flushOutput();
+      deps.stdout.write(`${line}\n`);
+    },
     warn(m) {
       if (ui.suppressUntrustedWarning && m.includes("not trusted")) return;
+      // Also for stderr: it is the same terminal.
+      ui.flushOutput();
       // Warnings carry provider error text and file names.
       const text = stripTerminalControlsMultiline(m);
       const line = ui.pretty ? `${s.yellow("│")} ${s.dim(text)}` : `warning: ${text}`;
@@ -95,6 +102,7 @@ export function createChatUi(deps: CliDeps, commandNames: readonly string[]): Ch
       readLine: (prompt, signal) => ensureReader().readLine(prompt, signal),
       onInterrupt: (handler) => ensureReader().onInterrupt(handler),
       print: (line, fallback) => {
+        ui.flushOutput();
         if (active) active.print(line, fallback);
         else fallback.write(`${line}\n`);
       },
@@ -103,6 +111,7 @@ export function createChatUi(deps: CliDeps, commandNames: readonly string[]): Ch
     releaseReader,
     onInterrupt: () => {},
     breakLine: () => {},
+    flushOutput: () => {},
     commandNames,
   };
   return ui;

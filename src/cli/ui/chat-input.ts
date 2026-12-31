@@ -157,7 +157,10 @@ export function readChatLine(opts: ChatInputOptions): Promise<string | undefined
     rawIn.on("close", onEnd);
     signal?.addEventListener("abort", onEnd, { once: true });
     offResize = subscribeResize(stdout, () => {
-      if (!done) renderer.render(state);
+      if (done) return;
+      // The terminal may have moved what is on screen: draw it all again.
+      renderer.invalidateChrome();
+      renderer.render(state);
     });
     if (screen) {
       screen.print = (line) => {

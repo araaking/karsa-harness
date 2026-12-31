@@ -48,12 +48,24 @@ export interface RenderOptions {
   /** Called after each turn ends so the composer can display live context % / cost. */
   onUsageUpdate?: (snapshot: RenderUsageSnapshot) => void;
   now: () => number;
+  /** Writes pieces of the answer and of the thinking at most once per this many ms. Unset: one write each. */
+  frameMs?: number;
+  /** The clock of `frameMs`; not `now`, so that pacing never changes a duration shown. */
+  frameClock?: FrameClock;
+}
+
+export interface FrameClock {
+  now(): number;
+  /** Runs `fn` once after `ms`. Returns the cancel function. */
+  after(ms: number, fn: () => void): () => void;
 }
 
 export interface Renderer {
   listener: (event: AgentEvent) => void;
   /** Starts a new line if assistant text (or a spinner/tool row) is still open on the current one. */
   breakLine(): void;
+  /** Writes what `frameMs` still holds. Anything else that writes to the terminal calls it first. */
+  flush(): void;
   /** Stops any active spinner timer (safe to call multiple times). */
   dispose?(): void;
 }
@@ -61,6 +73,17 @@ export interface Renderer {
 const fmt = (n: number): string => n.toLocaleString("en-US");
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const MAX_DIFF_LINES = 18;
+/** Held text beyond this is written without waiting for the frame. */
+const MAX_HELD_CHARS = 16 * 1024;
+
+const realFrameClock: FrameClock = {
+  now: () => performance.now(),
+  after(ms, fn) {
+    const timer = setTimeout(fn, ms);
+    (timer as { unref?: () => void }).unref?.();
+    return () => clearTimeout(timer);
+  },
+};
 
 function fmtCompact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -168,8 +191,50 @@ export function createRenderer(opts: RenderOptions): Renderer {
   const yellow = (s: string) => paint("33", s);
   const cyan = (s: string) => paint("36", s);
 
+  const clock = opts.frameClock ?? realFrameClock;
+  let held = "";
+  let heldFor: OutStream | undefined;
+  let cancelFrame: (() => void) | undefined;
+  let wroteAt = Number.NEGATIVE_INFINITY;
+  /** A write that failed off the event path; the next event throws it, where a failed write is handled. */
+  let failed: { error: unknown } | undefined;
+
+  const writeHeld = (): void => {
+    cancelFrame?.();
+    cancelFrame = undefined;
+    if (held === "") return;
+    const chunk = held;
+    held = "";
+    wroteAt = clock.now();
+    heldFor!.write(chunk);
+  };
+  const flush = (): void => {
+    try {
+      writeHeld();
+    } catch (error) {
+      failed ??= { error };
+    }
+  };
+  /** Every write but a piece of streamed text: what is held goes out first. */
+  const emit = (to: OutStream, s: string): void => {
+    writeHeld();
+    to.write(s);
+  };
+  const emitDelta = (to: OutStream, s: string): void => {
+    if (opts.frameMs === undefined) return void to.write(s);
+    if (heldFor !== to) writeHeld();
+    heldFor = to;
+    held += s;
+    if (held.length > MAX_HELD_CHARS) return writeHeld();
+    if (cancelFrame) return;
+    // Only writes of streamed text count: the spinner clearing its row must not delay the first piece.
+    const wait = wroteAt + opts.frameMs - clock.now();
+    if (wait <= 0) writeHeld();
+    else cancelFrame = clock.after(wait, flush);
+  };
+
   const md: MarkdownStream | undefined =
-    pretty && opts.color && opts.text ? createMarkdownStream((s) => opts.text!.write(s)) : undefined;
+    pretty && opts.color && opts.text ? createMarkdownStream((s) => emitDelta(opts.text!, s)) : undefined;
 
   const textCleaner = createTerminalStreamCleaner();
   const thinkingCleaner = createTerminalStreamCleaner();
@@ -190,7 +255,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
   let lastContext: number | undefined;
   let engineStart = opts.engine?.totalCostUsd();
 
-  const line = (s: string) => void opts.info.write(`${s}\n`);
+  const line = (s: string) => emit(opts.info, `${s}\n`);
 
   /** This prompt's cost: the engine's estimate, or what Karsa's prices say. */
   function promptCost(): number | undefined {
@@ -205,7 +270,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
       spinnerTimer = undefined;
     }
     if (spinnerActive) {
-      opts.info.write("\r\x1b[K");
+      emit(opts.info, "\r\x1b[K");
       spinnerActive = false;
     }
   };
@@ -219,7 +284,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
       const elapsed = formatDuration(opts.now() - startedAt);
       const left = `${label} ${elapsed}`;
       const typed = opts.typing?.(columns() - left.length - 6) ?? "";
-      opts.info.write(`\r\x1b[K${cyan(frame)} ${dim(left)}${typed === "" ? "" : ` ${dim("›")} ${typed}`}`);
+      emit(opts.info, `\r\x1b[K${cyan(frame)} ${dim(left)}${typed === "" ? "" : ` ${dim("›")} ${typed}`}`);
     };
     draw();
     spinnerTimer = setInterval(draw, 100);
@@ -229,11 +294,11 @@ export function createRenderer(opts: RenderOptions): Renderer {
   const breakLine = () => {
     stopSpinner();
     if (toolLineOpen) {
-      opts.info.write("\n");
+      emit(opts.info, "\n");
       toolLineOpen = false;
     }
     if (thinkingOpen) {
-      opts.info.write("\n");
+      emit(opts.info, "\n");
       thinkingOpen = false;
     }
     if (md) {
@@ -241,9 +306,11 @@ export function createRenderer(opts: RenderOptions): Renderer {
       md.flush(true);
       textOpen = false;
     } else if (textOpen) {
-      (opts.text ?? opts.info).write("\n");
+      emit(opts.text ?? opts.info, "\n");
       textOpen = false;
     }
+    // Whoever asked for the line writes next.
+    writeHeld();
   };
 
   function contextBar(used: number, total: number): string {
@@ -323,7 +390,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
     if (hidden > 0) line(`  ${gutter} ${dim(`… ${hidden} more diff line${hidden === 1 ? "" : "s"}`)}`);
   }
 
-  const listener = (event: AgentEvent): void => {
+  const handle = (event: AgentEvent): void => {
     switch (event.type) {
       case "agent_start":
         stopSpinner();
@@ -350,19 +417,19 @@ export function createRenderer(opts: RenderOptions): Renderer {
           if (text === "") break;
           stopSpinner();
           if (md) md.write(text);
-          else opts.text.write(text);
+          else emitDelta(opts.text, text);
           textOpen = !text.endsWith("\n");
         } else if (event.delta.type === "thinking_delta" && opts.showThinking) {
           const text = thinkingCleaner.push(event.delta.text);
           if (text === "") break;
           stopSpinner();
-          opts.info.write(dim(text));
+          emitDelta(opts.info, dim(text));
           thinkingOpen = !text.endsWith("\n");
         }
         break;
       case "message_end": {
         if (thinkingOpen) {
-          opts.info.write("\n");
+          emit(opts.info, "\n");
           thinkingOpen = false;
         }
         const m = event.message;
@@ -413,7 +480,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
           // One row only, so that the finished row can be written over it.
           const label = truncateVisible(`  ${cyan("●")} ${bold(name)}${summary ? ` ${dim(summary)}` : ""}`, columns() - 1);
           if (opts.color && activeTools === 1) {
-            opts.info.write(label);
+            emit(opts.info, label);
             toolLineOpen = true;
           } else {
             line(label);
@@ -449,7 +516,7 @@ export function createRenderer(opts: RenderOptions): Renderer {
         if (!event.isError) {
           const room = columns() - 1 - visibleLength(`  ✓ ${name} ${duration}`);
           const tail = summary && room > 0 ? ` ${dim(truncateVisible(summary, room))}` : "";
-          opts.info.write(`${prefix}  ${green("✓")} ${bold(name)}${tail}${dim(duration)}\n`);
+          emit(opts.info, `${prefix}  ${green("✓")} ${bold(name)}${tail}${dim(duration)}\n`);
           // Any tool that says what it changed: Karsa's edit, or an external engine's own tools.
           renderDiffs(event.result.details);
         } else {
@@ -457,9 +524,9 @@ export function createRenderer(opts: RenderOptions): Renderer {
           const denied = /^Permission denied:\s*/.exec(text);
           if (denied) {
             const reason = text.slice(denied[0].length).split(/\.\s+Do not retry/)[0] ?? "";
-            opts.info.write(`${prefix}  ${yellow("✗")} ${bold(name)} ${yellow(`denied: ${reason.trim()}`)}\n`);
+            emit(opts.info, `${prefix}  ${yellow("✗")} ${bold(name)} ${yellow(`denied: ${reason.trim()}`)}\n`);
           } else {
-            opts.info.write(`${prefix}  ${red("✗")} ${bold(name)} ${red(text || "failed")}${dim(duration)}\n`);
+            emit(opts.info, `${prefix}  ${red("✗")} ${bold(name)} ${red(text || "failed")}${dim(duration)}\n`);
           }
         }
         break;
@@ -491,5 +558,18 @@ export function createRenderer(opts: RenderOptions): Renderer {
     }
   };
 
-  return { listener, breakLine, dispose: stopSpinner };
+  const listener = (event: AgentEvent): void => {
+    if (event.type !== "message_update") flush();
+    handle(event);
+    const failure = failed;
+    failed = undefined;
+    if (failure) throw failure.error;
+  };
+
+  const dispose = (): void => {
+    flush();
+    stopSpinner();
+  };
+
+  return { listener, breakLine, flush, dispose };
 }
