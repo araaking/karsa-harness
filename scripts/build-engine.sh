@@ -37,5 +37,7 @@ mkdir -p "$OUT_DIR"
 WORK=$(mktemp -d "$OUT_DIR/.build-engine.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
+# Smaller, but identifiers stay: the MCP SDK takes the names of its errors from its class names.
 bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+  --minify-whitespace --minify-syntax \
   "$REPO_ROOT/src/cli/main.ts" --outfile "$OUT"
