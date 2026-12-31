@@ -21,6 +21,9 @@ entries are keyed by commit until the first release.
   (`{"resumed":true}`), or that it has to read the history again. The engine keeps up to 1 MB of events per session, for
   30 s after the last such client left. A client that does not send `after` gets the stream as before.
 - The web page uses it: a short network loss no longer loses text, and a longer one is said.
+- Karsa Desktop uses it too: a turn stays open while its stream reconnects, and goes on without reading the history
+  again. When that takes more than a second the status line says "Sambungan ke mesin terputus. Menyambung lagi…".
+  `blood test` on Linux: 339 of 342 pass without the two window tests; the other three need `/bin/zsh`.
 
 ### Security — a web page cannot quietly write to memory (audit SEC-07)
 

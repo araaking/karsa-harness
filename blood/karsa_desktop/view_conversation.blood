@@ -116,6 +116,12 @@ pub struct ConvState {
     pub copied: Option<u64> = .None
     pub copied_until_ms: u64 = 0
     pub busy: std.Vec<ConvBusy> = []
+    /// The open session, while its lost stream is followed again (else ""), since when, and whether that
+    /// takes long enough to say so.
+    pub lost: str = ""
+    pub lost_ms: u64 = 0
+    pub lost_s: i64 = 0
+    pub lost_shown: bool = false
     pub box: BoxState = BoxState {}
     pub ask: AskState = AskState {}
 }
@@ -901,6 +907,30 @@ pub fn conv_busy_track(mut c: ConvState, chats: std.Vec<Chat>, now_s: i64) {
     }
 }
 
+/// Notes that the stream of the open session `id` is followed again ("" when it is not). True when the
+/// line that says so comes or goes: it does not for a blink.
+pub fn conv_lost_track(mut c: ConvState, id: str, now_ms: u64, now_s: i64) -> bool {
+    if c.lost != id {
+        c.lost = id.clone()
+        c.lost_ms = now_ms
+        c.lost_s = now_s
+    }
+    let shown = !id.is_empty() && now_ms >= c.lost_ms + 1000u64
+    let changed = shown != c.lost_shown
+    c.lost_shown = shown
+    changed
+}
+
+// Whether the status line of open chat `i` says that its stream is away.
+priv fn conv_lost_says(s: State, i: u64) -> bool {
+    s.conv.lost_shown && s.chats[i].asks.is_empty() && !s.chats[i].stopping
+}
+
+priv fn conv_line(s: State, i: u64, now_s: i64) -> Option<str> {
+    if conv_lost_says(s, i) { return .Some("Sambungan ke mesin terputus. Menyambung lagi…") }
+    conv_status(s.chats[i], now_s)
+}
+
 priv fn conv_since(c: ConvState, id: str) -> Option<i64> {
     for b in c.busy {
         if b.id == id { return .Some(b.since_s) }
@@ -1194,7 +1224,7 @@ priv fn conv_link_card(s: State, width: f32, mut v: ui.View<Msg>) {
 // Everything under the list, which takes its height from it.
 priv fn conv_bottom_h(s: State, i: u64) -> f32 {
     let h: f32 = 0.0
-    if conv_status(s.chats[i], s.now_s).is_some() { h += CONV_STATUS_H + CONV_STATUS_GAP }
+    if conv_line(s, i, s.now_s).is_some() { h += CONV_STATUS_H + CONV_STATUS_GAP }
     if !s.chats[i].error.is_empty() && !s.conv.error_lines.is_empty() {
         h += s.conv.error_lines.len().to_f32() * CONV_SMALL_H + 8.0
     }
@@ -1204,9 +1234,17 @@ priv fn conv_bottom_h(s: State, i: u64) -> f32 {
 }
 
 priv fn conv_status_row(s: State, env: ViewEnv, i: u64, width: f32, mut v: ui.View<Msg>) {
-    let .Some(said) = conv_status(s.chats[i], env.now_s) else { return }
+    let .Some(said) = conv_line(s, i, env.now_s) else { return }
     let p = tokens.palette()
-    let elapsed = if s.chats[i].retry.is_some() { "Esc untuk berhenti" } else if conv_since(s.conv, s.chats[i].id) is .Some(since) { conv_elapsed(env.now_s - since) } else { "" }
+    let elapsed = if conv_lost_says(s, i) {
+        conv_elapsed(env.now_s - s.conv.lost_s)
+    } else if s.chats[i].retry.is_some() {
+        "Esc untuk berhenti"
+    } else if conv_since(s.conv, s.chats[i].id) is .Some(since) {
+        conv_elapsed(env.now_s - since)
+    } else {
+        ""
+    }
     let font = tokens.font(tokens.TEXT_BODY, ui.FACE_REGULAR)
     let ink = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.text2)
     let quiet = conv_style(mut v, tokens.TEXT_SMALL, ui.FACE_REGULAR, p.text3)

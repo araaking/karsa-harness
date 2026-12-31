@@ -388,6 +388,8 @@ needs { ui.WindowHost, Composer, std.sys.Clock, std.sys.Process }
     let changed = box_read(mut r, mut s, now_ms)
     conv_requests(mut s)
     conv_busy_track(mut s.conv, s.chats, s.now_s)
+    let lost = if s.open_index() is .Some(i) && rejoining(s.chats[i]) { s.open.clone() } else { "" }
+    if conv_lost_track(mut s.conv, lost, now_ms, s.now_s) { changed = true }
     if ask_gate(mut s, now_ms) { changed = true }
     if ask_focus_due(mut s) {
         take(mut r, mut s, .Conv { act: .AskFocus })
@@ -431,9 +433,10 @@ needs { ui.WindowHost, Composer, std.sys.Clock, std.sys.Process }
 }
 
 /// The timers the conversation needs: short while something waits for time to pass, one a second
-/// while a session works, none otherwise.
+/// while a session works or its stream is away, none otherwise.
 fn conv_timers(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let waits = (s.conv.width > 0.0 && s.conv.want_w != s.conv.width) || ask_waits(s) || s.conv.copied.is_some()
+        || (!s.conv.lost.is_empty() && !s.conv.lost_shown)
     if waits { sh.every("conv", std.time.millis(100), .Wake) }
-    if composer_busy(s) { sh.every("busy", std.time.seconds(1), .Wake) }
+    if composer_busy(s) || s.conv.lost_shown { sh.every("busy", std.time.seconds(1), .Wake) }
 }

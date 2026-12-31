@@ -683,3 +683,41 @@ test "percakapan: while the provider is asked again, the line counts down and sa
     assert app.s.chats[0u64].stopping && w.a11y.speak(status).contains("Menghentikan")
     assert !w.a11y.speak(status.child("elapsed")).contains("Esc")
 }
+
+test "percakapan: a stream that stays away for a second is said, a blink is not" {
+    let app = CvApp { s: cv_state([Item { kind: .User, text: "tolong" }]), env: cv_env() }
+    let now_s = app.env.now_s
+    app.s.chats[0u64].feed = .On
+    assert !conv_lost_track(mut app.s.conv, "", 5000u64, now_s)
+    apply(mut app.s, .StreamEnded { session: "s1", status: 0u16, last: "e-1" })
+    assert rejoining(app.s.chats[0u64])
+    assert !conv_lost_track(mut app.s.conv, "s1", 6000u64, now_s)
+    assert !conv_lost_track(mut app.s.conv, "s1", 6999u64, now_s)
+    let sh = ui.FakeShell {}
+    let w = cv_open(mut app, mut sh)
+    let status = cv_conv().child("status")
+    assert w.rect_of(status) is .None
+    // It is said once, with the time it takes; the conversation makes room for it.
+    assert conv_lost_track(mut app.s.conv, "s1", 7000u64, now_s) && !conv_lost_track(mut app.s.conv, "s1", 7100u64, now_s)
+    let .Some(before) = w.rect_of(cv_row(app.s.conv.rows.len())) else { assert false; return }
+    app.env.now_s = now_s + 12
+    cv_again(mut w, mut app, mut sh)
+    assert w.a11y.speak(status).contains("Sambungan ke mesin terputus. Menyambung lagi")
+    assert w.a11y.speak(status.child("elapsed")).starts_with("12 detik")
+    let .Some(after) = w.rect_of(cv_row(app.s.conv.rows.len())) else { assert false; return }
+    assert before.y - after.y == CONV_STATUS_H + CONV_STATUS_GAP
+    // Also while a turn runs and waits for the provider: that is not known now.
+    app.s.chats[0u64].busy = true
+    app.s.chats[0u64].retry = .Some(Retry { attempt: 1u64, max: 4u64, until_s: now_s + 60, status: 429u64 })
+    cv_again(mut w, mut app, mut sh)
+    assert w.a11y.speak(status).contains("Menyambung lagi") && w.a11y.speak(status.child("elapsed")).starts_with("12 detik")
+    // It is back.
+    apply(mut app.s, .StreamOpened { session: "s1", resumed: true })
+    assert !rejoining(app.s.chats[0u64])
+    assert conv_lost_track(mut app.s.conv, "", 19000u64, now_s + 13)
+    cv_again(mut w, mut app, mut sh)
+    assert w.a11y.speak(status).contains("Penyedia sedang sibuk")
+    // Another session's loss is counted from its own start.
+    assert !conv_lost_track(mut app.s.conv, "s1", 20000u64, now_s) && !conv_lost_track(mut app.s.conv, "s2", 21500u64, now_s)
+    assert conv_lost_track(mut app.s.conv, "s2", 22500u64, now_s)
+}

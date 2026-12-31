@@ -245,7 +245,7 @@ pub struct Chat {
     pub tail: str = ""
     /// History just replaced the items: the next reply's event may be in them already.
     pub fresh_history: bool = false
-    /// The stream was lost: load the history again when it is back.
+    /// The stream was lost: when it is back without what was missed, load the history again.
     pub stale: bool = false
     /// `agent_start` was seen and no user message since.
     pub turn_started: bool = false

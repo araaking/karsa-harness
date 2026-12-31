@@ -80,11 +80,25 @@ needs { std.sys.Net }
         } else if line.starts_with("GET /api/sessions/s1 ") {
             nt_json(conn, "200 OK", r#"{"sessionId":"s1","cwd":"/w","model":"m","provider":"p","effort":"off","permissionMode":"ask","mode":"default","state":"idle","busy":false}"#)
         } else if line.starts_with("POST /api/sessions/s1/prompt ") {
-            let _ = prompted.try_send(1u64)
+            let _ = prompted.try_send(if request.contains("putus") { 2u64 } else { 1u64 })
             nt_json(conn, "202 Accepted", r#"{"mode":"started"}"#)
-        } else if line.starts_with("GET /api/sessions/s1/events ") {
+        } else if line.starts_with("GET /api/sessions/s1/events?after=ab-3 ") {
             nt_stream(conn)
-            if prompted.recv_timeout(10000000000u64) is .Ok(_) {
+            nt_chunk(conn, "id: ab-3\n\nevent: stream\ndata: {\"resumed\":true}\n\n")
+            nt_chunk(conn, "id: ab-4\nevent: agent\ndata: {\"type\":\"message_update\",\"delta\":{\"type\":\"text_delta\",\"text\":\"i.\"}}\n\nid: ab-5\nevent: turn_result\ndata: {\"stopReason\":\"end_turn\"}\n\n")
+            let more = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.recv(conn, mut more)
+        } else if line.starts_with("GET /api/sessions/s1/events?after= ") {
+            nt_stream(conn)
+            let sent = prompted.recv_timeout(10000000000u64)
+            if sent == .Ok(2u64) {
+                nt_chunk(conn, "id: ab-0\n\nid: ab-1\nevent: agent\ndata: {\"type\":\"agent_start\"}\n\nid: ab-2\nevent: agent\ndata: {\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"putus\"}]}}\n\n")
+                nt_chunk(conn, "id: ab-3\nevent: agent\ndata: {\"type\":\"message_update\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Ha\"}}\n\nid: ab-4\nevent: agent\ndata: {\"type\":\"mess")
+                // The connection breaks in the middle of an event.
+                std.sys.Net.close_quiet(move conn)
+                continue
+            }
+            if sent is .Ok(_) {
                 nt_chunk(conn, "event: agent\ndata: {\"type\":\"agent_start\"}\n\n: ping\n\n")
                 nt_chunk(conn, "event: agent\ndata: {\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"halo\"}]}}\n\n")
                 nt_chunk(conn, "event: agent\ndata: {\"type\":\"message_update\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Ha")
@@ -172,7 +186,7 @@ test "net: a prompt goes through, its answer streams back and leaving closes the
         for r in requests { assert std.text.ascii_lower_str(r).contains("x-karsa-token: tok\r\n") }
         assert all.contains("{\"text\":\"halo\",\"wait\":false}")
         // Followed before the prompt was posted.
-        let followed = try { all.find("GET /api/sessions/s1/events ")? } catch { std.NotFound { .. } => std.u64.MAX }
+        let followed = try { all.find("GET /api/sessions/s1/events?after= ")? } catch { std.NotFound { .. } => std.u64.MAX }
         let posted = try { all.find("POST /api/sessions/s1/prompt ")? } catch { std.NotFound { .. } => 0u64 }
         assert followed < posted
         std.sync.Channel.release(move seen)
@@ -219,8 +233,8 @@ test "net: dropping one stream leaves the others open and requests answered" {
                     up = false
                     // The fake session's stream sends its events once a prompt is here.
                     let _ = prompted.try_send(1u64)
-                    s.out.push(.Watch { session: "", delay_ms: 0u64 })
-                    s.out.push(.Watch { session: "s1", delay_ms: 0u64 })
+                    s.out.push(.Watch { session: "", delay_ms: 0u64, after: "" })
+                    s.out.push(.Watch { session: "s1", delay_ms: 0u64, after: "" })
                 } else if step == 0u64 && opened == 2u64 {
                     s.out.push(.Unwatch { session: "s1" })
                     step = 1u64
@@ -268,8 +282,8 @@ test "net: a request with no engine there answers with status 0, a refused strea
             let worker = fork { nt_serve(listener, seen, prompted, hung_up) }
             drive(.At { port, token: "tok" }, wake, bell, mut st) { mut s, move msgs =>
                 for msg in move msgs {
-                    if msg is .EngineUp { s.out.push(.Watch { session: "gone", delay_ms: 10u64 }) }
-                    if msg is .StreamEnded { session, status } { got.push("${session}:${status}") }
+                    if msg is .EngineUp { s.out.push(.Watch { session: "gone", delay_ms: 10u64, after: "" }) }
+                    if msg is .StreamEnded { session, status, .. } { got.push("${session}:${status}") }
                 }
                 turns += 1u64
                 let _ = try std.tasks.sleep(std.time.millis(5i64))
@@ -328,7 +342,7 @@ test "net: forty open streams leave room for a request" {
                 }
                 if up {
                     up = false
-                    for i in 0u64..40u64 { s.out.push(.Watch { session: "s${i}", delay_ms: 0u64 }) }
+                    for i in 0u64..40u64 { s.out.push(.Watch { session: "s${i}", delay_ms: 0u64, after: "" }) }
                 } else if opened == 40u64 && !asked {
                     s.out.push(.Call { call: .GetState })
                     asked = true
@@ -386,4 +400,57 @@ test "net: no phase of a request gives up before the request does" {
         assert t.idle_ms == t.total_ms
     }
     assert call_timeout(true).total_ms == 600000
+}
+
+test "net: a stream that breaks in the middle of an event goes on after the last whole one" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Disabled, http.TlsNone, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let seen = std.sync.Channel.unbounded<str>()
+        let prompted = std.sync.Channel.unbounded<u64>()
+        let hung_up = std.sync.Channel.unbounded<u64>()
+        let sent = false
+        let turns: u64 = 0u64
+        let st = State {}
+        scope {
+            let workers = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..6u64 {
+                workers.push_linear(fork { nt_serve(listener, seen, prompted, hung_up) })
+            }
+            drive(.At { port, token: "tok" }, wake, bell, mut st) { mut s, move msgs =>
+                for msg in move msgs { apply(mut s, move msg) }
+                if !sent && s.sessions.len() == 1u64 {
+                    apply(mut s, .OpenSession { id: "s1" })
+                    apply(mut s, .SetDraft { text: "putus" })
+                    apply(mut s, .Send)
+                    sent = true
+                }
+                turns += 1u64
+                let _ = try std.tasks.sleep(std.time.millis(5i64))
+                !nt_done(s) && turns < 2000u64
+            }
+            std.Vec.drain_with(move workers) { move task => std.tasks.Task.cancel(move task) }
+        }
+        assert nt_done(st)
+        assert st.chats[st.chat_index("s1") ?? 99u64].items.len() == 2u64
+        let reads = 0u64
+        let follows = std.Vec.new<str>()
+        while seen.try_recv() is .Ok(r) {
+            if r.starts_with("GET /api/sessions/s1/history ") { reads += 1u64 }
+            if r.starts_with("GET /api/sessions/s1/events") { follows.push(r.split(" ")[1u64].clone()) }
+        }
+        // The history was read when the session was opened, and not again.
+        assert reads == 1u64
+        assert follows == ["/api/sessions/s1/events?after=", "/api/sessions/s1/events?after=ab-3"]
+        std.sync.Channel.release(move seen)
+        std.sync.Channel.release(move prompted)
+        std.sync.Channel.release(move hung_up)
+    }
 }

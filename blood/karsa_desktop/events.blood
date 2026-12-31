@@ -13,6 +13,8 @@ pub struct Sse {
 }
 
 pub struct SseReader {
+    /// The `id` of the last event that came whole: a new connection can go on after it.
+    pub last: str = ""
     priv cap: u64
     priv line: std.bytes.Bytes
     priv name: str = ""
@@ -22,6 +24,10 @@ pub struct SseReader {
     priv skipping: bool = false
     /// The current event lost a line: do not report it.
     priv broken: bool = false
+    priv id: str = ""
+    // An `id` that came without an event, at the start. What follows it at once (the open questions) has
+    // none, so it counts only when something later shows that all of that is here.
+    priv start: str = ""
 }
 
 pub fn SseReader.new(cap: u64) -> SseReader {
@@ -36,6 +42,17 @@ priv fn SseReader.end_line(mut r: SseReader, mut out: std.Vec<Sse>) {
         if r.has_data && !r.broken {
             out.push(Sse { name: std.mem.take(mut r.name), data: std.mem.take(mut r.data) })
         }
+        if r.has_data || r.broken {
+            if !r.id.is_empty() {
+                r.last = std.mem.take(mut r.id)
+                r.start = ""
+            }
+        } else if !r.id.is_empty() {
+            r.start = std.mem.take(mut r.id)
+        } else if !r.start.is_empty() {
+            // A ping.
+            r.last = std.mem.take(mut r.start)
+        }
         r.name = ""
         r.data = ""
         r.has_data = false
@@ -49,6 +66,8 @@ priv fn SseReader.end_line(mut r: SseReader, mut out: std.Vec<Sse>) {
             let field = std.text.from_utf8_lossy(bytes[0u64..colon])
             if field == "event" {
                 r.name = std.text.from_utf8_lossy(bytes[from..n])
+            } else if field == "id" {
+                r.id = std.text.from_utf8_lossy(bytes[from..n])
             } else if field == "data" {
                 if r.has_data { r.data.push("\n") }
                 r.data.push(std.text.from_utf8_lossy(bytes[from..n]))
@@ -268,6 +287,12 @@ priv fn named_event(name: str, data: str) -> Option<Event> fails { std.json.Bad 
         })
         _ => .None
     }
+}
+
+/// Whether this first event of a stream that was asked to go on says that it does.
+pub fn stream_resumed(name: str, data: str) -> bool {
+    if name != "stream" { return false }
+    try { std.json.Cursor.new(data).bool_or("resumed", false)? } catch { std.json.Bad { .. } => false }
 }
 
 /// What the event means; `.None` for one the app has no use for or cannot read.

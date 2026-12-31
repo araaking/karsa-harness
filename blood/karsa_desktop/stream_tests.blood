@@ -1,0 +1,441 @@
+// A session's stream that breaks and goes on: the bytes of a scripted session through the real reader and
+// `apply`, against a stand-in for the engine's hub (src/cli/frontends/web/web-hub.ts). No network here.
+namespace karsa_desktop
+
+priv struct StFrame {
+    pub name: str
+    pub data: str
+}
+
+priv fn st_agent(data: str) -> StFrame { StFrame { name: "agent", data: data.clone() } }
+priv fn st_delta(text: str) -> StFrame {
+    st_agent("{\"type\":\"message_update\",\"delta\":{\"type\":\"text_delta\",\"text\":\"${text}\"}}")
+}
+priv fn st_said(role: str, text: str) -> StFrame {
+    st_agent("{\"type\":\"message_end\",\"message\":{\"role\":\"${role}\",\"content\":[{\"type\":\"text\",\"text\":\"${text}\"}]}}")
+}
+
+// Two turns with a bit of everything: the first fails, the second still runs and waits for an answer.
+priv fn st_script() -> std.Vec<StFrame> {
+    let edit = r#""toolCallId":"t2","toolName":"edit""#
+    [
+        st_agent(r#"{"type":"agent_start"}"#),
+        st_agent(r#"{"type":"message_start","message":{"role":"user","content":[]}}"#),
+        st_said("user", "perbaiki"),
+        st_agent(r#"{"type":"turn_start"}"#),
+        st_agent(r#"{"type":"retry","attempt":1,"max":4,"delayMs":480.25,"status":429}"#),
+        st_agent(r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#),
+        st_delta("Saya "), st_delta("baca é"), st_delta("漢 dulu."),
+        st_agent(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Saya baca é漢 dulu."},{"type":"tool_call","id":"t1","name":"read","args":{"path":"a.ts"}},{"type":"tool_call","id":"t2","name":"edit","args":{"path":"b.ts","oldText":"a","newText":"b\nc"}}]}}"#),
+        st_agent(r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"read","args":{"path":"a.ts"}}"#),
+        st_agent(r#"{"type":"tool_execution_update","toolCallId":"t1","toolName":"read","partialResult":"x"}"#),
+        st_agent(r#"{"type":"tool_execution_end","toolCallId":"t1","toolName":"read","result":{"content":[{"type":"text","text":"x\ny"}]},"isError":false}"#),
+        StFrame { name: "permission", data: r#"{"id":"p1","toolCallId":"t2","tool":"edit","summary":"b.ts","options":[]}"# },
+        StFrame { name: "resolved", data: r#"{"id":"p1"}"# },
+        st_agent("{\"type\":\"tool_execution_start\",${edit},\"args\":{\"path\":\"b.ts\",\"oldText\":\"a\",\"newText\":\"b\\nc\"}}"),
+        st_agent("{\"type\":\"tool_execution_end\",${edit},\"result\":{\"content\":[],\"details\":{\"startLine\":3}},\"isError\":false}"),
+        StFrame { name: "notice", data: r#""catatan""# },
+        st_agent(r#"{"type":"compaction","droppedMessages":3,"summary":"s"}"#),
+        st_delta("Sudah "), st_delta("beres."),
+        st_said("assistant", "Sudah beres."),
+        st_agent(r#"{"type":"agent_end","stopReason":"error"}"#),
+        StFrame { name: "turn_result", data: r#"{"stopReason":"error","explanation":"rusak"}"# },
+        st_agent(r#"{"type":"agent_start"}"#),
+        st_said("user", "lagi"),
+        st_delta("Mulai "), st_delta("lagi"),
+        StFrame { name: "ask_user", data: r#"{"id":"q2","question":"Yang mana?","options":[]}"# },
+    ]
+}
+
+priv fn st_wire(id: str, frame: StFrame) -> str { "${id}event: ${frame.name}\ndata: ${frame.data}\n\n" }
+
+priv fn st_text_of(frame: StFrame) -> Option<str> {
+    if parse_event(frame.name, frame.data) is .Some(.Delta { text }) { .Some(text.clone()) } else { .None }
+}
+
+// All that the hub sends to one that comes with `after`: a new one gets what comes from `from` on.
+priv fn st_hub(script: std.Vec<StFrame>, after: str, from: u64) -> str {
+    let n = if after.is_empty() { from } else { std.num.parse_u64(after[2u64..after.len()]) ?? 0u64 }
+    let out = ": connected\nid: e-${n}\n\n"
+    if !after.is_empty() { out.push("event: stream\ndata: {\"resumed\":true}\n\n") } else { out.push(": ping\n\n") }
+    let i = n
+    while i < script.len() {
+        // What was missed has its text in one piece.
+        if !after.is_empty() && st_text_of(script[i]) is .Some(text) {
+            let whole = text
+            while i + 1u64 < script.len() && st_text_of(script[i + 1u64]) is .Some(more) {
+                whole.push(more)
+                i += 1u64
+            }
+            out.push(st_wire("id: e-${i + 1u64}\n", st_delta(whole)))
+        } else {
+            out.push(st_wire("id: e-${i + 1u64}\n", script[i]))
+        }
+        i += 1u64
+    }
+    out
+}
+
+// Reads `bytes` as a connection that was opened with `after`; returns the last event that came whole.
+priv fn st_read(mut s: State, after: str, bytes: [u8]) -> str {
+    let msgs = std.Vec.new<Msg>()
+    let input = StreamIn.open("s1", after, mut msgs)
+    let at = 0u64
+    while at < bytes.len {
+        let to = std.num.min(at + 700u64, bytes.len)
+        input.feed(bytes[at..to], mut msgs)
+        at = to
+    }
+    for msg in move msgs { apply(mut s, move msg) }
+    input.last()
+}
+
+// Where the `Watch` for `s1` in what was asked goes on from; "none" without one. Empties the list.
+priv fn st_after(mut s: State) -> str {
+    let found = "none"
+    for cmd in s.out {
+        if cmd is .Watch { session, after, .. } && session == "s1" { found = after.clone() }
+    }
+    s.out.clear()
+    found
+}
+
+// All of the state that events change.
+priv fn st_state(s: State) -> str {
+    let c = s.chats[up_chat(s, "s1")]
+    let out = "busy ${c.busy} ending ${c.ending} stopping ${c.stopping} started ${c.turn_started} retry ${c.retry.is_some()} live ${c.live} answering ${c.answering} queued ${c.queued} posting ${c.posting} draft ${c.draft} tail ${c.tail} checking ${c.checking} stale ${c.stale} feed ${c.feed == .On} calls ${std.text.join(c.response, ",")} row ${row_state(s, "s1") == .Waiting} ${row_state(s, "s1") == .Idle}"
+    for ask in c.asks { out.push("\nask ${ask.id}") }
+    for item in c.items {
+        out.push("\n${item.text}|${item.streaming}|${item.sent == .Pending}|${item.stop}|${item.tool.id}|${item.tool.target}|${item.tool.result}|${item.tool.state == .Running}|${item.tool.diff.len()}")
+        for line in item.tool.diff { out.push(" ${line.number}") }
+    }
+    out
+}
+
+// `s1` live with an empty history and its prompt sent; with `away`, another session is on screen.
+priv fn st_start(away: bool) -> State {
+    let s = up_start()
+    apply(mut s, .OpenSession { id: "s1" })
+    up_history(mut s, "s1", [])
+    apply(mut s, .SetDraft { text: "perbaiki" })
+    apply(mut s, .Send)
+    up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
+    up_reply(mut s, .Prompt { id: "s1", text: "perbaiki" }, .Started { steer: false })
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    if away { apply(mut s, .OpenSession { id: "s2" }) }
+    s.out.clear()
+    s
+}
+
+test "stream: cut at any byte, once or again and again, it ends as if it had never been cut" {
+    let head = ": connected\nid: e-0\n\n: ping\n\n".len()
+    let r = std.rand.seeded(99u64)
+    for away in [false, true] {
+        let script = st_script()
+        // A session that is not on screen is let go when its turn ends.
+        while away && script[script.len() - 1u64].name != "turn_result" { script.truncate(script.len() - 1u64) }
+        let end = "e-${script.len()}"
+        let whole = st_hub(script, "", 0u64)
+        let bytes: [u8] = whole
+        let calm = st_start(away)
+        assert st_read(mut calm, "", bytes) == end
+        let want = st_state(calm)
+        assert want.contains("\nrusak|") && want.contains("\nask q2") != away && want.contains("\nMulai lagi|true") != away
+        for cut in head..bytes.len {
+            let s = st_start(away)
+            let last = st_read(mut s, "", bytes[0u64..cut])
+            let losses = 1u64
+            while true {
+                apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: last.clone() })
+                // The turn is not over, and it goes on after the last whole event.
+                assert st_after(mut s) == last && !last.is_empty()
+                let rest = st_hub(script, last, 0u64)
+                let more: [u8] = rest
+                // Cut again now and then, also before it said anything.
+                let to = if losses < 4u64 && r.below(2u64) == 0u64 { r.below(more.len) } else { more.len }
+                last = st_read(mut s, last, more[0u64..to])
+                if to == more.len { break }
+                losses += 1u64
+            }
+            assert last == end
+            // Nothing is read again.
+            assert up_log(mut s) == (if away { "unwatch s1" } else { "" })
+            if st_state(s) != want {
+                let _ = dbg("cut ${cut}: ${st_state(s)}\n\nwant ${want}")
+                assert false
+            }
+        }
+    }
+}
+
+test "stream: the number of an event counts once all of it is here, that of the start once more came" {
+    let half = ": connected\nid: e-4\n\nid: e-5\nevent: notice\ndata: \"a\"\n\nid: e-6\nevent: notice\ndata: \"b\"\n"
+    let bytes: [u8] = half
+    for step in [1u64, 7u64, 500u64] {
+        let r = SseReader.new(SSE_LINE_CAP)
+        r.last = "e-1"
+        let out = std.Vec.new<Sse>()
+        let at = 0u64
+        while at < bytes.len {
+            let to = std.num.min(at + step, bytes.len)
+            r.feed(bytes[at..to], mut out)
+            at = to
+        }
+        assert out.len() == 1u64 && r.last == "e-5"
+        r.feed(b"\n", mut out)
+        assert out.len() == 2u64 && r.last == "e-6"
+    }
+    // Open questions follow the start at once and have no number: only a ping or an event says they are here.
+    let r = SseReader.new(64u64)
+    let out = std.Vec.new<Sse>()
+    r.feed(b": connected\nid: e-4\n\nevent: ask_user\ndata: {}\n\n", mut out)
+    assert out.len() == 1u64 && r.last == ""
+    r.feed(b": ping\n\n", mut out)
+    assert out.len() == 1u64 && r.last == "e-4"
+    // One that is too long is dropped, not asked for again.
+    let long = "id: e-5\nevent: agent\ndata: ${"x".repeat(100u64)}\n\n"
+    r.feed(long, mut out)
+    assert out.len() == 1u64 && r.last == "e-5"
+    // An engine without numbers.
+    let old = SseReader.new(64u64)
+    old.feed(b": connected\n\nevent: notice\ndata: \"a\"\n\n: ping\n\n", mut out)
+    assert out.len() == 2u64 && old.last == ""
+}
+
+test "stream: what the engine says about going on comes first, and events of no use move the number too" {
+    let msgs = std.Vec.new<Msg>()
+    let input = StreamIn.open("s1", "e-1", mut msgs)
+    // Open, but it has not said whether it goes on.
+    input.feed(b": connected\nid: e-1\n\n", mut msgs)
+    assert msgs.is_empty()
+    input.feed(b"event: stream\ndata: {\"resumed\":true}\n\nid: e-7\nevent: agent\ndata: {\"type\":\"turn_start\"}\n\n", mut msgs)
+    assert msgs.len() == 1u64 && msgs[0u64] is .StreamOpened { resumed, .. } && resumed
+    assert input.last() == "e-7"
+    msgs.clear()
+    // It does not: what it said before stays the last until the open questions are all here.
+    let fresh = StreamIn.open("s1", "e-1", mut msgs)
+    fresh.feed(b": connected\nid: f-9\n\nevent: stream\ndata: {\"resumed\":false}\n\nevent: ask_user\ndata: {\"id\":\"q1\",\"question\":\"?\"}\n\n", mut msgs)
+    assert msgs.len() == 2u64 && msgs[0u64] is .StreamOpened { resumed, .. } && !resumed && msgs[1u64] is .Streamed { .. }
+    assert fresh.last() == "e-1"
+    msgs.clear()
+    // An engine that answers with something else does not go on.
+    let odd = StreamIn.open("s1", "e-1", mut msgs)
+    odd.feed(b"event: notice\ndata: \"a\"\n\n", mut msgs)
+    assert msgs.len() == 2u64 && msgs[0u64] is .StreamOpened { resumed, .. } && !resumed
+    msgs.clear()
+    // Nothing was asked, so nothing is waited for.
+    let _ = StreamIn.open("s1", "", mut msgs)
+    assert msgs.len() == 1u64 && msgs[0u64] is .StreamOpened { resumed, .. } && !resumed
+}
+
+priv fn st_lose(mut s: State, last: str) { apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: last.clone() }) }
+priv fn st_back(mut s: State, resumed: bool) { apply(mut s, .StreamOpened { session: "s1", resumed }) }
+
+test "stream: a stream that cannot go on ends the turn as far as it goes and reads the history again" {
+    let s = st_start(false)
+    up_event(mut s, "s1", .Delta { text: "Sedang" })
+    up_wire(mut s, "s1", "ask_user", r#"{"id":"q1","question":"A?"}"#)
+    up_wire(mut s, "s1", "ask_user", r#"{"id":"q2","question":"B?"}"#)
+    let i = up_chat(s, "s1")
+    st_lose(mut s, "e-9")
+    assert up_log(mut s) == "watch s1 later after e-9"
+    // Meanwhile nothing changes: the turn runs and its questions can be answered.
+    assert s.chats[i].busy && s.chats[i].asks.len() == 2u64
+    st_back(mut s, false)
+    assert up_log(mut s) == "history s1; session s1"
+    assert s.chats[i].asks.is_empty()
+    // The questions that are still open are said again.
+    up_wire(mut s, "s1", "ask_user", r#"{"id":"q2","question":"B?"}"#)
+    up_history(mut s, "s1", [up_user("perbaiki")])
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Waiting })
+    assert s.chats[i].busy && s.chats[i].asks.len() == 1u64 && s.chats[i].asks[0u64].id == "q2"
+    assert up_items(s) == "user:perbaiki / text:Sedang"
+    // This time the turn ended meanwhile: the engine says so.
+    st_lose(mut s, "f-2")
+    st_back(mut s, false)
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
+    assert !s.chats[i].busy && s.chats[i].asks.is_empty()
+}
+
+test "stream: what is done while it is away is kept, and goes out when it is back" {
+    // A question is answered.
+    let s = st_start(false)
+    let i = up_chat(s, "s1")
+    up_wire(mut s, "s1", "ask_user", r#"{"id":"q1","question":"A?"}"#)
+    st_lose(mut s, "e-9")
+    s.out.clear()
+    apply(mut s, .Answer { ask: "q1", option: "a", text: "", cancel: false })
+    assert up_log(mut s) == "answer s1 q1 a||false"
+    up_reply(mut s, .Answer { id: "s1", ask: "q1", option: "a", text: "", cancelled: false }, .Done)
+    st_back(mut s, true)
+    up_wire(mut s, "s1", "resolved", r#"{"id":"q1"}"#)
+    assert s.chats[i].asks.is_empty() && s.chats[i].answering == "" && s.chats[i].busy
+
+    // A text is sent: it waits for the stream, then joins the turn.
+    st_lose(mut s, "e-10")
+    s.out.clear()
+    apply(mut s, .SetDraft { text: "tambah" })
+    apply(mut s, .Send)
+    assert up_log(mut s) == "" && s.chats[i].queued == "tambah"
+    st_back(mut s, true)
+    assert up_log(mut s) == "prompt s1 tambah"
+    up_event(mut s, "s1", .UserMessage { text: "tambah" })
+    up_reply(mut s, .Prompt { id: "s1", text: "tambah" }, .Started { steer: true })
+    assert up_items(s) == "user:perbaiki / user:tambah" && s.chats[i].items[1u64].sent == .Confirmed && s.chats[i].busy
+
+    // Stop goes to the engine at once; how the turn ended was missed.
+    st_lose(mut s, "e-12")
+    s.out.clear()
+    apply(mut s, .Stop)
+    assert up_log(mut s) == "cancel s1" && s.chats[i].stopping
+    st_back(mut s, true)
+    assert s.chats[i].stopping
+    up_event(mut s, "s1", .TurnResult { stop: "cancelled", explanation: "Dibatalkan." })
+    assert !s.chats[i].busy && !s.chats[i].stopping && up_items(s).ends_with("failed:Dibatalkan.")
+}
+
+test "stream: a text sent while the turn's end was missed is posted once, after it" {
+    let s = st_start(false)
+    let i = up_chat(s, "s1")
+    up_event(mut s, "s1", .AgentStart)
+    up_event(mut s, "s1", .UserMessage { text: "perbaiki" })
+    up_event(mut s, "s1", .AgentEnd)
+    st_lose(mut s, "e-9")
+    s.out.clear()
+    apply(mut s, .SetDraft { text: "lagi" })
+    apply(mut s, .Send)
+    st_back(mut s, true)
+    // The turn is still ending.
+    assert up_log(mut s) == ""
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    assert up_log(mut s) == "prompt s1 lagi" && s.chats[i].busy
+    assert up_items(s) == "user:perbaiki / user:lagi"
+}
+
+test "stream: only the stream says how a turn goes while it comes back" {
+    let s = st_start(false)
+    let i = up_chat(s, "s1")
+    st_lose(mut s, "e-9")
+    // The server's own stream was not lost: the turn is over, how is still to come.
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Idle })
+    assert s.chats[i].busy
+    st_back(mut s, true)
+    up_event(mut s, "s1", .TurnResult { stop: "error", explanation: "rusak" })
+    assert !s.chats[i].busy && up_items(s).ends_with("failed:rusak")
+    // A state that was asked for before the turn ended does not start it again.
+    st_lose(mut s, "e-10")
+    up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Working })
+    assert !s.chats[i].busy
+    st_back(mut s, true)
+    assert !s.chats[i].busy
+
+    // Also of one that is not on screen: it is followed to its end, then let go.
+    let t = st_start(true)
+    let k = up_chat(t, "s1")
+    st_lose(mut t, "e-9")
+    up_event(mut t, "", .Session { id: "s1", cwd: "/w/toko", state: .Idle })
+    assert up_log(mut t) == "watch s1 later after e-9" && t.chats[k].busy
+    st_back(mut t, true)
+    up_event(mut t, "s1", .TurnResult { stop: "error", explanation: "rusak" })
+    assert up_log(mut t) == "unwatch s1" && t.chats[k].items[t.chats[k].items.len() - 1u64].text == "rusak"
+}
+
+test "stream: a history that may have what was missed is never followed by it" {
+    // One is being read when the stream breaks.
+    let s = st_start(false)
+    apply(mut s, .OpenSession { id: "s1" })
+    st_lose(mut s, "e-9")
+    assert st_after(mut s) == ""
+    // The session is left and opened again while the stream is away.
+    let t = st_start(false)
+    up_event(mut t, "s1", .Delta { text: "Hal" })
+    st_lose(mut t, "e-9")
+    t.out.clear()
+    apply(mut t, .OpenSession { id: "s2" })
+    // It works, so it is still wanted.
+    assert up_log(mut t) == "history s2"
+    apply(mut t, .OpenSession { id: "s1" })
+    assert up_log(mut t) == "unwatch s1; watch s1; history s1"
+    st_back(mut t, false)
+    assert up_log(mut t) == "history s1; session s1"
+    up_history(mut t, "s1", [up_user("perbaiki"), up_text("Halo.")])
+    assert up_items(t) == "user:perbaiki / text:Halo."
+}
+
+test "stream: an idle session that is left while its stream is away is let go, and starts anew" {
+    let s = st_start(false)
+    let i = up_chat(s, "s1")
+    up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
+    st_lose(mut s, "e-9")
+    s.out.clear()
+    apply(mut s, .OpenSession { id: "s2" })
+    assert up_log(mut s) == "unwatch s1; history s2" && s.chats[i].feed == .Off
+    up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
+    assert st_after(mut s) == ""
+}
+
+test "stream: a turn ends with a session that is gone, or an engine that is" {
+    let gone = st_start(false)
+    st_lose(mut gone, "e-9")
+    gone.out.clear()
+    // Between two losses the wait grows, and what to go on after stays.
+    st_lose(mut gone, "e-9")
+    assert gone.out[0u64] is .Watch { delay_ms, after, .. } && delay_ms == 1000u64 && after == "e-9"
+    apply(mut gone, .StreamEnded { session: "s1", status: 404u16, last: "e-9" })
+    let i = up_chat(gone, "s1")
+    assert !gone.chats[i].busy && !gone.chats[i].live && gone.chats[i].feed == .Off
+    // Started again, it has other numbers.
+    gone.out.clear()
+    apply(mut gone, .SetDraft { text: "lagi" })
+    apply(mut gone, .Send)
+    assert up_log(mut gone) == "resume s1"
+    up_reply(mut gone, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
+    assert st_after(mut gone) == ""
+
+    let dead = st_start(false)
+    up_event(mut dead, "s1", .Delta { text: "Sete" })
+    st_lose(mut dead, "e-9")
+    apply(mut dead, .EngineDown { why: "mati" })
+    let k = up_chat(dead, "s1")
+    assert !dead.chats[k].busy && !dead.chats[k].stale && dead.chats[k].feed == .Off
+}
+
+test "stream: a call whose start was missed ends while the history is read: one line, with its target and its answer" {
+    let calls = "user:perbaiki / tool:Baca a.ts 2 baris"
+    for logged in ["", "x\ny"] {
+        let s = st_start(false)
+        up_event(mut s, "s1", .UserMessage { text: "perbaiki" })
+        st_lose(mut s, "e-9")
+        st_back(mut s, false)
+        up_tool_end(mut s, "s1", "t1", r"x\ny")
+        // The history was read before the answer was logged, or after it.
+        up_history(mut s, "s1", [up_user("perbaiki"), up_read("t1", "a.ts", logged)])
+        assert up_items(s) == calls
+    }
+    // The same id in an earlier reply is another call, with an answer of its own.
+    let s = st_start(false)
+    up_event(mut s, "s1", .UserMessage { text: "perbaiki" })
+    st_lose(mut s, "e-9")
+    st_back(mut s, false)
+    up_tool_end(mut s, "s1", "call_0", r"x\ny")
+    up_history(mut s, "s1", [up_user("perbaiki"), up_read("call_0", "a.ts", "x"), up_read("call_0", "b.ts", "")])
+    assert up_items(s) == "user:perbaiki / tool:Baca a.ts 1 baris / tool:Baca b.ts 2 baris"
+}
+
+test "stream: the reply after the one that was cut comes after it, also before the history is read" {
+    let s = st_start(false)
+    up_event(mut s, "s1", .UserMessage { text: "perbaiki" })
+    up_event(mut s, "s1", .Delta { text: "Saya ba" })
+    st_lose(mut s, "e-9")
+    st_back(mut s, false)
+    // The first reply ended while the stream was away, and its call ends now.
+    up_tool_end(mut s, "s1", "t1", r"x\ny")
+    up_wire(mut s, "s1", "agent", r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#)
+    up_event(mut s, "s1", .Delta { text: "Sudah" })
+    assert up_items(s) == "user:perbaiki / text:Saya ba / tool:Baca  2 baris / text:Sudah"
+    up_said(mut s, "s1", "Sudah beres.")
+    up_history(mut s, "s1", [up_user("perbaiki"), up_text("Saya baca."), up_read("t1", "a.ts", "")])
+    assert up_items(s) == "user:perbaiki / text:Saya baca. / tool:Baca a.ts 2 baris / text:Sudah beres."
+}

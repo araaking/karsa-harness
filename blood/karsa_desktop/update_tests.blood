@@ -29,7 +29,7 @@ priv fn up_log(mut s: State) -> str {
     for cmd in s.out {
         parts.push(match cmd {
             .Call { call } => up_call(call)
-            .Watch { session, delay_ms } => if delay_ms == 0u64 { "watch ${session}" } else { "watch ${session} later" }
+            .Watch { session, delay_ms, after } => "watch ${session}${if delay_ms == 0u64 { "" } else { " later" }}${if after.is_empty() { "" } else { " after ${after}" }}"
             .Unwatch { session } => "unwatch ${session}"
             .Restart => "restart"
         })
@@ -76,7 +76,7 @@ priv fn up_start() -> State {
     rows.push(up_row("s1"))
     rows.push(up_row("s2"))
     up_reply(mut s, .GetSessions { offset: 0u64 }, .Sessions { rows, more: false })
-    apply(mut s, .StreamOpened { session: "" })
+    apply(mut s, .StreamOpened { session: "", resumed: false })
     s.out.clear()
     s
 }
@@ -90,7 +90,7 @@ priv fn up_live() -> State {
     apply(mut s, .Send)
     up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
     up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_reply(mut s, .Prompt { id: "s1", text: "halo" }, .Started { steer: false })
     up_event(mut s, "s1", .UserMessage { text: "halo" })
     s.out.clear()
@@ -169,7 +169,7 @@ test "update: another session's events only change its line in the sidebar" {
     let before = up_items(s)
     up_event(mut s, "", .Session { id: "s2", cwd: "/w/toko", state: .Working })
     assert up_log(mut s) == "watch s2"
-    apply(mut s, .StreamOpened { session: "s2" })
+    apply(mut s, .StreamOpened { session: "s2", resumed: false })
     up_event(mut s, "s2", .AgentStart)
     up_event(mut s, "s2", .Delta { text: "milik s2" })
     up_wire(mut s, "s2", "agent", UP_EDIT_START)
@@ -199,7 +199,7 @@ test "update: history followed by the live stream does not double items" {
     let s = up_start()
     up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
     apply(mut s, .OpenSession { id: "s1" })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_history(mut s, "s1", up_stored())
     let want = "user:halo / tool:Baca a.ts 2 baris / text:Sudah."
     assert up_items(s) == want
@@ -234,12 +234,12 @@ test "update: a lost stream is followed again, history is reloaded and what show
     up_event(mut s, "s1", .Delta { text: "Sedang meng" })
     let shown = "user:halo / notice:catatan mesin / text:Sedang meng"
     assert up_items(s) == shown
-    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: "" })
     assert up_log(mut s) == "watch s1 later"
     assert up_items(s) == shown
-    // `turn_result` is not replayed, so nothing may wait for it.
-    assert !s.chats[up_chat(s, "s1")].busy
-    apply(mut s, .StreamOpened { session: "s1" })
+    // What was missed may still come, how the turn ended too.
+    assert s.chats[up_chat(s, "s1")].busy
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     assert up_log(mut s) == "history s1; session s1"
     assert up_items(s) == shown
     let stored = std.Vec.new<Item>()
@@ -275,8 +275,8 @@ test "update: a prompt the reloaded history already has is not shown twice" {
     apply(mut s, .Send)
     up_reply(mut s, .Prompt { id: "s1", text: "lagi" }, .Started { steer: false })
     // The stream drops before the engine says it has the message.
-    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: "" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     let stored = std.Vec.new<Item>()
     stored.push(Item { kind: .User, text: "halo" })
     stored.push(Item { kind: .User, text: "lagi" })
@@ -288,8 +288,8 @@ test "update: a reply that still streams stays after a reloaded history that lac
     let s = up_live()
     up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
     up_event(mut s, "s1", .Delta { text: "Sedang meng" })
-    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: "" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     let stored = std.Vec.new<Item>()
     stored.push(Item { kind: .User, text: "halo" })
     up_history(mut s, "s1", move stored)
@@ -310,7 +310,7 @@ test "update: a stored session is started again and followed before the prompt i
     assert s.chats[i].draft == ""
     up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
     assert up_log(mut s) == "session s1; watch s1"
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     assert up_log(mut s) == "prompt s1 halo"
     assert s.chats[i].busy
     // History read while the prompt was on its way does not lose it.
@@ -338,7 +338,7 @@ test "update: a new session is made only when the first message is sent" {
     assert s.sessions[0u64].id == "n1"
     assert s.sessions[0u64].title == "buat laporan"
     assert up_log(mut s) == "session n1; watch n1"
-    apply(mut s, .StreamOpened { session: "n1" })
+    apply(mut s, .StreamOpened { session: "n1", resumed: false })
     assert up_log(mut s) == "prompt n1 buat laporan\nrapi"
     assert up_items(s) == "user:buat laporan\nrapi"
 }
@@ -376,7 +376,7 @@ test "update: what was chosen is applied again after a resume, before the prompt
     assert up_log(mut s) == "resume s1"
     up_reply(mut s, .OpenSession { cwd: "", resume: "s1" }, .Opened { id: "s1", model: "m1" })
     assert up_log(mut s) == "patch s1 |||strict; watch s1"
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     assert up_log(mut s) == ""
     up_reply(mut s, .Patch { id: "s1", model: "", provider: "", effort: "", mode: "strict" }, .Session { view: up_view("strict"), cwd: "/w/toko", state: .Idle })
     assert up_log(mut s) == "prompt s1 lagi"
@@ -521,9 +521,9 @@ test "update: each /api/events connection resets the states, then the snapshot f
     up_event(mut s, "", .Session { id: "s9", cwd: "/w/lain", state: .Idle })
     assert s.sessions[0u64].id == "s9"
     assert s.running() == 1u64
-    apply(mut s, .StreamEnded { session: "", status: 0u16 })
+    apply(mut s, .StreamEnded { session: "", status: 0u16, last: "" })
     assert up_log(mut s) == "watch s2; watch  later"
-    apply(mut s, .StreamOpened { session: "" })
+    apply(mut s, .StreamOpened { session: "", resumed: false })
     assert s.running() == 0u64
 }
 
@@ -712,7 +712,7 @@ priv fn up_reading() -> State {
     let s = up_start()
     up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
     apply(mut s, .OpenSession { id: "s1" })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_said(mut s, "s1", "Baik.")
     up_calls(mut s, "s1", "t1", "a.ts")
     up_tool_start(mut s, "s1", "t1", "a.ts")
@@ -748,7 +748,7 @@ test "update: a prompt reported while the history is read stays where it was sai
     apply(mut s, .OpenSession { id: "s1" })
     apply(mut s, .SetDraft { text: "lagi" })
     apply(mut s, .Send)
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_event(mut s, "s1", .AgentStart)
     up_event(mut s, "s1", .UserMessage { text: "lagi" })
     up_said(mut s, "s1", "Siap.")
@@ -780,7 +780,7 @@ test "update: the first reply after a reload may use an id the history has" {
     let s = up_start()
     up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
     apply(mut s, .OpenSession { id: "s1" })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_history(mut s, "s1", [up_user("halo"), up_read("call_0", "a.ts", "x")])
     up_calls(mut s, "s1", "call_0", "b.ts")
     up_tool_start(mut s, "s1", "call_0", "b.ts")
@@ -802,13 +802,13 @@ test "update: an answer for a chat that is away changes no earlier call with its
 
 test "update: a lost stream asks whether a turn still runs, and believes the answer" {
     let s = up_working()
-    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
-    apply(mut s, .StreamEnded { session: "", status: 0u16 })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: "" })
+    apply(mut s, .StreamEnded { session: "", status: 0u16, last: "" })
     s.out.clear()
     // The session's stream is back first: the server's line is still the old one.
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     assert up_log(mut s).contains("session s1")
-    apply(mut s, .StreamOpened { session: "" })
+    apply(mut s, .StreamOpened { session: "", resumed: false })
     up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Idle })
     apply(mut s, .Stop)
     up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
@@ -817,16 +817,16 @@ test "update: a lost stream asks whether a turn still runs, and believes the ans
     assert !s.chats[i].stopping
     // The other way: the line says idle, the session works.
     up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Idle })
-    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: "" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Working })
     assert s.chats[i].busy
 }
 
 test "update: a state read before the turn ended does not make it run again" {
     let s = up_working()
-    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: "" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_event(mut s, "s1", .TurnResult { stop: "end_turn", explanation: "" })
     up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Working })
     assert !s.chats[up_chat(s, "s1")].busy
@@ -896,7 +896,7 @@ test "update: effort and permission mode chosen on the new screen go with the fi
     up_reply(mut s, .OpenSession { cwd: "/w/toko", resume: "" }, .Opened { id: "n1", model: "m1" })
     assert up_log(mut s) == "patch n1 ||high|strict; watch n1"
     assert s.open == "n1"
-    apply(mut s, .StreamOpened { session: "n1" })
+    apply(mut s, .StreamOpened { session: "n1", resumed: false })
     assert up_log(mut s) == ""
     up_reply(mut s, .Patch { id: "n1", model: "", provider: "", effort: "high", mode: "strict" }, .Session { view: up_view("strict"), cwd: "/w/toko", state: .Idle })
     assert up_log(mut s) == "prompt n1 tulis"
@@ -934,7 +934,7 @@ test "update: a command confirmed while the history is read is not taken for an 
     apply(mut s, .OpenSession { id: "s1" })
     apply(mut s, .SetDraft { text: "/tinjau" })
     apply(mut s, .Send)
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_event(mut s, "s1", .AgentStart)
     up_event(mut s, "s1", .UserMessage { text: "Tinjau perubahan terakhir." })
     // Read before the command was logged; the last prompt there never got an answer.
@@ -954,7 +954,7 @@ test "update: a command confirmed while the history is read is not doubled by it
     apply(mut s, .OpenSession { id: "s1" })
     apply(mut s, .SetDraft { text: "/tinjau" })
     apply(mut s, .Send)
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_event(mut s, "s1", .AgentStart)
     up_event(mut s, "s1", .UserMessage { text: "Tinjau perubahan terakhir." })
     up_history(mut s, "s1", [up_user("halo"), up_user("Tinjau perubahan terakhir.")])
@@ -982,8 +982,8 @@ test "update: a state asked while a prompt is on its way is asked again after it
     apply(mut s, .SetDraft { text: "lagi" })
     apply(mut s, .Send)
     up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Working })
-    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: "" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     // It may have been read before the turn began: nothing is decided on it.
     up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Idle })
     let i = up_chat(s, "s1")
@@ -999,9 +999,9 @@ test "update: a call a reload took as stopped still gets its answer" {
     let s = up_working()
     up_calls(mut s, "s1", "t1", "a.ts")
     up_tool_start(mut s, "s1", "t1", "a.ts")
-    apply(mut s, .StreamEnded { session: "s1", status: 0u16 })
+    apply(mut s, .StreamEnded { session: "s1", status: 0u16, last: "" })
     up_event(mut s, "", .Session { id: "s1", cwd: "/w/toko", state: .Idle })
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     up_history(mut s, "s1", [up_user("halo"), up_read("t1", "a.ts", "")])
     assert up_items(s) == "user:halo / tool:Baca a.ts dihentikan"
     up_reply(mut s, .GetSession { id: "s1" }, .Session { view: up_view("ask"), cwd: "/w/toko", state: .Working })
@@ -1022,7 +1022,7 @@ test "update: a message to an older session moves its line to the top, with the 
     apply(mut s, .SetDraft { text: "halo" })
     apply(mut s, .Send)
     up_reply(mut s, .OpenSession { cwd: "", resume: "s2" }, .Opened { id: "s2", model: "m1" })
-    apply(mut s, .StreamOpened { session: "s2" })
+    apply(mut s, .StreamOpened { session: "s2", resumed: false })
     // Not before the engine has the message.
     assert s.sessions[0u64].id == "s1"
     up_reply(mut s, .Prompt { id: "s2", text: "halo" }, .Started { steer: false })
@@ -1124,7 +1124,7 @@ test "update: a session made anew for a prompt is followed again and its history
     assert up_log(mut s) == "watch s1"
     let i = up_chat(s, "s1")
     assert s.chats[i].live && s.chats[i].busy
-    apply(mut s, .StreamOpened { session: "s1" })
+    apply(mut s, .StreamOpened { session: "s1", resumed: false })
     assert up_log(mut s).contains("history s1")
 }
 
@@ -1336,12 +1336,13 @@ test "update: a wait for the provider shows until the turn goes on or ends" {
     up_event(mut t, "s1", wait.clone())
     assert conv_status(t.chats[k], 1000) == .Some("Menghentikan…") && t.chats[k].retry.is_none()
 
-    for lost in [Msg.EngineDown { why: "mati" }, Msg.StreamEnded { session: "s1", status: 0u16 }] {
+    for lost in [Msg.EngineDown { why: "mati" }, Msg.StreamEnded { session: "s1", status: 0u16, last: "" }] {
         let u = up_live()
         let n = up_chat(u, "s1")
         u.chats[n].busy = true
         up_event(mut u, "s1", wait.clone())
         apply(mut u, lost.clone())
+        apply(mut u, .StreamOpened { session: "s1", resumed: false })
         assert u.chats[n].retry.is_none()
     }
 }

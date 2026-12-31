@@ -46,7 +46,7 @@ priv enum EngineOrder { Restart, Quit }
 /// What the dispatcher is told.
 priv enum Order {
     Request { to: Endpoint, call: Call },
-    Stream { to: Endpoint, session: str, delay_ms: u64, ticket: u64 },
+    Stream { to: Endpoint, session: str, delay_ms: u64, after: str, ticket: u64 },
     /// Stop following a session.
     Drop { session: str },
 }
@@ -104,45 +104,77 @@ pub fn call_engine(port: u16, token: str, call: Call) -> Reply needs { http.Clie
     }
 }
 
-// Reads a stream to its end. Returns the status that refused it, or 0 when the connection ended.
+/// What one connection to an event stream says: bytes in, messages out.
+pub struct StreamIn {
+    priv session: str
+    priv reader: SseReader
+    // It was asked to go on after an event and has not answered.
+    priv asked: bool
+}
+
+/// A stream that is open now, asked to go on after the event `after` ("" = a new one).
+pub fn StreamIn.open(session: str, after: str, mut out: std.Vec<Msg>) -> StreamIn {
+    let reader = SseReader.new(SSE_LINE_CAP)
+    reader.last = after.clone()
+    // An engine that numbers its events answers `after`; one that does not was never given any.
+    if after.is_empty() { out.push(.StreamOpened { session: session.clone(), resumed: false }) }
+    StreamIn { session: session.clone(), reader, asked: !after.is_empty() }
+}
+
+pub fn StreamIn.feed(mut x: StreamIn, bytes: [u8], mut out: std.Vec<Msg>) {
+    let frames = std.Vec.new<Sse>()
+    x.reader.feed(bytes, mut frames)
+    for frame in frames {
+        if x.asked {
+            x.asked = false
+            out.push(.StreamOpened { session: x.session.clone(), resumed: stream_resumed(frame.name, frame.data) })
+        }
+        if parse_event(frame.name, frame.data) is .Some(event) {
+            out.push(.Streamed { session: x.session.clone(), event: event.clone() })
+        }
+    }
+}
+
+/// The last event that came whole, to go on after it.
+pub fn StreamIn.last(x: StreamIn) -> str { x.reader.last.clone() }
+
+// Reads a stream to its end. Returns the status that refused it, or 0 when the connection ended, and
+// the last event that came whole on this connection or before it.
 priv fn read_events(
     to: Endpoint,
     session: str,
+    after: str,
     ticket: u64,
     inbox: std.sync.Channel<Inbound>,
     bell: std.os.Fd,
-) -> u16
+) -> (u16, str)
 needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
-    let path = if session.is_empty() { "/api/events" } else { session_path(session, "/events") }
-    let .Some(req) = engine_request(.Get, to.port, path, to.token) else { return 0u16 }
+    // `after`, also when it is empty, asks for numbered events.
+    let path = if session.is_empty() { "/api/events" } else { session_path(session, "/events?after=${path_part(after)}") }
+    let .Some(req) = engine_request(.Get, to.port, path, to.token) else { return (0u16, after.clone()) }
     req = req.with_timeout(http.ClientTimeout { total_ms: 0u64, idle_ms: STREAM_IDLE_MS })
     let stream = try { http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true })? } catch {
-        e => return 0u16
+        e => return (0u16, after.clone())
     }
     defer http.HttpStream.close(move stream)
-    if !stream.is_ok() { return stream.status() }
-    deliver(inbox, bell, .Message { session: session.clone(), ticket, msg: .StreamOpened { session: session.clone() } })
-    let reader = SseReader.new(SSE_LINE_CAP)
+    if !stream.is_ok() { return (stream.status(), after.clone()) }
+    let msgs = std.Vec.new<Msg>()
+    let input = StreamIn.open(session, after, mut msgs)
     while true {
-        let chunk = try { stream.next_chunk()? } catch { e => return 0u16 }
+        for msg in move std.mem.take(mut msgs) { deliver(inbox, bell, .Message { session: session.clone(), ticket, msg }) }
+        let chunk = try { stream.next_chunk()? } catch { e => .None }
         let .Some(bytes) = chunk else { break }
-        let frames = std.Vec.new<Sse>()
-        reader.feed(bytes.view_of(), mut frames)
-        for frame in frames {
-            if parse_event(frame.name, frame.data) is .Some(event) {
-                let msg: Msg = .Streamed { session: session.clone(), event: event.clone() }
-                deliver(inbox, bell, .Message { session: session.clone(), ticket, msg })
-            }
-        }
+        input.feed(bytes.view_of(), mut msgs)
     }
-    0u16
+    (0u16, input.last())
 }
 
 priv fn follow_stream(
     to: Endpoint,
     session: str,
     delay_ms: u64,
+    after: str,
     ticket: u64,
     inbox: std.sync.Channel<Inbound>,
     bell: std.os.Fd,
@@ -153,8 +185,8 @@ needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std
         let slept = try std.tasks.sleep(std.time.millis(delay_ms.to_i64()))
         if slept.is_err() { return }
     }
-    let status = read_events(to, session, ticket, inbox, bell)
-    deliver(inbox, bell, .Message { session: session.clone(), ticket, msg: .StreamEnded { session: session.clone(), status } })
+    let (status, last) = read_events(to, session, after, ticket, inbox, bell)
+    deliver(inbox, bell, .Message { session: session.clone(), ticket, msg: .StreamEnded { session: session.clone(), status, last } })
 }
 
 priv fn request_task(to: Endpoint, move call: Call, inbox: std.sync.Channel<Inbound>, bell: std.os.Fd)
@@ -176,7 +208,7 @@ needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Ho
     let order = waiting.with { mut m => m.remove(number) }
     match move order {
         .Some(.Request { to, call }) => request_task(to, move call, inbox, bell)
-        .Some(.Stream { to, session, delay_ms, ticket }) => follow_stream(to, session, delay_ms, ticket, inbox, bell)
+        .Some(.Stream { to, session, delay_ms, after, ticket }) => follow_stream(to, session, delay_ms, after, ticket, inbox, bell)
         _ => {}
     }
 }
@@ -398,10 +430,10 @@ needs {
                     .Call { call } => {
                         let _ = orders.try_send(.Request { to: at.clone(), call })
                     }
-                    .Watch { session, delay_ms } => {
+                    .Watch { session, delay_ms, after } => {
                         last_ticket += 1u64
                         tickets.insert(session.clone(), last_ticket)
-                        let _ = orders.try_send(.Stream { to: at.clone(), session, delay_ms, ticket: last_ticket })
+                        let _ = orders.try_send(.Stream { to: at.clone(), session, delay_ms, after, ticket: last_ticket })
                     }
                     .Unwatch { session } => {
                         let _ = tickets.remove(session)

@@ -10,10 +10,12 @@ pub enum Msg {
     EngineUp,
     EngineDown { why: str },
     Replied { call: Call, reply: Reply },
-    StreamOpened { session: str },
+    /// `resumed`: it goes on where the one before broke off, with all that was missed.
+    StreamOpened { session: str, resumed: bool },
     Streamed { session: str, event: Event },
-    /// `status` 404: the engine does not hold the session. 0: the connection was lost.
-    StreamEnded { session: str, status: u16 },
+    /// `status` 404: the engine does not hold the session. 0: the connection was lost. `last` is the last
+    /// event that came whole, "" when there is none to go on after.
+    StreamEnded { session: str, status: u16, last: str },
     // From the user.
     OpenSession { id: str },
     NewSession,
@@ -72,8 +74,8 @@ pub enum Cmd {
     /// Answered by `Msg.Replied`.
     Call { call: Call },
     /// Follow the events of `session` ("" = `/api/events`) after `delay_ms`: `StreamOpened`,
-    /// `Streamed`, `StreamEnded`.
-    Watch { session: str, delay_ms: u64 },
+    /// `Streamed`, `StreamEnded`. `after` is the `last` of the stream it goes on from, "" for a new one.
+    Watch { session: str, delay_ms: u64, after: str },
     /// Stop following; no message of that stream comes after it.
     Unwatch { session: str },
     /// Start the engine again.
@@ -123,8 +125,9 @@ priv fn running_tool(items: std.Vec<Item>, id: str) -> Option<u64> {
     .None
 }
 
+// One whose start was missed has no target: what it was called with is not known.
 priv fn same_call(a: ToolUse, b: ToolUse) -> bool {
-    a.id == b.id && a.name == b.name && a.target == b.target
+    a.id == b.id && a.name == b.name && (a.target == b.target || a.target.is_empty() || b.target.is_empty())
 }
 
 // Whether the two are one thing, the first as the engine logs it.
@@ -409,7 +412,11 @@ priv fn keep_answers(mut history: std.Vec<Item>, old: std.Vec<Item>, missing: st
             if history[i].tool.state != .Running {
                 if same_change(history[i].tool, old[j].tool) { history[i].tool.diff = old[j].tool.diff.clone() }
             } else if old[j].tool.state != .Running && !tool_abandoned(old[j].tool) && read_turn(old, missing, j) {
-                history[i].tool = old[j].tool.clone()
+                if old[j].tool.target.is_empty() {
+                    tool_finish(mut history[i].tool, old[j].tool.output, old[j].tool.state == .Failed, 0u64)
+                } else {
+                    history[i].tool = old[j].tool.clone()
+                }
             }
             break
         }
@@ -649,7 +656,7 @@ priv fn request(mut out: std.Vec<Cmd>, move call: Call) {
 priv fn watch(mut chat: Chat, mut out: std.Vec<Cmd>) {
     if chat.feed != .Off { return }
     chat.feed = .Connecting
-    out.push(.Watch { session: chat.id.clone(), delay_ms: 0u64 })
+    out.push(.Watch { session: chat.id.clone(), delay_ms: 0u64, after: "" })
 }
 
 priv fn unwatch(mut chat: Chat, mut out: std.Vec<Cmd>) {
@@ -657,6 +664,9 @@ priv fn unwatch(mut chat: Chat, mut out: std.Vec<Cmd>) {
     chat.feed = .Off
     out.push(.Unwatch { session: chat.id.clone() })
 }
+
+/// The stream was lost and is followed again. What was missed may still come, so what is known stands.
+pub fn rejoining(chat: Chat) -> bool { chat.stale && chat.feed == .Connecting }
 
 // Whether something of this session still waits for its stream.
 priv fn engaged(chat: Chat) -> bool {
@@ -827,6 +837,11 @@ priv fn open_session(mut s: State, id: str) {
     let i = ensure_chat(mut s, id)
     let state = row_state(s, id)
     s.chats[i].error = ""
+    if rejoining(s.chats[i]) {
+        // The history that is read now has what was missed: a stream that goes on would say it again.
+        unwatch(mut s.chats[i], mut s.out)
+        watch(mut s.chats[i], mut s.out)
+    }
     load_history(mut s.chats[i], mut s.out)
     if !s.chats[i].tail.is_empty() {
         let tail = std.mem.take(mut s.chats[i].tail)
@@ -1066,7 +1081,7 @@ priv fn got_session_reply(mut s: State, id: str, move call: Call, move reply: Re
                 if s.chats[i].cwd.is_empty() { s.chats[i].cwd = cwd }
                 if s.chats[i].checking {
                     believe(mut s, i, state)
-                } else if state != .Idle && s.chats[i].feed != .On {
+                } else if state != .Idle && s.chats[i].feed != .On && !rejoining(s.chats[i]) {
                     s.chats[i].busy = true
                 }
             }
@@ -1331,7 +1346,7 @@ priv fn replied(mut s: State, move call: Call, move reply: Reply) {
 
 // ---------- events ----------
 
-priv fn stream_opened(mut s: State, session: str) {
+priv fn stream_opened(mut s: State, session: str, resumed: bool) {
     if session.is_empty() {
         // What was removed while away is not replayed; the snapshot that follows says who is busy.
         for row in mut s.sessions { row.state = .Idle }
@@ -1341,8 +1356,9 @@ priv fn stream_opened(mut s: State, session: str) {
     if s.chats[i].feed == .Off { return }
     s.chats[i].feed = .On
     s.chats[i].lost = 0u64
-    if s.chats[i].stale {
-        s.chats[i].stale = false
+    if s.chats[i].stale && !resumed {
+        // `turn_result` may be among what was missed: as far as this stream goes, the turn is over.
+        no_turn(mut s.chats[i])
         s.chats[i].busy = row_state(s, session) != .Idle
         // The history that is loading was asked before the stream was lost.
         s.chats[i].history = .Ready
@@ -1351,12 +1367,13 @@ priv fn stream_opened(mut s: State, session: str) {
         s.chats[i].checking = true
         request(mut s.out, .GetSession { id: session.clone() })
     }
+    s.chats[i].stale = false
     advance(mut s.chats[i], mut s.out)
 }
 
-priv fn stream_ended(mut s: State, session: str, status: u16) {
+priv fn stream_ended(mut s: State, session: str, status: u16, last: str) {
     if session.is_empty() {
-        if s.link == .Up { s.out.push(.Watch { session: "", delay_ms: 1000u64 }) }
+        if s.link == .Up { s.out.push(.Watch { session: "", delay_ms: 1000u64, after: "" }) }
         return
     }
     let .Some(i) = s.chat_index(session) else { return }
@@ -1364,9 +1381,8 @@ priv fn stream_ended(mut s: State, session: str, status: u16) {
     let wanted = s.open == session || engaged(s.chats[i]) || row_state(s, session) != .Idle
     s.chats[i].feed = .Off
     s.chats[i].lost += 1u64
-    // `turn_result` is not replayed: as far as this stream goes, the turn is over.
-    no_turn(mut s.chats[i])
     if status == 404u16 {
+        no_turn(mut s.chats[i])
         s.chats[i].live = false
         set_row(mut s, session, .Idle)
         if s.chats[i].lost > RESUME_TRIES { drop_queued(mut s.chats[i]) }
@@ -1377,7 +1393,9 @@ priv fn stream_ended(mut s: State, session: str, status: u16) {
     if !wanted || s.link != .Up { return }
     s.chats[i].feed = .Connecting
     let delay_ms = std.num.min(500u64 * s.chats[i].lost, 5000u64)
-    s.out.push(.Watch { session: session.clone(), delay_ms })
+    // A history on its way can have what was missed: the stream would say it again.
+    let after = if s.chats[i].history == .Loading { "" } else { last.clone() }
+    s.out.push(.Watch { session: session.clone(), delay_ms, after })
 }
 
 // What the engine says runs now, asked after a lost stream.
@@ -1425,7 +1443,7 @@ priv fn server_event(mut s: State, move event: Event) {
                 follow(mut s, r)
             } else if s.chat_index(id) is .Some(i) {
                 s.chats[i].live = true
-                if s.chats[i].feed != .On { s.chats[i].busy = false }
+                if s.chats[i].feed != .On && !rejoining(s.chats[i]) { s.chats[i].busy = false }
                 // While its turn is open here, `turn_result` is still to come.
                 if s.open != id && !engaged(s.chats[i]) { unwatch(mut s.chats[i], mut s.out) }
             }
@@ -1457,7 +1475,8 @@ priv fn session_event(mut s: State, session: str, move event: Event) {
             let until_s = s.now_s + ((delay_ms + 999u64) / 1000u64).to_i64()
             s.chats[i].retry = .Some(Retry { attempt, max, until_s, status })
         }
-        .Began => {}
+        // A reply that is still open lost its end with the stream: what comes now is not part of it.
+        .Began => finish_streaming(mut s.chats[i])
         .Delta { text } => {
             if shown {
                 add_delta(mut s.chats[i], text)
@@ -1510,7 +1529,7 @@ priv fn engine_up(mut s: State) {
     s.link = .Up
     s.link_error = ""
     request(mut s.out, .GetState)
-    s.out.push(.Watch { session: "", delay_ms: 0u64 })
+    s.out.push(.Watch { session: "", delay_ms: 0u64, after: "" })
     if s.open_index() is .Some(i) { load_history(mut s.chats[i], mut s.out) }
 }
 
@@ -1727,7 +1746,7 @@ pub fn apply(mut s: State, move msg: Msg) {
         .EngineUp => engine_up(mut s)
         .EngineDown { why } => engine_down(mut s, why)
         .Replied { call, reply } => replied(mut s, move call, move reply)
-        .StreamOpened { session } => stream_opened(mut s, session)
+        .StreamOpened { session, resumed } => stream_opened(mut s, session, resumed)
         .Streamed { session, event } => {
             if session.is_empty() {
                 server_event(mut s, move event)
@@ -1735,7 +1754,7 @@ pub fn apply(mut s: State, move msg: Msg) {
                 session_event(mut s, session, move event)
             }
         }
-        .StreamEnded { session, status } => stream_ended(mut s, session, status)
+        .StreamEnded { session, status, last } => stream_ended(mut s, session, status, last)
         .OpenSession { id } => open_session(mut s, id)
         .NewSession => {
             leave(mut s)
