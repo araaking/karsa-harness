@@ -14,7 +14,7 @@ import { attachStderrTail, type StdioStderrTail } from "../../shared/stdio-mcp";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import { createClaudeTranslator, type ClaudeTranslator, type TranslatorItem } from "./claude-stream";
 import type { EngineDriver, EngineDriverContext, EngineTurn, EngineTurnResult } from "./engine-types";
-import { ABORT_GRACE_MS, DRAIN_WAIT_MS, endEngineProc, listDescendantsBounded, STDERR_CHARS } from "./stdio-proc";
+import { ABORT_GRACE_MS, DRAIN_WAIT_MS, endEngineProc, engineProgram, listDescendantsBounded, STDERR_CHARS } from "./stdio-proc";
 
 const AUTH_TIMEOUT_MS = 20_000;
 
@@ -174,9 +174,10 @@ export function createClaudeCliDriver(o: ClaudeCliOptions): EngineDriver {
   }
 
   function spawnProc(): Proc {
-    const child = spawn(o.command, claudeArgs(o, sessionId, onDisk), {
+    const { command, env } = engineProgram(o.command, o.env);
+    const child = spawn(command, claudeArgs(o, sessionId, onDisk), {
       cwd: o.cwd,
-      env: o.env,
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       // Its own process group, so that ending it ends what it started.
       detached: process.platform !== "win32",

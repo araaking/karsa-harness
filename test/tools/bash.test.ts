@@ -8,6 +8,7 @@ import { createBashTool, filterEnv, MAX_OUTPUT_FILE_BYTES, type BashDetails } fr
 import { createJobManager, createTools } from "../../src/tools";
 import { makeFakeBwrap } from "../support/fake-bwrap";
 import { posixOnly } from "../support/platform";
+import type { ToolResult } from "../../src/core";
 import { byName, makeTmp, textOf } from "./helpers";
 
 let tmp: Awaited<ReturnType<typeof makeTmp>>;
@@ -383,11 +384,21 @@ describe("bash completion does not wait for background children", () => {
 
 describe("bash output backpressure", () => {
   test.skipIf(!posix)("a runaway producer keeps memory bounded and the file at the cap", async () => {
-    const before = process.memoryUsage().rss;
-    const r = await bash().execute("yes1", { command: "yes xxxxxxxx", timeout_s: 3 });
-    const after = process.memoryUsage().rss;
+    // In a process of its own: what other tests left on the heap would be measured too.
+    const script = `
+      const { createBashTool } = await import(${JSON.stringify(join(import.meta.dir, "../../src/tools/bash.ts"))});
+      const before = process.memoryUsage().rss;
+      let peak = before;
+      const watch = setInterval(() => (peak = Math.max(peak, process.memoryUsage().rss)), 20);
+      const r = await createBashTool({ cwd: ${JSON.stringify(tmp.dir)}, outputsDir: ${JSON.stringify(tmp.dir)} }).execute("yes1", { command: "yes xxxxxxxx", timeout_s: 3 });
+      clearInterval(watch);
+      console.log(JSON.stringify({ r, grew: Math.max(peak, process.memoryUsage().rss) - before }));
+      process.exit(0);
+    `;
+    const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], { stdout: "pipe", stderr: "inherit" });
+    const { r, grew } = JSON.parse(await new Response(child.stdout).text()) as { r: ToolResult; grew: number };
     expect(details(r).timedOut).toBe(true);
-    expect(after - before).toBeLessThan(250 * 1024 * 1024);
+    expect(grew).toBeLessThan(250 * 1024 * 1024);
     const size = statSync(details(r).outputPath).size;
     expect(size).toBeLessThanOrEqual(MAX_OUTPUT_FILE_BYTES + 256);
     expect(size).toBeGreaterThan(1024 * 1024);

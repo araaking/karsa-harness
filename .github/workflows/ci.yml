@@ -58,7 +58,10 @@ jobs:
     # Logic and layout of the Mac app. What needs a window (tag "window"), the bundle, its signature and the
     # DMG can only be checked on a Mac.
     runs-on: ubuntu-latest
-    container: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    container:
+      image: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+      # An init that collects ended processes: a test checks that what it stopped is gone.
+      options: --init
     timeout-minutes: 15
     steps:
       - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-19 curl git lld-19 zsh

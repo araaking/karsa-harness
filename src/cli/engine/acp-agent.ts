@@ -12,7 +12,7 @@ import { createLiveGroups, liveBashGroups, type LiveGroups } from "../../shared/
 import { attachStderrTail, type StdioStderrTail } from "../../shared/stdio-mcp";
 import { stripTerminalControls } from "../../shared/terminal-text";
 import type { EngineDriver, EngineDriverContext, EngineEvent, EnginePermissionHandler, EngineTurn, EngineTurnResult } from "./engine-types";
-import { ABORT_GRACE_MS, DRAIN_WAIT_MS, endEngineProc, EXIT_WAIT_MS, STDERR_CHARS, within } from "./stdio-proc";
+import { ABORT_GRACE_MS, DRAIN_WAIT_MS, endEngineProc, engineProgram, EXIT_WAIT_MS, STDERR_CHARS, within } from "./stdio-proc";
 
 /** A first `npx` run downloads the adapter before it answers. */
 const START_TIMEOUT_MS = 180_000;
@@ -137,9 +137,10 @@ export function createAcpDriver(o: AcpDriverOptions): EngineDriver {
   }
 
   function spawnProc(): Proc {
-    const child = spawn(o.command, [...o.args], {
+    const { command, env } = engineProgram(o.command, o.env);
+    const child = spawn(command, [...o.args], {
       cwd: o.cwd,
-      env: o.env,
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       // Its own process group, so that ending it ends what it started.
       detached: process.platform !== "win32",

@@ -1,5 +1,6 @@
 // Shared child-process timing, bounded descendant scan and teardown for external engine drivers.
 
+import { win32 } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import type { LiveGroups } from "../../shared/live-groups";
 import { descendantPids, isPidAlive, killGroupNow, terminateTree } from "../../shared/process-tree";
@@ -58,4 +59,21 @@ export async function endEngineProc(o: EndEngineProcOptions): Promise<void> {
   if (process.platform !== "win32") await killGroupNow(pid);
   await Promise.all([...below].filter(isPidAlive).map((child) => terminateTree(child, KILL_GRACE_MS)));
   o.groups.remove(pid);
+}
+
+/**
+ * What to spawn for the configured `command`. Windows cannot start a batch file (`npx.cmd`, `claude.cmd`)
+ * by its path without a shell, and is refused (EINVAL). By name it can, with every argument quoted safely:
+ * so a batch file is started by its name, with its folder first on the PATH.
+ */
+export function engineProgram(
+  command: string,
+  env: Record<string, string | undefined>,
+  platform: string = process.platform,
+): { command: string; env: Record<string, string | undefined> } {
+  if (platform !== "win32" || !/\.(?:cmd|bat)$/i.test(command)) return { command, env };
+  const { dir, name } = win32.parse(command);
+  if (dir === "") return { command: name, env };
+  const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH" && env[k] !== undefined) ?? "PATH";
+  return { command: name, env: { ...env, [key]: env[key] ? `${dir};${env[key]}` : dir } };
 }

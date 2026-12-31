@@ -101,7 +101,7 @@ describe("session log writer lock", () => {
       const sink = createFileSink(path);
       await sink.ensureWritable();
       expect(existsSync(claim())).toBe(false);
-      expect((await readFile(`${path}.lock`, "utf8")).startsWith(`${process.pid} `)).toBe(true);
+      expect(Number.parseInt(await readFile(`${path}.lock`, "utf8"), 10)).toBe(process.pid);
       await sink.close();
     });
 

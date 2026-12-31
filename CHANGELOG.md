@@ -40,7 +40,9 @@ entries are keyed by commit until the first release.
   could have run unasked. From reading Bun's source; not reproduced on Windows.
 - Children in a worktree: the check that keeps bash out of the main checkout ignores letter case on Windows and macOS,
   and knows `/c/…`, both slashes and `$USERPROFILE` on Windows.
-- Windows: stopping the Claude engine ends its whole process tree, not only the `cmd.exe` around it.
+- Windows: stopping the Claude engine ends its whole process tree, not only the `cmd.exe` around it. An engine command
+  configured as the path of a `.cmd` or `.bat` file starts now (it was refused with `EINVAL`); a bare `npx` or `claude`
+  already did.
 - More logins count as secret files: `.credentials.json`, `gh/hosts.yml`, `.codex/auth.json`, `oauth_creds.json`,
   `containers/auth.json`, `.vault-token`, `.my.cnf`, `_netrc`.
 - `sh scripts/build-kernels.sh` builds the three WASM kernels and records their hashes and those of their sources in
@@ -49,8 +51,8 @@ entries are keyed by commit until the first release.
 - `THIRD_PARTY_NOTICES.md` is new; `Karsa.app` and the DMG carry it with `LICENSE`, `NOTICE` and Blood's own notices.
 - `.bun-version` pins Bun for CI and `scripts/build-engine.sh`, which refuses another version (`KARSA_ANY_BUN=1` allows it).
 - CI: actions are pinned to commits, text files have LF line ends everywhere, and the tests' stand-in programs work on
-  Windows. Four tests about processes left running there still fail on purpose (BUG-03: Karsa cannot end them yet).
-  None of this has run on Windows yet.
+  Windows. In the first run on GitHub's Windows machine the failures went from 98 to 27. Five of those are about
+  processes left running, which Karsa cannot end there yet (BUG-03); the others were fixed after it.
 
 ### Changed — Karsa Desktop: long answers, long changes, slow MCP servers (audit BUG-02, BLOOD-01 to BLOOD-03, GUI-05)
 
