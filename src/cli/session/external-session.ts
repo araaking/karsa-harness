@@ -108,6 +108,7 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
       // The engine searches its tools itself: every tool is offered, none behind Karsa's tool_search.
       config: { ...config, ...(config.mcp ? { mcp: { ...config.mcp, deferred: "off" as const } } : {}) },
       cwd, home, trust, env: deps.env, hiddenEnv, onWarning, outputsDir, maxImageBytes: imageByteLimitForConfig(config), takenNames,
+      pool: opts.mcpPool,
     });
     started.extra = await opts.connectExtraMcp?.({ outputsDir, takenNames: [...takenNames, ...started.mcp.tools.map((t) => t.name)] });
     const tools: Tool[] = [...memory.tools, ...started.mcp.tools, ...(started.extra?.tools ?? []), ...(opts.extraTools ?? [])];

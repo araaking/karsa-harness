@@ -2,15 +2,17 @@
 // (optionally deferred behind `tool_search` + `mcp_call` when there are many), restarts a lost
 // connection (lazily, bounded), frames untrusted results, and discovers optional resources/prompts.
 
+import { createHash } from "node:crypto";
 import type { Client, SSEClientTransport, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { Content, Tool, ToolResult } from "../core";
 import { rankBm25 } from "../shared/bm25";
 import { errorMessage } from "../shared/errors";
-import { createLink, NotRepeatedError } from "../shared/reconnect";
+import { createLink, NotRepeatedError, type Link } from "../shared/reconnect";
 import { openManagedMcpClient, sdkLogger } from "../shared/stdio-mcp";
 import { frameUntrusted } from "../shared/untrusted";
 import { mcpToolName } from "./names";
+import type { McpPool, Poolable } from "./pool";
 import { createMcpResourceTools, listServerPrompts, type McpPromptRef, type McpResourceServer } from "./resources";
 import { mapCallResult } from "./result";
 
@@ -30,6 +32,8 @@ export interface McpStdioServer {
   cwd?: string;
   trusted?: boolean;
   timeoutMs?: number;
+  /** Sessions of one process may use one connection, when `ConnectOptions.pool` is given. */
+  shared?: boolean;
 }
 
 export interface McpRemoteServer {
@@ -39,6 +43,8 @@ export interface McpRemoteServer {
   transport: "http" | "sse";
   trusted?: boolean;
   timeoutMs?: number;
+  /** Sessions of one process may use one connection, when `ConnectOptions.pool` is given. */
+  shared?: boolean;
 }
 
 export type McpServerInput = McpStdioServer | McpRemoteServer;
@@ -68,7 +74,19 @@ export interface ConnectOptions {
   deferredThreshold?: number;
   /** Restarts of a lost server connection per session, and the first backoff wait. */
   reconnect?: { max?: number; backoffMs?: number };
+  /** Where the connections of `shared` servers live. Without it every server is this session's own. */
+  pool?: McpServerPool;
 }
+
+/** One started server: what its sessions share. The tools are made for each session anew. */
+export interface McpServerConnection extends Poolable {
+  link: Link<OpenedServer>;
+  tools: Awaited<ReturnType<Client["listTools"]>>["tools"];
+  capabilities: { resources?: unknown; prompts?: unknown } | undefined;
+  stderrTail(): string;
+}
+
+export type McpServerPool = McpPool<McpServerConnection>;
 
 export interface McpTools {
   tools: Tool[];
@@ -99,7 +117,7 @@ interface Running {
   close(): Promise<void>;
 }
 
-async function openTransportAndClient(server: McpServerInput, options: ConnectOptions, startTimeout: number, grace: number) {
+async function openTransportAndClient(server: McpServerInput, options: Pick<ConnectOptions, "cwd" | "env" | "onWarning" | "clientVersion">, startTimeout: number, grace: number) {
   const { Client, SSEClientTransport, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
   const stdioMod = isRemote(server) ? undefined : await import("@modelcontextprotocol/client/stdio");
   const opened = await openManagedMcpClient<SSEClientTransport | StreamableHTTPClientTransport | StdioClientTransport, Client>({
@@ -143,11 +161,18 @@ async function openTransportAndClient(server: McpServerInput, options: ConnectOp
   return { ...opened, lost: (): boolean => opened.client.transport === undefined };
 }
 
-async function connectOne(server: McpServerInput, taken: Set<string>, options: ConnectOptions): Promise<Running> {
-  const startTimeout = server.timeoutMs ?? options.startTimeoutMs ?? START_TIMEOUT_MS;
-  const callTimeout = server.timeoutMs ?? options.callTimeoutMs ?? CALL_TIMEOUT_MS;
-  const grace = options.shutdownGraceMs ?? SHUTDOWN_GRACE_MS;
+type OpenedServer = Awaited<ReturnType<typeof openTransportAndClient>>;
 
+const withTail = (err: unknown, tail: string): Error =>
+  new Error(tail ? `${errorMessage(err)} (server stderr: ${oneLine(tail, 300)})` : errorMessage(err));
+
+/** What starting a server depends on, besides the server itself. */
+type StartOptions = Pick<ConnectOptions, "cwd" | "env" | "onWarning" | "clientVersion" | "startTimeoutMs" | "shutdownGraceMs" | "reconnect">;
+
+/** Starts (or connects to) a server and asks for its tools. */
+async function openServer(server: McpServerInput, options: StartOptions): Promise<McpServerConnection> {
+  const startTimeout = server.timeoutMs ?? options.startTimeoutMs ?? START_TIMEOUT_MS;
+  const grace = options.shutdownGraceMs ?? SHUTDOWN_GRACE_MS;
   const open = () => openTransportAndClient(server, options, startTimeout, grace);
   const first = await open();
   const link = createLink(first, open, {
@@ -157,8 +182,41 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
   });
 
   try {
-    const listed = await first.client.listTools(undefined, { timeout: startTimeout });
-    const caps = first.client.getServerCapabilities?.() as { resources?: unknown; prompts?: unknown } | undefined;
+    const { tools } = await first.client.listTools(undefined, { timeout: startTimeout });
+    const capabilities = first.client.getServerCapabilities?.() as McpServerConnection["capabilities"];
+    return { link, tools, capabilities, stderrTail: () => first.stderrTail().trim(), close: () => link.close(), spent: () => link.spent() };
+  } catch (err) {
+    const tail = first.stderrTail().trim();
+    await link.close();
+    throw withTail(err, tail);
+  }
+}
+
+/** Everything that makes two sessions' connections to a server the same one. Hashed: it holds keys and tokens. */
+function poolKey(server: McpServerInput, options: StartOptions): string {
+  const start = isRemote(server) ? {} : { cwd: server.cwd ?? options.cwd, env: options.env };
+  const parts = JSON.stringify([server, start, options.startTimeoutMs, options.shutdownGraceMs, options.clientVersion, options.reconnect]);
+  return createHash("sha256").update(parts).digest("hex");
+}
+
+/** The session's own connection, or its share of a common one. */
+async function connectionFor(server: McpServerInput, options: ConnectOptions): Promise<{ connection: McpServerConnection; release(): Promise<void> }> {
+  const { pool } = options;
+  if (server.shared && pool) {
+    // It outlives this session, so it is given nothing of it.
+    const { cwd, env, clientVersion, startTimeoutMs, shutdownGraceMs, reconnect } = options;
+    const start = { cwd, env, clientVersion, startTimeoutMs, shutdownGraceMs, reconnect, onWarning: pool.onWarning } as StartOptions;
+    return pool.acquire(poolKey(server, start), () => openServer(server, start));
+  }
+  const connection = await openServer(server, options);
+  return { connection, release: () => connection.close() };
+}
+
+async function connectOne(server: McpServerInput, taken: Set<string>, options: ConnectOptions): Promise<Running> {
+  const callTimeout = server.timeoutMs ?? options.callTimeoutMs ?? CALL_TIMEOUT_MS;
+  const { connection, release } = await connectionFor(server, options);
+  const { link, capabilities: caps } = connection;
+  try {
     const trusted = server.trusted ?? options.trustAnnotations ?? false;
     const frameResults = options.frameResults ?? true;
 
@@ -173,7 +231,7 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
       return { ...result, content: [{ type: "text", text: joined }, ...result.content.filter((c) => c.type !== "text")] };
     };
 
-    const tools = listed.tools.flatMap((t): Tool[] => {
+    const tools = connection.tools.flatMap((t): Tool[] => {
       const params = (t.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>;
       if (Buffer.byteLength(JSON.stringify(params), "utf8") > MAX_SCHEMA_BYTES) {
         options.onWarning(
@@ -257,12 +315,12 @@ async function connectOne(server: McpServerInput, taken: Set<string>, options: C
       tools,
       prompts,
       ...(caps?.resources ? { resourceServer: reader } : {}),
-      close: () => link.close(),
+      close: release,
     };
   } catch (err) {
-    const tail = first.stderrTail().trim();
-    await link.close();
-    throw new Error(tail ? `${errorMessage(err)} (server stderr: ${oneLine(tail, 300)})` : errorMessage(err));
+    const tail = connection.stderrTail();
+    await release();
+    throw withTail(err, tail);
   }
 }
 

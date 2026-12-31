@@ -218,6 +218,7 @@ export function toToml(config: Config): Table {
       if (s.timeoutS !== undefined) entry.timeout_s = s.timeoutS;
       if (s.headers !== undefined) entry.headers = s.headers;
       if (s.cwd !== undefined) entry.cwd = s.cwd;
+      if (s.shared !== undefined) entry.shared = s.shared;
       servers[name] = entry;
     }
     if (Object.keys(servers).length > 0) t.servers = servers;

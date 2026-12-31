@@ -7,6 +7,13 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added — one MCP server for several sessions (audit PERF-07)
+
+- `[mcp.servers.<name>] shared = true`: the sessions of `karsa serve` (and Karsa Desktop) that would start a server the
+  same way use one process. Off by default, because a server may keep state per connection (a browser tab, a
+  transaction). Tools, permissions, limits and warnings stay per session. With six sessions and a small server written
+  for Bun: one process and 21 MB instead of six and 128 MB, and a session opens in 2 ms instead of 33 ms.
+
 ### Added — an event stream that broke goes on where it was (audit GUI-06)
 
 - `GET /api/sessions/:id/events?after=` numbers its events (`id:`). A client whose connection broke gives the last number

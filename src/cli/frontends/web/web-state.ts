@@ -3,6 +3,8 @@
 
 import { homedir } from "node:os";
 import { ConfigNotFoundError, resolveHome, type EngineKind } from "../../../config";
+import type { McpServerPool } from "../../../mcp";
+import { createMcpPool } from "../../../mcp/pool";
 import { errorMessage, type CliDeps } from "../../deps";
 import { loadCliConfig } from "../../session/config-loader";
 import type { LoadedConfig } from "../../session/session";
@@ -68,6 +70,7 @@ export function createWebState(opts: WebStateOptions): WebState & { close(): Pro
   let problem: string | undefined;
   let closed = false;
   const events = createSseHub(() => ready?.sessions.watchersChanged());
+  const mcpPool: McpServerPool = createMcpPool({ after: (opts.timers ?? realTimers).after, onWarning: warn });
 
   function use(source: SessionSource): void {
     if (ready !== undefined) {
@@ -83,6 +86,7 @@ export function createWebState(opts: WebStateOptions): WebState & { close(): Pro
       maxSessions: opts.maxSessions ?? MAX_LIVE_SESSIONS,
       warn,
       events,
+      mcpPool,
       ...(opts.engine !== undefined ? { engine: opts.engine } : {}),
       ...(opts.shared !== undefined ? { shared: opts.shared } : {}),
       ...(opts.fullDiffs ? { fullDiffs: true } : {}),
@@ -121,6 +125,7 @@ export function createWebState(opts: WebStateOptions): WebState & { close(): Pro
     async close() {
       closed = true;
       await ready?.sessions.closeAll();
+      await mcpPool.closeAll();
       // Last: its watchers hear that each session is gone.
       events.closeAll();
     },

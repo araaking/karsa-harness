@@ -375,6 +375,7 @@ provider = "none"   # atau "ingatan" (bawaan), atau "mcp"
 | `[mcp.servers.<nama>] command`/`args`/`env` | — | Server stdio; nilai env `env:NAMA` dibaca dari environment variable `NAMA` |
 | `[mcp.servers.<nama>] url`/`transport`/`headers` | — / `"http"` / — | Server jarak jauh (`http` atau `sse`); nilai header juga boleh `env:NAMA` |
 | `[mcp.servers.<nama>] enabled` / `timeout_s` | `true` / `60` | Nyala/mati per server / batas waktu satu permintaan |
+| `[mcp.servers.<nama>] shared` | `false` | `true` = semua sesi `karsa serve` (termasuk Karsa Desktop) yang akan menyalakan server ini dengan cara yang sama (perintah, env, folder awal) memakai satu proses, yang ditutup 60 detik sesudah sesi terakhir selesai. Hanya untuk server yang tidak menyimpan keadaan per koneksi: tab browser, transaksi, atau login di dalam server ikut terbagi. Dengan `cwd = "home"` satu proses melayani semua folder. Di `chat`, `run`, `acp`, dan `telegram` tidak berpengaruh |
 | `[mcp.servers.<nama>] cwd` | menurut trust | Folder awal server stdio: `"project"` (folder kerja) atau `"home"` (`<home>/mcp-cwd`, folder kosong). Tanpa key ini: folder kerja bila dipercaya, selain itu `<home>/mcp-cwd` |
 | `[sessions] durability` | `"turn"` | Kapan log sesi di-fsync: `"turn"` (prompt, akhir turn, kompaksi, penutupan), `"entry"` (setiap entri), `"close"` (hanya saat ditutup) |
 | `[checkpoints] surfaces` / `max_untracked_mb` | `["chat"]` / `2` | Front end yang mengambil checkpoint (`/undo`, `/rewind`) / batas file untracked yang disimpan (MB, `0` = tanpa batas) |
@@ -1352,6 +1353,7 @@ provider = "none"   # or "ingatan" (default), or "mcp"
 | `[mcp.servers.<name>] command`/`args`/`env` | — | Stdio server; an env value `env:NAME` is read from the environment variable `NAME` |
 | `[mcp.servers.<name>] url`/`transport`/`headers` | — / `"http"` / — | Remote server (`http` or `sse`); header values may be `env:NAME` too |
 | `[mcp.servers.<name>] enabled` / `timeout_s` | `true` / `60` | On/off per server / limit for one request |
+| `[mcp.servers.<name>] shared` | `false` | `true` = all sessions of `karsa serve` (Karsa Desktop included) that would start this server the same way (command, env, start folder) use one process, which ends 60 seconds after the last of them. Only for servers that keep nothing per connection: browser tabs, transactions or a login inside the server are shared too. With `cwd = "home"` one process serves every folder. No effect in `chat`, `run`, `acp` and `telegram` |
 | `[mcp.servers.<name>] cwd` | by trust | Where a stdio server starts: `"project"` (the working folder) or `"home"` (`<home>/mcp-cwd`, an empty folder). Without it: the working folder when trusted, else `<home>/mcp-cwd` |
 | `[sessions] durability` | `"turn"` | When the session log is fsynced: `"turn"` (prompts, turn ends, compactions, close), `"entry"` (every entry), `"close"` (only on close) |
 | `[checkpoints] surfaces` / `max_untracked_mb` | `["chat"]` / `2` | Front ends that take checkpoints (`/undo`, `/rewind`) / largest untracked file stored (MB, `0` = no limit) |

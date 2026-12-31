@@ -459,6 +459,8 @@ export interface McpServerConfig {
   timeoutS?: number;
   /** Default: the project in a trusted folder, else `<home>/mcp-cwd`. */
   cwd?: McpCwd;
+  /** One connection for all sessions of `karsa serve` that would start it the same way. Default: one per session. */
+  shared?: boolean;
   /** HTTP headers of a `url` server. A value `env:NAME` is read from the environment variable NAME. */
   headers?: Record<string, string>;
 }

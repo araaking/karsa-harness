@@ -9,7 +9,7 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { mcpNeutralDir, parseMcpFile, projectMcpPath, type Config, type McpServerConfig } from "../../config";
 import { filterSecretEnv } from "../../core";
-import { connectMcpServers, mergeMcpTools, type ExposeOptions, type McpServerInput, type McpTools } from "../../mcp";
+import { connectMcpServers, mergeMcpTools, type ExposeOptions, type McpServerInput, type McpServerPool, type McpTools } from "../../mcp";
 import { isEnvVarName } from "../../shared/env-name";
 import { errnoCode } from "../../shared/errors";
 import { errorMessage } from "../deps";
@@ -69,6 +69,7 @@ function toInput(
       transport: s.transport === "sse" ? "sse" : "http",
       trusted,
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(s.shared ? { shared: true } : {}),
     };
   }
   if (s.command !== undefined) {
@@ -81,6 +82,7 @@ function toInput(
       env: resolveEnvRefs(s.env ?? {}, `MCP server "${name}": variable`, trusted, env, onWarning),
       trusted,
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(s.shared ? { shared: true } : {}),
     };
   }
   return undefined;
@@ -184,6 +186,8 @@ export async function connectConfiguredMcpServers(
     maxImageBytes?: number;
     /** Tool names the session already has. */
     takenNames?: Iterable<string>;
+    /** Where servers with `shared = true` are kept between the sessions of this process. */
+    pool?: McpServerPool | undefined;
   },
 ): Promise<McpTools> {
   const servers = await loadConfiguredMcpServers(opts);
@@ -196,5 +200,6 @@ export async function connectConfiguredMcpServers(
     ...mcpExposeOptions(opts.config, opts.outputsDir),
     ...(opts.maxImageBytes !== undefined ? { maxImageBytes: opts.maxImageBytes } : {}),
     ...(opts.takenNames !== undefined ? { takenNames: opts.takenNames } : {}),
+    ...(opts.pool !== undefined ? { pool: opts.pool } : {}),
   });
 }

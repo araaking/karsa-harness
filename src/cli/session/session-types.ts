@@ -3,7 +3,7 @@
 import type { Config, EngineKind, PermissionMode, SessionModeName } from "../../config";
 import type { Agent, AgentLike, AskPermission, AskUser, FileStateStore, GateDecision, Tool, ToolCallInfo } from "../../core";
 import type { costOf } from "../../llm";
-import type { McpPromptRef, McpTools } from "../../mcp";
+import type { McpPromptRef, McpServerPool, McpTools } from "../../mcp";
 import type { MemorySession } from "../../memory";
 import type { Skills } from "../../skills";
 import type { CliDeps } from "../deps";
@@ -61,7 +61,7 @@ export interface SessionOptions {
   gateObserver?: (call: ToolCallInfo, decision: GateDecision) => void | Promise<void>;
   /**
    * Session mode for this session: `minimal` offers only read-only tools, `standard` is the
-   * usual tool set run sequentially, `parallel` is standard plus concurrent tool execution.
+   * usual tool set, `parallel` is standard with every approved call of a reply run at once.
    * Default: `[mode] default` from the config, else `standard`.
    */
   sessionMode?: SessionModeName;
@@ -89,6 +89,8 @@ export interface SessionOptions {
   engine?: EngineKind;
   /** Why this front end is shared with other people; an external engine then needs an API key. */
   shared?: string;
+  /** MCP servers this process keeps for all its sessions (`shared = true`). Whoever made it closes it. */
+  mcpPool?: McpServerPool;
 }
 
 /** Who does the session's work. */

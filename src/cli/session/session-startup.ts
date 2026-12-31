@@ -53,7 +53,7 @@ export async function startSessionServices(i: StartupInputs): Promise<SessionSer
     ),
     connectConfiguredMcpServers({
       config, cwd, home, trust, env: deps.env, hiddenEnv: i.hiddenEnv, onWarning,
-      outputsDir, maxImageBytes: imageByteLimitForConfig(config), takenNames,
+      outputsDir, maxImageBytes: imageByteLimitForConfig(config), takenNames, pool: opts.mcpPool,
     }),
     resolveModelInfo({ config, home, deps, model: i.model, onWarning }),
     opts.connectExtraMcp?.({ outputsDir, takenNames }),

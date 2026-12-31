@@ -41,6 +41,8 @@ export class NotRepeatedError extends Error {
 
 export interface Link<T> {
   readonly current: T;
+  /** Closed, or lost with no restart left. */
+  spent(): boolean;
   /**
    * Runs `fn` on a live connection. One found dead before the call is replaced first (nothing was
    * sent, so the call runs once). One that dies during the call is replaced too, and `fn` runs again
@@ -117,6 +119,7 @@ export function createLink<T extends LinkConnection>(first: T, open: () => Promi
     get current() {
       return current;
     },
+    spent: () => stopped || (used >= max && pending === undefined && current.lost?.() === true),
     async call(fn, { retry = false, signal } = {}) {
       if (stopped) throw closedError();
       let connection = current;

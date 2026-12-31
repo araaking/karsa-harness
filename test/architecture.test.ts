@@ -401,7 +401,7 @@ describe("start-up cost: static import closure", () => {
     expect(files.size).toBeLessThanOrEqual(12);
   });
   // Source files each command loads before it does anything: most of its start-up time. Raise a number only for something the command needs at start; else import it when it is used.
-  const MOST_FILES: Record<string, number> = { chat: 257, acp: 241, serve: 235, telegram: 228, run: 220, doctor: 133, setup: 116, sessions: 55, mcp: 115 };
+  const MOST_FILES: Record<string, number> = { chat: 257, acp: 241, serve: 236, telegram: 228, run: 220, doctor: 133, setup: 116, sessions: 55, mcp: 115 };
   const entries = {
     chat: "frontends/chat/chat",
     acp: "frontends/acp/acp",

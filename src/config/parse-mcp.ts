@@ -20,7 +20,7 @@ import {
 } from "./toml";
 
 function parseMcpServer(t: Table, sec: string): McpServerConfig {
-  rejectUnknown(t, sec, ["command", "args", "env", "url", "transport", "enabled", "timeout_s", "headers", "cwd"]);
+  rejectUnknown(t, sec, ["command", "args", "env", "url", "transport", "enabled", "timeout_s", "headers", "cwd", "shared"]);
   const command = optString(t, sec, "command");
   const url = optString(t, sec, "url");
   const transport = optEnum(t, sec, "transport", MCP_TRANSPORTS);
@@ -46,6 +46,7 @@ function parseMcpServer(t: Table, sec: string): McpServerConfig {
     }
     if (transport === "stdio") fail(`${sec}.transport`, 'must be "http" or "sse" when url is set.');
   }
+  const shared = optBool(t, sec, "shared");
   const args = optStrings(t, sec, "args");
   const env = stringTable(t, sec, "env");
   const headers = stringTable(t, sec, "headers");
@@ -68,6 +69,7 @@ function parseMcpServer(t: Table, sec: string): McpServerConfig {
     ...(timeoutS !== undefined ? { timeoutS } : {}),
     ...(headers !== undefined ? { headers } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
+    ...(shared !== undefined ? { shared } : {}),
   };
 }
 

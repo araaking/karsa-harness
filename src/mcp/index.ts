@@ -14,6 +14,7 @@ export {
   type ExposeOptions,
   type McpRemoteServer,
   type McpServerInput,
+  type McpServerPool,
   type McpStdioServer,
   type McpTools,
 } from "./client";
@@ -25,4 +26,5 @@ export {
   type McpResourceServer,
 } from "./resources";
 export { mcpToolName, MCP_NAME_PREFIX, MAX_TOOL_NAME, sanitizePart } from "./names";
+// `createMcpPool` is in ./pool: only a front end with several sessions loads it.
 export { mapCallResult } from "./result";

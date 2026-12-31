@@ -13,6 +13,7 @@ import { createSessionHost, type SessionHost } from "../../session/session-host"
 import { sessionDefaults } from "../../session/session-modes";
 import { findSessionForChat, loadSessionForChat, looksLikePath, readStoredSession } from "../../store/session-store";
 import type { Timers } from "../../timers";
+import type { McpServerPool } from "../../../mcp";
 import { createSseHub, type SseHub } from "./web-hub";
 import { paced } from "./web-pacing";
 import { createQuestions, type Questions } from "./web-questions";
@@ -101,6 +102,8 @@ export interface SessionRegistryOptions {
   engine?: EngineKind;
   /** Why this server is shared (a non-loopback address). */
   shared?: string;
+  /** The MCP servers its sessions use together. */
+  mcpPool: McpServerPool;
   /** `--full-diffs`: questions carry the whole change, up to {@link FULL_DETAIL_CHARS}. */
   fullDiffs?: boolean;
   /** The server-level stream: each live session's state, and its removal, go there. */
@@ -341,6 +344,7 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
         ...(kept?.repoConfigTouched ? { repoConfigTouched: true } : {}),
         ...(resume !== undefined ? { resume } : opts.engine !== undefined ? { engine: opts.engine } : {}),
         ...(opts.shared !== undefined ? { shared: opts.shared } : {}),
+        mcpPool: opts.mcpPool,
         ...(opts.fullDiffs ? { fullDiffPreview: true } : {}),
         cwd,
       },
