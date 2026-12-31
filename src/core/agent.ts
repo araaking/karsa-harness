@@ -116,7 +116,9 @@ export class Agent implements AgentLike {
   private undoRewindState: { messages: Message[]; toSeq: number; contextPending: boolean } | undefined;
 
   constructor(options: AgentOptions) {
-    this.opts = options;
+    // `resume` is read here only: kept, it would hold the replayed messages past every compaction.
+    const { resume, ...opts } = options;
+    this.opts = opts;
     this.now = options.now ?? Date.now;
     this.currentModel = options.model;
     this.currentTools = options.tools;
@@ -130,7 +132,6 @@ export class Agent implements AgentLike {
       exempt: DEFAULT_EXEMPT_TOOLS,
     });
     this.compactionSettings = resolveCompactionSettings(options.limits?.compaction);
-    const resume = options.resume;
     this.log = new SessionLog({
       ...(options.sink ? { sink: options.sink } : {}),
       header: { id: options.sessionId, cwd: options.cwd, model: options.model, system: options.system },

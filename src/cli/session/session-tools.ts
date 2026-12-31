@@ -45,7 +45,8 @@ export interface SessionBaseTools {
   ownFileTools: (worktree?: ChildFolders) => Tool[];
 }
 
-export function buildBaseTools(i: BaseToolsInputs): SessionBaseTools {
+// `resumeMessages` is apart from the rest: `ownFileTools` holds what it is built from for the session.
+export function buildBaseTools({ resumeMessages, ...i }: BaseToolsInputs): SessionBaseTools {
   const { config, cwd } = i;
   // Each agent has its own record of what it has read: the main one here, and a new one for every
   // other agent, whose history is not the main one's.
@@ -68,7 +69,6 @@ export function buildBaseTools(i: BaseToolsInputs): SessionBaseTools {
       ...i.shellBash,
     },
     baseEnv: shellBaseEnv(i.env, i.hiddenEnv),
-    ...(i.resumeMessages ? { resumeMessages: i.resumeMessages } : {}),
     fileState,
     maxImageBytes: imageByteLimitForConfig(config),
     searchBackend: config.search?.backend ?? "builtin",
@@ -76,7 +76,7 @@ export function buildBaseTools(i: BaseToolsInputs): SessionBaseTools {
     ...(diffPreviewLineChars !== undefined ? { diffPreviewLineChars } : {}),
     editAnchors: config.edit?.anchors === true,
   };
-  const created = createTools(toolOptions);
+  const created = createTools({ ...toolOptions, ...(resumeMessages ? { resumeMessages } : {}) });
   const delegated = overridesFor(fileState);
   const base = created.map((t) => delegated.get(t.name) ?? t);
   // Optional `web_fetch` / `web_search` tools (F2-10).

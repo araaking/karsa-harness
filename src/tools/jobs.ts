@@ -17,6 +17,8 @@ const DRAIN_GRACE_MS = 150;
 const DRAIN_MAX_MS = 1500;
 /** A stopped job gets this long after SIGTERM before SIGKILL. */
 const KILL_GRACE_MS = 1000;
+/** Finished jobs that stay readable: each holds up to `ring_kb` of output for as long as the session lives. */
+const KEPT_FINISHED = 20;
 
 export type JobStatus = "running" | "exited" | "killed";
 
@@ -88,6 +90,10 @@ export interface JobManager {
   /** `killAll`, and no job starts afterwards. */
   closeAll(): Promise<void>;
   readonly runningCount: number;
+  /** How many finished jobs are not kept any more. */
+  readonly droppedCount: number;
+  /** Why there is no job `id`: it was dropped, or there never was one. */
+  missing(id: string): string;
 }
 
 export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd: string; liveGroups?: LiveGroups }): JobManager {
@@ -95,6 +101,9 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
   const ringBytes = Math.max(16, opts.ringKb ?? 256) * 1024;
   const win = process.platform === "win32";
   const jobs = new Map<string, JobEntry>();
+  /** The finished ones of `jobs`, in the order they ended. */
+  const finished: JobEntry[] = [];
+  let droppedCount = 0;
   let nextSeq = 0;
   let closed = false;
   // Windows has no process groups, so the shared kill list cannot cover it: end the trees at exit here.
@@ -122,6 +131,20 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
     }
   };
 
+  /**
+   * Drops the jobs that ended longest ago. One that still runs, or whose process group lives on, stays: so a
+   * `wait` never loses its job, which is the newest when it ends.
+   */
+  const prune = (): void => {
+    const over = finished.filter((e) => win || e.pid === undefined || !isGroupAlive(e.pid));
+    for (const entry of over.slice(0, Math.max(0, over.length - KEPT_FINISHED))) {
+      if (entry.pid !== undefined) entry.groups.remove(entry.pid);
+      jobs.delete(entry.id);
+      finished.splice(finished.indexOf(entry), 1);
+      droppedCount++;
+    }
+  };
+
   const settle = (entry: JobEntry, status: JobStatus, code: number | null): void => {
     if (entry.status !== "running") return;
     entry.status = entry.killing ? "killed" : status;
@@ -133,6 +156,8 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
       entry.pid = undefined;
     }
     for (const wake of entry.waiters.splice(0)) wake();
+    finished.push(entry);
+    prune();
   };
 
   /** Follows a started process: its output into the ring, its end into the status. */
@@ -248,6 +273,16 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
   return {
     get runningCount() {
       return runningCount();
+    },
+    get droppedCount() {
+      return droppedCount;
+    },
+    missing(id) {
+      // Ids are counted up, and every one handed out was a job.
+      const n = Number(/^job-(\d+)$/.exec(id)?.[1]);
+      return n >= 1 && n <= nextSeq
+        ? `${id} finished and was dropped: only the last ${KEPT_FINISHED} finished jobs are kept.`
+        : `Unknown job id: ${id}`;
     },
     start(command, startOpts = {}) {
       const refused = refusal();
@@ -382,27 +417,29 @@ export function createJobTool(manager: JobManager): Tool {
       if (action === "list") {
         const list = manager.list();
         if (list.length === 0) return textResult("No background jobs.");
-        return textResult(list.map((j) => `${j.id}: [${j.status}${j.exitCode !== null ? ` exit ${j.exitCode}` : ""}] ${j.command}`).join("\n"), { jobs: list });
+        const lines = list.map((j) => `${j.id}: [${j.status}${j.exitCode !== null ? ` exit ${j.exitCode}` : ""}] ${j.command}`);
+        if (manager.droppedCount > 0) lines.push(`(${manager.droppedCount} older finished jobs were dropped: only the last ${KEPT_FINISHED} are kept.)`);
+        return textResult(lines.join("\n"), { jobs: list });
       }
       if (!id) return errorResult(`Job action "${action}" requires id.`);
       if (action === "status") {
         const st = manager.status(id);
-        if (!st) return errorResult(`Unknown job id: ${id}`);
+        if (!st) return errorResult(manager.missing(id));
         const file = st.outputPath !== undefined ? `\nFull output: ${st.outputPath}` : "";
         return textResult(`${st.id}: ${st.status}${st.exitCode !== null ? ` (exit ${st.exitCode})` : ""} — ${st.command}${file}`, st);
       }
       if (action === "output") {
         const out = manager.output(id);
-        if (out === undefined) return errorResult(`Unknown job id: ${id}`);
+        if (out === undefined) return errorResult(manager.missing(id));
         return textResult(out === "" ? "[no output yet]" : out, { id });
       }
       if (action === "wait") {
         const res = await manager.wait(id, signal, (timeout_s ?? 30) * 1000);
-        if (!res) return errorResult(`Unknown job id: ${id}`);
+        if (!res) return errorResult(manager.missing(id));
         return textResult(`[${res.status}${res.exitCode !== null ? ` exit ${res.exitCode}` : ""}${res.done ? "" : " (still running)"}]\n${res.output}`, res);
       }
       const killed = await manager.kill(id);
-      return killed ? textResult(`Killed job ${id}.`, { id, killed: true }) : errorResult(`Unknown job id: ${id}`);
+      return killed ? textResult(`Killed job ${id}.`, { id, killed: true }) : errorResult(manager.missing(id));
     },
   };
 }

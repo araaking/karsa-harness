@@ -422,6 +422,37 @@ describe("a network stop and the background jobs", () => {
     engage();
     await waitFor(() => jobs.status(isolated)!.status !== "running", "the isolated job to end");
   }, 15_000);
+
+  test("one look of the one watcher reaches every session of the home", async () => {
+    const ticks: (() => void)[] = [];
+    let stopped = 0;
+    const timers = {
+      every(_ms: number, fn: () => void) {
+        ticks.push(fn);
+        return () => void stopped++;
+      },
+    };
+    const open = () => {
+      const shell = createSessionShell({
+        config: { bash: { background: true, promoteOnTimeout: false } as never, sandbox: { mode: "off" } as never, memory: { provider: "none", settings: {} } },
+        cwd: sb.cwd, home: sb.home, deps: { env: { PATH: sb.cwd } }, onWarning: () => {}, timers,
+      });
+      shells.push(shell);
+      const jobs = shell.bash.jobManager!;
+      const started = jobs.start("sleep 30", { liveGroups: shell.bash.liveGroups });
+      if (!started.ok) throw new Error(started.error);
+      return { shell, ended: () => jobs.status(started.id)!.status !== "running" };
+    };
+    const sessions = [open(), open()];
+    expect(ticks).toHaveLength(1);
+    engage({ network: true });
+    ticks[0]!();
+    await waitFor(() => sessions.every((s) => s.ended()), "the jobs of both sessions to end");
+    await sessions[0]!.shell.close();
+    expect(stopped).toBe(0);
+    await sessions[1]!.shell.close();
+    expect(stopped).toBe(1);
+  }, 15_000);
 });
 
 describe("job in plan mode", () => {

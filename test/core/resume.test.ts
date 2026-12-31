@@ -49,6 +49,12 @@ describe("Agent resume", () => {
     expect(second.llm.requests[0]!.trailer).toStartWith("[karsa status:");
   });
 
+  test("the agent does not keep what it was resumed from, which would outlive a compaction", async () => {
+    const { second } = await firstThenResume();
+    second.agent.setSystem("other"); // copies the options
+    expect((second.agent as unknown as { opts: object }).opts).not.toHaveProperty("resume");
+  });
+
   test("no context blocks again and onSessionStart is not called again", async () => {
     const { second, calls } = await firstThenResume();
     await second.agent.prompt("two");

@@ -221,7 +221,7 @@ function keepAlive(ctx: RouteContext, hub: SseHub): () => void {
   };
 }
 
-/** An event stream of `hub` on `res`, kept alive with pings; see `SseHub.add` for `replay` and `after`. */
+/** An event stream of `hub` on `res`, kept alive with pings; see `SseHub.add` for `replay`, `after` and `slim`. */
 function stream(
   ctx: RouteContext,
   hub: SseHub,
@@ -229,9 +229,10 @@ function stream(
   req: IncomingMessage,
   res: ServerResponse,
   after?: string,
+  slim?: boolean,
 ): void {
   res.writeHead(200, { "content-type": "text/event-stream", connection: "keep-alive" });
-  const remove = hub.add(res, replay, after);
+  const remove = hub.add(res, replay, after, slim);
   const stopPing = keepAlive(ctx, hub);
   const done = () => {
     stopPing();
@@ -346,13 +347,15 @@ async function sessionRoute(
   }
   if (sub === "events" && method === "GET") {
     // `after=` asks for numbered events; a client that comes back gives the last number it got. A browser
-    // does so by itself, in the header.
-    const last = req.headers["last-event-id"] ?? new URL(req.url ?? "/", "http://localhost").searchParams.get("after") ?? undefined;
+    // does so by itself, in the header. `slim=1` leaves out what the bundled clients do not read.
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    const last = req.headers["last-event-id"] ?? query.get("after") ?? undefined;
     const after = Array.isArray(last) ? last[0] : last;
-    if (after !== undefined && ws.hub.canResume(after)) return stream(ctx, ws.hub, [], req, res, after);
+    const slim = query.get("slim") === "1";
+    if (after !== undefined && ws.hub.canResume(after, slim)) return stream(ctx, ws.hub, [], req, res, after, slim);
     // What nobody could hear yet, then the open questions: a browser that connects late still sees them.
     const unread = ws.unread.splice(0).map((data) => ({ event: "notice", data }));
-    return stream(ctx, ws.hub, [...unread, ...ws.questions.open()], req, res, after);
+    return stream(ctx, ws.hub, [...unread, ...ws.questions.open()], req, res, after, slim);
   }
   if (sub === "commands" && method === "GET") return json(res, 200, { commands: ws.host.commands.list() });
   if (sub === "prompt" && method === "POST") return prompt(ctx, sessions, ws, req, res);

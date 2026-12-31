@@ -4,6 +4,7 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { estopPath } from "../../config";
 import { isMcpTool } from "../../permissions";
 import { atomicWriteFileSync } from "../../shared/atomic-file";
+import type { Timers } from "../timers";
 
 export interface EstopState {
   all: boolean;
@@ -35,6 +36,54 @@ export function readEstopState(home: string): EstopState {
     // Fail-closed: corrupt/unreadable estop file blocks everything until cleared by a human.
     return { all: true, network: true, tools: [], reason: "estop state file is unreadable or corrupt", updatedAt: Date.now() };
   }
+}
+
+/** How often a running session looks for a stop. */
+export const ESTOP_WATCH_MS = 500;
+
+type EstopListener = (state: EstopState) => void;
+
+/** One timer and one read for each state file, however many sessions of this process watch it. */
+const watches = new Map<string, { listeners: Set<EstopListener>; stop: () => void }>();
+
+/** As `realTimers`, of which this folder may take only the type. */
+const unrefTimers: Pick<Timers, "every"> = {
+  every(ms, fn) {
+    const t = setInterval(fn, ms);
+    t.unref?.();
+    return () => clearInterval(t);
+  },
+};
+
+/**
+ * Hands `listener` the state of `home` every `ESTOP_WATCH_MS` until the returned function is called; the
+ * last one to go stops the timer. The first look is the caller's own.
+ */
+export function watchEstop(home: string, listener: EstopListener, timers: Pick<Timers, "every"> = unrefTimers): () => void {
+  const path = estopPath(home);
+  let watch = watches.get(path);
+  if (watch === undefined) {
+    const listeners = new Set<EstopListener>();
+    const stop = timers.every(ESTOP_WATCH_MS, () => {
+      const state = readEstopState(home);
+      for (const each of listeners) {
+        try {
+          each(state);
+        } catch {
+          // The others still have to see the stop.
+        }
+      }
+    });
+    watch = { listeners, stop };
+    watches.set(path, watch);
+  }
+  const { listeners, stop } = watch;
+  listeners.add(listener);
+  return () => {
+    if (!listeners.delete(listener) || listeners.size > 0) return;
+    stop();
+    watches.delete(path);
+  };
 }
 
 export function writeEstopState(home: string, state: EstopState): void {

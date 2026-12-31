@@ -41,13 +41,13 @@ export function paced(hub: SseHub, timers: Timers): SseHub {
     get recording() {
       return hub.recording;
     },
-    canResume(after) {
+    canResume(after, slim) {
       release();
-      return hub.canResume(after);
+      return hub.canResume(after, slim);
     },
-    add(res, replay, after) {
+    add(res, replay, after, slim) {
       release(); // a new subscriber gets what comes from now on
-      return hub.add(res, replay, after);
+      return hub.add(res, replay, after, slim);
     },
     send(event, data) {
       release();

@@ -39,7 +39,7 @@ async function refresh(){const d=await api("/api/sessions");$("list").innerHTML=
 function drop(id){const c=cards.get(id);if(!c)return;c.remove();cards.delete(id);if(!cards.size)$("perm").style.display="none";}
 function disconnect(){if(es){es.close();es=null;}live=false;for(const id of [...cards.keys()])drop(id);}
 function connect(id){disconnect();current=id;live=true;
-es=new EventSource(path(id,"events")+"?after=&token="+encodeURIComponent(token));
+es=new EventSource(path(id,"events")+"?after=&slim=1&token="+encodeURIComponent(token));
 es.addEventListener("agent",e=>onEvent(JSON.parse(e.data)));
 es.addEventListener("permission",e=>showPerm(JSON.parse(e.data)));
 es.addEventListener("ask_user",e=>showAsk(JSON.parse(e.data)));

@@ -1,13 +1,13 @@
 // F2-06: background bash jobs.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createLiveGroups, liveBashGroups } from "../../src/shared/live-groups";
 import { isPidAlive } from "../../src/shared/process-tree";
 import { createTools } from "../../src/tools";
 import { createBashTool, type BashDetails } from "../../src/tools/bash";
-import { createJobManager, type JobManager } from "../../src/tools/jobs";
+import { createJobManager, createJobTool, type JobManager } from "../../src/tools/jobs";
 import { makeFakeBwrap } from "../support/fake-bwrap";
 import { posixOnly, writePid } from "../support/platform";
 import { byName, makeTmp, textOf } from "./helpers";
@@ -133,6 +133,43 @@ describe("job manager", () => {
     expect(await dies(pid)).toBe(true);
     expect((await own.wait(id))!.done).toBe(true);
   });
+
+  test("only the last 20 finished jobs are kept, and a dropped one says so", async () => {
+    const m = manager();
+    for (let i = 1; i <= 23; i++) await m.wait(started(m, `echo n${i}`));
+    expect(m.list().map((j) => j.id)).toEqual(Array.from({ length: 20 }, (_, i) => `job-${i + 4}`));
+    const tool = createJobTool(m);
+    const run = async (params: unknown) => textOf(await tool.execute("c", params, new AbortController().signal, () => {}));
+    for (const action of ["status", "output", "wait", "kill"]) {
+      expect(await run({ action, id: "job-1" })).toBe("job-1 finished and was dropped: only the last 20 finished jobs are kept.");
+    }
+    expect(await run({ action: "status", id: "job-99" })).toBe("Unknown job id: job-99");
+    expect(await run({ action: "list" })).toContain("(3 older finished jobs were dropped: only the last 20 are kept.)");
+    expect(await run({ action: "output", id: "job-23" })).toContain("n23");
+  }, 30_000);
+
+  test("a job being waited for is not dropped, however many end before it", async () => {
+    const m = manager();
+    const slow = started(m, "while [ ! -e go ]; do sleep 0.05; done; echo late");
+    const waiting = m.wait(slow, undefined, 30_000);
+    for (let i = 0; i < 22; i++) await m.wait(started(m, "true"));
+    expect(m.status(slow)?.status).toBe("running");
+    writeFileSync(join(tmp.dir, "go"), "");
+    expect(await waiting).toMatchObject({ done: true, output: "late\n" });
+    expect(m.list()).toHaveLength(20);
+    expect(m.status(slow)?.status).toBe("exited");
+  }, 30_000);
+
+  posixOnly("Windows has no process groups")("a finished job that left a process running is kept, so that it can still be ended", async () => {
+    const m = manager();
+    const id = started(m, `sleep 30 >/dev/null 2>&1 & ${writePid("$!", "left.pid")}`);
+    await m.wait(id);
+    const pid = await pidFrom("left.pid");
+    for (let i = 0; i < 22; i++) await m.wait(started(m, "true"));
+    expect(m.status(id)).toBeDefined();
+    expect(await m.kill(id)).toBe(true);
+    expect(await dies(pid)).toBe(true);
+  }, 30_000);
 
   test("a finished job leaves the kill list, and a closed manager starts nothing", async () => {
     const groups = createLiveGroups();

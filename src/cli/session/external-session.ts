@@ -46,7 +46,8 @@ function warnIgnored(opts: SessionOptions, config: Config, label: string): void 
   }
 }
 
-export async function openExternalSession(opts: SessionOptions, kind: ExternalEngineKind): Promise<Session> {
+// `resume` (the whole parsed log) is apart from `opts`, which closures hold for the session's life.
+export async function openExternalSession({ resume, ...opts }: SessionOptions, kind: ExternalEngineKind): Promise<Session> {
   const { deps, loaded, onWarning } = opts;
   const { config, home } = loaded;
   const label = engineLabel(config, kind);
@@ -60,7 +61,6 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
         `.mcp.json servers without asking. Run \`karsa trust ${trust.quotedRoot}\` first.`,
     );
   }
-  const resume = opts.resume;
   const sessionId = resume ? resume.replay.header.id : (deps.newSessionId ?? (() => randomUUID().slice(0, 8)))();
   const dir = resume ? resume.dir : sessionDir(home, cwd, sessionId, deps.now());
   const outputsDir = sessionOutputsDir(dir);
@@ -77,7 +77,7 @@ export async function openExternalSession(opts: SessionOptions, kind: ExternalEn
   }
   if (firstTime) onWarning(engineNotice(kind));
 
-  const settings = engineSettings(opts, config, kind, randomUUID);
+  const settings = engineSettings({ ...opts, resume }, config, kind, randomUUID);
   const { externalId, model } = settings;
 
   const sink = createFileSink(sessionLogPath(dir), { durability: config.sessions?.durability });

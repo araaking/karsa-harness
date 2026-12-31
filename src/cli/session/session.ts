@@ -44,14 +44,14 @@ export { resolveApiKey, secretEnvNames, shellBaseEnv } from "./session-env";
 export { buildVariantLlmConfig } from "./session-llm";
 export { filterToolsForMode } from "./session-toolset";
 
-export async function openSession(opts: SessionOptions): Promise<Session> {
+// `resume` (the whole parsed log) is apart from `opts`, which closures hold for the session's life.
+export async function openSession({ resume, ...opts }: SessionOptions): Promise<Session> {
   const { deps, loaded, onWarning } = opts;
   const { config, home } = loaded;
   const cwd = opts.cwd ?? deps.cwd;
 
-  const resume = opts.resume;
   const engine = engineKindFor({ flag: opts.engine, stored: resume?.replay.header, config });
-  if (engine !== "karsa") return (await import("./external-session")).openExternalSession(opts, engine);
+  if (engine !== "karsa") return (await import("./external-session")).openExternalSession({ ...opts, resume }, engine);
   const sessionId = resume ? resume.replay.header.id : (deps.newSessionId ?? (() => randomUUID().slice(0, 8)))();
   const dir = resume ? resume.dir : sessionDir(home, cwd, sessionId, deps.now());
   // Opaque, stable affinity key per session so Vercel AI Gateway pins requests to the warm cache worker.

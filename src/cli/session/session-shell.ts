@@ -8,12 +8,13 @@ import type { ToolCallInfo } from "../../core";
 import { memoryDataDirs } from "../../memory";
 import { reachesEstopState } from "../../permissions";
 import { createLiveGroups, liveBashGroups, type LiveGroups } from "../../shared/live-groups";
+import { errorMessage } from "../../shared/errors";
 import { detectSandbox, isolateNetwork, probeSandbox, sandboxInstallHint, type SandboxKind, type SandboxPolicy } from "../../shared/sandbox";
 import { createJobManager, type JobManager } from "../../tools";
 import type { CliDeps } from "../deps";
-import { estopReasonFor, readEstopState } from "../store/estop-store";
+import { estopReasonFor, readEstopState, watchEstop, type EstopState } from "../store/estop-store";
+import type { Timers } from "../timers";
 
-const WATCH_MS = 500;
 const KILLED_NOTE = "[stopped by the emergency stop]";
 const NO_WAY_OFFLINE =
   "Emergency stop (network) is active and there is no OS sandbox to cut programs off from the network. Run `karsa estop resume` in your own terminal to clear it.";
@@ -60,6 +61,8 @@ export interface SessionShellOptions {
   onWarning: (message: string) => void;
   /** Tools answered by a server whose names do not say so (the memory server's): a network stop denies them. */
   serverTools?: readonly string[];
+  /** Test seam: the clock of the emergency-stop watcher. */
+  timers?: Pick<Timers, "every">;
 }
 
 export function createSessionShell(opts: SessionShellOptions): SessionShell {
@@ -111,9 +114,8 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
   let networkStopped = readEstopState(home).network;
   let ending = false;
   /** Ends what is running when a stop arrives: everything for a stop of all or of bash, else what may use the network. */
-  const watch = async (): Promise<void> => {
+  const watch = async (state: EstopState): Promise<void> => {
     if (ending) return;
-    const state = readEstopState(home);
     const everything = state.all || state.tools.includes("bash");
     const cut = state.network && !networkStopped && !sandboxCutsNetwork;
     networkStopped = state.network;
@@ -130,8 +132,11 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
       ending = false;
     }
   };
-  const timer = setInterval(() => void watch(), WATCH_MS);
-  timer.unref?.();
+  const unwatch = watchEstop(
+    home,
+    (state) => void watch(state).catch((e) => onWarning(`Emergency stop: the background commands could not be ended: ${errorMessage(e)}`)),
+    opts.timers,
+  );
 
   return {
     bash: {
@@ -160,7 +165,7 @@ export function createSessionShell(opts: SessionShellOptions): SessionShell {
     },
     confine: (argv) => (launcher && readEstopState(home).network ? isolateNetwork(launcher, argv) : [...argv]),
     async close() {
-      clearInterval(timer);
+      unwatch();
       await jobs?.closeAll().catch(() => {});
       groups.killAll();
     },

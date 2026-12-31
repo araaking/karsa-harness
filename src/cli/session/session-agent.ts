@@ -56,8 +56,9 @@ export interface MainAgentInputs {
 
 const FLUSH_TIMEOUT_MS = 20_000;
 
-export function buildMainAgent(i: MainAgentInputs): Agent {
-  const { config, resume } = i;
+// `resume` is apart from the rest: the hooks below hold `i` for as long as the agent lives.
+export function buildMainAgent({ resume, ...i }: MainAgentInputs): Agent {
+  const { config } = i;
   // The limits of the model this session runs on, which `--model` may make another than the main one.
   const limits = modelLimits(config, i.model, i.providerId);
   return new Agent({
