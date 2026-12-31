@@ -15,7 +15,8 @@ entries are keyed by commit until the first release.
 - Karsa Desktop, while an answer streams: 14.9 % CPU instead of 18.3 % (median of 4 runs on a Mac, screen locked).
 - Karsa Desktop, minimized and working without output: 0.95 % CPU (1 run) instead of 1.7 and 2.3 %. The spinner turns
   once a second while the window is minimized or covered (covered: not tried).
-- The engine executable is 809,088 bytes smaller (minified, identifiers kept).
+- The engine executable is 75.5 MB instead of 144.3 MB, `Karsa.app` 79.1 MB and its DMG 38.0 MB: built without Bun's own
+  command line (`--trim`, Bun 1.5, experimental) and minified, identifiers kept. Memory and start-up are the same.
 - A full event buffer is no longer copied for each event, nor full job output for each chunk (effect not measured).
 - Typecheck, unit and end-to-end tests and `blood check` pass. Details: `docs/perf/karsa-ultra-light-report.md`.
 

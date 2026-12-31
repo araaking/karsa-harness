@@ -16,7 +16,8 @@ ordinary use with default settings does not reach it. The app now asks the engin
 - Desktop, streaming: the frames for the answer's pieces also move the spinner, and a socket wake no longer draws by
   itself (`watch_fd`).
 - Desktop: the spinner turns once a second while the window is covered or minimized.
-- Engine: built with `--minify-whitespace --minify-syntax`; identifiers are kept.
+- Engine: built with `--minify-whitespace --minify-syntax`; identifiers are kept. Then with `--trim`, which leaves out
+  Bun's own command line. It needs Bun 1.5 and Bun still calls it experimental.
 - `karsa serve`: a full event buffer is no longer copied for every event.
 - Job output and unsent bash progress are cut past twice the cap and at every read, not on every chunk. A finished job
   holds at most the cap, a running one about twice it. Output and `droppedBytes` are as before.
@@ -43,7 +44,7 @@ could not be tried with the screen locked.
 
 | Other | Base | Branch |
 | --- | --- | --- |
-| Engine executable, bytes (the whole app may be 150,000,000) | 144,318,162 | 143,509,074 (809,088 fewer) |
+| Engine executable, bytes (the whole app may be 150,000,000) | 144,318,162 | 143,509,074 minified; 75,545,682 with `--trim` as well |
 | Memory: app footprint / engine (no change) | 75 to 107 MB / 16 to 27 MB | same |
 | Engine ready after app start | about 0.3 to 0.8 s | about 0.3 to 0.8 s |
 | The same, first time macOS sees a new file | 2.8 s | 2.8 s |
@@ -71,8 +72,12 @@ which was only read, not tested.
 
 App bundle:
 
-`scripts/build-desktop.sh`, run in a copy so that `dist/` stays as it was: `Karsa.app` 146,671,664 bytes (limit
-150,000,000), signature valid, DMG 76,546,748 bytes.
+`scripts/build-desktop.sh`, run in a copy so that `dist/` stays as it was: `Karsa.app` 79,103,408 bytes (146,671,664
+without `--trim`; limit 150,000,000), signature valid, DMG 38,031,459 bytes (76,546,748 without).
+
+With `--trim`: end-to-end tests 60 of 60, the app opens and lists its sessions, and a provider answers over HTTPS.
+Start-up (about 110 ms to the ready file) and memory (16 MB footprint, 35 MB RSS after start) are the same as without it.
+The CPU figures above were measured without it. `--aot --trim` gave a larger file (82.0 MB) and was dropped.
 
 ## Gate and fixes
 
@@ -97,8 +102,8 @@ In `karsa serve`, a turn that a finished background sub-agent starts is not coun
 `onWake` -> `followUp`; `web-sessions.ts` `active`/`busy`). Such a session shows as idle and could be closed in the
 middle of the turn (idle timer, or room for another session).
 
-The pinned Bun is most of the app: 1.5.0 is 138.7 MB on Apple Silicon, 1.4.5 is 88.7 MB. The app built with 1.4.5 on
-2026-12-30 is about 50 MB smaller for that reason. `.bun-version` was not changed.
+Bun 1.5.0 itself is 138.7 MB on Apple Silicon, 1.4.5 is 88.7 MB. With `--trim` the engine is smaller than the one built
+with 1.4.5 on 2026-12-30 (93.4 MB), so there is no need to go back for the size.
 
 ## Next steps (owner)
 
