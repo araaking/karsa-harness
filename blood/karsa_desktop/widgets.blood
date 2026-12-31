@@ -51,8 +51,9 @@ priv fn next_boundary(text: str, at: u64) -> u64 {
     end
 }
 
-/// One line of the session list: status mark, title, and how long ago it changed.
-pub fn session_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, time: str, state: SessionState, selected: bool, move msg: Msg) {
+/// One line of the session list: status mark, title, and how long ago it changed. `spin` is where a
+/// working session's spinner stands.
+pub fn session_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, time: str, state: SessionState, selected: bool, move msg: Msg, spin: u64 = 0u64) {
     let p = tokens.palette()
     let fill = v.style(ui.Style {
         bg: .Some(if selected { p.raised } else { ui.Color.clear() })
@@ -74,7 +75,7 @@ pub fn session_row<Msg>(mut v: ui.View<Msg>, key: str, title: str, time: str, st
         v.row("mark", ui.Box { w: .Fixed { pt: tokens.ICON }, h: .Fixed { pt: tokens.ICON }, align: .Center, justify: .Center }) { mut v =>
             match state {
                 .Idle => ()
-                .Working => icon(mut v, "spin", .Spinner, p.text2)
+                .Working => icon(mut v, "spin", .Spinner, p.text2, spin)
                 .Waiting => dot(mut v, "dot", p.wait)
             }
         }
@@ -100,9 +101,9 @@ priv fn dot<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
 }
 
 /// One of the design's icons, 16 pt square.
-pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, which: icons.Icon, ink: ui.Color) {
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, which: icons.Icon, ink: ui.Color, step: u64 = 0u64) {
     let size = ui.Size { w: tokens.ICON, h: tokens.ICON }
-    v.canvas_static(key, size) { mut c => icons.paint(which, ui.canvas.Pt.new(0.0, 0.0), ink, mut c) }
+    v.canvas_static(key, size) { mut c => icons.paint(which, ui.canvas.Pt.new(0.0, 0.0), ink, mut c, step) }
 }
 
 /// A working folder above its sessions.

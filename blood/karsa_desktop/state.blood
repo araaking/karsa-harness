@@ -347,6 +347,8 @@ pub struct State {
     pub out: std.Vec<Cmd> = []
     /// How many messages may have changed what is laid out (`conv_due`).
     pub changes: u64 = 0
+    /// Where the spinners stand, of `SPIN_STEPS`.
+    pub spin: u64 = 0
 }
 
 /// Where the session `id` is in `chats`.

@@ -68,6 +68,7 @@ priv fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, wake: i32) {
     // The sidebar's "2 jam" grows old on its own.
     sh.every("clock", std.time.seconds(30), .Wake)
     conv_timers(s, mut sh)
+    spin_timer(s, mut sh)
 }
 
 // Read for every frame: the wall clock, the time zone and the home folder, for the views.

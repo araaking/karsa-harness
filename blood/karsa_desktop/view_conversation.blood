@@ -1051,14 +1051,14 @@ priv fn conv_diff_row(view: ConvItem, row: ConvRow, width: f32, mut v: ui.View<M
 }
 
 // What is before the first item here.
-priv fn conv_older_row(load: Load, omitted: u64, width: f32, mut v: ui.View<Msg>) {
+priv fn conv_older_row(load: Load, omitted: u64, width: f32, spin: u64, mut v: ui.View<Msg>) {
     let p = tokens.palette()
     let quiet = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.text3)
     let bad = conv_style(mut v, tokens.TEXT_BODY, ui.FACE_REGULAR, p.bad)
     v.row("older", ui.Box { w: .Fixed { pt: width }, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
         match load {
             .Loading => {
-                icon(mut v, "spin", .Spinner, p.text2)
+                icon(mut v, "spin", .Spinner, p.text2, spin)
                 v.text("text", "Memuat pesan lama…", quiet)
             }
             .Failed => {
@@ -1092,7 +1092,7 @@ priv fn conv_row_view(s: State, i: u64, row: ConvRow, top: f32, view_h: f32, mut
     let item = row.item
     if row.kind == .Space { return }
     if row.kind == .Omitted {
-        conv_older_row(s.chats[i].older.load, s.conv.omitted, width, mut v)
+        conv_older_row(s.chats[i].older.load, s.conv.omitted, width, s.spin, mut v)
         return
     }
     // The items may have moved since the rows were laid out; the next layout follows at once.
@@ -1272,7 +1272,7 @@ priv fn conv_status_row(s: State, env: ViewEnv, i: u64, width: f32, mut v: ui.Vi
     let elapsed_w = v.measure_text(elapsed, tokens.font(tokens.TEXT_SMALL, ui.FACE_REGULAR))
     let shown = fit_text(mut v, said, font, width - tokens.ICON - 24.0 - elapsed_w)
     v.row("status", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: CONV_STATUS_H }, align: .Center, gap: 8.0 }) { mut v =>
-        icon(mut v, "spin", .Spinner, p.text2)
+        icon(mut v, "spin", .Spinner, p.text2, s.spin)
         v.text("said", shown, ink)
         v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
         v.text("elapsed", elapsed, quiet)

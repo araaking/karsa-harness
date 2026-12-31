@@ -799,6 +799,7 @@ test "percakapan: a turn that skips the layout would have found nothing new" {
     cv_after(mut app, cv_event(.Delta { text: "halo **dunia" }), wide, mut now)
     cv_after(mut app, cv_event(.Delta { text: "**\n\n```\nkode" }), wide, mut now)
     cv_skips(mut app, .Wake, wide, mut now)
+    cv_skips(mut app, .Spin, wide, mut now)
     cv_after(mut app, cv_event(.ToolStart { tool: tool_use("t9", "bash", .None) }), wide, mut now)
     cv_after(mut app, cv_event(.ToolEnd { id: "t9", name: "bash", output: "a", failed: false, start_line: 0u64 }), wide, mut now)
     cv_after(mut app, cv_event(.Answered { items: [Item { kind: .Text, text: "selesai" }] }), wide, mut now)

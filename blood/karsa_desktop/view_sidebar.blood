@@ -350,7 +350,7 @@ priv fn side_row(s: State, env: ViewEnv, row: SideRow, place: Reveal, mut v: ui.
         .Session { at } => {
             let line = s.sessions[at]
             let title = if line.title.is_empty() { "Sesi baru" } else { line.title.clone() }
-            session_row(mut v, "session", title, age_text(line.updated_at, env), line.state, s.open == line.id, .OpenSession { id: line.id.clone() })
+            session_row(mut v, "session", title, age_text(line.updated_at, env), line.state, s.open == line.id, .OpenSession { id: line.id.clone() }, s.spin)
             reveal_on_focus(mut v, "session", place)
         }
         .More => {

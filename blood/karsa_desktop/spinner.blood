@@ -1,0 +1,49 @@
+// Which spinners are on screen, and the timer that turns them. A spinner turns by being drawn again a
+// step further (`Msg.Spin`, `State.spin`): a drift would keep the display link running at the screen's
+// full rate for as long as anything works.
+namespace karsa_desktop
+
+/// Steps in one turn.
+pub const SPIN_STEPS: u64 = 12
+
+/// Whether a spinner is on screen: the status line, older messages being read where they are looked
+/// at, or the line of a working session in the part of the list that shows.
+pub fn spin_shows(s: State) -> bool {
+    let screen = screen_of(s)
+    // Setup takes the whole window.
+    if screen == .Setup { return false }
+    (screen == .Chat && spin_in_conv(s)) || spin_in_list(s)
+}
+
+priv fn spin_in_conv(s: State) -> bool {
+    let .Some(i) = s.open_index() else { return false }
+    if conv_line(s, i, s.now_s).is_some() { return true }
+    // The row of older messages is the conversation's first.
+    if s.chats[i].older.load != .Loading || s.conv.chat != s.chats[i].id || s.conv.omitted == 0u64 { return false }
+    let view_h = s.conv.box.win_h - tokens.HEADER_H - conv_bottom_h(s, i)
+    conv_offset(s.conv.follow, s.conv.top, s.conv.height - view_h) < tokens.ROW_H
+}
+
+priv fn spin_in_list(s: State) -> bool {
+    if s.sidebar.hidden || !(s.sessions.any { r => r.state == .Working }) { return false }
+    // The rows as `folder_list` places them.
+    let rows = sidebar_rows(s)
+    let view_h = std.f32.max(s.conv.box.win_h - CHROME_H, 0.0)
+    let total = RING_ROOM * 2.0
+    for row in rows { total += row_height(row) }
+    let from = std.f32.max(std.f32.min(s.sidebar.scroll, total - view_h), 0.0)
+    let top: f32 = RING_ROOM
+    for row in rows {
+        let h = row_height(row)
+        if row is .Session { at } {
+            if s.sessions[at].state == .Working && top < from + view_h && top + h > from { return true }
+        }
+        top += h
+    }
+    false
+}
+
+/// The spinner's timer, declared only while one is on screen.
+fn spin_timer(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    if spin_shows(s) { sh.every("spin", std.time.millis(100), .Spin) }
+}

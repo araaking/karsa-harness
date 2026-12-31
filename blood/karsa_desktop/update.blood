@@ -7,6 +7,8 @@ pub enum Msg {
     // From the run loop.
     /// Messages wait in the run loop's channel: the window only has to wake.
     Wake,
+    /// The spinner on screen goes a step further (spinner.blood).
+    Spin,
     EngineUp,
     EngineDown { why: str },
     Replied { call: Call, reply: Reply },
@@ -1722,7 +1724,7 @@ priv fn reset_listing(mut setup: Setup) {
 /// `update` without the window's commands, which only `Quit` needs.
 pub fn apply(mut s: State, move msg: Msg) {
     // All but these can change what `conv_layout` reads: a tick, and what only moves a list.
-    if !(msg is .Wake || msg is .Conv { act: .Scroll { .. } } || msg is .Conv { act: .AskScroll { .. } } || msg is .ScrollLog { .. }
+    if !(msg is .Wake || msg is .Spin || msg is .Conv { act: .Scroll { .. } } || msg is .Conv { act: .AskScroll { .. } } || msg is .ScrollLog { .. }
         || msg is .Sidebar { act: .Scroll { .. } } || msg is .Sidebar { act: .Reveal { .. } } || msg is .Pick { act: .Scroll { .. } }) {
         s.changes += 1u64
     }
@@ -1742,6 +1744,7 @@ pub fn apply(mut s: State, move msg: Msg) {
         .CancelQuit => s.quit_asked = false
         .ConfirmQuit => {}
         .Wake => {}
+        .Spin => s.spin = (s.spin + 1u64) % SPIN_STEPS
         .FocusOn { .. } => {}
         .DismissNotices => {
             s.setup = Setup {}

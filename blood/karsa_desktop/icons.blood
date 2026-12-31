@@ -105,10 +105,11 @@ priv fn sidebar(p: Pen, mut c: ui.canvas.Ctx) {
     p.line(0.0, 9.0, 0.0, 1.0, mut c)
 }
 
-/// Three quarters of a circle that turns once a second.
-priv fn spinner(p: Pen, mut c: ui.canvas.Ctx) {
-    let turning = ui.canvas.StrokeStyle { drift: ui.canvas.Drift.Spin { rad_per_s: 2.0 * PI }, ..p.style }
-    c.arc(p.at(5.5, 5.5), 5.5, -0.5 * PI, PI, turning)
+/// Three quarters of a circle, `step` twelfths of a turn on. It turns by being drawn again
+/// (spinner.blood), not by a drift.
+priv fn spinner(p: Pen, step: u64, mut c: ui.canvas.Ctx) {
+    let on = (step % 12u64).to_f32() * PI / 6.0
+    c.arc(p.at(5.5, 5.5), 5.5, on - 0.5 * PI, on + PI, p.style)
 }
 
 /// A 10 pt square with 2 pt corners. The canvas has no fill, so a 4 pt round pen sweeps it in
@@ -121,8 +122,8 @@ priv fn stop(p: Pen, mut c: ui.canvas.Ctx) {
     }
 }
 
-/// Strokes `icon` into the 16 pt box whose top left corner is `origin`.
-pub fn paint(icon: Icon, origin: ui.canvas.Pt, ink: ui.Color, mut c: ui.canvas.Ctx) {
+/// Strokes `icon` into the 16 pt box whose top left corner is `origin`. `step` turns the spinner.
+pub fn paint(icon: Icon, origin: ui.canvas.Pt, ink: ui.Color, mut c: ui.canvas.Ctx, step: u64 = 0u64) {
     let width: f32 = if icon is .SendUp { 1.75 } else { 1.5 }
     let style = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
     let (dx, dy) = offset(icon)
@@ -137,7 +138,7 @@ pub fn paint(icon: Icon, origin: ui.canvas.Pt, ink: ui.Color, mut c: ui.canvas.C
         .SendUp => send_up(p, mut c)
         .Settings => settings(p, mut c)
         .Sidebar => sidebar(p, mut c)
-        .Spinner => spinner(p, mut c)
+        .Spinner => spinner(p, step, mut c)
         .Stop => stop(p, mut c)
     }
 }
