@@ -1,11 +1,11 @@
 // The git index a session keeps between snapshots (PERF-01). This is undo data: whatever the kept index
 // holds, a snapshot must store exactly what one made from an empty index stores. Real git, temp folders.
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import {
   checkWorkspaceSize,
   createCheckpointStore,
@@ -19,6 +19,7 @@ import {
 import { runGit } from "../../src/cli/store/checkpoint-git";
 import { exclusive, resolveRef, stageWorktreeWith, withTempIndex, writeCommit, writeTree } from "../../src/cli/store/checkpoint-repo";
 import { pruneCheckpoints } from "../../src/cli/store/checkpoint-retention";
+import { fakeExecutable, pathEnv, removeFakeExecutables } from "../support/fake-program";
 import { makeTmp } from "../tools/helpers";
 
 const posix = process.platform !== "win32";
@@ -33,6 +34,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await tmp.cleanup();
 });
+afterAll(removeFakeExecutables);
 
 const put = async (name: string, text: string | Buffer): Promise<void> => {
   await mkdir(join(cwd, name, ".."), { recursive: true });
@@ -268,9 +270,12 @@ describe("a kept index that cannot be used", () => {
     const store = open();
     await takeCheckpoint(store, "prompt 1");
     await put("a.txt", "2\n");
-    const slow = open();
-    slow.limits = { gitTimeoutMs: 0 };
-    await expect(takeCheckpoint(slow, "after prompt 1")).rejects.toThrow(/timed out/);
+    // One that hangs, not a tiny limit: a real git can end before any limit when this process is held up.
+    const git = fakeExecutable(join(tmp.dir, "bin"), "git", join(import.meta.dir, "..", "support", "stuck-git.ts"));
+    const stuck = open();
+    stuck.env = { ...process.env, ...pathEnv(`${dirname(git)}${delimiter}${process.env.PATH}`), KARSA_TEST_GIT: Bun.which("git")! };
+    stuck.limits = { gitTimeoutMs: 1000 };
+    await expect(takeCheckpoint(stuck, "after prompt 1")).rejects.toThrow(/timed out/);
     await takeCheckpoint(store, "after prompt 1");
     expect((await listCheckpoints(store)).map((c) => c.label)).toEqual(["after prompt 1", "prompt 1"]);
     expect(stored(store, "a.txt")).toBe("2\n");
