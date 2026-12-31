@@ -38,9 +38,16 @@ export function paced(hub: SseHub, timers: Timers): SseHub {
     get size() {
       return hub.size;
     },
-    add(res, replay) {
+    get recording() {
+      return hub.recording;
+    },
+    canResume(after) {
+      release();
+      return hub.canResume(after);
+    },
+    add(res, replay, after) {
       release(); // a new subscriber gets what comes from now on
-      return hub.add(res, replay);
+      return hub.add(res, replay, after);
     },
     send(event, data) {
       release();
@@ -52,8 +59,8 @@ export function paced(hub: SseHub, timers: Timers): SseHub {
         hub.sendDelta(delta);
         return;
       }
-      if (hub.size === 0) {
-        held = undefined;
+      if (!hub.recording) {
+        hub.sendDelta(delta); // only counted: nobody will ask for it
         return;
       }
       if (held !== undefined && held.type !== delta.type) release();

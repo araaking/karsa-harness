@@ -15,6 +15,10 @@ function setup() {
     get size() {
       return size;
     },
+    get recording() {
+      return size > 0;
+    },
+    canResume: () => false,
     add: () => (out.push("add"), () => {}),
     send: (event) => void out.push(event),
     sendDelta: (d) => void out.push("text" in d ? `${d.type === "text_delta" ? "" : "?"}${d.text}` : d.type),
@@ -88,10 +92,11 @@ describe("paced deltas", () => {
   test("nothing is held for nobody", () => {
     const t = setup();
     t.setSize(0);
-    t.web.sendDelta(text("lost"));
+    t.web.sendDelta(text("counted"));
+    expect(t.out).toEqual(["counted"]); // the hub numbers it, and keeps nothing
     expect(t.armed()).toBe(false);
     t.setSize(1);
     t.web.sendDelta(text("a"));
-    expect(t.out).toEqual(["a"]);
+    expect(t.out).toEqual(["counted", "a"]);
   });
 });

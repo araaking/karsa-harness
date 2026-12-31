@@ -39,12 +39,13 @@ async function refresh(){const d=await api("/api/sessions");$("list").innerHTML=
 function drop(id){const c=cards.get(id);if(!c)return;c.remove();cards.delete(id);if(!cards.size)$("perm").style.display="none";}
 function disconnect(){if(es){es.close();es=null;}live=false;for(const id of [...cards.keys()])drop(id);}
 function connect(id){disconnect();current=id;live=true;
-es=new EventSource(path(id,"events")+"?token="+encodeURIComponent(token));
+es=new EventSource(path(id,"events")+"?after=&token="+encodeURIComponent(token));
 es.addEventListener("agent",e=>onEvent(JSON.parse(e.data)));
 es.addEventListener("permission",e=>showPerm(JSON.parse(e.data)));
 es.addEventListener("ask_user",e=>showAsk(JSON.parse(e.data)));
 es.addEventListener("resolved",e=>drop(JSON.parse(e.data).id));
 es.addEventListener("closed",()=>disconnect());
+es.addEventListener("stream",e=>{if(!JSON.parse(e.data).resumed)line("The connection was lost for a while: some output is missing here.","ev");});
 es.addEventListener("notice",e=>line(JSON.parse(e.data),"ev"));
 return new Promise(ok=>{es.addEventListener("open",ok);es.addEventListener("error",ok);});}
 async function open(id){disconnect();current=id;$("log").innerHTML="";

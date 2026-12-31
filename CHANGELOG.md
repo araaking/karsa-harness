@@ -7,6 +7,14 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Added — an event stream that broke goes on where it was (audit GUI-06)
+
+- `GET /api/sessions/:id/events?after=` numbers its events (`id:`). A client whose connection broke gives the last number
+  it got, in `after` or as `Last-Event-ID`, and gets exactly what it missed; a `stream` event says whether that worked
+  (`{"resumed":true}`), or that it has to read the history again. The engine keeps up to 1 MB of events per session, for
+  30 s after the last such client left. A client that does not send `after` gets the stream as before.
+- The web page uses it: a short network loss no longer loses text, and a longer one is said.
+
 ### Security — a web page cannot quietly write to memory (audit SEC-07)
 
 - **Behaviour change:** once text from the web, an MCP server or `curl`/`wget`/`gh` is in a session, memory tools that

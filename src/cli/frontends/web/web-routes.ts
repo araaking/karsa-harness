@@ -221,16 +221,17 @@ function keepAlive(ctx: RouteContext, hub: SseHub): () => void {
   };
 }
 
-/** An event stream of `hub` on `res`, kept alive with pings; `replay` goes first. */
+/** An event stream of `hub` on `res`, kept alive with pings; see `SseHub.add` for `replay` and `after`. */
 function stream(
   ctx: RouteContext,
   hub: SseHub,
   replay: Parameters<SseHub["add"]>[1],
   req: IncomingMessage,
   res: ServerResponse,
+  after?: string,
 ): void {
   res.writeHead(200, { "content-type": "text/event-stream", connection: "keep-alive" });
-  const remove = hub.add(res, replay);
+  const remove = hub.add(res, replay, after);
   const stopPing = keepAlive(ctx, hub);
   const done = () => {
     stopPing();
@@ -344,9 +345,14 @@ async function sessionRoute(
     return json(res, 200, { ok: true });
   }
   if (sub === "events" && method === "GET") {
+    // `after=` asks for numbered events; a client that comes back gives the last number it got. A browser
+    // does so by itself, in the header.
+    const last = req.headers["last-event-id"] ?? new URL(req.url ?? "/", "http://localhost").searchParams.get("after") ?? undefined;
+    const after = Array.isArray(last) ? last[0] : last;
+    if (after !== undefined && ws.hub.canResume(after)) return stream(ctx, ws.hub, [], req, res, after);
     // What nobody could hear yet, then the open questions: a browser that connects late still sees them.
     const unread = ws.unread.splice(0).map((data) => ({ event: "notice", data }));
-    return stream(ctx, ws.hub, [...unread, ...ws.questions.open()], req, res);
+    return stream(ctx, ws.hub, [...unread, ...ws.questions.open()], req, res, after);
   }
   if (sub === "commands" && method === "GET") return json(res, 200, { commands: ws.host.commands.list() });
   if (sub === "prompt" && method === "POST") return prompt(ctx, sessions, ws, req, res);

@@ -284,6 +284,7 @@ test("a refused key says so", async () => {
 - Test: `test/cli/web-history.test.ts`
 
 **Interfaces:**
+- `GET /api/sessions/:id/events?after=` memberi nomor pada event (`id:`). Klien yang koneksinya putus mengirim nomor terakhirnya di `after` (atau header `Last-Event-ID`): `event: stream` dengan `{"resumed":true}` lalu tepat yang terlewat, atau `{"resumed":false}` lalu pertanyaan yang masih terbuka, dan riwayat harus dibaca ulang. Disimpan paling banyak 1 MB per sesi, 30 detik sesudah klien terakhir pergi. Tanpa `after` format lama tidak berubah.
 - Produces: `GET /api/sessions/:id/history?limit=&before=` → `{ sessionId, cwd, title?, items: HistoryItem[], omitted: number }`. `HistoryItem` adalah `ConversationItem` ditambah `clipped?: true`. `limit` bawaan 400 item terakhir, maksimum 2000. `before=N` hanya melihat N item pertama: kirim `omitted` dari jawaban sebelumnya untuk halaman yang lebih lama. Setiap teks hasil tool dan setiap string di argumen dipotong pada 8.000 karakter.
 
 - [ ] **Step 1: Tulis test yang gagal:** urutan `user`, `assistant_text`, `tool_call`, `tool_result` dari sesi tersimpan; sesi itu tidak menjadi hidup (`GET /api/sessions/:id` tetap 404); hasil tool 1 MB kembali dengan `clipped: true` dan seluruh jawaban di bawah 100 KB; id yang cocok di dua proyek 409; id berbentuk path 400; log dengan baris terakhir terpotong tetap terbaca, dan isinya sama persis sebelum dan sesudah dibaca.

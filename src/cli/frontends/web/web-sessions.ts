@@ -288,7 +288,7 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
     const hub = paced(
       createSseHub(() => {
         if (ws) sync(ws);
-      }),
+      }, { timers }),
       timers,
     );
     const questions = createQuestions({
