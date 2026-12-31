@@ -7,6 +7,27 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Changed — a lighter terminal, a slim event stream, a calmer desktop app
+
+- On a colour terminal `karsa chat` writes a streaming answer at most about 30 times a second. The first piece and more
+  than 16K held characters go out at once, and any other write sends what was held first. Pipes and `karsa run` are
+  unchanged. For 3,000 pieces at 300 a second (fake clock): 302 writes instead of 2,771, the same bytes.
+- The composer writes only the rows that changed: 100 keys in a 7-line prompt send 11,270 bytes instead of 118,970.
+- `karsa chat --help`, `-h` and `karsa help chat` no longer load the chat (22.9 ms instead of 116.6, median of 10).
+- `GET /api/sessions/:id/events?slim=1` (opt-in) leaves out what the bundled clients do not read; the web page and Karsa
+  Desktop use it. For 50 synthetic tool turns: 814 KB instead of 2,963 KB. Without it the stream is as before.
+- A resumed session no longer keeps its parsed log, or the messages from before a compaction, in memory.
+- **Behaviour change:** only the last 20 finished background jobs are kept; asking for an older one says it was dropped.
+  Running jobs are never dropped.
+- The sessions of one process share one emergency-stop watcher.
+- Karsa Desktop: the spinner turns in 12 steps, one every 100 ms, with a timer only while one is on screen. Before, it
+  kept the display link running at the screen's rate. One turn takes 1.2 s instead of 1 s.
+- Karsa Desktop: pointer, scroll, spinner and clock turns no longer walk the whole conversation, and less of history,
+  replies and tool output is copied or held. The engine is checked every 1 s instead of 0.5 s, and a job looks for a
+  stop every 0.5 s instead of 0.2 s.
+- `blood check` passes; `blood test --skip-tag window` with 0.0.27 on Linux: 350 of 353, the other three need
+  `/bin/zsh`. The app was not built or tried on a Mac. Details: `docs/perf/karsa-ultra-light-report.md`.
+
 ### Added — one MCP server for several sessions (audit PERF-07)
 
 - `[mcp.servers.<name>] shared = true`: the sessions of `karsa serve` (and Karsa Desktop) that would start a server the
