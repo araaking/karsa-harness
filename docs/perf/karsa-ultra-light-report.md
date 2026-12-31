@@ -1,3 +1,118 @@
+# Second pass, on a Mac
+
+2026-12-31. Branch `feat/karsa-ultra-light-perf-blood`, base `main` at `885d97f` (`pull --ff-only`: already up to date).
+MacBook Air M1, 8 GB, macOS (Darwin 27.2), Blood 0.0.27, Bun 1.5.0 from a temporary copy with a verified checksum (the
+installed one is 1.4.5; `.bun-version` pins 1.5.0).
+
+## Stuck session and unsent prompt
+
+The app ends a turn only on `turn_result`. A turn started with `wait:true` by another client of the same engine, or by a
+finished background sub-agent (`[subagent] background = true`, off by default), never sends one. From the code, a prompt
+typed meanwhile was queued and never sent. It was first seen because the measuring client itself used `wait:true`;
+ordinary use with default settings does not reach it. The app now asks the engine after 2 to 4 s.
+
+## Other changes
+
+- Desktop, streaming: the frames for the answer's pieces also move the spinner, and a socket wake no longer draws by
+  itself (`watch_fd`).
+- Desktop: the spinner turns once a second while the window is covered or minimized.
+- Engine: built with `--minify-whitespace --minify-syntax`; identifiers are kept.
+- `karsa serve`: a full event buffer is no longer copied for every event.
+- Job output and unsent bash progress are cut past twice the cap and at every read, not on every chunk. A finished job
+  holds at most the cap, a running one about twice it. Output and `droppedBytes` are as before.
+
+## Measured
+
+Release builds of base and branch, with a small patch kept outside the repo that opens the session by itself; temporary
+home; a local fake model sending 9-character pieces about 80 times a second; CPU from `ps` over 20 to 30 s; other apps
+were running. **The screen was locked** in the runs where it was checked, probably in all. These are numbers of a window
+nobody could see; with the window on screen they may differ.
+
+| App CPU | Base | Branch |
+| --- | --- | --- |
+| Stuck session, idle | 3.4 to 3.5 % (2 runs of base) | 0.05 % (1 run) |
+| Streaming, median (range) of 4 runs each, in rotation | 18.3 % (12.6 to 18.9) | 14.9 % (14.2 to 16.1) |
+| Streaming, branch without the spinner change, 4 runs | | 16.9 % (16.1 to 17.8) |
+| Streaming, branch without `watch_fd`, 4 runs | | 16.2 % (15.9 to 17.0) |
+| Streaming, an earlier set of 2 runs each | 14.7 and 13.8 % | 12.9 and 12.8 % |
+| Working, no output for a long time, window minimized | 1.7 and 2.3 % | 0.95 % (1 run) |
+| Idle with a session open (no change) | 0.05 % | 0.05 and 0.15 % |
+
+Base's first streaming run, 12.6 %, was lower than every other run; the cause is unknown. A window that is only covered
+could not be tried with the screen locked.
+
+| Other | Base | Branch |
+| --- | --- | --- |
+| Engine executable, bytes (the whole app may be 150,000,000) | 144,318,162 | 143,509,074 (809,088 fewer) |
+| Memory: app footprint / engine (no change) | 75 to 107 MB / 16 to 27 MB | same |
+| Engine ready after app start | about 0.3 to 0.8 s | about 0.3 to 0.8 s |
+| The same, first time macOS sees a new file | 2.8 s | 2.8 s |
+
+**Not measured:** the effect of the event-buffer and job-output changes, battery, wakeups on battery, frame rate, the
+window on screen.
+
+## Checks
+
+| Check | Result |
+| --- | --- |
+| Typecheck | pass |
+| Unit tests | 4,742 pass, 20 skip, 0 fail |
+| End-to-end tests (they build and run the minified engine) | 60 pass, 0 fail |
+| `blood check` | pass |
+| `blood test` with window and login-shell tests, before `wake_tests.blood` | 371 of 371 |
+| `blood lint` | 60 findings; base has 59. The new one is `sleep_in_test` in `wake_tests.blood`, as in six older tests |
+
+With `wake_tests.blood`:
+
+375 of 375, and `wake_tests.blood` alone passed 5 of 5 more runs. It waits on a real headless macOS window and shows that
+a wake which arrives between emptying the socket and arming the watch again is not lost. On a copy that never arms the
+watch again, two of its four tests fail, as they should. A window on screen waits in another way (AppKit's event loop),
+which was only read, not tested.
+
+App bundle:
+
+`scripts/build-desktop.sh`, run in a copy so that `dist/` stays as it was: `Karsa.app` 146,671,664 bytes (limit
+150,000,000), signature valid, DMG 76,546,748 bytes.
+
+## Gate and fixes
+
+- The gate script (`nk-gate.sh`) has the prompt's thresholds and lock, reads memory, swap and load the macOS way
+  (`kern.memorystatus_level`, `vm.swapusage`, `vm.loadavg`), and also blocks at critical memory pressure. It blocked
+  often on "less than 25 % of swap free". Blocked commands were retried every 45 s, for longer than the prompt's 5 tries,
+  instead of being skipped; none was forced. One `blood check` on a throwaway copy ran without the gate by mistake.
+  `blood` has no single-job flag.
+- Fixed: one new lint finding (`SpinTimer` without `@derive(Copy)`), and the hidden-window change, which had no effect
+  in the first measurement because a window never seen is not called hidden. A minimized one is now checked directly.
+- No layout, colour or text changed; no FigCraft file was opened or edited.
+
+## Not done, on purpose
+
+- E-stop watcher, bytecode, lazy imports, session memory.
+- Caching rows or labels in the desktop `view()`: no evidence of cost.
+- The desktop's `capacity: 16384`: unknown whether it is resident.
+
+## Found, not changed (for the owner to decide)
+
+In `karsa serve`, a turn that a finished background sub-agent starts is not counted as active (`session-delegation.ts`
+`onWake` -> `followUp`; `web-sessions.ts` `active`/`busy`). Such a session shows as idle and could be closed in the
+middle of the turn (idle timer, or room for another session).
+
+The pinned Bun is most of the app: 1.5.0 is 138.7 MB on Apple Silicon, 1.4.5 is 88.7 MB. The app built with 1.4.5 on
+2026-12-30 is about 50 MB smaller for that reason. `.bun-version` was not changed.
+
+## Next steps (owner)
+
+Nothing was pushed. With the screen on, look at the spinner while an answer streams and while the window is covered, and
+type while it streams. Then build, push and open the PR.
+
+```sh
+sh scripts/build-desktop.sh   # needs Bun 1.5.0 on PATH
+git push -u origin feat/karsa-ultra-light-perf-blood
+gh pr create --base main --head feat/karsa-ultra-light-perf-blood --title "perf: calmer desktop app, a turn that always ends, smaller engine" --body-file docs/perf/karsa-ultra-light-report.md
+```
+
+# First pass, on Linux
+
 # Karsa ultra-light: less work in the terminal, the event stream and the desktop app
 
 2026-12-31. Branch `feat/karsa-ultra-light-perf-blood`, base `main` at `f9a5fde` (pulled with `--ff-only`, already up
@@ -120,6 +235,8 @@ Found in `ui` 0.0.27:
   the repo). Its numbers are not used here.
 
 ## Next steps (owner)
+
+Out of date: the commands in the second pass, at the top, replace these.
 
 On a Mac, build the app and look at the spinner and at CPU use while a session works; then push and open the PR.
 

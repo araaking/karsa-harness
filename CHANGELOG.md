@@ -7,6 +7,18 @@ entries are keyed by commit until the first release.
 
 ## [Unreleased]
 
+### Changed — a turn that always ends, a calmer desktop app, a smaller engine
+
+- Karsa Desktop: a session no longer stays busy, with what was typed left unsent, after a turn that ends without
+  `turn_result` (one another client started with `wait:true`, or a finished background sub-agent); the app asks the
+  engine after 2 to 4 s. Default settings and use do not reach this.
+- Karsa Desktop, while an answer streams: 14.9 % CPU instead of 18.3 % (median of 4 runs on a Mac, screen locked).
+- Karsa Desktop, minimized and working without output: 0.95 % CPU (1 run) instead of 1.7 and 2.3 %. The spinner turns
+  once a second while the window is minimized or covered (covered: not tried).
+- The engine executable is 809,088 bytes smaller (minified, identifiers kept).
+- A full event buffer is no longer copied for each event, nor full job output for each chunk (effect not measured).
+- Typecheck, unit and end-to-end tests and `blood check` pass. Details: `docs/perf/karsa-ultra-light-report.md`.
+
 ### Changed — a lighter terminal, a slim event stream, a calmer desktop app
 
 - On a colour terminal `karsa chat` writes a streaming answer at most about 30 times a second. The first piece and more
