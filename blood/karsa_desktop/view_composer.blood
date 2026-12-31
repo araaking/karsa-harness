@@ -18,6 +18,7 @@ extern service Composer {
     fn events() -> u32 = "karsa_composer_events"
     fn height() -> f32 = "karsa_composer_height"
     fn asking(on: i32) -> () = "karsa_composer_asking"
+    fn seen(host: u64) -> i32 = "karsa_composer_seen"
 }
 
 // The bits of `Composer.events`, as macos/composer.m has them.

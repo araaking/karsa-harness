@@ -62,9 +62,9 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, wake: i32) {
+priv fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, wake: i32, waker: WakeWatch) {
     shell(s, mut sh)
-    sh.fd(wake, .Wake)
+    wake_declare(waker, mut sh, wake)
     // The sidebar's "2 jam" grows old on its own.
     sh.every("clock", std.time.seconds(30), .Wake)
     conv_timers(s, mut sh)
@@ -114,19 +114,25 @@ needs {
     let started = std.sys.Clock.now()
     let turns: u64 = 0u64
     let failed: u8 = 0u8
+    let waker = WakeWatch {}
     drive(move source, wake, bell, mut st) { mut s, move msgs =>
+        // `drive` has just emptied the socket.
+        wake_arm(mut waker, mut r, wake_fd)
         let news = !msgs.is_empty()
+        let streamed = spin_streamed(msgs)
         // For the time of a session's line: `update` has no clock.
         s.now_s = std.i64.div_floor(std.sys.Clock.wall().ns, 1000000000)
         for msg in move msgs { take(mut r, mut s, move msg) }
+        let back = spin_sight(mut s, Composer.seen(r.window_handle(ui.app.MAIN)) != 0i32)
+        spin_turn(mut s, r.now_ns(), streamed)
         run_window_jobs(mut r, mut s)
         let moved = conv_turn(mut r, mut s)
         // A session picked in Cari sesi may be far down the list.
         let listed = if r.window(ui.app.MAIN) is .Some(info) { sidebar_settle(mut s, info.h) } else { false }
         // `send` leaves the window as it was drawn.
-        if news || moved || listed { r.invalidate(ui.app.MAIN) }
+        if news || moved || listed || back { r.invalidate(ui.app.MAIN) }
         // The text view is placed after its slot was drawn: one more turn, without waiting.
-        if news || moved || listed || touched { r.wake_now() }
+        if news || moved || listed || back || touched { r.wake_now() }
         touched = false
         if !s.out.is_empty() {
             // What those asked for goes out before the window waits again.
@@ -134,7 +140,7 @@ needs {
         } else {
             let go = r.next(
                 mut s,
-                { s, mut sh => declare(s, mut sh, wake_fd) },
+                { s, mut sh => declare(s, mut sh, wake_fd, waker) },
                 { _, s, mut v => view(s, view_env(home), mut v) },
                 { mut s, move msg, mut cmds =>
                     touched = true
@@ -159,5 +165,6 @@ needs {
             go
         }
     }
+    wake_close(mut waker)
     failed
 }

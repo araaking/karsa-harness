@@ -43,7 +43,64 @@ priv fn spin_in_list(s: State) -> bool {
     false
 }
 
-/// The spinner's timer, declared only while one is on screen.
+// A delta frame takes the step that is due this long after the last one: a little under a tenth of a
+// second, which the third of three frames 33 ms apart would else miss.
+priv const SPIN_DUE_NS: u64 = 98000000
+// With no delta frame to take it for this long, a timer does.
+priv const SPIN_GAP_NS: u64 = 140000000
+
+/// How the spinner's timer is to be declared.
+@derive(Copy)
+pub enum SpinTimer {
+    Off
+    Every { ms: i64 }
+    At { at_ns: u64 }
+}
+
+/// One timer only while a spinner is on screen: every tenth of a second, or, while delta frames turn
+/// it, once for when they stop. Every second while the window shows to nobody.
+pub fn spin_next(s: State) -> SpinTimer {
+    if !spin_shows(s) { return .Off }
+    if s.unseen { return .Every { ms: 1000 } }
+    if s.spin_flow { return .At { at_ns: s.spin_ns + SPIN_GAP_NS } }
+    .Every { ms: 100 }
+}
+
+/// Whether the messages have a piece of an answer, which is drawn anyway.
+fn spin_streamed(msgs: std.Vec<Msg>) -> bool {
+    msgs.any { m => m is .Streamed { event: .Delta { .. }, .. } }
+}
+
+/// One turn of the run loop at `now_ns` (the runner's clock): a delta frame takes a due step with
+/// it, instead of the timer costing a frame of its own.
+fn spin_turn(mut s: State, now_ns: u64, streamed: bool) {
+    // The timer turned it.
+    if s.spin != s.spin_seen {
+        s.spin_ns = now_ns
+        s.spin_flow = false
+    }
+    if streamed && !s.unseen {
+        s.spin_flow = true
+        if now_ns >= s.spin_ns + SPIN_DUE_NS {
+            apply(mut s, .Spin)
+            s.spin_ns = now_ns
+        }
+    }
+    s.spin_seen = s.spin
+}
+
+/// Notes whether the window is `in_sight`. True when it has just come back.
+fn spin_sight(mut s: State, in_sight: bool) -> bool {
+    let back = s.unseen && in_sight
+    s.unseen = !in_sight
+    back
+}
+
+/// The spinner's timer, declared as `spin_next` says.
 fn spin_timer(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    if spin_shows(s) { sh.every("spin", std.time.millis(100), .Spin) }
+    match spin_next(s) {
+        .Off => ()
+        .Every { ms } => sh.every("spin", std.time.millis(ms), .Spin)
+        .At { at_ns } => sh.at("spin_gap", at_ns, .Spin)
+    }
 }

@@ -273,9 +273,40 @@ static void guard_held_keys(void) {
     method_setImplementation(method, (IMP)next_event);
 }
 
+// The run loop hears of a window that is covered, minimized or back at once.
+static void watch_sight(void) {
+    static BOOL watching = NO;
+    if (watching) return;
+    watching = YES;
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidChangeOcclusionStateNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *note) {
+                                                      ring();
+                                                  }];
+}
+
 void karsa_composer_bell(int32_t fd) {
     g_bell = fd;
     guard_held_keys();
+    watch_sight();
+}
+
+// 0: the window is minimized, or was on screen and no longer is. One never yet seen there may be one
+// that AppKit has not settled, so it is not called hidden.
+int32_t karsa_composer_seen(uint64_t host) {
+    static BOOL was_seen = NO;
+    @autoreleasepool {
+        if (!host) return 1;
+        NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
+        if (!window) return 1;
+        if (window.isMiniaturized) return 0;
+        if (window.occlusionState & NSWindowOcclusionStateVisible) {
+            was_seen = YES;
+            return 1;
+        }
+        return was_seen ? 0 : 1;
+    }
 }
 
 void karsa_composer_asking(int32_t on) {

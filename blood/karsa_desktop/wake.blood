@@ -1,0 +1,33 @@
+// How the window's wait hears of the wake socket. A wake of `ui.app.Shell.fd` is a message, which
+// draws the window whether or not anything changed; a watch of its own only ends the wait.
+namespace karsa_desktop
+
+/// The watch on the wake socket.
+pub struct WakeWatch {
+    pub watch: Option<ui.FdWake> = .None
+    /// The window was asked for one: it is asked once.
+    pub asked: bool = false
+}
+
+/// One turn of the run loop, after the socket was emptied: gets the watch once the window is open,
+/// and arms it again.
+fn wake_arm(mut w: WakeWatch, mut r: ui.app.Runner<ui.app.Main, Msg>, fd: i32) needs { ui.WindowHost } {
+    if !w.asked && r.is_open(ui.app.MAIN) {
+        w.asked = true
+        let _ = r.with_window(ui.app.MAIN) { mut sh => w.watch = sh.watch_fd(fd) }
+    }
+    // Level-triggered: what arrived since the socket was emptied fires it at once, so no wake is lost.
+    let dead = if w.watch is .Some(watch) { !watch.rearm() } else { false }
+    if dead { wake_close(mut w) }
+}
+
+/// The socket as the shell's own wake, while there is no watch.
+fn wake_declare(w: WakeWatch, mut sh: ui.app.Shell<ui.app.Main, Msg>, fd: i32) {
+    if w.watch is .None { sh.fd(fd, .Wake) }
+}
+
+/// Closing the window leaves a watch in place, so the run loop ends it.
+fn wake_close(mut w: WakeWatch) needs { ui.WindowHost } {
+    let old = std.mem.replace(mut w.watch, .None)
+    if move old is .Some(watch) { watch.close() }
+}

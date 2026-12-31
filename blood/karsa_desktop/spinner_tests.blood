@@ -82,3 +82,108 @@ test "spinner: drawn, it does not keep the display link going" {
     assert w.rect_of(status.child("spin")) is .Some(_)
     assert !w.wants_frame_now()
 }
+
+priv const SPIN_MS: u64 = 1000000
+
+// The times, in milliseconds, at which the spinner stepped while pieces of an answer came every
+// `every_ms`, until `last_ms`; its timer is run as `spin_next` asks for it.
+priv fn spin_steps(mut s: State, every_ms: u64, last_ms: u64) -> std.Vec<u64> {
+    let steps = std.Vec.new<u64>()
+    let timer_at: u64 = 0u64
+    for t in 1000u64..(last_ms + 1u64) {
+        let before = s.spin
+        let streamed = every_ms > 0u64 && t % every_ms == 0u64
+        match spin_next(s) {
+            .Every { ms } => {
+                if timer_at == 0u64 { timer_at = t + ms.to_u64() }
+                if t >= timer_at {
+                    apply(mut s, .Spin)
+                    timer_at = t + ms.to_u64()
+                }
+            }
+            .At { at_ns } => {
+                timer_at = 0u64
+                if t * SPIN_MS >= at_ns { apply(mut s, .Spin) }
+            }
+            .Off => ()
+        }
+        spin_turn(mut s, t * SPIN_MS, streamed)
+        if s.spin != before { steps.push(t) }
+    }
+    steps
+}
+
+// The shortest and the longest time between two steps.
+priv fn spin_gaps(steps: std.Vec<u64>) -> (u64, u64) {
+    let least: u64 = 1000000u64
+    let most: u64 = 0u64
+    for i in 1u64..steps.len() {
+        let gap = steps[i] - steps[i - 1u64]
+        least = std.num.min(least, gap)
+        most = std.num.max(most, gap)
+    }
+    (least, most)
+}
+
+test "spinner: delta frames take the steps, a tenth of a second apart" {
+    let s = spin_state(3u64, 0u64)
+    let steps = spin_steps(mut s, 33u64, 4000u64)
+    let (least, most) = spin_gaps(steps)
+    assert least >= 98u64 && most <= 140u64
+    assert spin_next(s) is .At { .. }
+}
+
+test "spinner: it neither stands still nor hurries, however the delta frames come" {
+    for every_ms in [1u64, 16u64, 50u64, 90u64, 130u64, 139u64, 160u64, 400u64] {
+        let s = spin_state(3u64, 0u64)
+        let steps = spin_steps(mut s, every_ms, 5000u64)
+        let (least, most) = spin_gaps(steps)
+        assert least >= 98u64 && most <= 150u64
+    }
+}
+
+test "spinner: without delta frames the timer turns it as before" {
+    let s = spin_state(3u64, 0u64)
+    assert spin_next(s) is .Every { ms: 100 }
+    let (least, most) = spin_gaps(spin_steps(mut s, 0u64, 3000u64))
+    assert least == 100u64 && most == 100u64
+    assert spin_next(spin_state(3u64, 99u64)) is .Off
+}
+
+test "spinner: a delta frame before the step is due takes none, and a tick of the timer ends the flow" {
+    let s = spin_state(3u64, 0u64)
+    spin_turn(mut s, 1000u64 * SPIN_MS, true)
+    assert s.spin == 1u64
+    spin_turn(mut s, 1033u64 * SPIN_MS, true)
+    assert s.spin == 1u64
+    assert spin_next(s) is .At { at_ns: 1140000000 }
+    apply(mut s, .Spin)
+    spin_turn(mut s, 1140u64 * SPIN_MS, false)
+    assert s.spin == 2u64
+    assert spin_next(s) is .Every { ms: 100 }
+}
+
+test "spinner: only a piece of an answer counts as a delta frame" {
+    let msgs = std.Vec.new<Msg>()
+    msgs.push(.Wake)
+    msgs.push(.Streamed { session: "s0", event: .AgentEnd })
+    assert !spin_streamed(msgs)
+    msgs.push(.Streamed { session: "s0", event: .Delta { text: "a" } })
+    assert spin_streamed(msgs)
+}
+
+test "spinner: out of sight it turns once a second, back in sight as before" {
+    let s = spin_state(3u64, 0u64)
+    let back = spin_sight(mut s, true)
+    assert !back && !s.unseen
+    let gone = spin_sight(mut s, false)
+    assert !gone && s.unseen
+    assert spin_next(s) is .Every { ms: 1000 }
+    // Delta frames do not hurry it there.
+    spin_turn(mut s, 5000u64 * SPIN_MS, true)
+    assert s.spin == 0u64
+    assert spin_next(s) is .Every { ms: 1000 }
+    let returned = spin_sight(mut s, true)
+    assert returned && !s.unseen
+    assert spin_next(s) is .Every { ms: 100 }
+}

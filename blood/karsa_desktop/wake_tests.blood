@@ -1,0 +1,210 @@
+// The watch on the wake socket (wake.blood) on a headless window, with a socket pair as `run` makes,
+// rung by `deliver` and emptied by `collect`. A turn is as in the run loop: empty, arm, wait. No
+// screen is needed.
+//
+// Not the same as a real window: that one waits in AppKit's event loop, which the host ends with an
+// event of its own, where a headless one waits on a condition variable (pkg/ui/mac/shell_mac.m).
+namespace karsa_desktop
+
+// A wait that a wake is to end: it lasts this long if none comes.
+priv const WAKE_LIMIT_MS: u64 = 1000
+// A wait that is to run out.
+priv const WAKE_QUIET_MS: u64 = 60
+
+priv fn wake_woke(ms: u64) -> bool { ms < WAKE_LIMIT_MS / 2u64 }
+priv fn wake_ran_out(ms: u64) -> bool { ms >= WAKE_QUIET_MS * 4u64 / 5u64 }
+
+priv fn wake_send(inbox: std.sync.Channel<Inbound>, bell: std.os.Fd) needs { std.sys.Net } {
+    deliver(inbox, bell, .Message { session: "", ticket: 0u64, msg: .Wake })
+}
+
+// Empties the socket and the inbox as `drive` does before a turn: how many messages there were.
+priv fn wake_drain(wake: std.os.Fd, inbox: std.sync.Channel<Inbound>) -> u64 needs { std.sys.Net } {
+    let at = Endpoint { port: 0u16, token: "" }
+    collect(wake, inbox, std.Map.new<str, u64>(), mut at).len()
+}
+
+// The window's wait of one turn, at most `limit_ms`: how long it lasted in milliseconds, and how
+// many `.Wake` went through `update` in it.
+priv fn wake_wait(mut r: ui.app.Runner<ui.app.Main, Msg>, w: WakeWatch, fd: i32, limit_ms: u64) -> (u64, u64)
+needs { ui.WindowHost, std.sys.Clock }
+{
+    r.sample_clock()
+    // A timer ends the wait when nothing else does. Its message is not `.Wake`.
+    let until = r.now_ns() + limit_ms * 1000000u64
+    let st = State {}
+    let wakes: u64 = 0u64
+    let from = std.sys.Clock.now()
+    let alive = r.next(
+        mut st,
+        { _, mut sh =>
+            sh.window(ui.app.MAIN, "wake", 200.0, 100.0)
+            wake_declare(w, mut sh, fd)
+            sh.at("limit", until, .Spin)
+        },
+        { _, _, mut _v => () },
+        { mut _s, move msg, mut _cmds => if msg is .Wake { wakes += 1u64 } },
+    )
+    assert alive
+    ((std.sys.Clock.now() - from) / 1000000u64, wakes)
+}
+
+// The first turns of a run: the window opens, it is asked for the watch, and turns go by until one
+// with nothing to hear lets its wait run out.
+priv fn wake_ready(mut r: ui.app.Runner<ui.app.Main, Msg>, mut w: WakeWatch, wake: std.os.Fd, inbox: std.sync.Channel<Inbound>)
+needs { ui.WindowHost, std.sys.Clock, std.sys.Net }
+{
+    let fd = wake.borrow().raw_fd()
+    let quiet = false
+    let turns: u64 = 0u64
+    while !quiet && turns < 40u64 {
+        let _ = wake_drain(wake, inbox)
+        wake_arm(mut w, mut r, fd)
+        let (ms, _) = wake_wait(mut r, w, fd, WAKE_QUIET_MS)
+        // The first turn opens the window, the second is the first with a watch.
+        quiet = turns >= 2u64 && wake_ran_out(ms)
+        turns += 1u64
+    }
+    // A headless window of macOS gives a watch.
+    assert quiet && w.watch.is_some()
+}
+
+@target(os: "macos")
+test "wake: a byte ends the wait, written while the watch is armed or before it is armed again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let fd = wake.borrow().raw_fd()
+        let inbox = std.sync.Channel.unbounded<Inbound>()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let w = WakeWatch {}
+        wake_ready(mut r, mut w, wake, inbox)
+
+        // Written while the watch is armed and the window waits, as the engine's threads do.
+        scope {
+            let writer = fork {
+                let _ = try std.tasks.sleep(std.time.millis(50))
+                wake_send(inbox, bell)
+            }
+            let (ms, wakes) = wake_wait(mut r, w, fd, WAKE_LIMIT_MS)
+            // No message: the watch only ends the wait.
+            assert wake_woke(ms) && wakes == 0u64
+            std.tasks.Task.join_ok<()>(move writer)
+        }
+        assert wake_drain(wake, inbox) == 1u64
+
+        // The watch has fired, so nothing hears the socket until it is armed again. What is written
+        // after the socket was emptied and before the rearm has to end the wait after the rearm.
+        wake_send(inbox, bell)
+        let (deaf, _) = wake_wait(mut r, w, fd, WAKE_QUIET_MS)
+        assert wake_ran_out(deaf)
+        wake_arm(mut w, mut r, fd)
+        let (ms, wakes) = wake_wait(mut r, w, fd, WAKE_LIMIT_MS)
+        assert wake_woke(ms) && wakes == 0u64
+        assert wake_drain(wake, inbox) == 1u64
+
+        wake_close(mut w)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+@target(os: "macos")
+test "wake: with nothing written the wait runs out" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let fd = wake.borrow().raw_fd()
+        let inbox = std.sync.Channel.unbounded<Inbound>()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let w = WakeWatch {}
+        wake_ready(mut r, mut w, wake, inbox)
+
+        // Fired once and emptied first: a watch that kept firing would end the waits that follow.
+        wake_send(inbox, bell)
+        let (ms, _) = wake_wait(mut r, w, fd, WAKE_LIMIT_MS)
+        assert wake_woke(ms)
+        assert wake_drain(wake, inbox) == 1u64
+        for _ in 0u64..3u64 {
+            wake_arm(mut w, mut r, fd)
+            let (quiet, wakes) = wake_wait(mut r, w, fd, WAKE_QUIET_MS)
+            assert wake_ran_out(quiet) && wakes == 0u64
+            assert wake_drain(wake, inbox) == 0u64
+        }
+
+        wake_close(mut w)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+@target(os: "macos")
+test "wake: twenty turns, written before the rearm and after it in turn, lose none" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let fd = wake.borrow().raw_fd()
+        let inbox = std.sync.Channel.unbounded<Inbound>()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let w = WakeWatch {}
+        wake_ready(mut r, mut w, wake, inbox)
+
+        // So that the first of the twenty finds the watch fired, as the others do.
+        wake_send(inbox, bell)
+        let (first, _) = wake_wait(mut r, w, fd, WAKE_LIMIT_MS)
+        assert wake_woke(first)
+        assert wake_drain(wake, inbox) == 1u64
+        for round in 0u64..20u64 {
+            let before = round % 2u64 == 0u64
+            if before { wake_send(inbox, bell) }
+            wake_arm(mut w, mut r, fd)
+            if !before { wake_send(inbox, bell) }
+            let (ms, _) = wake_wait(mut r, w, fd, WAKE_LIMIT_MS)
+            assert wake_woke(ms)
+            assert wake_drain(wake, inbox) == 1u64
+        }
+
+        wake_close(mut w)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+@target(os: "macos")
+test "wake: after wake_close the socket is the shell's own wake again" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let fd = wake.borrow().raw_fd()
+        let inbox = std.sync.Channel.unbounded<Inbound>()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let w = WakeWatch {}
+        wake_ready(mut r, mut w, wake, inbox)
+
+        // With a watch the shell declares nothing.
+        let sh = ui.app.Shell.new<ui.app.Main, Msg>()
+        wake_declare(w, mut sh, fd)
+        assert sh.fd_len() == 0u64
+        wake_close(mut w)
+        assert w.watch.is_none()
+        wake_declare(w, mut sh, fd)
+        assert sh.fd_len() == 1u64
+
+        // Closing again is harmless, and the window is not asked for another watch.
+        wake_close(mut w)
+        wake_arm(mut w, mut r, fd)
+        assert w.watch.is_none()
+
+        // The shell's own wake hears the socket, and says so with a message.
+        wake_send(inbox, bell)
+        let (ms, wakes) = wake_wait(mut r, w, fd, WAKE_LIMIT_MS)
+        assert wake_woke(ms) && wakes >= 1u64
+        assert wake_drain(wake, inbox) == 1u64
+        std.sync.Channel.release(move inbox)
+    }
+}

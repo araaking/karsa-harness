@@ -351,6 +351,13 @@ pub struct State {
     pub changes: u64 = 0
     /// Where the spinners stand, of `SPIN_STEPS`.
     pub spin: u64 = 0
+    // Bookkeeping of spinner.blood: when it last turned (the runner's clock), whether delta frames
+    // turn it, and where it stood after the run loop's last turn.
+    pub spin_ns: u64 = 0
+    pub spin_flow: bool = false
+    pub spin_seen: u64 = 0
+    /// The window is covered or minimized: the spinners turn slowly.
+    pub unseen: bool = false
 }
 
 /// Where the session `id` is in `chats`.

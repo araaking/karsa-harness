@@ -10,3 +10,18 @@ test "main: a message that comes before the window's first turn is not lost" {
         assert s.link == .Down
     }
 }
+
+test "main: without a window the wake socket stays the shell's own wake" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        let w = WakeWatch {}
+        wake_arm(mut w, mut r, 7i32)
+        assert !w.asked && w.watch.is_none()
+        let sh = ui.app.Shell.new<ui.app.Main, Msg>()
+        wake_declare(w, mut sh, 7i32)
+        assert sh.fd_len() == 1u64
+        wake_close(mut w)
+        assert w.watch.is_none()
+    }
+}
