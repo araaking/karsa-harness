@@ -22,6 +22,61 @@ const KEPT_FINISHED = 20;
 
 export type JobStatus = "running" | "exited" | "killed";
 
+/**
+ * The last `size` characters of a stream and how many before them were let go. It is cut at twice the size
+ * or when read, not on every chunk: a full one would be copied whole for each chunk of a flood.
+ */
+export class TextTail {
+  private text = "";
+  private gone = 0;
+  private sealed = false;
+
+  constructor(private readonly size: number) {}
+
+  push(chunk: string): void {
+    this.text += chunk;
+    if (this.text.length > (this.sealed ? this.size : 2 * this.size)) this.cut();
+  }
+
+  read(): string {
+    this.cut();
+    return this.text;
+  }
+
+  get dropped(): number {
+    this.cut();
+    return this.gone;
+  }
+
+  /** The characters held right now, cut or not. */
+  get held(): number {
+    return this.text.length;
+  }
+
+  /** What `read` gives, and the tail starts over. */
+  take(): string {
+    const text = this.read();
+    this.text = "";
+    this.gone = 0;
+    return text;
+  }
+
+  /** For a tail that stays around: from now on it holds its size and no more. */
+  seal(): void {
+    this.sealed = true;
+    this.cut();
+    // `slice` keeps the longer string it was cut from alive; this copy does not, and changes no code unit.
+    if (this.gone > 0) this.text = JSON.parse(JSON.stringify(this.text)) as string;
+  }
+
+  private cut(): void {
+    const overflow = this.text.length - this.size;
+    if (overflow <= 0) return;
+    this.gone += overflow;
+    this.text = this.text.slice(overflow);
+  }
+}
+
 interface JobEntry {
   id: string;
   command: string;
@@ -30,8 +85,7 @@ interface JobEntry {
   exitCode: number | null;
   startedAt: number;
   finishedAt: number | undefined;
-  ring: string;
-  droppedBytes: number;
+  ring: TextTail;
   child: ChildProcess;
   waiters: (() => void)[];
   /** A kill is under way: the job ends as "killed", whatever its exit says. */
@@ -121,16 +175,6 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
     return undefined;
   };
 
-  const appendRing = (entry: JobEntry, text: string): void => {
-    if (!text) return;
-    entry.ring += text;
-    if (entry.ring.length > ringBytes) {
-      const overflow = entry.ring.length - ringBytes;
-      entry.droppedBytes += overflow;
-      entry.ring = entry.ring.slice(overflow);
-    }
-  };
-
   /**
    * Drops the jobs that ended longest ago. One that still runs, or whose process group lives on, stays: so a
    * `wait` never loses its job, which is the newest when it ends.
@@ -150,6 +194,7 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
     entry.status = entry.killing ? "killed" : status;
     entry.exitCode = entry.killing ? null : code;
     entry.finishedAt = Date.now();
+    entry.ring.seal();
     // Nothing left in the group: off the kill list, and the id forgotten before it can be reused.
     if (entry.pid !== undefined && !win && !isGroupAlive(entry.pid)) {
       entry.groups.remove(entry.pid);
@@ -189,8 +234,8 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
       clearTimeout(drainTimer);
       drainTimer = undefined;
       if (entry.status === "running") {
-        appendRing(entry, decoders[0].decode());
-        appendRing(entry, decoders[1].decode());
+        entry.ring.push(decoders[0].decode());
+        entry.ring.push(decoders[1].decode());
         settle(entry, "exited", code);
       }
       endTee();
@@ -213,12 +258,12 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
     for (const [i, stream] of [child.stdout, child.stderr].entries()) {
       stream?.on("data", (chunk: Buffer) => {
         if (teed) tee!.onChunk(chunk);
-        appendRing(entry, decoders[i]!.decode(chunk, { stream: true }));
+        entry.ring.push(decoders[i]!.decode(chunk, { stream: true }));
         if (exited && entry.status === "running") armDrain();
       });
     }
     child.on("error", (err) => {
-      appendRing(entry, `\n[job error: ${err.message}]\n`);
+      entry.ring.push(`\n[job error: ${err.message}]\n`);
       finish(null);
     });
     child.on("exit", (code) => {
@@ -239,8 +284,7 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
     exitCode: null,
     startedAt: Date.now(),
     finishedAt: undefined,
-    ring: "",
-    droppedBytes: 0,
+    ring: new TextTail(ringBytes),
     child,
     waiters: [],
     killing: false,
@@ -266,7 +310,7 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
 
   const killAll: JobManager["killAll"] = async (note, keep) => {
     const doomed = [...jobs.values()].filter((j) => !keep?.(j));
-    if (note) for (const j of doomed) if (j.status === "running") appendRing(j, `\n${note}\n`);
+    if (note) for (const j of doomed) if (j.status === "running") j.ring.push(`\n${note}\n`);
     await Promise.all(doomed.map(stop));
   };
 
@@ -320,7 +364,7 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
       if (refused) return { ok: false, error: refused };
       const entry = newEntry(running.command, running.child, running);
       entry.outputPath = running.outputPath;
-      appendRing(entry, running.output);
+      entry.ring.push(running.output);
       track(entry, running.decoders, running);
       return { ok: true, id: entry.id };
     },
@@ -334,15 +378,17 @@ export function createJobManager(opts: { maxJobs?: number; ringKb?: number; cwd:
         exitCode: entry.exitCode,
         startedAt: entry.startedAt,
         ...(entry.finishedAt !== undefined ? { finishedAt: entry.finishedAt } : {}),
-        droppedBytes: entry.droppedBytes,
+        droppedBytes: entry.ring.dropped,
         ...(entry.outputPath !== undefined ? { outputPath: entry.outputPath } : {}),
       };
     },
     output(id, maxChars = 16_000) {
       const entry = jobs.get(id);
       if (!entry) return undefined;
-      const body = entry.ring.length > maxChars ? entry.ring.slice(-maxChars) : entry.ring;
-      return entry.droppedBytes > 0 ? `[...${entry.droppedBytes} earlier chars dropped]\n${body}` : body;
+      const held = entry.ring.read();
+      const body = held.length > maxChars ? held.slice(-maxChars) : held;
+      const { dropped } = entry.ring;
+      return dropped > 0 ? `[...${dropped} earlier chars dropped]\n${body}` : body;
     },
     list() {
       return [...jobs.values()].map((j) => ({ id: j.id, command: j.command, status: j.status, exitCode: j.exitCode }));

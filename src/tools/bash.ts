@@ -11,7 +11,7 @@ import { killGroupNow } from "../shared/process-tree";
 import { isolateNetwork, wrapCommand, type SandboxKind, type SandboxPolicy } from "../shared/sandbox";
 import { stripTerminalControls } from "../shared/terminal-text";
 import { condenseOutput } from "./condense";
-import type { JobManager } from "./jobs";
+import { TextTail, type JobManager } from "./jobs";
 import { resolveShell, ShellNotFoundError } from "./shell";
 import { byteLength, MAX_BYTES, MAX_LINES, truncateMiddle, truncateMiddleSampled } from "./truncate";
 import { errorMessage } from "../shared/errors";
@@ -366,7 +366,7 @@ export function createBashTool(options: BashToolOptions): Tool {
         let exited = false;
         let exitCode: number | null = null;
         let exitedAt = 0;
-        let pending = "";
+        const pending = new TextTail(PENDING_CAP);
         let updateTimer: ReturnType<typeof setTimeout> | undefined;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -375,9 +375,8 @@ export function createBashTool(options: BashToolOptions): Tool {
 
         const emit = () => {
           updateTimer = undefined;
-          if (pending === "") return;
-          const chunk = pending;
-          pending = "";
+          const chunk = pending.take();
+          if (chunk === "") return;
           try { onUpdate?.({ output: chunk }); } catch {}
         };
 
@@ -385,8 +384,7 @@ export function createBashTool(options: BashToolOptions): Tool {
           if (text === "") return;
           sampler.push(text);
           if (onUpdate) {
-            pending += text;
-            if (pending.length > PENDING_CAP) pending = pending.slice(-PENDING_CAP);
+            pending.push(text);
             updateTimer ??= setTimeout(emit, UPDATE_INTERVAL_MS);
           }
         };

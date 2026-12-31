@@ -146,7 +146,9 @@ export function createSseHub(onChange: () => void, resume?: { timers: Timers }):
   // Numbers of another hub (the session was opened again) must not be taken for this one's.
   const epoch = randomBytes(4).toString("hex");
   let seq = 0;
-  let kept: Item[] = [];
+  /** From `firstKept` on; a dropped entry is emptied at once and its slot cut off later. */
+  let kept: (Item | undefined)[] = [];
+  let firstKept = 0;
   let keptChars = 0;
   /** The kept events begin after this one: what a client has to have got. */
   let keptAfter = 0;
@@ -173,6 +175,7 @@ export function createSseHub(onChange: () => void, resume?: { timers: Timers }):
 
   function forget(): void {
     kept = [];
+    firstKept = 0;
     keptChars = 0;
     keptAfter = seq;
   }
@@ -194,11 +197,16 @@ export function createSseHub(onChange: () => void, resume?: { timers: Timers }):
     if (part === undefined) return;
     kept.push(part);
     keptChars += keptSize(part);
-    let gone = 0;
-    while (keptChars > MAX_KEPT_CHARS && gone < kept.length) keptChars -= keptSize(kept[gone++]!);
-    if (gone > 0) {
-      keptAfter = kept[gone - 1]!.seq;
-      kept = kept.slice(gone);
+    while (keptChars > MAX_KEPT_CHARS && firstKept < kept.length) {
+      const gone = kept[firstKept]!;
+      keptChars -= keptSize(gone);
+      keptAfter = gone.seq;
+      kept[firstKept++] = undefined;
+    }
+    // Only once half of the slots are empty, so that a full buffer is not copied for every event.
+    if (firstKept * 2 >= kept.length) {
+      kept = kept.slice(firstKept);
+      firstKept = 0;
     }
   }
 
@@ -290,7 +298,10 @@ export function createSseHub(onChange: () => void, resume?: { timers: Timers }):
       if (after) write(sub, frameOf("stream", { resumed: from !== undefined }));
       if (from !== undefined) {
         const missed: Item[] = [];
-        for (const item of kept) if (item.seq > from && sizeIn(item, form) !== undefined) append(missed, item);
+        for (let i = firstKept; i < kept.length; i++) {
+          const item = kept[i]!;
+          if (item.seq > from && sizeIn(item, form) !== undefined) append(missed, item);
+        }
         for (const item of missed) push(sub, item);
       } else {
         for (const r of replay) write(sub, frameOf(r.event, r.data));

@@ -1,5 +1,7 @@
 // F2-06: background bash jobs.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,7 +9,7 @@ import { createLiveGroups, liveBashGroups } from "../../src/shared/live-groups";
 import { isPidAlive } from "../../src/shared/process-tree";
 import { createTools } from "../../src/tools";
 import { createBashTool, type BashDetails } from "../../src/tools/bash";
-import { createJobManager, createJobTool, type JobManager } from "../../src/tools/jobs";
+import { createJobManager, createJobTool, TextTail, type JobManager } from "../../src/tools/jobs";
 import { makeFakeBwrap } from "../support/fake-bwrap";
 import { posixOnly, writePid } from "../support/platform";
 import { byName, makeTmp, textOf } from "./helpers";
@@ -33,6 +35,22 @@ function started(m: JobManager, command: string): string {
   const r = m.start(command);
   if (!r.ok) throw new Error(r.error);
   return r.id;
+}
+/** A job whose process never ran: the test gives the manager its output, chunk by chunk. */
+function fed(m: JobManager) {
+  const stdout = new EventEmitter();
+  const child = Object.assign(new EventEmitter(), { pid: undefined, stdout, stderr: new EventEmitter(), kill: () => true });
+  const r = m.adopt({
+    command: "fed",
+    child: child as unknown as ChildProcess,
+    output: "",
+    decoders: [new TextDecoder(), new TextDecoder()],
+    onChunk: () => {},
+    onDone: () => {},
+    outputPath: join(outputsDir, "fed.txt"),
+  });
+  if (!r.ok) throw new Error(r.error);
+  return { id: r.id, write: (chunk: Buffer) => void stdout.emit("data", chunk), close: () => void child.emit("close", 0) };
 }
 const bash = (extra: Partial<Parameters<typeof createBashTool>[0]> = {}) => createBashTool({ cwd: tmp.dir, outputsDir, ...extra });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -64,6 +82,65 @@ describe("job manager", () => {
     expect(out).toContain("earlier chars dropped");
     expect(out.trimEnd().endsWith("20000")).toBe(true);
     expect(m.status(id)!.droppedBytes).toBeGreaterThan(0);
+  });
+
+  test("however the bytes are split, the ring holds the same end and drops the same count", () => {
+    const size = 16 * 1024;
+    // Characters of 2, 3 and 4 bytes, and a surrogate pair that the last cut goes through.
+    const full = `${"é中😀\n".repeat(20_000)}😀${"x".repeat(size - 1)}`;
+    const bytes = Buffer.from(full);
+    const expected = `[...${full.length - size} earlier chars dropped]\n${full.slice(-size)}`;
+    expect(full.slice(-size).charCodeAt(0)).toBe(0xde00);
+    // In one piece, byte by byte, in tiny pieces, and in pieces of more than twice the size.
+    for (const piece of [bytes.length, 1, 7, 70_000]) {
+      const m = manager({ ringKb: 16 });
+      const job = fed(m);
+      for (let at = 0; at < bytes.length; at += piece) {
+        job.write(bytes.subarray(at, at + piece));
+        // A read on the way cuts the ring, and must not change what comes out at the end.
+        if (at % 7000 === 0) m.status(job.id);
+      }
+      job.close();
+      expect(m.output(job.id, 1_000_000)).toBe(expected);
+      expect(m.status(job.id)!.droppedBytes).toBe(full.length - size);
+    }
+  });
+
+  test("a ring is cut at twice its size, not on every chunk, and when read", () => {
+    const size = 1000;
+    const tail = new TextTail(size);
+    let most = 0;
+    for (let i = 0; i < 100; i++) {
+      tail.push("y".repeat(70));
+      most = Math.max(most, tail.held);
+    }
+    expect(most).toBeGreaterThan(size);
+    expect(most).toBeLessThanOrEqual(2 * size);
+    expect([tail.dropped, tail.held]).toEqual([7000 - size, size]);
+    expect(tail.take()).toBe("y".repeat(size));
+    tail.push("z");
+    expect([tail.read(), tail.dropped]).toEqual(["z", 0]);
+  });
+
+  test("a finished job holds no more than the size of its ring, also when more arrives", () => {
+    const size = 16 * 1024;
+    const sealed: TextTail[] = [];
+    const seal = TextTail.prototype.seal;
+    TextTail.prototype.seal = function (this: TextTail) {
+      sealed.push(this);
+      seal.call(this);
+    };
+    try {
+      const job = fed(manager({ ringKb: 16 }));
+      for (let i = 0; i < 30; i++) job.write(Buffer.from("y".repeat(1000)));
+      job.close();
+      expect(sealed.map((t) => t.held)).toEqual([size]);
+      // What a process left behind writes after the job ended.
+      job.write(Buffer.from("z".repeat(1000)));
+      expect(sealed[0]!.held).toBe(size);
+    } finally {
+      TextTail.prototype.seal = seal;
+    }
   });
 
   test("wait honours an abort", async () => {

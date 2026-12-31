@@ -233,6 +233,14 @@ describe("bash progress and errors", () => {
     expect(joined).toContain("tick6");
   });
 
+  test("an update holds at most the last 256 KB of what came since the one before", async () => {
+    const updates: string[] = [];
+    const r = await bash().execute("u2", { command: "seq 1 200000" }, undefined, (p) => updates.push((p as { output: string }).output));
+    expect(Math.max(...updates.map((u) => u.length))).toBeLessThanOrEqual(256 * 1024);
+    expect(updates.at(-1)!.endsWith("200000\n")).toBe(true);
+    expect((await readFile(details(r).outputPath, "utf8")).endsWith(updates.at(-1)!)).toBe(true);
+  }, 30_000);
+
   test("an impossible shell is reported clearly", async () => {
     const r = await bash({ shellPath: join(tmp.dir, "no-such-bash.exe") }).execute("s1", { command: "echo hi" });
     expect(r.isError).toBe(true);

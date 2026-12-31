@@ -133,6 +133,42 @@ describe("a session's event hub", () => {
     expect(b.got.filter((g) => g.event === "notice").map((g) => g.id)).toEqual(ids.slice(from + 1));
   });
 
+  test("far past the limit, resumes from what is kept and from the last one dropped, not from before that", () => {
+    const { hub } = setup();
+    const a = client();
+    hub.add(a.res, [], "");
+    const data = (i: number) => `${i}`.padEnd(MAX_KEPT_CHARS / 32, ".");
+    for (let i = 0; i < 200; i++) hub.send("notice", data(i));
+    const ids = a.got.filter((g) => g.event).map((g) => g.id!);
+    const fits = Math.floor(MAX_KEPT_CHARS / `event: notice\ndata: ${JSON.stringify(data(0))}\n\n`.length);
+    // The last one dropped: who got it has missed only what is kept.
+    const dropped = ids.length - fits - 1;
+    expect([hub.canResume(ids[dropped - 1]!), hub.canResume(ids[dropped]!)]).toEqual([false, true]);
+    for (const from of [dropped, dropped + 5, ids.length - 1]) {
+      const b = client();
+      hub.add(b.res, [], ids[from]);
+      const got = b.got.filter((g) => g.event === "notice").map((g) => [g.id, g.data]);
+      expect(got).toEqual(ids.slice(from + 1).map((id, i) => [id, data(from + 1 + i)]));
+    }
+  });
+
+  test("after the wait it keeps from the start again, also when the limit had made it drop", () => {
+    const { hub, expire } = setup();
+    const a = client();
+    const leave = hub.add(a.res, [], "");
+    // Four fit, so the first three are dropped, their slots not yet cut off.
+    for (let i = 0; i < 7; i++) hub.send("notice", "y".repeat(MAX_KEPT_CHARS / 4 - 100));
+    leave();
+    expire();
+    const b = client();
+    hub.add(b.res, [], "")();
+    hub.send("permission", 1);
+    hub.send("notice", 2);
+    const c = client();
+    hub.add(c.res, [], b.last);
+    expect(c.events).toEqual([{ resumed: true }, "permission", "notice"]);
+  });
+
   test("a client that does not ask for numbers gets the events as they always were", () => {
     const { hub } = setup();
     let raw = "";
