@@ -345,6 +345,8 @@ pub struct State {
     pub jobs: std.Vec<WindowJob> = []
     /// What the run loop must do; it takes them after every `update`.
     pub out: std.Vec<Cmd> = []
+    /// How many messages may have changed what is laid out (`conv_due`).
+    pub changes: u64 = 0
 }
 
 /// Where the session `id` is in `chats`.
@@ -378,17 +380,24 @@ pub fn State.running(s: State) -> u64 {
     n
 }
 
-/// The longest start of `text` with at most `max` characters, and whether anything was left out.
-pub fn clip(text: str, max: u64) -> (str, bool) {
+/// Where `text` is to be cut to have at most `max` characters; `.None` when it has no more. Copies
+/// nothing.
+pub fn clip_at(text: str, max: u64) -> Option<u64> {
     // A character is at least one byte.
-    if text.len() <= max { return (text.clone(), false) }
+    if text.len() <= max { return .None }
     let seen: u64 = 0u64
     for i in 0u64..text.len() {
         // Not a UTF-8 continuation byte: a character starts here.
         if (text.byte(i) & 0xC0u8) != 0x80u8 {
-            if seen == max { return (text[0u64..i].clone(), true) }
+            if seen == max { return .Some(i) }
             seen += 1u64
         }
     }
+    .None
+}
+
+/// The longest start of `text` with at most `max` characters, and whether anything was left out.
+pub fn clip(text: str, max: u64) -> (str, bool) {
+    if clip_at(text, max) is .Some(at) { return (text[0u64..at].clone(), true) }
     (text.clone(), false)
 }

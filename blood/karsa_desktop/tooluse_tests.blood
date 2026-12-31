@@ -118,7 +118,7 @@ test "tool: what each answer says on the line" {
 test "tool: a failed or refused call, and one that never answered" {
     let tool = tl_use("bash", r#"{"command":"false"}"#)
     tool_finish(mut tool, "boom\n[exit 1, 0.1s]", true, 0u64)
-    assert tool.state == .Failed && tool.result == "gagal" && tool.output.starts_with("boom")
+    assert tool.state == .Failed && tool.result == "gagal"
     let denied = tl_use("bash", r#"{"command":"rm"}"#)
     tool_finish(mut denied, "Permission denied: no reason given.", true, 0u64)
     assert denied.result == "ditolak"
@@ -130,12 +130,31 @@ test "tool: a failed or refused call, and one that never answered" {
 }
 
 test "tool: output and arguments are cut at 8,000 characters and marked" {
-    let tool = tl_use("bash", r#"{"command":"ls"}"#)
+    // A call whose start was not seen: its answer is kept.
+    let tool = tool_use("t", "bash", .None)
     assert !tool.clipped
     tool_finish(mut tool, "é".repeat(8001u64), false, 0u64)
     assert tool.clipped && tool.output.len() == 16000u64
     let long = tool_use("t", "bash", .Some(std.json.Cursor.new("{\"command\":\"${"a".repeat(9000u64)}\"}")))
     assert long.clipped && long.target.len() == 8000u64
+}
+
+test "tool: the words of an answer stay only on a line whose call was not seen" {
+    for failed in [false, true] {
+        let seen = tl_use("bash", r#"{"command":"ls"}"#)
+        tool_finish(mut seen, "satu\ndua", failed, 0u64)
+        assert seen.output == ""
+        let missed = tool_use("t", "read", .None)
+        tool_finish(mut missed, "satu\ndua", failed, 0u64)
+        assert missed.output == "satu\ndua"
+    }
+    // What the line says was read from the words before they went.
+    let read = tl_use("read", r#"{"path":"a"}"#)
+    tool_finish(mut read, "a\nb", false, 0u64)
+    assert read.result == "2 baris" && read.output == ""
+    let denied = tl_use("bash", r#"{"command":"rm"}"#)
+    tool_finish(mut denied, "Permission denied: no reason given.", true, 0u64)
+    assert denied.result == "ditolak" && denied.output == ""
 }
 
 test "tool: paths inside the session's folder are shown from it" {

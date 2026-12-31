@@ -285,19 +285,22 @@ priv fn number_diff(mut diff: std.Vec<DiffLine>, start: u64) {
 }
 
 /// Puts a tool's answer on its line. `start_line` is `result.details.startLine`, 0 when there is none
-/// (history has none, so its changes have no line numbers).
+/// (history has none, so its changes have no line numbers). `output` stays only on a line with no
+/// target.
 pub fn tool_finish(mut tool: ToolUse, output: str, failed: bool, start_line: u64) {
     let (text, lost) = clip(output, CLIP_CHARS)
-    tool.output = text
     if lost { tool.clipped = true }
     if failed {
         tool.state = .Failed
-        tool.result = if tool.output.starts_with("Permission denied") { "ditolak" } else { "gagal" }
-        return
+        tool.result = if text.starts_with("Permission denied") { "ditolak" } else { "gagal" }
+    } else {
+        tool.state = .Done
+        if start_line > 0u64 { number_diff(mut tool.diff, start_line) }
+        tool.result = done_result(tool, text)
     }
-    tool.state = .Done
-    if start_line > 0u64 { number_diff(mut tool.diff, start_line) }
-    tool.result = done_result(tool, tool.output)
+    // Up to 8,000 characters a call, read later only by `keep_answers`, for a call whose start was
+    // missed: that one has no target.
+    tool.output = if tool.target.is_empty() { text } else { "" }
 }
 
 /// A call that never got an answer.

@@ -6,6 +6,8 @@ namespace karsa_desktop
 
 /// A longer line is dropped with its event.
 pub const SSE_LINE_CAP: u64 = 33554432
+/// The largest line buffer kept for the next line.
+priv const LINE_KEPT: u64 = 1048576
 
 pub struct Sse {
     pub name: str
@@ -75,7 +77,8 @@ priv fn SseReader.end_line(mut r: SseReader, mut out: std.Vec<Sse>) {
             }
         }
     }
-    r.line.clear()
+    // A long line's buffer would stay held for as long as the stream lives.
+    if r.line.len() > LINE_KEPT { r.line = std.bytes.Bytes.new() } else { r.line.clear() }
 }
 
 /// Takes the next piece of the stream and adds the events it completes to `out`.

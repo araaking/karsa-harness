@@ -420,8 +420,11 @@ needs { ui.WindowHost, Composer, std.sys.Clock, std.sys.Process }
             s.conv.box.win_h = info.h
             changed = true
         }
-        let _ = r.with_window(ui.app.MAIN) { mut sh =>
-            if conv_measure(sh, mut s, info.w, info.h, now_ms) { changed = true }
+        // `changed` has what the loop itself moved (a new window size, a question that opened).
+        if changed || conv_due(s) {
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                if conv_measure(sh, mut s, info.w, info.h, now_ms) { changed = true }
+            }
         }
     }
     if box_show(mut r, mut s) { changed = true }

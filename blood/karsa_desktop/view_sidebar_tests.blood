@@ -619,3 +619,25 @@ test "shell: the frame and the list draw their text at 4.5:1 or better" {
     sb_step(mut w, app, mut sh)
     assert sb_low_contrast(w) == 0u64
 }
+
+// ---------- what a frame asks for ----------
+
+// How often memory is asked for to list `n` sessions of one folder.
+priv fn sb_list_allocs(n: u64) -> u64 {
+    let s = sb_many(n)
+    // No draft row for a folder picked on the new-session screen.
+    s.folder = ""
+    let before = std.perf.heap_allocs()
+    let rows = sidebar_rows(s)
+    let spent = std.perf.heap_allocs() - before
+    assert rows.len() == n + 1u64
+    spent
+}
+
+test "sidebar: more sessions of one folder ask for no more copies of its name" {
+    let few = sb_list_allocs(20u64)
+    let many = sb_list_allocs(320u64)
+    let _ = dbg((few, many))
+    // The two lists of rows grow a few times more.
+    assert many <= few + 20u64
+}

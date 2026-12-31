@@ -160,3 +160,14 @@ test "events: a new try at the provider, its wait not a whole number and its sta
     let gone = events_parse("agent", r#"{"type":"retry","attempt":1,"max":4,"delayMs":500}"#)
     assert gone is .Retrying { attempt, delay_ms, status, .. } && attempt == 1u64 && delay_ms == 500u64 && status == 0u64
 }
+
+test "events: the buffer of a long line is not held for the next" {
+    let reader = SseReader.new(SSE_LINE_CAP)
+    let out = std.Vec.new<Sse>()
+    reader.feed(std.bytes.of_str("data: ${"y".repeat(2000000u64)}\n").view_of(), mut out)
+    let next = std.bytes.of_str("y".repeat(500000u64))
+    let before = std.perf.heap_bytes()
+    reader.feed(next.view_of(), mut out)
+    // A buffer that was kept would take this without asking for memory.
+    assert std.perf.heap_bytes() - before >= 500000u64
+}

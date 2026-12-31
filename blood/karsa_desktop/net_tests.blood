@@ -82,13 +82,13 @@ needs { std.sys.Net }
         } else if line.starts_with("POST /api/sessions/s1/prompt ") {
             let _ = prompted.try_send(if request.contains("putus") { 2u64 } else { 1u64 })
             nt_json(conn, "202 Accepted", r#"{"mode":"started"}"#)
-        } else if line.starts_with("GET /api/sessions/s1/events?after=ab-3 ") {
+        } else if line.starts_with("GET /api/sessions/s1/events?after=ab-3&slim=1 ") {
             nt_stream(conn)
             nt_chunk(conn, "id: ab-3\n\nevent: stream\ndata: {\"resumed\":true}\n\n")
             nt_chunk(conn, "id: ab-4\nevent: agent\ndata: {\"type\":\"message_update\",\"delta\":{\"type\":\"text_delta\",\"text\":\"i.\"}}\n\nid: ab-5\nevent: turn_result\ndata: {\"stopReason\":\"end_turn\"}\n\n")
             let more = std.bytes.Bytes.new()
             let _ = try std.sys.Net.recv(conn, mut more)
-        } else if line.starts_with("GET /api/sessions/s1/events?after= ") {
+        } else if line.starts_with("GET /api/sessions/s1/events?after=&slim=1 ") {
             nt_stream(conn)
             let sent = prompted.recv_timeout(10000000000u64)
             if sent == .Ok(2u64) {
@@ -186,7 +186,7 @@ test "net: a prompt goes through, its answer streams back and leaving closes the
         for r in requests { assert std.text.ascii_lower_str(r).contains("x-karsa-token: tok\r\n") }
         assert all.contains("{\"text\":\"halo\",\"wait\":false}")
         // Followed before the prompt was posted.
-        let followed = try { all.find("GET /api/sessions/s1/events?after= ")? } catch { std.NotFound { .. } => std.u64.MAX }
+        let followed = try { all.find("GET /api/sessions/s1/events?after=&slim=1 ")? } catch { std.NotFound { .. } => std.u64.MAX }
         let posted = try { all.find("POST /api/sessions/s1/prompt ")? } catch { std.NotFound { .. } => 0u64 }
         assert followed < posted
         std.sync.Channel.release(move seen)
@@ -448,9 +448,27 @@ test "net: a stream that breaks in the middle of an event goes on after the last
         }
         // The history was read when the session was opened, and not again.
         assert reads == 1u64
-        assert follows == ["/api/sessions/s1/events?after=", "/api/sessions/s1/events?after=ab-3"]
+        assert follows == ["/api/sessions/s1/events?after=&slim=1", "/api/sessions/s1/events?after=ab-3&slim=1"]
         std.sync.Channel.release(move seen)
         std.sync.Channel.release(move prompted)
         std.sync.Channel.release(move hung_up)
+    }
+}
+
+test "net: what has arrived is handed to the window without a copy" {
+    provide { std.sys.Host } {
+        let (wake, bell) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move wake)
+        defer std.sys.Net.close_quiet(move bell)
+        let inbox = std.sync.Channel.unbounded<Inbound>()
+        deliver(inbox, bell, .Message { session: "", ticket: 0u64, msg: .EngineDown { why: "y".repeat(1000000u64) } })
+        let at = Endpoint { port: 0u16, token: "" }
+        let before = std.perf.heap_bytes()
+        let msgs = collect(wake, inbox, std.Map.new<str, u64>(), mut at)
+        let spent = std.perf.heap_bytes() - before
+        let _ = dbg(spent)
+        // Far under the 1 MB a copy would take; what is left is the socket's read buffer.
+        assert msgs.len() == 1u64 && spent < 500000u64
+        std.sync.Channel.release(move inbox)
     }
 }

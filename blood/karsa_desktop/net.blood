@@ -17,9 +17,9 @@ priv const CALL_MS: u64 = 30000
 /// For a command that calls the model, or a provider's model list.
 priv const LONG_CALL_MS: u64 = 600000
 /// How often a running engine is checked, in nanoseconds.
-priv const ENGINE_CHECK_NS: u64 = 500000000
+priv const ENGINE_CHECK_NS: u64 = 1000000000
 /// How often a job looks whether it has to stop.
-priv const STOP_CHECK_MS: i64 = 200
+priv const STOP_CHECK_MS: i64 = 500
 
 /// Where the engine listens.
 pub struct Endpoint {
@@ -129,8 +129,9 @@ pub fn StreamIn.feed(mut x: StreamIn, bytes: [u8], mut out: std.Vec<Msg>) {
             x.asked = false
             out.push(.StreamOpened { session: x.session.clone(), resumed: stream_resumed(frame.name, frame.data) })
         }
-        if parse_event(frame.name, frame.data) is .Some(event) {
-            out.push(.Streamed { session: x.session.clone(), event: event.clone() })
+        match move parse_event(frame.name, frame.data) {
+            .Some(event) => out.push(.Streamed { session: x.session.clone(), event })
+            .None => {}
         }
     }
 }
@@ -150,8 +151,9 @@ priv fn read_events(
 ) -> (u16, str)
 needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
-    // `after`, also when it is empty, asks for numbered events.
-    let path = if session.is_empty() { "/api/events" } else { session_path(session, "/events?after=${path_part(after)}") }
+    // `after`, also when it is empty, asks for numbered events. `slim` leaves out what `events.blood`
+    // would only drop; an engine that does not know it sends everything, as before.
+    let path = if session.is_empty() { "/api/events" } else { session_path(session, "/events?after=${path_part(after)}&slim=1") }
     let .Some(req) = engine_request(.Get, to.port, path, to.token) else { return (0u16, after.clone()) }
     req = req.with_timeout(http.ClientTimeout { total_ms: 0u64, idle_ms: STREAM_IDLE_MS })
     let stream = try { http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true })? } catch {
@@ -380,11 +382,12 @@ needs { std.sys.Net }
     }
     let msgs = std.Vec.new<Msg>()
     while inbox.try_recv() is .Ok(item) {
-        match item {
+        // Moved, not copied: this is the UI thread, and a history is large.
+        match move item {
             .Message { session, ticket, msg } => {
-                if ticket == 0u64 || tickets.lookup(session) == .Some(ticket) { msgs.push(msg.clone()) }
+                if ticket == 0u64 || tickets.lookup(session) == .Some(ticket) { msgs.push(msg) }
             }
-            .EngineAt { port, token } => at = Endpoint { port, token: token.clone() }
+            .EngineAt { port, token } => at = Endpoint { port, token }
         }
     }
     msgs

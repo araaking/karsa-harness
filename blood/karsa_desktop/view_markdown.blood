@@ -693,6 +693,11 @@ pub fn MdAnswer.source(a: MdAnswer) -> str {
     a.stream.source()
 }
 
+/// The same, as it is held: nothing is copied.
+pub fn MdAnswer.bytes(a: MdAnswer) -> [u8] {
+    a.stream.bytes()
+}
+
 pub fn MdAnswer.code(a: MdAnswer, block: u64, code: u64) -> str {
     if block >= a.layouts.len() || code >= a.layouts[block].codes.len() { return "" }
     a.layouts[block].codes[code].clone()

@@ -9,6 +9,23 @@ test "state: clipping counts characters and never cuts one in two" {
     assert more && wide == "é€😀"
     let (whole, none) = clip("é€😀", 3u64)
     assert !none && whole == "é€😀"
+    assert clip_at("abc", 3u64) is .None && clip_at("é€😀", 3u64) is .None
+    assert clip_at("é€😀x", 3u64) == .Some(9u64)
+}
+
+test "state: a long reply of wide characters is not copied for every piece" {
+    // Past the limit in bytes, far under it in characters.
+    let item = Item { kind: .Text, text: "é".repeat(120000u64), streaming: true }
+    // The first piece may move the text to a larger buffer.
+    grow(mut item, "é")
+    let before = std.perf.heap_bytes()
+    for _ in 0u64..10u64 { grow(mut item, "é") }
+    let spent = std.perf.heap_bytes() - before
+    let _ = dbg(spent)
+    assert !item.clipped && item.text.len() == 240022u64
+    assert spent < item.text.len()
+    grow(mut item, "é".repeat(CLIP_MESSAGE))
+    assert item.clipped && item.text.len() == CLIP_MESSAGE * 2u64
 }
 
 test "state: finding sessions and counting those that run" {

@@ -237,6 +237,11 @@ pub fn Stream.source(s: Stream) -> str {
     std.text.from_utf8_lossy(s.text.view_of())
 }
 
+/// The same, as it is held: nothing is copied.
+pub fn Stream.bytes(s: Stream) -> [u8] {
+    s.text.view_of()
+}
+
 // The length of `bytes` without a character cut off at its end.
 priv fn whole_scalars(bytes: [u8]) -> u64 {
     let n = bytes.len

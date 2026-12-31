@@ -458,6 +458,21 @@ test "percakapan: a turn with nothing new asks for no memory, however long the c
     assert spent == 0u64
 }
 
+test "percakapan: a reply is held once, while it comes and after" {
+    let app = CvApp { s: cv_state([Item { kind: .Text, text: "satu **é", streaming: true }]), env: cv_env() }
+    for step in 0u64..3u64 {
+        let _ = cv_layout(mut app)
+        assert app.s.conv.views[0u64].text == ""
+        assert app.s.conv.views[0u64].md.source() == app.s.chats[0u64].items[0u64].text
+        if step == 0u64 { app.s.chats[0u64].items[0u64].text.push("漢** dua") }
+        if step == 1u64 { app.s.chats[0u64].items[0u64].streaming = false }
+    }
+    // The same number of bytes, other words: it is read anew.
+    app.s.chats[0u64].items[0u64].text = app.s.chats[0u64].items[0u64].text.replace("satu", "tiga")
+    assert cv_layout(mut app)
+    assert app.s.conv.views[0u64].md.source().starts_with("tiga ")
+}
+
 test "percakapan: a piece of a reply copies the piece, not the reply" {
     let text = "```\n${"const nilai = hitungOngkir(total);\n".repeat(4000u64)}"
     let app = CvApp { s: cv_state([Item { kind: .Text, text: text.clone(), streaming: true }]), env: cv_env() }
@@ -720,4 +735,116 @@ test "percakapan: a stream that stays away for a second is said, a blink is not"
     // Another session's loss is counted from its own start.
     assert !conv_lost_track(mut app.s.conv, "s1", 20000u64, now_s) && !conv_lost_track(mut app.s.conv, "s2", 21500u64, now_s)
     assert conv_lost_track(mut app.s.conv, "s2", 22500u64, now_s)
+}
+
+// ---------- a turn that skips the layout ----------
+
+// A turn of the run loop without its window. The layout runs also when the loop would skip it, and
+// must then change nothing. True when it was due.
+priv fn cv_turn(mut app: CvApp, win_w: f32, now_ms: u64) -> bool {
+    // What the loop moves by itself.
+    let lost = if app.s.open_index() is .Some(i) && rejoining(app.s.chats[i]) { app.s.open.clone() } else { "" }
+    let blinked = conv_lost_track(mut app.s.conv, lost, now_ms, app.env.now_s)
+    let opened = ask_gate(mut app.s, now_ms)
+    let resized = win_w != app.s.conv.box.win_w
+    app.s.conv.box.win_w = win_w
+    let due = blinked || opened || resized || conv_due(app.s)
+    let (follow, top, height, rows) = (app.s.conv.follow, app.s.conv.top, app.s.conv.height, app.s.conv.rows.clone())
+    let changed = conv_layout(mut app.s, win_w, 780.0, now_ms, { text, size, face => cv_measure(text, size, face) })
+    if !due {
+        assert !changed && app.s.conv.follow == follow && app.s.conv.top == top && app.s.conv.height == height
+        assert app.s.conv.rows.len() == rows.len()
+        for i in 0u64..rows.len() {
+            assert app.s.conv.rows[i].item == rows[i].item && app.s.conv.rows[i].y == rows[i].y && app.s.conv.rows[i].h == rows[i].h
+        }
+    }
+    due
+}
+
+// One message and the turns the loop makes of it, a second apart: by the third nothing is left to do.
+priv fn cv_after(mut app: CvApp, move msg: Msg, win_w: f32, mut now_ms: u64) {
+    apply(mut app.s, move msg)
+    for _ in 0u64..2u64 {
+        now_ms += 1000u64
+        let _ = cv_turn(mut app, win_w, now_ms)
+    }
+    now_ms += 1000u64
+    assert !cv_turn(mut app, win_w, now_ms)
+}
+
+priv fn cv_event(move event: Event) -> Msg { .Streamed { session: "s1", event } }
+
+// A tick, or a move of a list: the turn that follows it has nothing to lay out.
+priv fn cv_skips(mut app: CvApp, move msg: Msg, win_w: f32, mut now_ms: u64) {
+    apply(mut app.s, move msg)
+    assert !conv_due(app.s)
+    now_ms += 1000u64
+    assert !cv_turn(mut app, win_w, now_ms)
+}
+
+test "percakapan: a turn that skips the layout would have found nothing new" {
+    let items = cv_history(40u64)
+    items.push(cv_edit("c1", 20u64))
+    let app = CvApp { s: cv_state(move items), env: cv_env() }
+    app.s.sessions.push(SessionRow { id: "s2", cwd: "/w/toko", title: "Dua" })
+    app.s.chats[0u64].omitted = 9u64
+    app.s.chats[0u64].feed = .On
+    let wide: f32 = 1200.0
+    let now = 1000u64
+    assert cv_turn(mut app, wide, now)
+    now += 1000u64
+    assert !cv_turn(mut app, wide, now)
+
+    cv_after(mut app, cv_event(.AgentStart), wide, mut now)
+    cv_after(mut app, cv_event(.Delta { text: "halo **dunia" }), wide, mut now)
+    cv_after(mut app, cv_event(.Delta { text: "**\n\n```\nkode" }), wide, mut now)
+    cv_skips(mut app, .Wake, wide, mut now)
+    cv_after(mut app, cv_event(.ToolStart { tool: tool_use("t9", "bash", .None) }), wide, mut now)
+    cv_after(mut app, cv_event(.ToolEnd { id: "t9", name: "bash", output: "a", failed: false, start_line: 0u64 }), wide, mut now)
+    cv_after(mut app, cv_event(.Answered { items: [Item { kind: .Text, text: "selesai" }] }), wide, mut now)
+    cv_after(mut app, cv_event(.Retrying { attempt: 1u64, max: 4u64, delay_ms: 2000u64, status: 429u64 }), wide, mut now)
+    cv_after(mut app, .StreamEnded { session: "s1", status: 0u16, last: "e-1" }, wide, mut now)
+    assert app.s.conv.lost_shown
+    cv_after(mut app, .StreamOpened { session: "s1", resumed: true }, wide, mut now)
+    assert !app.s.conv.lost_shown
+
+    let max = std.f32.max(app.s.conv.height - (780.0 - tokens.HEADER_H - conv_bottom_h(app.s, 0u64)), 0.0)
+    cv_skips(mut app, .Conv { act: .Scroll { by: -300.0, max } }, wide, mut now)
+    assert !app.s.conv.follow
+    cv_skips(mut app, .Sidebar { act: .Scroll { by: 28.0, max: 100.0 } }, wide, mut now)
+
+    // A narrower window: the new width waits a moment.
+    cv_after(mut app, .Wake, 700.0, mut now)
+    assert app.s.conv.width < 640.0
+    cv_after(mut app, .Sidebar { act: .Toggle }, 700.0, mut now)
+    cv_after(mut app, .Sidebar { act: .Toggle }, wide, mut now)
+
+    cv_after(mut app, .Conv { act: .FoldDiff { item: 40u64, top: 0.0 } }, wide, mut now)
+    assert app.s.conv.views[40u64].open
+    cv_after(mut app, .Conv { act: .FoldDiff { item: 40u64, top: 0.0 } }, wide, mut now)
+    cv_after(mut app, .Conv { act: .LoadOlder }, wide, mut now)
+    cv_after(mut app, cv_page(8u64, 0u64), wide, mut now)
+    cv_after(mut app, .Conv { act: .AskLink { url: "https://x.id" } }, wide, mut now)
+    cv_after(mut app, .Conv { act: .CloseLink }, wide, mut now)
+
+    let choices: std.Vec<Choice> = [Choice { id: "allow_once", label: "Allow once", kind: "allow_once" }]
+    let ask = Ask { id: "a1", kind: .Permission, tool: "bash", tool_call: "t9", detail: "ls -la", choices }
+    cv_after(mut app, cv_event(.Asked { ask }), wide, mut now)
+    assert app.s.conv.ask.id == "a1" && app.s.conv.ask.ready == "a1"
+    cv_skips(mut app, .Conv { act: .AskScroll { area: 1u64, by: 20.0, max: 40.0 } }, wide, mut now)
+    cv_after(mut app, cv_event(.Resolved { id: "a1" }), wide, mut now)
+    cv_after(mut app, cv_event(.Notice { text: "catatan" }), wide, mut now)
+    cv_after(mut app, cv_event(.TurnResult { stop: "error", explanation: "rusak" }), wide, mut now)
+
+    // A write box that grew takes room from the conversation.
+    app.s.conv.box.text_h = 66.0
+    assert conv_due(app.s)
+    now += 1000u64
+    assert cv_turn(mut app, wide, now)
+
+    cv_after(mut app, .OpenSession { id: "s2" }, wide, mut now)
+    assert app.s.conv.chat == "s2"
+    cv_after(mut app, .OpenSession { id: "s1" }, wide, mut now)
+    cv_after(mut app, .Streamed { session: "", event: .Removed { id: "s1" } }, wide, mut now)
+    cv_after(mut app, .EngineDown { why: "mati" }, wide, mut now)
 }

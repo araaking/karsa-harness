@@ -197,12 +197,12 @@ priv fn add_notice(mut chat: Chat, text: str) {
 priv fn grow(mut item: Item, piece: str) {
     if item.clipped { return }
     item.text.push(piece)
-    if item.text.len() > CLIP_MESSAGE {
-        let (text, lost) = clip(item.text, CLIP_MESSAGE)
-        if lost {
-            item.text = text
-            item.clipped = true
-        }
+    // Looked first: a long reply of wide characters is past the limit in bytes, and `clip` would copy
+    // it whole for every piece.
+    if clip_at(item.text, CLIP_MESSAGE) is .Some(_) {
+        let (text, _) = clip(item.text, CLIP_MESSAGE)
+        item.text = text
+        item.clipped = true
     }
 }
 
@@ -1721,6 +1721,11 @@ priv fn reset_listing(mut setup: Setup) {
 
 /// `update` without the window's commands, which only `Quit` needs.
 pub fn apply(mut s: State, move msg: Msg) {
+    // All but these can change what `conv_layout` reads: a tick, and what only moves a list.
+    if !(msg is .Wake || msg is .Conv { act: .Scroll { .. } } || msg is .Conv { act: .AskScroll { .. } } || msg is .ScrollLog { .. }
+        || msg is .Sidebar { act: .Scroll { .. } } || msg is .Sidebar { act: .Reveal { .. } } || msg is .Pick { act: .Scroll { .. } }) {
+        s.changes += 1u64
+    }
     // Going somewhere else shuts an open list.
     if msg is .NewSession || msg is .OpenSession { .. } || msg is .OpenSetup || msg is .CloseSetup || msg is .EngineDown { .. } || msg is .Quit || msg is .Sidebar { act: .Search } {
         pick_close(mut s)

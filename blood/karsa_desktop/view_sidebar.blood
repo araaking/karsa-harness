@@ -145,11 +145,11 @@ pub fn sidebar_rows(s: State) -> std.Vec<SideRow> {
         inside.push(std.Vec.new<u64>())
     }
     for i in 0u64..s.sessions.len() {
-        let cwd = s.sessions[i].cwd.clone()
-        let g = group.get(cwd) ?? folders.len()
+        // The name is copied once for a folder, not once for each of its sessions.
+        let g = group.get(s.sessions[i].cwd) ?? folders.len()
         if g == folders.len() {
-            group.insert(cwd.clone(), g)
-            folders.push(cwd)
+            group.insert(s.sessions[i].cwd.clone(), g)
+            folders.push(s.sessions[i].cwd.clone())
             inside.push(std.Vec.new<u64>())
         }
         inside[g].push(i)
@@ -348,7 +348,7 @@ priv fn side_row(s: State, env: ViewEnv, row: SideRow, place: Reveal, mut v: ui.
             reveal_on_focus(mut v, "draft", place)
         }
         .Session { at } => {
-            let line = s.sessions[at].clone()
+            let line = s.sessions[at]
             let title = if line.title.is_empty() { "Sesi baru" } else { line.title.clone() }
             session_row(mut v, "session", title, age_text(line.updated_at, env), line.state, s.open == line.id, .OpenSession { id: line.id.clone() })
             reveal_on_focus(mut v, "session", place)
